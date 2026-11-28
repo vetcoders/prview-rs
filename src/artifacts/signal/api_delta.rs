@@ -564,6 +564,9 @@ fn rust_api_worker_command(
     Ok(command)
 }
 
+pub(crate) const FAST_REMOTE_ONLY_SKIP_REASON: &str =
+    "full repo-backed Rust API analysis was skipped by the fast remote-only preset";
+
 fn compare_rust_api_revisions_with_worker(
     fast_remote_only_standard: bool,
     repo_root: &Path,
@@ -578,7 +581,7 @@ fn compare_rust_api_revisions_with_worker(
     if fast_remote_only_standard {
         return Ok(Some(unavailable_delta(
             &pairs,
-            "full repo-backed Rust API analysis was skipped by the fast remote-only preset",
+            FAST_REMOTE_ONLY_SKIP_REASON,
             None,
         )));
     }

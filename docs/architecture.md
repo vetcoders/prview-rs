@@ -3847,7 +3847,14 @@ both Markdown files are presentations of that same data. MERGE_GATE and
 `report.json` serialize the same view directly. Confirmed Removed, Changed,
 Relocated, and VisibilityChanged facts use the existing `breaking_escalation`
 knob; Added-only is informational. Unknown facts degrade confidence and require
-review without changing policy defaults or becoming a confirmed break.
+review without changing policy defaults or becoming a confirmed break. When the
+fast remote-only preset skips repo-backed Rust API analysis and no other public
+API changes are present, the `public_api_diff` check row reports `Skipped`
+rather than `Warnings`. In all cases the `public_api_diff` check row is
+aggregate context retained as a dashboard note and never creates an inline SARIF
+diagnostic or contributes to `findings_count`, including when the summary
+contains a path or an unknown region; typed API facts and their merge-gate
+escalation remain independent of this presentation.
 
 `tests/fixtures/api_surface/phase_a_parity.json` is the deterministic,
 byte-locked v3 machine ledger for all 32 W0 positive/mutant cells. Its test
