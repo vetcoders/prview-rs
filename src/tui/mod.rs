@@ -538,24 +538,34 @@ async fn wait_for_cancelled_analysis(
 ) -> Result<()> {
     let mut analysis_result = None;
     let mut termination_result = None;
+    let mut input_error = None;
+    // A blocking terminal poll returns Ready even on an idle TTY. Wait
+    // asynchronously, then sample input without starving either owned join.
+    let tick = Duration::from_millis(100);
+    let mut input_ticks = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
+    input_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if input_error.is_none() {
+            match next_terminal_event(Duration::ZERO).await {
+                Ok(input) if is_raw_ctrl_c(input.as_ref()) => {
+                    // A second Ctrl-C still wins when it is already buffered,
+                    // even if both joins are ready for collection.
+                    handle.abort();
+                    return Err(crate::governor::Cancelled.into());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    // A broken terminal must not detach the owned analysis
+                    // or process-tree cleanup before reporting the error.
+                    input_error = Some(err);
+                }
+            }
+        }
         if analysis_result.is_some() && termination_result.is_some() {
             break;
         }
         tokio::select! {
             biased;
-            input = next_terminal_event(Duration::from_millis(100)) => {
-                if is_raw_ctrl_c(input?.as_ref()) {
-                    // `blocking_stage` deliberately keeps non-Send libgit2 work
-                    // in-process and cannot preempt that closure. Aborting marks
-                    // the task cancelled once the closure returns to the async
-                    // task; the typed error first returns through `run_tui` so
-                    // raw mode and the alternate screen are restored, then main
-                    // exits 130.
-                    handle.abort();
-                    return Err(crate::governor::Cancelled.into());
-                }
-            }
             joined = &mut handle, if analysis_result.is_none() => {
                 analysis_result = Some(match joined {
                     Ok(Ok(())) => Ok(()),
@@ -567,6 +577,7 @@ async fn wait_for_cancelled_analysis(
             finished = &mut termination, if termination_result.is_none() => {
                 termination_result = Some(finished);
             }
+            _ = input_ticks.tick(), if input_error.is_none() => {}
         }
     }
 
@@ -575,7 +586,11 @@ async fn wait_for_cancelled_analysis(
             "cancellation tree-termination worker failed: {join_error}"
         ));
     }
-    analysis_result.expect("analysis branch completed")
+    analysis_result.expect("analysis branch completed")?;
+    if let Some(err) = input_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn is_raw_ctrl_c(event: Option<&Event>) -> bool {
@@ -2466,8 +2481,10 @@ mod tests {
         let governor = Arc::new(crate::governor::ResourceGovernor::new());
         let wait_governor = Arc::clone(&governor);
         let oracle = Arc::clone(&governor);
+        let (joined_tx, mut joined_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
             wait_governor.cancelled().await;
+            joined_tx.send(()).expect("record that analysis unwound");
             Err(crate::governor::Cancelled.into())
         });
         let mut analysis = Some(AnalysisTask {
@@ -2484,11 +2501,70 @@ mod tests {
             result.is_err(),
             "backend errors must still surface after cancellation"
         );
-        assert!(analysis.is_none(), "error exit must join the analysis task");
+        assert!(analysis.is_none(), "error exit must take the analysis task");
+        joined_rx
+            .try_recv()
+            .expect("error exit must await the analysis task, not detach it");
         assert!(
             oracle.is_cancelled(),
             "error exit must cancel the analysis governor"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_terminal_cannot_starve_analysis_join() {
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+        use std::process::Command;
+
+        let mut master = -1;
+        let mut slave = -1;
+        // SAFETY: the two output pointers are writable and the optional
+        // name, terminal attributes and window size are not needed.
+        let result = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0, "open PTY: {}", std::io::Error::last_os_error());
+        // SAFETY: openpty returned two owned fds. Keep the master alive and
+        // idle until the child exits, so stdin is a real, non-EOF terminal.
+        let _master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+
+        let mut child = Command::new(std::env::current_exe().expect("locate test executable"))
+            .args([
+                "--exact",
+                "tui::tests::event_loop_error_cancels_and_joins_analysis",
+            ])
+            .stdin(slave)
+            .spawn()
+            .expect("start exact test with PTY stdin");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    assert!(status.success(), "PTY cancellation test exited {status}");
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                outcome => {
+                    // Own and reap the exact child even on timeout or a wait
+                    // error. The inner cancellation fixture spawns no processes.
+                    let _ = child.kill();
+                    child.wait().expect("reap PTY test process");
+                    panic!("PTY cancellation must complete and join analysis: {outcome:?}");
+                }
+            }
+        }
     }
 
     #[test]
