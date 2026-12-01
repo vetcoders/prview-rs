@@ -536,33 +536,52 @@ async fn wait_for_cancelled_analysis(
     mut handle: tokio::task::JoinHandle<Result<()>>,
     mut termination: tokio::task::JoinHandle<()>,
 ) -> Result<()> {
+    const INPUT_BATCH: usize = 64;
+    const FINAL_INPUT_BATCHES: usize = 16;
+
     let mut analysis_result = None;
     let mut termination_result = None;
     let mut input_error = None;
-    // A blocking terminal poll returns Ready even on an idle TTY. Wait
-    // asynchronously, then sample input without starving either owned join.
+    // Once cleanup is complete, an ongoing stream of ordinary keys must
+    // not keep the TUI open, even if the buffer never goes idle.
+    let mut final_input_batches = FINAL_INPUT_BATCHES;
     let tick = Duration::from_millis(100);
     let mut input_ticks = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
     input_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        if input_error.is_none() {
-            match next_terminal_event(Duration::ZERO).await {
-                Ok(input) if is_raw_ctrl_c(input.as_ref()) => {
-                    // A second Ctrl-C still wins when it is already buffered,
-                    // even if both joins are ready for collection.
-                    handle.abort();
-                    return Err(crate::governor::Cancelled.into());
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    // A broken terminal must not detach the owned analysis
-                    // or process-tree cleanup before reporting the error.
-                    input_error = Some(err);
+        // A blocking terminal poll returns Ready even on an idle TTY.
+        // Drain only a bounded burst of ready events before polling the
+        // joins, so neither ordinary queued keys nor an idle TTY starve them.
+        let mut batch_full = input_error.is_none();
+        if batch_full {
+            for _ in 0..INPUT_BATCH {
+                match next_terminal_event(Duration::ZERO).await {
+                    Ok(Some(input)) if is_raw_ctrl_c(Some(&input)) => {
+                        // A buffered second Ctrl-C still wins when both
+                        // joins are ready for collection.
+                        handle.abort();
+                        return Err(crate::governor::Cancelled.into());
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        batch_full = false;
+                        break;
+                    }
+                    Err(err) => {
+                        // A broken terminal must not detach the owned analysis
+                        // or process-tree cleanup before reporting the error.
+                        input_error = Some(err);
+                        batch_full = false;
+                        break;
+                    }
                 }
             }
         }
         if analysis_result.is_some() && termination_result.is_some() {
-            break;
+            if !batch_full || final_input_batches == 0 {
+                break;
+            }
+            final_input_batches -= 1;
         }
         tokio::select! {
             biased;
@@ -577,7 +596,8 @@ async fn wait_for_cancelled_analysis(
             finished = &mut termination, if termination_result.is_none() => {
                 termination_result = Some(finished);
             }
-            _ = input_ticks.tick(), if input_error.is_none() => {}
+            _ = tokio::task::yield_now(), if batch_full => {}
+            _ = input_ticks.tick(), if !batch_full && input_error.is_none() => {}
         }
     }
 
@@ -1243,6 +1263,11 @@ mod tests {
 
         let analysis = tokio::spawn(std::future::pending::<Result<()>>());
         let (input_tx, input_rx) = mpsc::unbounded_channel();
+        for _ in 0..128 {
+            input_tx
+                .send(press(crossterm::event::KeyCode::Char('x')))
+                .expect("prefill ordinary keys ahead of the second Ctrl-C");
+        }
         input_tx
             .send(Event::Key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('c'),
@@ -1274,6 +1299,11 @@ mod tests {
         }
 
         let (input_tx, input_rx) = mpsc::unbounded_channel();
+        for _ in 0..128 {
+            input_tx
+                .send(press(crossterm::event::KeyCode::Char('x')))
+                .expect("prefill ordinary keys ahead of the second Ctrl-C");
+        }
         input_tx
             .send(Event::Key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('c'),
