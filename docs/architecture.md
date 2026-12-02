@@ -4622,6 +4622,11 @@ paths and anything the PR itself touched.
   always aggregate the full deduplicated PR surface. The original diff path is
   retained as the join key even when the displayed path is normalized. Test
   files are excluded.
+- Prose files (`.md`, `.mdx`, `.rst`, `.txt`, `.adoc`, case-insensitive) can still
+  contribute file-level signals such as churn or deletion. Their names do not
+  add security-path points or place them in production risk zones. SQL migrations
+  and machine-readable schemas remain eligible for those zones, including under
+  `docs/`.
 
 #### signal/i18n.rs — locale key parity analysis
 

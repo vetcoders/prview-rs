@@ -4,7 +4,7 @@ use super::breaking::BreakingFinding;
 use super::common::{HOTSPOT_THRESHOLD, contains_path_token_match};
 use super::coverage::CoverageDelta;
 use crate::git::{Diff, FileChange, FileStatus};
-use crate::paths::normalize_path_display;
+use crate::paths::{is_documentation_file, normalize_path_display};
 use crate::regression::tests::is_test_file;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -68,6 +68,7 @@ const DOMAIN_ZONES: &[(&str, &[&str])] = &[
             "database",
             "db",
             "migration",
+            "migrations",
             "schema",
             "model",
             "repository",
@@ -117,9 +118,27 @@ const DOMAIN_ZONES: &[(&str, &[&str])] = &[
     ),
     (
         "migrations/schema",
-        &["migration", "migrate", "schema", "alter", "ddl"],
+        &[
+            "migration",
+            "migrations",
+            "migrate",
+            "schema",
+            "alter",
+            "ddl",
+        ],
     ),
 ];
+
+fn path_risk_zones(lower_path: &str) -> impl Iterator<Item = &'static str> {
+    let prose = is_documentation_file(lower_path);
+    DOMAIN_ZONES.iter().filter_map(move |&(name, keywords)| {
+        (!prose
+            && keywords
+                .iter()
+                .any(|kw| contains_path_token_match(lower_path, kw)))
+        .then_some(name)
+    })
+}
 
 /// Compute risk scores for changed files based on multiple signals (B4).
 /// Returns all risky files sorted by score descending. Presentation layers may
@@ -225,9 +244,10 @@ pub fn compute_file_risk_scores_with_api(
 
         // +15 if path contains security-related keywords
         let lower_path = file.path.to_lowercase();
-        if security_keywords
-            .iter()
-            .any(|kw| contains_path_token_match(&lower_path, kw))
+        if !is_documentation_file(&lower_path)
+            && security_keywords
+                .iter()
+                .any(|kw| contains_path_token_match(&lower_path, kw))
         {
             score += 15;
             factors.push("security-path");
@@ -258,18 +278,6 @@ pub fn compute_file_risk_scores_with_api(
             factors.push("uncovered");
         }
 
-        // Domain zone matching
-        let mut zones: Vec<&'static str> = Vec::new();
-        for &(zone_name, keywords) in DOMAIN_ZONES {
-            if keywords
-                .iter()
-                .any(|kw| contains_path_token_match(&lower_path, kw))
-                && !zones.contains(&zone_name)
-            {
-                zones.push(zone_name);
-            }
-        }
-
         if score > 0 {
             let normalized = match repo_root {
                 Some(root) => normalize_path_display(&file.path, root),
@@ -280,7 +288,7 @@ pub fn compute_file_risk_scores_with_api(
                 source_path: file.path.clone(),
                 score,
                 factors,
-                zones,
+                zones: path_risk_zones(&lower_path).collect(),
             });
         }
     }
@@ -311,18 +319,11 @@ pub fn compute_risk_heatmap(diffs: &[Diff], file_scores: &[FileRiskScore]) -> Ri
         let churn = file.additions + file.deletions;
         let file_risk = risk_by_path.get(file.path.as_str()).copied().unwrap_or(0);
 
-        for &(zone_name, keywords) in DOMAIN_ZONES {
-            if keywords
-                .iter()
-                .any(|kw| contains_path_token_match(&lower, kw))
-            {
-                let entry = zone_data.entry(zone_name).or_insert((0, 0, 0));
-                entry.0 += 1;
-                entry.1 += churn;
-                if file_risk > entry.2 {
-                    entry.2 = file_risk;
-                }
-            }
+        for zone_name in path_risk_zones(&lower) {
+            let entry = zone_data.entry(zone_name).or_insert((0, 0, 0));
+            entry.0 += 1;
+            entry.1 += churn;
+            entry.2 = entry.2.max(file_risk);
         }
     }
 
@@ -547,6 +548,55 @@ mod tests {
             scores[0].zones.contains(&"api/public"),
             "handler path should map to api/public zone"
         );
+    }
+
+    #[test]
+    fn risk_heatmap_keeps_prose_out_of_production_risk_zones() {
+        let diff = mock_diff(vec![
+            mock_file_change(
+                "docs/GLASS_REVIEW_AND_MIGRATION.md",
+                FileStatus::Added,
+                100,
+                0,
+            ),
+            mock_file_change("guides/DATABASE_SECURITY.MDX", FileStatus::Added, 100, 0),
+        ]);
+        let scores = compute_file_risk_scores(std::slice::from_ref(&diff), &empty_coverage(), &[]);
+        let heatmap = compute_risk_heatmap(&[diff], &scores);
+
+        assert_eq!(scores.len(), 2);
+        assert!(scores.iter().all(|score| score.zones.is_empty()));
+        assert!(scores.iter().all(|score| score.factors == ["hotspot"]));
+        assert!(heatmap.zones.is_empty());
+        assert_eq!(heatmap.total_risk_score, 20);
+    }
+
+    #[test]
+    fn risk_heatmap_keeps_migrations_and_schema_files_in_risk_zones() {
+        let diff = mock_diff(vec![
+            mock_file_change(
+                "db/migrations/20261202_add_accounts.sql",
+                FileStatus::Added,
+                120,
+                0,
+            ),
+            mock_file_change("docs/schema/contract.json", FileStatus::Modified, 25, 0),
+            mock_file_change("db/migrations/README.md", FileStatus::Modified, 100, 0),
+        ]);
+        let scores = compute_file_risk_scores(std::slice::from_ref(&diff), &empty_coverage(), &[]);
+        let heatmap = compute_risk_heatmap(&[diff], &scores);
+
+        let migration = scores
+            .iter()
+            .find(|score| score.path.ends_with(".sql"))
+            .unwrap();
+        assert!(migration.zones.contains(&"migrations/schema"));
+        assert!(migration.zones.contains(&"persistence/database"));
+        assert_eq!(heatmap.zones.len(), 2);
+        for zone in &heatmap.zones {
+            assert_eq!(zone.files_touched, 2);
+            assert_eq!(zone.total_churn, 145);
+        }
     }
 
     #[test]
