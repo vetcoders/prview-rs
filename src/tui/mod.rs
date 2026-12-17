@@ -50,6 +50,7 @@ struct AnalysisTask {
 #[cfg(test)]
 tokio::task_local! {
     static TEST_INPUT_EVENTS: std::cell::RefCell<mpsc::UnboundedReceiver<Event>>;
+    static TEST_CONTINUOUS_INPUT: Event;
 }
 
 impl AnalysisTask {
@@ -291,6 +292,11 @@ fn cleanup_terminal(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) 
 }
 
 async fn next_terminal_event(tick_rate: Duration) -> Result<Option<Event>> {
+    #[cfg(test)]
+    if let Ok(event) = TEST_CONTINUOUS_INPUT.try_with(Event::clone) {
+        return Ok(Some(event));
+    }
+
     #[cfg(test)]
     match TEST_INPUT_EVENTS.try_with(|events| events.borrow_mut().try_recv()) {
         Ok(Ok(event)) => return Ok(Some(event)),
@@ -537,18 +543,27 @@ async fn wait_for_cancelled_analysis(
     mut termination: tokio::task::JoinHandle<()>,
 ) -> Result<()> {
     const INPUT_BATCH: usize = 64;
-    const FINAL_INPUT_BATCHES: usize = 16;
+    const FINAL_INPUT_DRAIN: Duration = Duration::from_millis(100);
 
     let mut analysis_result = None;
     let mut termination_result = None;
     let mut input_error = None;
-    // Once cleanup is complete, an ongoing stream of ordinary keys must
-    // not keep the TUI open, even if the buffer never goes idle.
-    let mut final_input_batches = FINAL_INPUT_BATCHES;
+    let mut final_input_deadline = None;
     let tick = Duration::from_millis(100);
     let mut input_ticks = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
     input_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let joins_finished = analysis_result.is_some() && termination_result.is_some();
+        if joins_finished {
+            // Once both joins are collected, bound how long a continuously
+            // busy terminal can delay exit. An idle terminal exits immediately.
+            let now = tokio::time::Instant::now();
+            let deadline = final_input_deadline.get_or_insert(now + FINAL_INPUT_DRAIN);
+            if now >= *deadline {
+                break;
+            }
+        }
+
         // A blocking terminal poll returns Ready even on an idle TTY.
         // Drain only a bounded burst of ready events before polling the
         // joins, so neither ordinary queued keys nor an idle TTY starve them.
@@ -577,11 +592,8 @@ async fn wait_for_cancelled_analysis(
                 }
             }
         }
-        if analysis_result.is_some() && termination_result.is_some() {
-            if !batch_full || final_input_batches == 0 {
-                break;
-            }
-            final_input_batches -= 1;
+        if joins_finished && !batch_full {
+            break;
         }
         tokio::select! {
             biased;
@@ -1299,7 +1311,7 @@ mod tests {
         }
 
         let (input_tx, input_rx) = mpsc::unbounded_channel();
-        for _ in 0..128 {
+        for _ in 0..4096 {
             input_tx
                 .send(press(crossterm::event::KeyCode::Char('x')))
                 .expect("prefill ordinary keys ahead of the second Ctrl-C");
@@ -1320,6 +1332,21 @@ mod tests {
             .expect_err("a ready second Ctrl-C must win the completion handoff");
 
         assert!(crate::governor::is_cancellation(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_analysis_finishes_with_continuously_ready_input() {
+        let analysis = tokio::spawn(async { Ok(()) });
+        let termination = tokio::spawn(async {});
+        let wait = TEST_CONTINUOUS_INPUT.scope(
+            press(crossterm::event::KeyCode::Char('x')),
+            wait_for_cancelled_analysis(analysis, termination),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("continuous input must not keep the TUI open after both joins")
+            .expect("ordinary keys must not force cancellation");
     }
 
     struct ChannelInterrupts(tokio::sync::mpsc::UnboundedReceiver<()>);
