@@ -5,6 +5,14 @@ use std::fs::{self, File, Metadata, ReadDir};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+/// Recognize prose by suffix; a documentation directory can also hold executable inputs.
+pub(crate) fn is_documentation_file(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".md", ".mdx", ".rst", ".txt", ".adoc"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
 // ── Repo-relative path normalization ─────────────────────────────────
 
 /// A path normalized to be relative to the repository root.

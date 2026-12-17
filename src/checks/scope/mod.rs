@@ -29,6 +29,7 @@
 use crate::checks::{CheckResult, CheckStatus};
 use crate::config::DetectedProfile;
 use crate::git::{ChangedPath, FileStatus};
+use crate::paths::is_documentation_file;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1060,17 +1061,6 @@ impl PathClass<'_> {
 struct BuiltinRule {
     name: &'static str,
     matches: fn(&str) -> bool,
-}
-
-/// Prose extensions. A `docs/` directory can also hold a JSON schema or a
-/// script that a test really does read, so the documentation rules are bounded
-/// by extension rather than by directory alone.
-const DOCUMENTATION_EXTENSIONS: &[&str] = &[".md", ".mdx", ".rst", ".txt", ".adoc"];
-
-fn is_documentation_file(path: &str) -> bool {
-    DOCUMENTATION_EXTENSIONS
-        .iter()
-        .any(|extension| path.to_ascii_lowercase().ends_with(extension))
 }
 
 fn is_at_repository_root(path: &str) -> bool {
