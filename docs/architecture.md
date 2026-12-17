@@ -2561,7 +2561,8 @@ quit result with q/Escape: after the join and terminal cleanup it returns
 success. A second Ctrl-C key event selects the typed forced-cancellation path.
 After both cancellation joins finish, the TUI reads queued input until the
 terminal is idle, checking a 100 ms drain budget between batches so a continuous
-stream of keys cannot hold the terminal open.
+stream of keys cannot hold the terminal open. The same input drain applies when
+the TUI waits for an expired run's process-tree cleanup.
 When a terminal reports event kinds, reported repeat/release events from the
 first press do not count. Without keyboard-enhancement negotiation, however,
 some Unix terminals encode autorepeated ETX bytes as ordinary press events;

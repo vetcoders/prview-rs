@@ -133,22 +133,8 @@ fn arm_deadline(
 ///
 /// A second Ctrl-C remains the operator declining to wait, exactly as it is
 /// during an ordinary cancel join.
-async fn wait_for_deadline_termination(mut termination: tokio::task::JoinHandle<()>) -> Result<()> {
-    loop {
-        tokio::select! {
-            biased;
-            input = next_terminal_event(Duration::from_millis(100)) => {
-                if is_raw_ctrl_c(input?.as_ref()) {
-                    return Err(crate::governor::Cancelled.into());
-                }
-            }
-            finished = &mut termination => {
-                return finished.map_err(|join_error| {
-                    anyhow::anyhow!("deadline tree-termination worker failed: {join_error}")
-                });
-            }
-        }
-    }
+async fn wait_for_deadline_termination(termination: tokio::task::JoinHandle<()>) -> Result<()> {
+    wait_for_tree_termination(None, termination).await
 }
 
 /// Run the TUI application
@@ -539,13 +525,25 @@ async fn cancel_analysis(analysis: &mut Option<AnalysisTask>) -> Result<()> {
 }
 
 async fn wait_for_cancelled_analysis(
-    mut handle: tokio::task::JoinHandle<Result<()>>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+    termination: tokio::task::JoinHandle<()>,
+) -> Result<()> {
+    wait_for_tree_termination(Some(handle), termination).await
+}
+
+async fn wait_for_tree_termination(
+    mut analysis: Option<tokio::task::JoinHandle<Result<()>>>,
     mut termination: tokio::task::JoinHandle<()>,
 ) -> Result<()> {
     const INPUT_BATCH: usize = 64;
     const FINAL_INPUT_DRAIN: Duration = Duration::from_millis(100);
 
-    let mut analysis_result = None;
+    let reason = if analysis.is_some() {
+        "cancellation"
+    } else {
+        "deadline"
+    };
+    let mut analysis_result = Ok(());
     let mut termination_result = None;
     let mut input_error = None;
     let mut final_input_deadline = None;
@@ -553,9 +551,9 @@ async fn wait_for_cancelled_analysis(
     let mut input_ticks = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
     input_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let joins_finished = analysis_result.is_some() && termination_result.is_some();
+        let joins_finished = analysis.is_none() && termination_result.is_some();
         if joins_finished {
-            // Once both joins are collected, bound how long a continuously
+            // Once the joins are collected, bound how long a continuously
             // busy terminal can delay exit. An idle terminal exits immediately.
             let now = tokio::time::Instant::now();
             let deadline = final_input_deadline.get_or_insert(now + FINAL_INPUT_DRAIN);
@@ -572,9 +570,11 @@ async fn wait_for_cancelled_analysis(
             for _ in 0..INPUT_BATCH {
                 match next_terminal_event(Duration::ZERO).await {
                     Ok(Some(input)) if is_raw_ctrl_c(Some(&input)) => {
-                        // A buffered second Ctrl-C still wins when both
+                        // A buffered second Ctrl-C still wins when all
                         // joins are ready for collection.
-                        handle.abort();
+                        if let Some(handle) = &analysis {
+                            handle.abort();
+                        }
                         return Err(crate::governor::Cancelled.into());
                     }
                     Ok(Some(_)) => {}
@@ -597,13 +597,14 @@ async fn wait_for_cancelled_analysis(
         }
         tokio::select! {
             biased;
-            joined = &mut handle, if analysis_result.is_none() => {
-                analysis_result = Some(match joined {
+            joined = async { analysis.as_mut().expect("analysis join is pending").await }, if analysis.is_some() => {
+                analysis_result = match joined {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(err)) if crate::governor::is_cancellation(&err) => Ok(()),
                     Ok(Err(err)) => Err(err),
                     Err(join_err) => Err(anyhow::anyhow!("analysis task aborted: {join_err}")),
-                });
+                };
+                analysis = None;
             }
             finished = &mut termination, if termination_result.is_none() => {
                 termination_result = Some(finished);
@@ -615,10 +616,10 @@ async fn wait_for_cancelled_analysis(
 
     if let Err(join_error) = termination_result.expect("termination branch completed") {
         return Err(anyhow::anyhow!(
-            "cancellation tree-termination worker failed: {join_error}"
+            "{reason} tree-termination worker failed: {join_error}"
         ));
     }
-    analysis_result.expect("analysis branch completed")?;
+    analysis_result?;
     if let Some(err) = input_error {
         return Err(err);
     }
@@ -2571,6 +2572,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn idle_terminal_cannot_starve_analysis_join() {
+        run_test_with_idle_terminal("tui::tests::event_loop_error_cancels_and_joins_analysis");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_terminal_cannot_starve_deadline_termination() {
+        run_test_with_idle_terminal(
+            "tui::tests::an_expired_analysis_waits_for_its_tree_kill_before_giving_up",
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_test_with_idle_terminal(test: &str) {
         use std::fs::File;
         use std::os::fd::FromRawFd;
         use std::process::Command;
@@ -2595,10 +2609,8 @@ mod tests {
         let slave = unsafe { File::from_raw_fd(slave) };
 
         let mut child = Command::new(std::env::current_exe().expect("locate test executable"))
-            .args([
-                "--exact",
-                "tui::tests::event_loop_error_cancels_and_joins_analysis",
-            ])
+            .args(["--exact", test])
+            .env("PRVIEW_TEST_IDLE_PTY", "1")
             .stdin(slave)
             .spawn()
             .expect("start exact test with PTY stdin");
@@ -2607,7 +2619,7 @@ mod tests {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    assert!(status.success(), "PTY cancellation test exited {status}");
+                    assert!(status.success(), "PTY test {test} exited {status}");
                     break;
                 }
                 Ok(None) if std::time::Instant::now() < deadline => {
@@ -2615,10 +2627,10 @@ mod tests {
                 }
                 outcome => {
                     // Own and reap the exact child even on timeout or a wait
-                    // error. The inner cancellation fixture spawns no processes.
+                    // error. The child fixtures spawn no further processes.
                     let _ = child.kill();
                     child.wait().expect("reap PTY test process");
-                    panic!("PTY cancellation must complete and join analysis: {outcome:?}");
+                    panic!("PTY test {test} must complete without input: {outcome:?}");
                 }
             }
         }
@@ -2751,15 +2763,21 @@ mod tests {
         });
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
         let started = std::time::Instant::now();
-        let error = TEST_INPUT_EVENTS
-            .scope(
-                std::cell::RefCell::new(input_rx),
-                reap_finished_analysis(&mut analysis, &tx),
-            )
-            .await
-            .expect_err("an expired analysis must end the session");
+        let result = if std::env::var_os("PRVIEW_TEST_IDLE_PTY").is_some() {
+            use std::io::IsTerminal;
+            assert!(std::io::stdin().is_terminal(), "expected PTY stdin");
+            reap_finished_analysis(&mut analysis, &tx).await
+        } else {
+            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            TEST_INPUT_EVENTS
+                .scope(
+                    std::cell::RefCell::new(input_rx),
+                    reap_finished_analysis(&mut analysis, &tx),
+                )
+                .await
+        };
+        let error = result.expect_err("an expired analysis must end the session");
 
         assert!(
             !still_killing.load(Ordering::SeqCst),
@@ -2771,6 +2789,43 @@ mod tests {
         );
         assert_eq!(crate::governor::deadline_exceeded(&error), Some(budget));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn second_ctrl_c_can_force_exit_during_deadline_termination() {
+        let termination = tokio::spawn(std::future::pending::<()>());
+        let ctrl_c = Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        let wait = TEST_CONTINUOUS_INPUT.scope(ctrl_c, wait_for_deadline_termination(termination));
+
+        let error = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("second Ctrl-C must not wait for deadline termination")
+            .expect_err("second Ctrl-C must return typed cancellation");
+        assert!(crate::governor::is_cancellation(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn deadline_termination_preserves_its_worker_error() {
+        let termination = tokio::spawn(std::future::pending::<()>());
+        termination.abort();
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let error = TEST_INPUT_EVENTS
+            .scope(
+                std::cell::RefCell::new(input_rx),
+                wait_for_deadline_termination(termination),
+            )
+            .await
+            .expect_err("aborted deadline worker must report a join error");
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("deadline tree-termination worker failed: "),
+            "{error:#}"
+        );
     }
 
     /// The other half of the same contract: the deadline task itself owns the
