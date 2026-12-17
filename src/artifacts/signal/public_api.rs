@@ -269,6 +269,19 @@ pub fn write_public_api_diff(
                 )
         })
     });
+    let skipped_by_fast_preset = !had_legacy_js_ts_facts
+        && diff.added.is_empty()
+        && diff.removed.is_empty()
+        && diff.changed.is_empty()
+        && diff.rust_api_delta.as_ref().is_some_and(|view| {
+            !view.findings.is_empty()
+                && view.findings.iter().all(|finding| {
+                    finding.kind == ApiDeltaKind::Unknown
+                        && finding.confidence == ApiDeltaConfidence::Unknown
+                        && finding.unknown_reason.as_deref()
+                            == Some(super::api_delta::FAST_REMOTE_ONLY_SKIP_REASON)
+                })
+        });
     let mut msg = format!(
         "Public API changed: {} new, {} removed, {} modified",
         diff.added.len(),
@@ -276,7 +289,12 @@ pub fn write_public_api_diff(
         diff.changed.len()
     );
     let unknowns = public_api_unknowns(&diff);
-    if !unknowns.is_empty() {
+    if skipped_by_fast_preset {
+        msg = format!(
+            "Public API analysis skipped: {}",
+            super::api_delta::FAST_REMOTE_ONLY_SKIP_REASON
+        );
+    } else if !unknowns.is_empty() {
         msg = format!(
             "Public API analysis incomplete: {} unknown region(s); known changes: {} new, {} removed, {} modified. {}",
             unknowns.len(),
@@ -294,7 +312,9 @@ pub fn write_public_api_diff(
 
     Ok(Some(CheckResult {
         name: "public_api_diff".to_string(),
-        status: if rust_breaking_or_unknown || legacy_js_breaking {
+        status: if skipped_by_fast_preset {
+            CheckStatus::Skipped
+        } else if rust_breaking_or_unknown || legacy_js_breaking {
             CheckStatus::Warnings
         } else {
             CheckStatus::Passed
@@ -838,6 +858,91 @@ mod tests {
                 usize::from(with_known_change)
             );
         }
+    }
+
+    #[test]
+    fn fast_remote_only_preset_skip_emits_skipped_status_without_masking_js_ts_breaks() {
+        use super::super::api_delta::{
+            ApiArtifactViewKind, ApiDeltaCounts, ApiIdentity, FAST_REMOTE_ONLY_SKIP_REASON,
+        };
+        let view = ApiArtifactView {
+            view: ApiArtifactViewKind::PublicApiDiff,
+            analysis_source: REPO_BACKED_RUST_API_SOURCE,
+            base_revision: "git_tree:base".into(),
+            target_revision: "git_tree:target".into(),
+            counts: ApiDeltaCounts {
+                added: 0,
+                removed: 0,
+                changed: 0,
+                relocated: 0,
+                visibility_changed: 0,
+                unknown: 1,
+            },
+            findings: vec![ApiDeltaFinding {
+                id: "api-delta:fast-skip".into(),
+                kind: ApiDeltaKind::Unknown,
+                identity: ApiIdentity {
+                    crate_name: "<workspace>".into(),
+                    module_path: vec![],
+                    namespace: "analysis".into(),
+                    name: "repo-backed-rust-api".into(),
+                    cfg_region: vec![],
+                },
+                before: None,
+                after: None,
+                analysis_source: REPO_BACKED_RUST_API_SOURCE,
+                confidence: ApiDeltaConfidence::Unknown,
+                evidence: vec!["revision comparison: git_tree:base -> git_tree:target".into()],
+                unknown_reason: Some(FAST_REMOTE_ONLY_SKIP_REASON.into()),
+                unknown_source: None,
+            }],
+        };
+
+        // Pure preset skip with no JS/TS changes is reported as Skipped, never Warnings.
+        let tmp = TempDir::new().unwrap();
+        let skipped = write_public_api_diff(
+            tmp.path(),
+            PublicApiDiff {
+                added: vec![],
+                removed: vec![],
+                changed: vec![],
+                analysis_source: None,
+                rust_api_delta: None,
+            },
+            Some(&view),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(skipped.status, CheckStatus::Skipped);
+        assert!(skipped.output.contains("skipped"));
+        assert!(skipped.output.contains(FAST_REMOTE_ONLY_SKIP_REASON));
+        let json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(tmp.path().join("PUBLIC_API_DIFF.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["rust_api_delta"]["counts"]["unknown"], 1);
+
+        // Negative control: a real JS/TS breaking change alongside the Rust preset skip
+        // still surfaces CheckStatus::Warnings so real breaks are never masked.
+        let tmp_break = TempDir::new().unwrap();
+        let with_js_break = write_public_api_diff(
+            tmp_break.path(),
+            PublicApiDiff {
+                added: vec![],
+                removed: vec![ApiFinding {
+                    file: "src/api.ts".into(),
+                    symbol_type: "export".into(),
+                    signature: "export function dropped() {}".into(),
+                }],
+                changed: vec![],
+                analysis_source: None,
+                rust_api_delta: None,
+            },
+            Some(&view),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(with_js_break.status, CheckStatus::Warnings);
     }
 
     #[test]

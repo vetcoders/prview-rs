@@ -796,6 +796,22 @@ pub(super) fn generate_inline_findings_with_execution(
             continue;
         }
 
+        // A public API summary is dashboard context even when its check passes
+        // or skips. Typed deltas still drive breaking escalation and uncertainty
+        // in the merge gate independently of inline SARIF.
+        if check_id == "public_api_diff" {
+            dashboard_findings.push(DashboardFinding {
+                file: None,
+                line: None,
+                level: "note",
+                check_name: check.name.clone(),
+                check_id: check_id.clone(),
+                message: check.output.trim().to_string(),
+                in_diff: None,
+            });
+            continue;
+        }
+
         let class = gate_class_for_check(check.status);
         if !matches!(class, GateClass::Fail | GateClass::Info) {
             continue;
@@ -1644,6 +1660,60 @@ tests/test_parser.py:42: AssertionError\n\
 ================ short test summary info ================\n\
 FAILED tests/test_parser.py::test_roundtrip\n\
 ================ 1 failed, 12 passed ================\n";
+
+    #[test]
+    fn public_api_summary_and_skipped_checks_never_invent_a_sarif_diagnostic() {
+        for (status, output) in [
+            (
+                crate::checks::CheckStatus::Warnings,
+                "Public API changed: 0 new, 0 removed, 0 modified",
+            ),
+            (
+                crate::checks::CheckStatus::Warnings,
+                "Public API analysis incomplete: unknown region src/lib.rs:42",
+            ),
+            (
+                crate::checks::CheckStatus::Warnings,
+                "Public API changed: 0 new, 1 removed, 0 modified",
+            ),
+            (
+                crate::checks::CheckStatus::Passed,
+                "No public API changes detected",
+            ),
+            (
+                crate::checks::CheckStatus::Skipped,
+                "Public API analysis skipped: full repo-backed Rust API analysis was skipped by the fast remote-only preset",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let check = super::CheckResult {
+                name: "public_api_diff".to_owned(),
+                status,
+                duration: std::time::Duration::ZERO,
+                output: output.to_owned(),
+                cached: false,
+                provenance: None,
+            };
+            let summary = super::generate_inline_findings(
+                tmp.path(),
+                std::slice::from_ref(&check),
+                &[],
+                None,
+                None,
+            )
+            .expect("findings");
+            assert_eq!(summary.findings_count, 0);
+            assert!(super::operator_findings(&summary.dashboard_findings).is_empty());
+            assert!(!tmp.path().join("INLINE_FINDINGS.sarif").exists());
+            assert_eq!(summary.dashboard_findings.len(), 1);
+            let context = &summary.dashboard_findings[0];
+            assert_eq!(context.level, "note");
+            assert_eq!(context.message, output);
+            assert!(context.file.is_none());
+            assert!(context.line.is_none());
+            assert!(!super::is_operator_finding(context));
+        }
+    }
 
     #[test]
     fn pytest_failure_uses_diagnostic_and_preserves_location() {

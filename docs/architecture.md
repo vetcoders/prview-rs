@@ -2559,6 +2559,10 @@ immediately if it arrives while the supervisor is finishing its handoff.
 The first raw-mode Ctrl-C deliberately shares the TUI's existing cooperative
 quit result with q/Escape: after the join and terminal cleanup it returns
 success. A second Ctrl-C key event selects the typed forced-cancellation path.
+After both cancellation joins finish, the TUI reads queued input until the
+terminal is idle, checking a 100 ms drain budget between batches so a continuous
+stream of keys cannot hold the terminal open. The same input drain applies when
+the TUI waits for an expired run's process-tree cleanup.
 When a terminal reports event kinds, reported repeat/release events from the
 first press do not count. Without keyboard-enhancement negotiation, however,
 some Unix terminals encode autorepeated ETX bytes as ordinary press events;
@@ -3847,7 +3851,14 @@ both Markdown files are presentations of that same data. MERGE_GATE and
 `report.json` serialize the same view directly. Confirmed Removed, Changed,
 Relocated, and VisibilityChanged facts use the existing `breaking_escalation`
 knob; Added-only is informational. Unknown facts degrade confidence and require
-review without changing policy defaults or becoming a confirmed break.
+review without changing policy defaults or becoming a confirmed break. When the
+fast remote-only preset skips repo-backed Rust API analysis and no other public
+API changes are present, the `public_api_diff` check row reports `Skipped`
+rather than `Warnings`. In all cases the `public_api_diff` check row is
+aggregate context retained as a dashboard note and never creates an inline SARIF
+diagnostic or contributes to `findings_count`, including when the summary
+contains a path or an unknown region; typed API facts and their merge-gate
+escalation remain independent of this presentation.
 
 `tests/fixtures/api_surface/phase_a_parity.json` is the deterministic,
 byte-locked v3 machine ledger for all 32 W0 positive/mutant cells. Its test
@@ -4622,6 +4633,11 @@ paths and anything the PR itself touched.
   always aggregate the full deduplicated PR surface. The original diff path is
   retained as the join key even when the displayed path is normalized. Test
   files are excluded.
+- Prose files (`.md`, `.mdx`, `.rst`, `.txt`, `.adoc`, case-insensitive) can still
+  contribute file-level signals such as churn or deletion. Their names do not
+  add security-path points or place them in production risk zones. SQL migrations
+  and machine-readable schemas remain eligible for those zones, including under
+  `docs/`.
 
 #### signal/i18n.rs — locale key parity analysis
 
