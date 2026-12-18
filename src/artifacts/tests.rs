@@ -5671,6 +5671,68 @@ fn generate_ai_index_writes_reading_order_and_verdict() {
 }
 
 #[test]
+fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range() {
+    use crate::git::DiffStats;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "deadbeef1234567890abcdef".to_string(),
+        base_commit_id: "11112222333344445555".to_string(),
+        target_commit_id: "deadbeef1234567890abcdef".to_string(),
+        files: vec![],
+        stats: DiffStats {
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            copied: 0,
+        },
+        commits: vec![],
+    }];
+    let coverage = CoverageDelta {
+        total_source: 0,
+        covered_count: 0,
+        pct: None,
+        uncovered: vec![],
+        covered: vec![],
+        non_code_count: 0,
+        ghost_tests: vec![],
+    };
+
+    let url = "https://github.com/vetcoders/prview-rs/pull/86";
+    let cases = [
+        (None, Some(url), format!("- PR: {url}")),
+        (Some(86), None, "- PR: 86".to_string()),
+        (Some(86), Some(url), format!("- PR: 86 ({url})")),
+        (None, None, "- PR: n/a".to_string()),
+        (None, Some("   "), "- PR: n/a".to_string()),
+        (Some(86), Some(""), "- PR: 86".to_string()),
+    ];
+
+    for (pr_number, pr_url, expected_pr_line) in cases {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.pr_number = pr_number;
+        config.pr_url = pr_url.map(str::to_string);
+
+        generate_ai_index(out, &config, &diffs, &[], &coverage).expect("ai index");
+        let index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md");
+
+        let pr_line = index
+            .lines()
+            .find(|line| line.starts_with("- PR:"))
+            .expect("AI_INDEX.md must include a - PR: line");
+        assert_eq!(pr_line, expected_pr_line);
+        if pr_url.is_some_and(|raw| !raw.trim().is_empty()) {
+            assert_ne!(pr_line, "- PR: n/a");
+        }
+        assert!(index.contains("- Base: `main` (`111122223333`)"));
+        assert!(index.contains("- Head: `deadbeef1234567890abcdef`"));
+        assert!(index.contains("- Reviewed range: `111122223333`...`deadbeef1234`"));
+    }
+}
+
+#[test]
 fn standard_review_html_is_generated_from_pack_markdown() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path();

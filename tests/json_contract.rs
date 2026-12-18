@@ -2087,6 +2087,84 @@ fn default_run_generates_one_human_html_entrypoint() {
 }
 
 #[test]
+fn local_sha_with_pr_url_surfaces_url_in_ai_index_matching_pr_metadata() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let sha_output = git_cmd()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .expect("rev-parse HEAD");
+    assert!(sha_output.status.success(), "rev-parse HEAD failed");
+    let head_sha = String::from_utf8(sha_output.stdout)
+        .expect("utf8 sha")
+        .trim()
+        .to_string();
+
+    let pr_url = "https://github.com/vetcoders/prview-rs/pull/86";
+    let home_with_url = tempfile::tempdir().expect("home with url");
+    let with_url_payload = run_json_quiet_in_home(
+        repo,
+        &[&head_sha, "main", "--pr-url", pr_url],
+        home_with_url.path(),
+    );
+    let with_url_dir = Path::new(
+        with_url_payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+
+    let metadata = fs::read_to_string(with_url_dir.join("00_summary/pr-metadata.txt"))
+        .expect("read pr-metadata.txt");
+    let metadata_pr_url = metadata
+        .lines()
+        .find_map(|line| line.strip_prefix("PR_URL: "))
+        .expect("pr-metadata.txt must contain PR_URL:");
+    assert_eq!(metadata_pr_url, pr_url);
+
+    let index_with_url =
+        fs::read_to_string(with_url_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+    let pr_line_with_url = index_with_url
+        .lines()
+        .find(|line| line.starts_with("- PR:"))
+        .expect("AI_INDEX.md must contain - PR:");
+    assert_eq!(pr_line_with_url, format!("- PR: {metadata_pr_url}"));
+    assert_ne!(pr_line_with_url, "- PR: n/a");
+
+    let home_without_url = tempfile::tempdir().expect("home without url");
+    let without_url_payload =
+        run_json_quiet_in_home(repo, &[&head_sha, "main"], home_without_url.path());
+    let without_url_dir = Path::new(
+        without_url_payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+    let index_without_url =
+        fs::read_to_string(without_url_dir.join("AI_INDEX.md")).expect("read baseline AI_INDEX.md");
+    let pr_line_without_url = index_without_url
+        .lines()
+        .find(|line| line.starts_with("- PR:"))
+        .expect("baseline AI_INDEX.md must contain - PR:");
+    assert_eq!(pr_line_without_url, "- PR: n/a");
+
+    for prefix in ["- Base:", "- Head:", "- Reviewed range:"] {
+        let with_line = index_with_url
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .expect("AI_INDEX.md with --pr-url missing range header");
+        let without_line = index_without_url
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .expect("baseline AI_INDEX.md missing range header");
+        assert_eq!(
+            with_line, without_line,
+            "--pr-url must not alter {prefix} in AI_INDEX.md"
+        );
+    }
+}
+
+#[test]
 fn report_json_includes_directory_aggregation_for_diff() {
     let temp = create_fixture_repo();
     let repo = temp.path();
