@@ -2946,8 +2946,9 @@ Cargo audit advisories are dependency observations, parsed/extracted source
 locations with a nonempty, non-placeholder path and a positive line are source
 observations. Unlocated generic or structured results are general observations
 pointing at the check log, with unknown origin and no fabricated source region. That axis is independent of diff-origin `classification`;
-the AI index counts emitted result rows rather than inferring kind from origin
-or title text. PR narrative categorization uses the shared commit classifier,
+the AI index counts emitted result rows across both `properties.finding_class`
+and `properties.classification` rather than inferring kind from origin or title
+text. PR narrative categorization uses the shared commit classifier,
 which accepts one bounded optional agent prefix and retains original titles.
 
 The default run generates one HTML entry point, `dashboard.html`.
