@@ -3906,16 +3906,23 @@ Types and functions used across multiple signal modules:
   error/warning lines (with +/- 2 lines of context) from failed check outputs.
   Compilation noise (`Compiling`, `Downloading`, `Updating`) is filtered out.
 
-#### signal/breaking.rs — breaking changes detection
+#### signal/breaking.rs & signal/env_requirements.rs — breaking changes & env requirements
 
 Legacy diff scan retained only for JavaScript/TypeScript API changes and the
-separate non-API Rust environment-requirement signal:
+separate non-API environment-requirement signal across code and shell scripts:
 
 - `BreakingRisk` enum (`High`, `Medium`, `Low`) — publicness heuristic based on file path depth and barrel/re-export file detection
 - `BreakingFinding` struct with `BreakingKind` (`RemovedSymbol`, `RelocatedSymbol`, `ChangedSignature`, `NewEnvRequirement`)
 - `analyze_js_ts_breaking_changes(patches)` — legacy API facts after structural JS/TS-only filtering
-- `analyze_rust_env_requirements(patches)` — added-line env markers only; cannot emit Rust API facts
+- `analyze_rust_env_requirements(patches)` — added-line Rust env requirements only; cannot emit Rust API facts
+- `analyze_non_js_non_rust_env_requirements(patches)` — added-line env requirements for Python, shell scripts, and other code languages
+- `deduplicate_env_requirements(findings)` — deduplicates `NewEnvRequirement` findings by variable name across the diff while preserving the highest risk level
 - `write_breaking_changes_with_api(...)` — writes lossless Rust JSON and the compatible Markdown view
+
+Environment-requirement semantics (`signal/env_requirements.rs`):
+- Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
+- Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
+- Repeated references to the same variable across lines, hunks, files, or languages are deduplicated to a single `NewEnvRequirement` finding.
 
 Production Rust public symbols no longer enter this diff-only API analyzer.
 JS/TS `export` removals/signature changes remain here. Rust env requirements are

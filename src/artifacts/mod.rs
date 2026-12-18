@@ -979,6 +979,10 @@ fn generate_guarded(
     // Compute breaking changes once, reuse for file-write + dashboard
     let mut breaking_findings = signal::analyze_js_ts_breaking_changes(&patch_texts);
     breaking_findings.extend(signal::analyze_rust_env_requirements(&patch_texts));
+    breaking_findings.extend(signal::analyze_non_js_non_rust_env_requirements(
+        &patch_texts,
+    ));
+    signal::deduplicate_env_requirements(&mut breaking_findings);
     signal::write_breaking_changes_with_api(
         &quality_dir,
         rust_breaking_view.as_ref(),
