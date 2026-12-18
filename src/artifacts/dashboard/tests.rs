@@ -1902,6 +1902,7 @@ fn api_unknown_is_visible_in_hero_details_navigation_and_action_center() {
                 unknown,
             },
             findings: vec![],
+            diagnostics: vec![],
         });
         let config = mock_config();
         let dir = tempfile::tempdir().unwrap();
@@ -1957,6 +1958,7 @@ fn added_only_rust_api_keeps_additions_without_claiming_zero_all_changes() {
             unknown: 0,
         },
         findings: vec![],
+        diagnostics: vec![],
     });
     let evidence = breaking_evidence(
         &ctx.breaking,

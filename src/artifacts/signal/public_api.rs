@@ -233,7 +233,7 @@ pub fn write_public_api_diff(
         && diff
             .rust_api_delta
             .as_ref()
-            .is_none_or(|view| view.findings.is_empty())
+            .is_none_or(|view| view.findings.is_empty() && view.diagnostics.is_empty())
     {
         return Ok(None);
     }
@@ -282,13 +282,22 @@ pub fn write_public_api_diff(
                             == Some(super::api_delta::FAST_REMOTE_ONLY_SKIP_REASON)
                 })
         });
-    let mut msg = format!(
-        "Public API changed: {} new, {} removed, {} modified",
-        diff.added.len(),
-        diff.removed.len(),
-        diff.changed.len()
-    );
+    let mut msg = if diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty() {
+        "No public API changes detected".to_string()
+    } else {
+        format!(
+            "Public API changed: {} new, {} removed, {} modified",
+            diff.added.len(),
+            diff.removed.len(),
+            diff.changed.len()
+        )
+    };
     let unknowns = public_api_unknowns(&diff);
+    let diagnostics = diff
+        .rust_api_delta
+        .as_ref()
+        .map(|view| view.diagnostics.as_slice())
+        .unwrap_or(&[]);
     if skipped_by_fast_preset {
         msg = format!(
             "Public API analysis skipped: {}",
@@ -305,6 +314,16 @@ pub fn write_public_api_diff(
                 .iter()
                 .filter_map(|finding| finding.unknown_reason.as_deref())
                 .take(3)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    } else if !diagnostics.is_empty() {
+        msg = format!(
+            "{msg}; diagnostics: {}",
+            diagnostics
+                .iter()
+                .take(3)
+                .cloned()
                 .collect::<Vec<_>>()
                 .join("; ")
         );
@@ -715,6 +734,13 @@ fn format_public_api_diff(diff: &PublicApiDiff) -> String {
             view.counts.visibility_changed,
             view.counts.unknown,
         );
+        if !view.diagnostics.is_empty() {
+            let _ = writeln!(md, "## Analysis diagnostics\n");
+            for diagnostic in &view.diagnostics {
+                let _ = writeln!(md, "- {diagnostic}");
+            }
+            let _ = writeln!(md);
+        }
     }
 
     let unknowns = public_api_unknowns(diff);
@@ -816,6 +842,7 @@ mod tests {
                 unknown_reason: Some(reason.into()),
                 unknown_source: None,
             }],
+            diagnostics: Vec::new(),
         };
         for with_known_change in [false, true] {
             let tmp = TempDir::new().unwrap();
@@ -896,6 +923,7 @@ mod tests {
                 unknown_reason: Some(FAST_REMOTE_ONLY_SKIP_REASON.into()),
                 unknown_source: None,
             }],
+            diagnostics: Vec::new(),
         };
 
         // Pure preset skip with no JS/TS changes is reported as Skipped, never Warnings.

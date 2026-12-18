@@ -35,6 +35,7 @@ pub struct RustApiSnapshot {
     pub declarations: Vec<RustApiDeclaration>,
     pub reexports: Vec<RustApiReexport>,
     pub unknowns: Vec<RustApiUnknown>,
+    pub diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,7 @@ pub enum RustApiUnknownKind {
     CfgPredicate,
     ResolutionLimit,
     PathNonUtf8,
+    SymlinkProvenance,
     TraitImplResolution,
     PrivateTypeDependency,
     OpaqueReturnAutoTraits,
@@ -817,6 +819,8 @@ struct SnapshotBuilder<'a> {
     native_dependency_subjects: Vec<NativeDependencySubject>,
     reexports: Vec<RustApiReexport>,
     unknowns: Vec<RustApiUnknown>,
+    diagnostics: Vec<String>,
+    cargo_relevant_symlink_owners: Vec<(CargoInputSet, Option<String>)>,
     symbols: BTreeMap<SymbolKey, Vec<RawSymbol>>,
     uses: Vec<UseEdge>,
     private_uses: Vec<UseEdge>,
@@ -863,6 +867,8 @@ impl<'a> SnapshotBuilder<'a> {
             native_dependency_subjects: Vec::new(),
             reexports: Vec::new(),
             unknowns: Vec::new(),
+            diagnostics: Vec::new(),
+            cargo_relevant_symlink_owners: Vec::new(),
             symbols: BTreeMap::new(),
             uses: Vec::new(),
             private_uses: Vec::new(),
@@ -938,6 +944,7 @@ impl<'a> SnapshotBuilder<'a> {
         self.attach_public_reexport_origins();
         self.record_private_type_dependencies()?;
         self.ensure_analysis_active()?;
+        self.record_tracked_symlink_issues();
         self.retain_non_test_surface();
         self.crates.sort_by(|left, right| {
             (&left.name, &left.manifest_path, &left.root_path).cmp(&(
@@ -1055,6 +1062,8 @@ impl<'a> SnapshotBuilder<'a> {
                 ))
         });
         self.unknowns.dedup();
+        self.diagnostics.sort();
+        self.diagnostics.dedup();
         Ok(RustApiSnapshot {
             provenance: self.provenance,
             crates: self.crates,
@@ -1064,6 +1073,7 @@ impl<'a> SnapshotBuilder<'a> {
             declarations: self.declarations,
             reexports: self.reexports,
             unknowns: self.unknowns,
+            diagnostics: self.diagnostics,
         })
     }
 
@@ -1443,6 +1453,48 @@ impl<'a> SnapshotBuilder<'a> {
         }
     }
 
+    fn record_tracked_symlink_issues(&mut self) {
+        let symlink_paths: Vec<String> = self
+            .inventory
+            .iter()
+            .filter(|(_, entry)| is_live_symlink_entry(entry))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in symlink_paths {
+            let already_reported = self.unknowns.iter().any(|unknown| {
+                unknown.source_path == path
+                    && matches!(
+                        unknown.kind,
+                        RustApiUnknownKind::MissingLibRoot
+                            | RustApiUnknownKind::ManifestParse
+                            | RustApiUnknownKind::NonRegularModule
+                            | RustApiUnknownKind::SourceRead
+                    )
+            });
+            if already_reported {
+                continue;
+            }
+            if let Some((_, crate_name)) = self
+                .cargo_relevant_symlink_owners
+                .iter()
+                .find(|(scope, _)| scope.covers_path(&path))
+            {
+                let crate_name = crate_name.clone();
+                self.unknown(
+                    RustApiUnknownKind::SymlinkProvenance,
+                    crate_name.as_deref(),
+                    &[],
+                    &path,
+                    format!("tracked symlink {path} has unresolved target provenance"),
+                );
+            } else {
+                self.diagnostics.push(format!(
+                    "tracked symlink {path} has unresolved target provenance (skipped; outside Rust/Cargo inputs)"
+                ));
+            }
+        }
+    }
+
     fn materialize_public_modules(&mut self) {
         let mut modules: Vec<_> = self
             .modules
@@ -1548,8 +1600,14 @@ impl<'a> SnapshotBuilder<'a> {
         let (allowed, workspace_ambiguity) =
             api_crate_manifests(self.source, &manifests, &inventory_dirs);
         let parsed_manifest_authorities = parsed_manifest_authorities(self.source, &manifests);
-        let package_digests =
-            package_implementation_digests(self.source, &self.inventory, &manifests, &allowed);
+        let outcome = package_implementation_digests_with_scopes(
+            self.source,
+            &self.inventory,
+            &manifests,
+            &allowed,
+        );
+        let package_digests = outcome.digests;
+        self.cargo_relevant_symlink_owners = outcome.symlink_owners;
         self.preload_library_implementation_digests(&manifests, &allowed, &package_digests);
         if let Some(evidence) = workspace_ambiguity {
             self.unknown(
@@ -8029,22 +8087,40 @@ fn reject_unresolved_cargo_source_overrides(
     Ok(())
 }
 
-fn reject_unresolved_revision_symlinks(
+fn is_proper_ancestor(ancestor: &str, path: &str) -> bool {
+    !ancestor.is_empty()
+        && path
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn reject_unresolved_symlinks_at_paths<'a>(
     inventory: &BTreeMap<String, RevisionEntry>,
+    paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), String> {
-    if let Some((path, _)) = inventory.iter().find(|(_, entry)| {
-        let symlink = super::revision_source::RevisionEntryKind::Symlink;
-        (entry.kind == symlink
-            && !matches!(
-                entry.state,
-                super::revision_source::RevisionEntryState::Deleted
-                    | super::revision_source::RevisionEntryState::Renamed { .. }
-            ))
-            || matches!(
-                entry.state,
-                super::revision_source::RevisionEntryState::NonRegular { kind } if kind == symlink
-            )
-    }) {
+    let mut checked = BTreeSet::new();
+    for path in paths {
+        let mut current = path.to_owned();
+        while !current.is_empty() && checked.insert(current.clone()) {
+            if inventory.get(&current).is_some_and(is_live_symlink_entry) {
+                return Err(format!(
+                    "tracked symlink {current} has unresolved target provenance"
+                ));
+            }
+            current = parent_repo_path(&current);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn reject_unresolved_symlinks_in_entries<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a RevisionEntry)>,
+) -> Result<(), String> {
+    if let Some((path, _)) = entries
+        .into_iter()
+        .find(|(_, entry)| is_live_symlink_entry(entry))
+    {
         return Err(format!(
             "tracked symlink {path} has unresolved target provenance"
         ));
@@ -9697,12 +9773,14 @@ fn opaque_implementation_digest(
     opaque_implementation_preconditions(source, inventory, manifests, allowed)?;
     let mut model = CargoInputModel::new(source, inventory, manifests, allowed);
     let scope = model.scope(allowed);
+    reject_unresolved_symlinks_in_entries(scope.entries(inventory))?;
     model.opaque_digest(&scope)
 }
 
 /// Snapshot-wide conditions under which revision bytes can prove an opaque
 /// implementation at all: a lock that pins every external dependency, no
-/// unresolved Cargo source overrides, and no tracked symlinks.
+/// unresolved Cargo source overrides, and no tracked symlinks at Cargo authority
+/// or manifest paths.
 fn opaque_implementation_preconditions(
     source: &dyn RevisionFileSource,
     inventory: &BTreeMap<String, RevisionEntry>,
@@ -9727,7 +9805,15 @@ fn opaque_implementation_preconditions(
         &relevant_manifests,
         &locks,
     )?;
-    reject_unresolved_revision_symlinks(inventory)
+    let configs = cargo_config_paths_for_contexts(inventory, &locks, &relevant_manifests);
+    reject_unresolved_symlinks_at_paths(
+        inventory,
+        relevant_manifests
+            .iter()
+            .chain(locks.iter())
+            .chain(configs.iter())
+            .map(String::as_str),
+    )
 }
 
 fn macro_invocation_implementation_digest(
@@ -9763,6 +9849,7 @@ fn proc_macro_implementation_digest(
     let substrate = ProcMacroSubstrate::new(source, inventory, manifests, allowed)?;
     let mut model = CargoInputModel::new(source, inventory, manifests, allowed);
     let scope = model.scope(allowed);
+    reject_unresolved_symlinks_in_entries(scope.entries(inventory))?;
     Ok(substrate.digest(&model, &scope))
 }
 
@@ -9859,17 +9946,21 @@ impl ProcMacroSubstrate {
             &source_authorities,
             &locks,
         )?;
-        reject_unresolved_revision_symlinks(inventory)?;
+        let configs = cargo_config_paths_for_contexts(inventory, &locks, &source_authorities);
+        reject_unresolved_symlinks_at_paths(
+            inventory,
+            source_authorities
+                .iter()
+                .chain(configs.iter())
+                .chain(locks.iter())
+                .map(String::as_str),
+        )?;
         if !closure.is_empty() {
             return Ok(Self::LocalClosure);
         }
 
         let mut digest_paths = source_authorities.clone();
-        digest_paths.extend(cargo_config_paths_for_contexts(
-            inventory,
-            &locks,
-            &source_authorities,
-        ));
+        digest_paths.extend(configs);
         digest_paths.extend(locks);
         let mut rows = Vec::new();
         for path in digest_paths {
@@ -10026,15 +10117,50 @@ impl PackageImplementationDigests {
     }
 }
 
-/// Per-package implementation digests for every product package manifest.
-/// Snapshot-wide preconditions (effective lock, locked externals, no source
-/// overrides, no tracked symlinks) still fail every package alike.
+fn package_crate_name_for_manifest(manifest: &toml::Value) -> Option<String> {
+    let package = manifest.get("package")?.as_table()?;
+    let package_name = required_string(package, "name")?;
+    if validate_package_name(package_name).is_err() {
+        return None;
+    }
+    let explicit_name = manifest
+        .get("lib")
+        .and_then(toml::Value::as_table)
+        .and_then(|lib| optional_string(Some(lib), "name").ok().flatten());
+    if explicit_name.is_some_and(|name| validate_lib_name(name).is_err()) {
+        return None;
+    }
+    Some(normalize_identifier(
+        explicit_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| package_name.replace('-', "_")),
+    ))
+}
+
+struct PackageImplementationOutcome {
+    digests: BTreeMap<String, PackageImplementationDigests>,
+    symlink_owners: Vec<(CargoInputSet, Option<String>)>,
+}
+
+#[cfg(test)]
 fn package_implementation_digests(
     source: &dyn RevisionFileSource,
     inventory: &BTreeMap<String, RevisionEntry>,
     manifests: &[String],
     allowed: &BTreeSet<String>,
 ) -> BTreeMap<String, PackageImplementationDigests> {
+    package_implementation_digests_with_scopes(source, inventory, manifests, allowed).digests
+}
+
+/// Per-package implementation digests for every product package manifest,
+/// together with each package's bounded Cargo input scope for classifying
+/// tracked symlinks without widening unrelated symlinks across all items.
+fn package_implementation_digests_with_scopes(
+    source: &dyn RevisionFileSource,
+    inventory: &BTreeMap<String, RevisionEntry>,
+    manifests: &[String],
+    allowed: &BTreeSet<String>,
+) -> PackageImplementationOutcome {
     let unresolved = |reason: String| format!("unresolved:{reason}");
     let mut model = CargoInputModel::new(source, inventory, manifests, allowed);
     let opaque_preconditions =
@@ -10052,7 +10178,13 @@ fn package_implementation_digests(
         .collect::<Vec<_>>();
     let mut by_scope: BTreeMap<CargoInputSet, PackageImplementationDigests> = BTreeMap::new();
     let mut digests = BTreeMap::new();
+    let mut symlink_owners = Vec::new();
     for manifest in packages {
+        let crate_name = model
+            .parsed
+            .get(&manifest)
+            .and_then(package_crate_name_for_manifest);
+        symlink_owners.push((model.bounded_symlink_scope(&manifest), crate_name));
         let scope = model.scope(&BTreeSet::from([manifest.clone()]));
         let package = match by_scope.get(&scope) {
             Some(package) => package.clone(),
@@ -10078,7 +10210,10 @@ fn package_implementation_digests(
         };
         digests.insert(manifest, package);
     }
-    digests
+    PackageImplementationOutcome {
+        digests,
+        symlink_owners,
+    }
 }
 
 /// Record a crate's digest; crates of one name from different packages bind
@@ -10129,6 +10264,14 @@ impl CargoInputSet {
 
     fn covers_subtree(&self, dir: &str) -> bool {
         self.subtrees.iter().any(|root| path_is_within(dir, root))
+    }
+
+    fn covers_path(&self, path: &str) -> bool {
+        self.covers_subtree(path)
+            || self
+                .files
+                .iter()
+                .any(|file| file == path || is_proper_ancestor(path, file))
     }
 
     fn extend(&mut self, other: &Self) {
@@ -10186,6 +10329,7 @@ fn live_implementation_entries<'a>(
 ) -> impl Iterator<Item = (&'a String, &'a RevisionEntry)> {
     entries.into_iter().filter(|(_, entry)| {
         entry.kind != RevisionEntryKind::Tree
+            && !is_live_symlink_entry(entry)
             && matches!(
                 entry.state,
                 RevisionEntryState::Present
@@ -10303,12 +10447,63 @@ impl<'a> CargoInputModel<'a> {
         inputs
     }
 
+    /// Bounded Cargo input closure for classifying tracked symlinks; never
+    /// widens to `CargoInputSet::repository()`.
+    fn bounded_symlink_scope(&mut self, manifest_path: &str) -> CargoInputSet {
+        let mut closure = BTreeSet::new();
+        if let Some(graph) = &self.graph {
+            let mut queue = vec![manifest_path.to_owned()];
+            while let Some(manifest) = queue.pop() {
+                if !closure.insert(manifest.clone()) {
+                    continue;
+                }
+                if let Some(dependencies) = graph.get(&manifest) {
+                    queue.extend(dependencies.iter().cloned());
+                }
+            }
+        } else {
+            closure.insert(manifest_path.to_owned());
+        }
+        let mut scope = CargoInputSet {
+            subtrees: BTreeSet::new(),
+            files: self.authorities.clone(),
+        };
+        for manifest in closure {
+            let inputs = self
+                .collect_package_inputs(&manifest, false)
+                .unwrap_or_else(|_| {
+                    let mut fallback = CargoInputSet::default();
+                    let dir = parent_manifest_dir(&manifest);
+                    if !dir.is_empty() {
+                        fallback.subtrees.insert(dir);
+                    } else {
+                        for std_dir in ["src", "tests", "benches", "examples"] {
+                            if inventory_entries_under(self.inventory, std_dir)
+                                .next()
+                                .is_some()
+                            {
+                                fallback.subtrees.insert(std_dir.to_owned());
+                            }
+                        }
+                    }
+                    fallback
+                });
+            scope.extend(&inputs);
+        }
+        scope
+    }
+
     /// One package's own inputs, or why they cannot be bounded.
     fn resolve_package_inputs(&mut self, manifest_path: &str) -> Result<CargoInputSet, String> {
+        self.collect_package_inputs(manifest_path, true)
+    }
+
+    fn collect_package_inputs(
+        &mut self,
+        manifest_path: &str,
+        stop_on_unbounded: bool,
+    ) -> Result<CargoInputSet, String> {
         let package_dir = parent_manifest_dir(manifest_path);
-        if package_dir.is_empty() {
-            return Ok(CargoInputSet::repository());
-        }
         let manifest = self
             .parsed
             .get(manifest_path)
@@ -10316,10 +10511,25 @@ impl<'a> CargoInputModel<'a> {
             .ok_or_else(|| format!("manifest {manifest_path} is unreadable or invalid"))?;
         let targets = cargo_declared_target_paths(&manifest)
             .map_err(|reason| format!("{manifest_path}: {reason}"))?;
-        let build_script_sources = self.build_script_source_closure(&manifest, &package_dir)?;
+        let build_script_sources = match self.build_script_source_closure(&manifest, &package_dir) {
+            Ok(sources) => sources,
+            Err(error) if stop_on_unbounded => return Err(error),
+            Err(_) => BTreeSet::new(),
+        };
         let inventory = self.inventory;
         let mut walk = CargoInputWalk::default();
-        walk.add_subtree(inventory, package_dir.clone());
+        if package_dir.is_empty() {
+            for dir in ["src", "tests", "benches", "examples"] {
+                if inventory_entries_under(inventory, dir).next().is_some() {
+                    walk.add_subtree(inventory, dir.to_owned());
+                }
+            }
+            for file in &build_script_sources {
+                walk.add_module_root(inventory, file.clone(), false);
+            }
+        } else {
+            walk.add_subtree(inventory, package_dir.clone());
+        }
         for target in targets {
             let target = safe_join_repo_path(&package_dir, &target)
                 .map_err(|reason| format!("{manifest_path}: target path: {reason}"))?;
@@ -10327,19 +10537,34 @@ impl<'a> CargoInputModel<'a> {
         }
         while let Some((file, included)) = walk.queue.pop() {
             if walk.repository {
-                return Ok(CargoInputSet::repository());
+                if stop_on_unbounded {
+                    return Ok(CargoInputSet::repository());
+                }
+                break;
             }
-            let scan = self.scan(&file)?;
+            let scan = match self.scan(&file) {
+                Ok(scan) => scan,
+                Err(error) if stop_on_unbounded => return Err(error),
+                Err(_) => continue,
+            };
             for target in scan.rust_inputs {
                 walk.add_module_root(inventory, target, true);
             }
             walk.set.files.extend(scan.data_inputs);
             for (rust, suffix) in scan.manifest_dir_inputs {
-                let relative = suffix.strip_prefix('/').ok_or_else(|| {
-                    format!("{file}: CARGO_MANIFEST_DIR include suffix {suffix:?} has no separator")
-                })?;
-                let target = safe_join_repo_path(&package_dir, relative)
-                    .map_err(|reason| format!("{file}: {reason}"))?;
+                let Some(relative) = suffix.strip_prefix('/') else {
+                    if stop_on_unbounded {
+                        return Err(format!(
+                            "{file}: CARGO_MANIFEST_DIR include suffix {suffix:?} has no separator"
+                        ));
+                    }
+                    continue;
+                };
+                let target = match safe_join_repo_path(&package_dir, relative) {
+                    Ok(target) => target,
+                    Err(reason) if stop_on_unbounded => return Err(format!("{file}: {reason}")),
+                    Err(_) => continue,
+                };
                 if rust {
                     walk.add_module_root(inventory, target, true);
                 } else {
@@ -10358,16 +10583,32 @@ impl<'a> CargoInputModel<'a> {
             let file_dir = parent_repo_path(&file);
             for (ups, rest) in scan.path_attributes {
                 if included && ups > 0 {
-                    return Err(format!(
-                        "{file}: #[path] escaping an included source has no bounded base"
-                    ));
+                    if stop_on_unbounded {
+                        return Err(format!(
+                            "{file}: #[path] escaping an included source has no bounded base"
+                        ));
+                    }
+                    continue;
                 }
                 for candidate in path_attribute_candidates(inventory, &file_dir, ups, &rest) {
                     walk.add_module_root(inventory, candidate, false);
                 }
             }
+            if file_dir.is_empty() {
+                for module_path in &scan.module_declarations {
+                    if let Some((name, ancestors)) = module_path.split_last()
+                        && ancestors.is_empty()
+                    {
+                        for suffix in [format!("{name}.rs"), format!("{name}/mod.rs")] {
+                            if inventory.get(&suffix).is_some_and(is_live_regular_entry) {
+                                walk.add_module_root(inventory, suffix, false);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if walk.repository {
+        if walk.repository && stop_on_unbounded {
             return Ok(CargoInputSet::repository());
         }
         Ok(walk.set)
@@ -10592,7 +10833,20 @@ fn cargo_package_graph(
         &relevant,
         &BTreeSet::new(),
     )?;
-    reject_unresolved_revision_symlinks(inventory)?;
+    let configs = cargo_config_paths_for_contexts(inventory, &BTreeSet::new(), &relevant);
+    let package_dirs = relevant
+        .iter()
+        .map(|manifest| parent_manifest_dir(manifest))
+        .filter(|dir| !dir.is_empty())
+        .collect::<Vec<_>>();
+    reject_unresolved_symlinks_at_paths(
+        inventory,
+        relevant
+            .iter()
+            .chain(configs.iter())
+            .chain(package_dirs.iter())
+            .map(String::as_str),
+    )?;
     Ok(graph)
 }
 
@@ -10681,7 +10935,10 @@ impl CargoInputWalk {
             return;
         }
         self.enqueue(path.clone(), included);
-        self.add_subtree(inventory, parent_repo_path(&path));
+        let parent = parent_repo_path(&path);
+        if !parent.is_empty() {
+            self.add_subtree(inventory, parent);
+        }
     }
 
     /// Cover a `rerun-if-changed` target: a file, or a directory Cargo
@@ -12351,6 +12608,9 @@ fn revision_cfg_authority_digest<'a>(
 
     let mut digest = Sha256::new();
     for (path, entry) in entries {
+        if is_live_symlink_entry(entry) {
+            continue;
+        }
         digest.update(path.as_bytes());
         digest.update([0]);
         digest.update(entry.baseline_object_id.as_deref().unwrap_or("<overlay>"));

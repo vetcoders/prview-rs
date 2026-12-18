@@ -10384,3 +10384,183 @@ fn reporting_prv08_unlocated_cargo_test_failure_remains_general_log_evidence() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unrelated_tracked_symlink_does_not_bloat_pack_or_inflate_unknown_sarif_and_review_signals() {
+    use std::fmt::Write as _;
+
+    let repo = tempfile::tempdir().unwrap();
+    run_git_fixture(repo.path(), &["init"]);
+    run_git_fixture(repo.path(), &["config", "user.name", "Test"]);
+    run_git_fixture(repo.path(), &["config", "user.email", "test@example.com"]);
+
+    fs::create_dir_all(repo.path().join("app")).unwrap();
+    fs::create_dir_all(repo.path().join("core/src")).unwrap();
+    fs::create_dir_all(repo.path().join(".grok/skills")).unwrap();
+
+    fs::write(
+        repo.path().join("Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "members = [\".\", \"core\"]\n",
+            "resolver = \"2\"\n\n",
+            "[package]\n",
+            "name = \"codescribe\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2024\"\n\n",
+            "[lib]\n",
+            "path = \"app/lib.rs\"\n\n",
+            "[dependencies]\n",
+            "serde = { version = \"1\", features = [\"derive\"] }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("Cargo.lock"),
+        concat!(
+            "version = 4\n\n",
+            "[[package]]\n",
+            "name = \"serde\"\n",
+            "version = \"1.0.0\"\n",
+            "source = \"registry+https://index.crates.io/\"\n",
+            "checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("core/Cargo.toml"),
+        "[package]\nname = \"codescribe-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+
+    let mut app_base = String::new();
+    for i in 0..25 {
+        let _ = writeln!(
+            app_base,
+            "#[derive(serde::Serialize)]\npub struct AppItem{i} {{ pub id: usize }}\npub async fn app_fn_{i}() -> usize {{ {i} }}\n"
+        );
+    }
+    let core_base = "pub fn existing_core() {}\n".to_string();
+    fs::write(repo.path().join("core/src/lib.rs"), &core_base).unwrap();
+    fs::write(repo.path().join("app/lib.rs"), &app_base).unwrap();
+    std::os::unix::fs::symlink(
+        "../../skills/codescribe",
+        repo.path().join(".grok/skills/codescribe"),
+    )
+    .unwrap();
+
+    run_git_fixture(repo.path(), &["add", "."]);
+    run_git_fixture(repo.path(), &["commit", "-m", "base"]);
+    let base_oid = git_cmd()
+        .current_dir(repo.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let base = String::from_utf8(base_oid.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let mut core_target = core_base;
+    core_target.push_str(
+        "pub enum BindingReadStatus {\n    Bound,\n    Unbound,\n}\n\npub struct ChannelRosterSnapshot {\n    pub active_channels: usize,\n}\n",
+    );
+    fs::write(repo.path().join("core/src/lib.rs"), &core_target).unwrap();
+    run_git_fixture(repo.path(), &["add", "core/src/lib.rs"]);
+    run_git_fixture(repo.path(), &["commit", "-m", "add public types"]);
+    let target_oid = git_cmd()
+        .current_dir(repo.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let target = String::from_utf8(target_oid.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let git_repo = Repository::open(repo.path()).unwrap();
+    let target_ref = ResolvedRef {
+        name: "HEAD".into(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "base".into(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .unwrap();
+
+    let output = tempfile::tempdir().unwrap();
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo.path(),
+        &output.path().join("pack"),
+        &target,
+        &base,
+        &crate::governor::ResourceGovernor::new(),
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let report_bytes = fs::read(pack.join("report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
+    assert_eq!(report["quality"]["breaking_changes"]["unknown_count"], 0);
+    assert_eq!(
+        report["quality"]["breaking_changes"]["rust_api_delta"]["counts"]["added"],
+        2
+    );
+    assert_eq!(
+        report["quality"]["breaking_changes"]["rust_api_delta"]["counts"]["unknown"],
+        0
+    );
+    assert_eq!(
+        report["quality"]["breaking_changes"]["rust_api_delta"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(report["quality"]["sarif"]["findings_count"], 0);
+    assert!(!pack.join("30_context/INLINE_FINDINGS.sarif").exists());
+
+    let gate: serde_json::Value =
+        serde_json::from_slice(&fs::read(pack.join("00_summary/MERGE_GATE.json")).unwrap())
+            .unwrap();
+    let caveats = gate["decision"]["review_caveats"].as_array().unwrap();
+    assert!(
+        caveats
+            .iter()
+            .all(|c| !c.as_str().unwrap_or_default().contains("unknown finding")),
+        "unrelated symlink must not inflate review signals: {caveats:?}"
+    );
+    assert!(
+        caveats
+            .iter()
+            .all(|c| !c.as_str().unwrap_or_default().contains("public_api_diff")),
+        "public_api_diff must not warn on unrelated symlink: {caveats:?}"
+    );
+
+    let public_md = fs::read_to_string(pack.join("20_quality/PUBLIC_API_DIFF.md")).unwrap();
+    assert_eq!(public_md.matches(".grok/skills/codescribe").count(), 1);
+    assert!(public_md.contains("## Added (2 elements)"));
+    assert!(!public_md.contains("## Analysis incomplete"));
+    assert!(
+        public_md.len() < 4096,
+        "PUBLIC_API_DIFF.md must stay compact, got {} bytes",
+        public_md.len()
+    );
+    assert!(
+        report_bytes.len() < 32_768,
+        "report.json must stay compact, got {} bytes",
+        report_bytes.len()
+    );
+}
