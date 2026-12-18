@@ -1451,7 +1451,7 @@ base commit.
 
 `regression.tests` additionally carries `metric_fingerprint` (the current
 definition of the test-file classifier and matching,
-`source_test_change_match/xctest-v5`), `comparison_status` (`comparable`,
+`source_test_change_match/selftest-v6`), `comparison_status` (`comparable`,
 `not_comparable`, `unavailable`), `comparison_reason` (present only when the
 status is not `comparable`) and `low_test_match_detected`. A comparison is
 `comparable` only when both runs record the same repository
@@ -1461,10 +1461,11 @@ repositories, and a repository without a GitHub `origin` is `not_comparable`
 because its identity is not recorded), both carry a
 measured ratio in `0..=1` (a count-only or 0/0 record of a run without changed
 source files is provenance, not a measurement) and the previous run carries
-the identical fingerprint. The v5 definition classifies Swift source extensions
-and matches XCTest pairs case-insensitively, including `Foo.SWIFT` and
-`FooTests.swift`; v2/v3/v4 previous runs retain their source and raw ratio but are
-not comparable to v5. A different review range alone does not break
+the identical fingerprint. The v6 definition classifies `.sh` scripts as code,
+recognizes `-selftest`/`_selftest`/`.selftest` test stem suffixes, and preserves
+case-insensitive Swift source and XCTest pair matching; v2/v3/v4/v5 previous
+runs retain their source and raw ratio but are not comparable to v6. A different
+review range alone does not break
 comparability. `coverage_comparison` repeats the current fingerprint as
 `current_metric_fingerprint`, the status as `comparison_status`, and the
 previous run's `source.metric_fingerprint` and `source.repo_identity` (null

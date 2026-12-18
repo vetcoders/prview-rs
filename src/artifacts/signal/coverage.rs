@@ -505,7 +505,7 @@ pub fn generate_coverage_delta(dir: &Path, signal: &CoverageSignal) -> Result<()
 /// Find a test file that corresponds to a given source file.
 ///
 /// Matching strategies (in order):
-/// 1. Exact stem match: `foo.rs` <-> `foo_test.rs` / `test_foo.rs` / `foo.test.ts`
+/// 1. Exact stem match: `foo.rs` <-> `foo_test.rs` / `test_foo.rs` / `foo.test.ts` / `foo-selftest.py` / `foo-selftest.sh`
 /// 2. Path-mirrored: `src/foo/bar.rs` <-> `tests/foo/bar.rs`
 /// 3. Filename keyword overlap: `core/audio/chunker.rs` <-> `tests/e2e_audio_chunker.rs`
 ///
@@ -534,6 +534,9 @@ fn find_matching_test<'a>(
             .or_else(|| test_stem.strip_suffix("_tests"))
             .or_else(|| test_stem.strip_suffix(".test"))
             .or_else(|| test_stem.strip_suffix(".spec"))
+            .or_else(|| test_stem.strip_suffix("-selftest"))
+            .or_else(|| test_stem.strip_suffix("_selftest"))
+            .or_else(|| test_stem.strip_suffix(".selftest"))
             .or_else(|| test_stem.strip_prefix("test_"))
             .or_else(|| {
                 test_stem.strip_suffix("Tests").filter(|_| {
@@ -606,6 +609,7 @@ fn find_matching_test<'a>(
                     let seg_clean = seg_lower
                         .strip_suffix(".rs")
                         .or_else(|| seg_lower.strip_suffix(".py"))
+                        .or_else(|| seg_lower.strip_suffix(".sh"))
                         .or_else(|| seg_lower.strip_suffix(".ts"))
                         .or_else(|| seg_lower.strip_suffix(".tsx"))
                         .or_else(|| seg_lower.strip_suffix(".js"))
@@ -707,6 +711,7 @@ fn find_test_by_import<'a>(
     let p = source.path.as_str();
     let module_path = p
         .strip_suffix(".py")
+        .or_else(|| p.strip_suffix(".sh"))
         .or_else(|| p.strip_suffix(".ts"))
         .or_else(|| p.strip_suffix(".tsx"))
         .or_else(|| p.strip_suffix(".js"))
@@ -797,7 +802,7 @@ fn find_ghost_test_on_disk(source_path: &str, repo_root: &Path) -> Option<String
             }
         }
         candidates.push(format!("tests/{}.rs", stem));
-    } else if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "py") {
+    } else if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "py" | "sh") {
         let e = ext;
         if !parent.is_empty() {
             candidates.push(format!("{}/{}.test.{}", parent, stem, e));
@@ -805,9 +810,18 @@ fn find_ghost_test_on_disk(source_path: &str, repo_root: &Path) -> Option<String
             candidates.push(format!("{}/__tests__/{}.{}", parent, stem, e));
             candidates.push(format!("{}/test_{}.{}", parent, stem, e));
             candidates.push(format!("{}/{}_test.{}", parent, stem, e));
+            candidates.push(format!("{}/{}-selftest.{}", parent, stem, e));
+            candidates.push(format!("{}/{}_selftest.{}", parent, stem, e));
+            candidates.push(format!("{}/{}.selftest.{}", parent, stem, e));
+        } else {
+            candidates.push(format!("{}-selftest.{}", stem, e));
+            candidates.push(format!("{}_selftest.{}", stem, e));
+            candidates.push(format!("{}.selftest.{}", stem, e));
         }
         candidates.push(format!("tests/test_{}.{}", stem, e));
         candidates.push(format!("tests/{}_test.{}", stem, e));
+        candidates.push(format!("tests/{}-selftest.{}", stem, e));
+        candidates.push(format!("tests/{}_selftest.{}", stem, e));
     }
 
     candidates
@@ -1204,7 +1218,7 @@ mod tests {
             mock_file_change("tests/lib_test.rs", FileStatus::Modified, 5, 2),
             mock_file_change(".gitignore", FileStatus::Modified, 1, 0),
             mock_file_change("Makefile", FileStatus::Added, 12, 0),
-            mock_file_change("tools/setup_hooks.sh", FileStatus::Added, 20, 0),
+            mock_file_change("docs/setup_hooks.md", FileStatus::Added, 20, 0),
             mock_file_change("README.md", FileStatus::Modified, 8, 1),
         ]);
 
@@ -1213,6 +1227,84 @@ mod tests {
         assert_eq!(signal.covered_count, 1);
         assert_eq!(signal.non_code_count, 4);
         assert_eq!(signal.coverage_pct, Some(100));
+    }
+
+    #[test]
+    fn coverage_pairs_python_and_shell_selftest_suites() {
+        let diff = mock_diff(vec![
+            mock_file_change("hooks/pre_commit.py", FileStatus::Modified, 25, 4),
+            mock_file_change("hooks/pre_commit-selftest.py", FileStatus::Modified, 30, 2),
+            mock_file_change("hooks/post_merge.py", FileStatus::Modified, 18, 1),
+            mock_file_change("hooks/post_merge-selftest.py", FileStatus::Modified, 22, 0),
+            mock_file_change("hooks/pre_push.py", FileStatus::Added, 40, 0),
+            mock_file_change("hooks/pre_push-selftest.py", FileStatus::Added, 35, 0),
+            mock_file_change("scripts/installer.sh", FileStatus::Modified, 15, 3),
+            mock_file_change("scripts/installer-selftest.sh", FileStatus::Modified, 20, 2),
+        ]);
+
+        let signal = compute_coverage_signal(&[diff], None, None);
+        assert_eq!(signal.total_source_files, 4);
+        assert_eq!(signal.covered_count, 4);
+        assert_eq!(signal.non_code_count, 0);
+        assert_eq!(signal.coverage_pct, Some(100));
+        assert!(signal.uncovered_files.is_empty());
+        assert_eq!(signal.confidence, "high");
+        assert!(
+            signal
+                .covered_files
+                .iter()
+                .all(|(_, _, tier)| *tier == CoverageMatchTier::High)
+        );
+        assert!(signal.covered_files.contains(&(
+            "scripts/installer.sh".to_string(),
+            "scripts/installer-selftest.sh".to_string(),
+            CoverageMatchTier::High,
+        )));
+    }
+
+    #[test]
+    fn coverage_pairs_underscore_and_dot_selftest_and_flags_untested_shell_script() {
+        let diff = mock_diff(vec![
+            mock_file_change("hooks/check.py", FileStatus::Modified, 10, 2),
+            mock_file_change("hooks/check_selftest.py", FileStatus::Modified, 12, 1),
+            mock_file_change("install.sh", FileStatus::Modified, 10, 2),
+            mock_file_change("install_selftest.sh", FileStatus::Modified, 12, 1),
+            mock_file_change("scripts/deploy.sh", FileStatus::Modified, 8, 1),
+        ]);
+
+        let signal = compute_coverage_signal(&[diff], None, None);
+        assert_eq!(signal.total_source_files, 3);
+        assert_eq!(signal.covered_count, 2);
+        assert_eq!(signal.non_code_count, 0);
+        assert_eq!(signal.coverage_pct, Some(66));
+        assert_eq!(signal.uncovered_files, vec!["scripts/deploy.sh"]);
+    }
+
+    #[test]
+    fn coverage_ghost_test_detects_orphaned_shell_selftest() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("scripts")).unwrap();
+        fs::write(
+            tmp.path().join("scripts/installer-selftest.sh"),
+            "#!/usr/bin/env sh\n",
+        )
+        .unwrap();
+
+        let diff = mock_diff(vec![mock_file_change(
+            "scripts/installer.sh",
+            FileStatus::Deleted,
+            20,
+            0,
+        )]);
+
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+        assert_eq!(
+            signal.ghost_tests,
+            vec![(
+                "scripts/installer.sh".to_string(),
+                "scripts/installer-selftest.sh".to_string(),
+            )]
+        );
     }
 
     #[test]
