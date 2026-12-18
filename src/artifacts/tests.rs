@@ -2277,7 +2277,227 @@ fn infer_batch_theme_prefers_search_keywords() {
         },
     ];
 
-    assert_eq!(infer_batch_theme(&batch), "search infrastructure");
+    assert_eq!(infer_batch_theme(&batch, &[]), "search infrastructure");
+}
+
+#[test]
+fn prv3_identical_hooks_prefixes_derive_topics_from_changed_files() {
+    let hooks_batch = vec![
+        CommitInfo {
+            id: "1".into(),
+            short_id: "1111111".into(),
+            author: "Test Author".into(),
+            email: "m@example.com".into(),
+            date: "2026-12-18".into(),
+            message: "[claude/implement] fix(hooks): stabilize capture state".into(),
+        },
+        CommitInfo {
+            id: "2".into(),
+            short_id: "2222222".into(),
+            author: "Test Author".into(),
+            email: "m@example.com".into(),
+            date: "2026-12-18".into(),
+            message: "feat(hooks): add retry timer".into(),
+        },
+    ];
+
+    // Production source files under src/hooks/ must NOT be mislabeled as "docs and tooling".
+    let code_stats = vec![
+        ("src/hooks/useAuth.ts".to_string(), 42, 8),
+        ("src/hooks/useSession.ts".to_string(), 30, 5),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &code_stats),
+        "core and application code"
+    );
+
+    // Domain-specific code gets its domain topic regardless of the (hooks) prefix.
+    let search_stats = vec![
+        ("src/search/bm25.rs".to_string(), 60, 12),
+        ("src/search/query.rs".to_string(), 25, 4),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &search_stats),
+        "search infrastructure"
+    );
+
+    // Test files get "tests and validation".
+    let test_stats = vec![
+        ("tests/hooks_test.rs".to_string(), 55, 0),
+        ("tests/session.test.ts".to_string(), 40, 10),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &test_stats),
+        "tests and validation"
+    );
+
+    // Genuine docs / CI / git-hooks files get "docs and tooling".
+    let docs_stats = vec![
+        ("docs/hooks.md".to_string(), 45, 5),
+        (".github/workflows/ci.yml".to_string(), 20, 2),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &docs_stats),
+        "docs and tooling"
+    );
+
+    // Spanning production code, tests, and docs signals a mixed topic.
+    let mixed_stats = vec![
+        ("src/hooks/useAuth.ts".to_string(), 40, 10),
+        ("tests/hooks_test.rs".to_string(), 45, 5),
+        ("docs/hooks.md".to_string(), 35, 5),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &mixed_stats),
+        "mixed changes"
+    );
+
+    // Even with no file stats, "(hooks)" in the prefix must not vote for "docs and tooling".
+    assert_eq!(infer_batch_theme(&hooks_batch, &[]), "mixed changes");
+}
+
+#[test]
+fn prv3_batched_commits_derive_content_topics_and_preserve_order_and_patches_on_rerun() {
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    let raw = git2::Repository::init(repo_dir.path()).expect("init local fixture");
+    let sig = git2::Signature::now("Fixture", "fixture@example.test").expect("signature");
+    let mut parent_id = None;
+    let mut commits = Vec::new();
+
+    // Create 15 commits (3 batches of 5), all sharing "(hooks)" in their commit prefix.
+    for i in 0..15 {
+        let (path, body, title) = match i {
+            // Batch 1 (0..5): production code
+            0..=4 => (
+                format!("src/hooks/module_{i}.rs"),
+                format!("pub fn hook_step_{i}() -> usize {{ {i} }}\n"),
+                format!("fix(hooks): refine production module {i}"),
+            ),
+            // Batch 2 (5..10): tests only
+            5..=9 => (
+                format!("tests/hooks_case_{i}_test.rs"),
+                format!("#[test]\nfn test_hook_{i}() {{ assert_eq!({i}, {i}); }}\n"),
+                format!("feat(hooks): add regression case {i}"),
+            ),
+            // Batch 3 (10..15): mixed code, tests, docs, and dependency manifest
+            10..=11 => (
+                format!("src/hooks/handler_{i}.rs"),
+                format!("pub fn handle_{i}() {{}}\n"),
+                format!("feat(hooks): wire handler {i}"),
+            ),
+            12..=13 => (
+                format!("tests/handler_{i}_test.rs"),
+                format!("#[test]\nfn verify_{i}() {{}}\n"),
+                format!("fix(hooks): cover handler {i}"),
+            ),
+            _ => (
+                "docs/hooks-architecture.md".to_string(),
+                format!("# Hooks Architecture\n\nUpdated in commit {i}.\n"),
+                format!("feat(hooks): document architecture {i}"),
+            ),
+        };
+
+        let full_path = repo_dir.path().join(&path);
+        if let Some(parent_dir) = full_path.parent() {
+            std::fs::create_dir_all(parent_dir).expect("mkdir");
+        }
+        std::fs::write(&full_path, body.as_bytes()).expect("write fixture file");
+        let mut index = raw.index().expect("index");
+        index
+            .add_path(std::path::Path::new(&path))
+            .expect("add path");
+        index.write().expect("write index");
+        let tree_oid = index.write_tree().expect("write tree");
+        let tree = raw.find_tree(tree_oid).expect("tree");
+
+        let parent = parent_id.map(|id| raw.find_commit(id).expect("parent"));
+        let parents: Vec<_> = parent.iter().collect();
+        let oid = raw
+            .commit(None, &sig, &sig, &title, &tree, &parents)
+            .expect("commit");
+        parent_id = Some(oid);
+
+        let mut commit = reporting_commit(&title);
+        commit.id = oid.to_string();
+        commit.short_id = commit.id[..7].to_string();
+        commits.push(commit);
+    }
+
+    let repo = Repository::open(repo_dir.path()).expect("fixture repository");
+    let mut diff = reporting_diff(commits.clone());
+    diff.base_commit_id = commits[0].id.clone();
+    diff.target_commit_id = commits[commits.len() - 1].id.clone();
+    let diffs = [diff];
+
+    let out1 = tempfile::tempdir().expect("output 1");
+    let per_commit_1 = out1.path().join("10_diff/per-commit-diffs");
+    std::fs::create_dir_all(&per_commit_1).expect("per-commit 1");
+    generate_per_commit_diffs(&repo, &per_commit_1, &diffs, false).expect("first batch run");
+
+    let summary_1 = std::fs::read_to_string(per_commit_1.join("00-SUMMARY.md")).expect("summary 1");
+    assert!(
+        summary_1
+            .contains("### Batch 01 (`batch-01.patch`): core and application code — commits 1-5"),
+        "batch 1 should be labeled from production code files: {summary_1}"
+    );
+    assert!(
+        summary_1.contains("### Batch 02 (`batch-02.patch`): tests and validation — commits 6-10"),
+        "batch 2 should be labeled from test files: {summary_1}"
+    );
+    assert!(
+        summary_1.contains("### Batch 03 (`batch-03.patch`): mixed changes — commits 11-15"),
+        "batch 3 should be labeled mixed changes: {summary_1}"
+    );
+    assert!(
+        !summary_1.contains("docs and tooling"),
+        "no batch should be labeled docs and tooling purely from (hooks): {summary_1}"
+    );
+
+    // Verify commit order and SHAs in batch patches and summary.
+    let batch1_1 = std::fs::read_to_string(per_commit_1.join("batch-01.patch")).expect("b1");
+    let batch2_1 = std::fs::read_to_string(per_commit_1.join("batch-02.patch")).expect("b2");
+    let batch3_1 = std::fs::read_to_string(per_commit_1.join("batch-03.patch")).expect("b3");
+
+    for (batch_idx, (patch_text, chunk)) in
+        [batch1_1.as_str(), batch2_1.as_str(), batch3_1.as_str()]
+            .iter()
+            .zip(commits.chunks(5))
+            .enumerate()
+    {
+        let mut last_pos = 0usize;
+        for commit in chunk {
+            let marker = format!("## Commit: {} -- {}", commit.short_id, commit.message);
+            let pos = patch_text[last_pos..]
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing {marker} in batch {}", batch_idx + 1));
+            last_pos += pos + marker.len();
+        }
+    }
+
+    // Re-run batching into a second dir and verify exact commit order, SHAs, and patch contents.
+    let out2 = tempfile::tempdir().expect("output 2");
+    let per_commit_2 = out2.path().join("10_diff/per-commit-diffs");
+    std::fs::create_dir_all(&per_commit_2).expect("per-commit 2");
+    generate_per_commit_diffs(&repo, &per_commit_2, &diffs, false).expect("second batch run");
+
+    for name in ["batch-01.patch", "batch-02.patch", "batch-03.patch"] {
+        let first = std::fs::read_to_string(per_commit_1.join(name)).expect("read first");
+        let second = std::fs::read_to_string(per_commit_2.join(name)).expect("read second");
+        assert_eq!(first, second, "{name} must be identical on rerun");
+    }
+
+    let summary_2 = std::fs::read_to_string(per_commit_2.join("00-SUMMARY.md")).expect("summary 2");
+    let commit_lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.starts_with("- ") || line.starts_with("### Batch "))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        commit_lines(&summary_1),
+        commit_lines(&summary_2),
+        "summary batches, commit order, and SHAs must match across reruns"
+    );
 }
 
 #[test]
@@ -5474,6 +5694,36 @@ diff --git a/src/lib.rs b/src/lib.rs
     assert_eq!(stats[1].0, "src/lib.rs");
     assert_eq!(stats[1].1, 1);
     assert_eq!(stats[1].2, 0);
+}
+
+#[test]
+fn compute_diff_stat_handles_mnemonic_prefixes() {
+    let patch = "\
+diff --git c/src/hooks/audio.rs c/src/hooks/audio.rs
+new file mode 100644
+--- /dev/null
++++ c/src/hooks/audio.rs
+@@ -0,0 +1,2 @@
++pub fn a() {}
++pub fn b() {}
+diff --git i/src/old.rs w/src/new.rs
+similarity index 80%
+rename from src/old.rs
+rename to src/new.rs
+--- i/src/old.rs
++++ w/src/new.rs
+@@ -1 +1 @@
+-old();
++new();
+";
+    let stats = compute_diff_stat(patch);
+    assert_eq!(
+        stats,
+        vec![
+            ("src/hooks/audio.rs".to_string(), 2, 0),
+            ("src/new.rs".to_string(), 1, 1),
+        ]
+    );
 }
 
 #[test]

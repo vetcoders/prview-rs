@@ -1807,7 +1807,7 @@ pub(super) fn contains_token_match(haystack: &str, needle: &str) -> bool {
 /// keyword against a file PATH — `auth_token.rs` matches "auth", while "author"
 /// still does NOT match "auth" (the trailing 'o' is alphanumeric)
 /// (PR #12 review #23).
-pub(super) fn contains_path_token_match(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_path_token_match(haystack: &str, needle: &str) -> bool {
     haystack.match_indices(needle).any(|(pos, _)| {
         let before_ok = pos == 0 || !haystack.as_bytes()[pos - 1].is_ascii_alphanumeric();
         let after_pos = pos + needle.len();
