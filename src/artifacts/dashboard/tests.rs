@@ -2260,3 +2260,25 @@ fn review80_breaking_navigation_has_actual_dom_target() {
         assert!(html.contains("href=\"#section-breaking\""));
     }
 }
+
+#[test]
+fn test_extract_security_metric_audit_infra_failure() {
+    let output = "\nerror: couldn't fetch advisory database: git operation failed: An IO error occurred\n\
+Caused by:\n  -> error sending request for url (https://127.0.0.1:1/nonexistent.git)\n";
+    let metric = extract_security_metric("Cargo audit", output);
+    assert_eq!(metric, "Scanner unavailable (advisory DB error)");
+    assert!(!metric.contains("vulnerabilit"));
+}
+
+#[test]
+fn test_extract_security_metric_audit_multiline_json() {
+    let output = r#"{
+  "vulnerabilities": {
+    "found": true,
+    "count": 2,
+    "list": [{}, {}]
+  }
+}"#;
+    let metric = extract_security_metric("Cargo audit", output);
+    assert_eq!(metric, "2 vulnerabilities");
+}

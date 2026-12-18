@@ -3644,53 +3644,51 @@ pub(super) fn is_security_check(name: &str) -> bool {
 pub(super) fn extract_security_metric(name: &str, output: &str) -> String {
     let lower = name.to_lowercase();
     if lower.contains("audit") {
-        // Try to parse vulnerability count from JSON output
-        for line in output.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('{')
-                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
-            {
-                if let Some(count) = parsed
-                    .get("vulnerabilities")
-                    .and_then(|v| v.get("count"))
-                    .and_then(|v| v.as_u64())
-                {
-                    return if count == 0 {
-                        "0 vulnerabilities".to_string()
-                    } else {
-                        format!(
-                            "{} vulnerabilit{}",
-                            count,
-                            if count == 1 { "y" } else { "ies" }
-                        )
-                    };
-                }
-                if let Some(list) = parsed
-                    .get("vulnerabilities")
-                    .and_then(|v| v.get("list"))
-                    .and_then(|v| v.as_array())
-                {
-                    let count = list.len();
-                    return if count == 0 {
-                        "0 vulnerabilities".to_string()
-                    } else {
-                        format!(
-                            "{} vulnerabilit{}",
-                            count,
-                            if count == 1 { "y" } else { "ies" }
-                        )
-                    };
-                }
+        if let Some(parsed) = super::super::audit::extract_embedded_json(output) {
+            let vuln_count = crate::checks::validated_cargo_audit_vulnerability_list(&parsed)
+                .map(<[_]>::len)
+                .or_else(|| {
+                    parsed
+                        .get("vulnerabilities")
+                        .and_then(|v| v.get("list"))
+                        .is_none()
+                        .then(|| {
+                            parsed
+                                .get("vulnerabilities")
+                                .and_then(|v| v.get("count"))
+                                .and_then(|v| v.as_u64())
+                                .and_then(|count| usize::try_from(count).ok())
+                        })
+                        .flatten()
+                });
+            if let Some(count) = vuln_count {
+                return if count == 0 {
+                    "0 vulnerabilities".to_string()
+                } else {
+                    format!(
+                        "{} vulnerabilit{}",
+                        count,
+                        if count == 1 { "y" } else { "ies" }
+                    )
+                };
             }
         }
+        if let Some(kind) = super::super::audit::classify_cargo_audit_infra_failure(output) {
+            return match kind {
+                super::super::audit::CargoAuditInfraKind::AdvisoryDatabaseUnavailable => {
+                    "Scanner unavailable (advisory DB error)".to_string()
+                }
+                super::super::audit::CargoAuditInfraKind::UnreadableReport => {
+                    "See log for details".to_string()
+                }
+            };
+        }
         // Fallback: look for text patterns
-        for line in output.lines() {
-            let ll = line.to_lowercase();
-            if ll.contains("vulnerabilit") {
-                let end = line.trim().len().min(80);
-                let end = line.trim().floor_char_boundary(end);
-                return line.trim()[..end].to_string();
-            }
+        if let Some(line) = super::super::audit::cargo_audit_plain_text_vulnerability_line(output) {
+            let trimmed = line.trim();
+            let end = trimmed.len().min(80);
+            let end = trimmed.floor_char_boundary(end);
+            return trimmed[..end].to_string();
         }
         if output.contains("0 vulnerabilities")
             || output.to_lowercase().contains("no vulnerabilities")

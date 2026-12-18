@@ -694,6 +694,89 @@ pub(crate) fn cargo_audit_advisory_ids(findings: &[CargoAuditFinding], limit: us
     ids.join(", ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CargoAuditInfraKind {
+    AdvisoryDatabaseUnavailable,
+    UnreadableReport,
+}
+
+fn has_advisory_db_infra_marker(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("couldn't fetch advisory database")
+        || lower.contains("could not fetch advisory database")
+        || lower.contains("failed to fetch advisory")
+        || lower.contains("error loading advisory database")
+        || lower.contains("database unavailable")
+        || (lower.contains("advisory database")
+            && (lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("git operation")
+                || lower.contains("io error")
+                || lower.contains("unavailable")
+                || lower.contains("fetch")))
+        || (lower.contains("advisory db")
+            && (lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("unavailable")
+                || lower.contains("fetch")))
+        || (lower.contains("advisory-db")
+            && (lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("no such file")
+                || lower.contains("unavailable")))
+}
+
+pub(crate) fn cargo_audit_plain_text_vulnerability_line(output: &str) -> Option<&str> {
+    output.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        let trimmed = lower.trim_start();
+        lower.contains("vulnerabilit")
+            && !lower.contains("0 vulnerabilit")
+            && !lower.contains("no vulnerabilit")
+            && !trimmed.starts_with('"')
+            && !trimmed.starts_with("error:")
+    })
+}
+
+/// Classify whether a `cargo audit` output with no parsed structured
+/// vulnerabilities represents scanner or advisory-DB infrastructure
+/// unavailability rather than reported RustSec advisories.
+pub(crate) fn classify_cargo_audit_infra_failure(output: &str) -> Option<CargoAuditInfraKind> {
+    if !parse_cargo_audit_findings(output).is_empty() {
+        return None;
+    }
+
+    if has_advisory_db_infra_marker(output) {
+        return Some(CargoAuditInfraKind::AdvisoryDatabaseUnavailable);
+    }
+
+    // Any JSON output without parsed vulnerabilities (e.g. an error payload,
+    // malformed schema, or a zero-vulnerability report on a failed exit) is not
+    // evidence of reported advisories.
+    if extract_embedded_json(output).is_some() {
+        return Some(CargoAuditInfraKind::UnreadableReport);
+    }
+
+    if output.contains("RUSTSEC-") || cargo_audit_plain_text_vulnerability_line(output).is_some() {
+        return None;
+    }
+
+    Some(CargoAuditInfraKind::UnreadableReport)
+}
+
+pub(crate) fn cargo_audit_diagnostic_line(output: &str) -> String {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("error:") || lower.contains("error:")
+        })
+        .or_else(|| output.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("")
+        .to_string()
+}
+
 pub(crate) fn cargo_audit_cli_summary(output: &str) -> Option<String> {
     let findings = parse_cargo_audit_findings(output);
     if !findings.is_empty() {
@@ -1297,5 +1380,14 @@ mod tests {
             assert!(cargo_audit_report_advisory_keys(&report).is_none());
             assert!(parse_cargo_audit_findings(&report).is_empty());
         }
+    }
+
+    #[test]
+    fn cli_summary_distinguishes_db_fetch_failure_from_vulnerabilities() {
+        let output = "error: couldn't fetch advisory database: git operation failed\n";
+        let summary = cargo_audit_cli_summary(output).expect("cli summary");
+        assert!(summary.contains("unavailable"));
+        assert!(summary.contains("couldn't fetch advisory database"));
+        assert!(!summary.contains("Security vulnerabilities found"));
     }
 }
