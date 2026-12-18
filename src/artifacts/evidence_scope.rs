@@ -25,6 +25,46 @@ pub(crate) fn loctree_evidence(heuristics: Option<&HeuristicsResult>) -> Value {
     })
 }
 
+/// Explicit non-blocking diagnostic explaining how Loctree compared revisions
+/// without comparing individual finding identities.
+pub(crate) fn loctree_comparison_note(heuristics: Option<&HeuristicsResult>) -> String {
+    let Some(h) = heuristics else {
+        return "Loctree scan skipped or unavailable; finding identities were not compared."
+            .to_string();
+    };
+    if h.summary.total_files == 0 {
+        return "Loctree scanned zero files; finding identities were not compared.".to_string();
+    }
+    match h
+        .regression
+        .as_ref()
+        .filter(|reg| reg.base_scanned_files != Some(0))
+    {
+        Some(reg) if reg.regression_detected => format!(
+            "Whole-repository net count delta detected a structural regression (dead exports {:+}, cycles {:+}, unused symbols {:+}); finding identities were not compared.",
+            reg.dead_exports_delta,
+            reg.cycles_delta,
+            reg.unused_symbols_delta(),
+        ),
+        Some(reg) if reg.improvement_detected => format!(
+            "Whole-repository net count delta shows structural improvement with no regression (dead exports {:+}, cycles {:+}, unused symbols {:+}); finding identities were not compared.",
+            reg.dead_exports_delta,
+            reg.cycles_delta,
+            reg.unused_symbols_delta(),
+        ),
+        Some(reg) => format!(
+            "Whole-repository net count delta shows no count regression (dead exports {:+}, cycles {:+}, unused symbols {:+}); finding identities were not compared.",
+            reg.dead_exports_delta,
+            reg.cycles_delta,
+            reg.unused_symbols_delta(),
+        ),
+        None => {
+            "Baseline count comparison unavailable; whole-repository counts only; finding identities were not compared."
+                .to_string()
+        }
+    }
+}
+
 pub(crate) fn loctree_warning_context(heuristics: Option<&HeuristicsResult>) -> String {
     let detail = match heuristics.and_then(|h| h.regression.as_ref()) {
         Some(reg) => format!(
