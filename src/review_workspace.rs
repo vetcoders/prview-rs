@@ -147,6 +147,7 @@ impl IndependentReview {
             }
         } else {
             copy_objects(&source, &destination)?;
+            copy_requested_commit_objects(config, &source, &destination)?;
         }
         let mut conversion_contexts = ConversionContexts::default();
         copy_modules(&source, &destination, 0, &mut conversion_contexts).context(
@@ -400,6 +401,104 @@ fn copy_objects(source: &git2::Repository, destination: &git2::Repository) -> Re
     ensure!(
         output.status.success(),
         "cannot copy remote review objects: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Collect explicitly requested full commit OIDs present in the caller's object
+/// store that are not yet reachable in the owned review repository.
+fn requested_commit_oids(
+    config: &Config,
+    source: &git2::Repository,
+    destination: &git2::Repository,
+) -> Vec<git2::Oid> {
+    let candidates = config
+        .target
+        .as_deref()
+        .into_iter()
+        .chain(config.pinned_target.as_ref().map(|r| r.commit_id.as_str()))
+        .chain(config.bases.iter().map(String::as_str))
+        .chain(config.required_base.as_ref().map(|r| r.commit_id.as_str()))
+        .chain(
+            config
+                .pinned_diff_bases
+                .iter()
+                .flatten()
+                .map(|r| r.commit_id.as_str()),
+        )
+        .chain(config.pr_head_oid.as_deref())
+        .chain(config.pr_base_oid.as_deref());
+
+    let mut missing = Vec::new();
+    for spec in candidates {
+        let Ok(oid) = git2::Oid::from_str(spec) else {
+            continue;
+        };
+        if missing.contains(&oid) {
+            continue;
+        }
+        let already_in_destination = destination
+            .find_object(oid, None)
+            .and_then(|object| object.peel_to_commit())
+            .is_ok();
+        if already_in_destination {
+            continue;
+        }
+        let present_in_source = source
+            .find_object(oid, None)
+            .and_then(|object| object.peel_to_commit())
+            .is_ok();
+        if present_in_source {
+            missing.push(oid);
+        }
+    }
+    missing
+}
+
+/// Transport explicitly requested unreferenced commit objects from the caller's
+/// local ODB without mutating the caller repository or touching any remote.
+fn copy_requested_commit_objects(
+    config: &Config,
+    source: &git2::Repository,
+    destination: &git2::Repository,
+) -> Result<()> {
+    let missing = requested_commit_oids(config, source, destination);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut command = git_cmd();
+    crate::git::transport::remove_tracing(&mut command);
+    command
+        .args([
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "uploadpack.allowAnySHA1InWant=true",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--update-shallow",
+            "--update-head-ok",
+        ])
+        .arg(source.path());
+    for oid in &missing {
+        command.arg(oid.to_string());
+    }
+    command.current_dir(destination.path());
+    let output = crate::proc::output_governed_with_timeout(
+        command,
+        "copy requested remote review commits",
+        std::time::Duration::from_secs(120),
+    )?;
+    ensure!(
+        output.status.success(),
+        "cannot copy requested remote review commits: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
@@ -2226,5 +2325,204 @@ mod tests {
             .expect("internal output refused");
         assert!(error.to_string().contains("inside the caller"));
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn unreferenced_target_and_base_shas_are_transported_without_mutating_caller() {
+        let (caller, home, mut config) = crate::checks::caller_guard_tests::fixture();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let source = git2::Repository::open(caller.path()).unwrap();
+        // Verify our transport override succeeds even when the caller disables
+        // unadvertised SHA requests locally.
+        source
+            .config()
+            .unwrap()
+            .set_bool("uploadpack.allowAnySHA1InWant", false)
+            .unwrap();
+        let head = source.head().unwrap().peel_to_commit().unwrap();
+        let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+
+        let base_blob = source.blob(b"unreferenced base\n").unwrap();
+        let mut base_builder = source.treebuilder(Some(&head.tree().unwrap())).unwrap();
+        base_builder
+            .insert("source.txt", base_blob, 0o100644)
+            .unwrap();
+        let base_tree = source.find_tree(base_builder.write().unwrap()).unwrap();
+        let unref_base = source
+            .commit(None, &sig, &sig, "unreferenced base", &base_tree, &[&head])
+            .unwrap();
+
+        let target_blob = source.blob(b"unreferenced target\n").unwrap();
+        let mut target_builder = source.treebuilder(Some(&base_tree)).unwrap();
+        target_builder
+            .insert("source.txt", target_blob, 0o100644)
+            .unwrap();
+        target_builder
+            .insert("added.txt", target_blob, 0o100644)
+            .unwrap();
+        let target_tree = source.find_tree(target_builder.write().unwrap()).unwrap();
+        let unref_base_commit = source.find_commit(unref_base).unwrap();
+        let unref_target = source
+            .commit(
+                None,
+                &sig,
+                &sig,
+                "unreferenced target",
+                &target_tree,
+                &[&unref_base_commit],
+            )
+            .unwrap();
+
+        let before_config = std::fs::read(source.path().join("config")).unwrap();
+        let before_head = std::fs::read(source.path().join("HEAD")).unwrap();
+        let before_index = std::fs::read(source.path().join("index")).unwrap();
+        let before_refs: Vec<_> = source
+            .references()
+            .unwrap()
+            .map(|r| {
+                let r = r.unwrap();
+                (r.name_bytes().to_vec(), r.target())
+            })
+            .collect();
+
+        config.remote_only = true;
+        config.do_fetch = false;
+        config.target = Some(unref_target.to_string());
+        config.bases = vec![unref_base.to_string()];
+
+        let workspace = IndependentReview::create(&config).unwrap();
+        let rebased = workspace.config(&config).unwrap();
+        let owned = crate::git::Repository::open(&workspace.repo_root).unwrap();
+        let resolved_target = owned.resolve_target(&rebased).unwrap();
+        let resolved_bases = owned.resolve_bases(&rebased).unwrap();
+        assert_eq!(resolved_target.commit_id, unref_target.to_string());
+        assert_eq!(resolved_bases.len(), 1);
+        assert_eq!(resolved_bases[0].commit_id, unref_base.to_string());
+
+        let diffs = owned
+            .generate_diffs(&resolved_target, &resolved_bases, true)
+            .unwrap();
+        assert_eq!(diffs.len(), 1);
+        let paths: Vec<_> = diffs[0].files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"added.txt"), "got: {paths:?}");
+        assert!(paths.contains(&"source.txt"), "got: {paths:?}");
+
+        assert_eq!(
+            std::fs::read(source.path().join("config")).unwrap(),
+            before_config
+        );
+        assert_eq!(
+            std::fs::read(source.path().join("HEAD")).unwrap(),
+            before_head
+        );
+        assert_eq!(
+            std::fs::read(source.path().join("index")).unwrap(),
+            before_index
+        );
+        let after_refs: Vec<_> = source
+            .references()
+            .unwrap()
+            .map(|r| {
+                let r = r.unwrap();
+                (r.name_bytes().to_vec(), r.target())
+            })
+            .collect();
+        assert_eq!(after_refs, before_refs);
+    }
+
+    #[test]
+    fn unreferenced_sha_works_for_shallow_caller_without_mutating_boundary() {
+        let (source_dir, home, mut config) = crate::checks::caller_guard_tests::fixture();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let source = git2::Repository::open(source_dir.path()).unwrap();
+        let parent = source.head().unwrap().peel_to_commit().unwrap();
+        let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        source
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "upstream tip",
+                &parent.tree().unwrap(),
+                &[&parent],
+            )
+            .unwrap();
+
+        let shallow_dir = home.path().join("shallow-caller");
+        let url = format!("file://{}", source_dir.path().display());
+        assert!(
+            git_cmd()
+                .args([
+                    "-c",
+                    "core.hooksPath=",
+                    "clone",
+                    "--quiet",
+                    "--depth=1",
+                    &url
+                ])
+                .arg(&shallow_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let shallow = git2::Repository::open(&shallow_dir).unwrap();
+        let shallow_head = shallow.head().unwrap().peel_to_commit().unwrap();
+        let unref_blob = shallow.blob(b"shallow unreferenced\n").unwrap();
+        let mut builder = shallow
+            .treebuilder(Some(&shallow_head.tree().unwrap()))
+            .unwrap();
+        builder.insert("source.txt", unref_blob, 0o100644).unwrap();
+        let unref_tree = shallow.find_tree(builder.write().unwrap()).unwrap();
+        let unref_sha = shallow
+            .commit(
+                None,
+                &sig,
+                &sig,
+                "unref on shallow",
+                &unref_tree,
+                &[&shallow_head],
+            )
+            .unwrap();
+        let original_boundary = std::fs::read(shallow_dir.join(".git/shallow")).unwrap();
+
+        config.repo_root = shallow_dir.clone();
+        config.repo_path = Some(shallow_dir.clone());
+        config.remote_only = true;
+        config.do_fetch = false;
+        config.target = Some(unref_sha.to_string());
+        config.bases = vec!["main".to_string()];
+
+        let workspace = IndependentReview::create(&config).unwrap();
+        let copied = git2::Repository::open(&workspace.repo_root).unwrap();
+        assert!(copied.is_shallow());
+        assert!(copied.find_commit(unref_sha).is_ok());
+        let owned = crate::git::Repository::open(&workspace.repo_root).unwrap();
+        let rebased = workspace.config(&config).unwrap();
+        assert_eq!(
+            owned.resolve_target(&rebased).unwrap().commit_id,
+            unref_sha.to_string()
+        );
+        assert_eq!(
+            std::fs::read(shallow_dir.join(".git/shallow")).unwrap(),
+            original_boundary
+        );
+    }
+
+    #[test]
+    fn missing_target_sha_is_not_fabricated_and_fails_cleanly_without_fetch() {
+        let (_caller, home, mut config) = crate::checks::caller_guard_tests::fixture();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let missing_sha = "1111111111111111111111111111111111111111";
+        config.remote_only = true;
+        config.do_fetch = false;
+        config.target = Some(missing_sha.to_string());
+        config.bases = vec!["main".to_string()];
+
+        let workspace = IndependentReview::create(&config).unwrap();
+        let owned = crate::git::Repository::open(&workspace.repo_root).unwrap();
+        let err = owned
+            .resolve_target(&workspace.config(&config).unwrap())
+            .expect_err("missing target SHA must fail");
+        assert!(err.to_string().contains(missing_sha), "{err:#}");
     }
 }

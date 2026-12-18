@@ -476,7 +476,13 @@ impl Repository {
 
             // Try local first, then remote
             let result = if config.remote_only {
-                self.resolve_remote_ref(base)
+                self.resolve_remote_ref(base).or_else(|remote_err| {
+                    if git2::Oid::from_str(base).is_ok() {
+                        self.resolve_explicit_commit_oid(base).map(|id| (id, false))
+                    } else {
+                        Err(remote_err)
+                    }
+                })
             } else if config.local_only {
                 self.resolve_ref(base).map(|id| (id, false))
             } else {
@@ -863,6 +869,14 @@ impl Repository {
             .and_then(|object| object.peel_to_commit())
             .with_context(|| format!("ref '{name}' does not point to a commit"))?;
         Ok(commit.id().to_string())
+    }
+
+    /// Resolve an explicit full commit OID (e.g. a SHA passed on the CLI or
+    /// pinned by `prview gate`) without falling back to local branch names.
+    fn resolve_explicit_commit_oid(&self, spec: &str) -> Result<String> {
+        let oid = git2::Oid::from_str(spec)
+            .with_context(|| format!("'{}' is not a full commit object id", spec))?;
+        self.peel_to_commit_id(oid, spec)
     }
 
     /// Resolve a remote ref
@@ -2656,6 +2670,25 @@ mod tests {
 
         let resolved = repo.resolve_bases(&config).expect("lenient resolution");
         assert!(resolved.is_empty());
+    }
+
+    #[test]
+    fn remote_only_resolve_bases_accepts_full_commit_oid_without_falling_back_to_local_branch() {
+        let (tmp, merge_base, _target, _base_tip) = init_repo_with_advanced_base();
+        let repo = Repository::open(tmp.path()).expect("open repo");
+        let mut config = test_config_builder()
+            .repo_root(tmp.path())
+            .target(Some("feature"))
+            .bases(&[&merge_base, "main"])
+            .profile(test_generic_profile())
+            .build();
+        config.remote_only = true;
+        config.quiet = true;
+
+        let resolved = repo.resolve_bases(&config).expect("resolve bases");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, merge_base);
+        assert_eq!(resolved[0].commit_id, merge_base);
     }
 
     #[test]
