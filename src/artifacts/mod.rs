@@ -1947,7 +1947,7 @@ fn generate_metadata(
 
     content.push_str(&format!(
         "PR_URL: {}\n\n",
-        config.pr_url.as_deref().unwrap_or("n/a")
+        sanitize_pr_url(config.pr_url.as_deref()).unwrap_or("n/a")
     ));
 
     // Identity exists even when generate_diffs omitted every comparison.
@@ -2513,7 +2513,7 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         },
         "repo": {
             "root": config.repo_root.display().to_string(),
-            "pr_url": config.pr_url.as_deref().unwrap_or(""),
+            "pr_url": sanitize_pr_url(config.pr_url.as_deref()).unwrap_or(""),
             "pr_number": config.pr_number,
             "gh_repo": config.gh_repo.as_deref().unwrap_or(""),
         },
@@ -2729,7 +2729,7 @@ fn generate_git_meta(
 
     content.push_str(&format!("head_commit: {}\n", resolved_target.commit_id));
 
-    if let Some(ref pr_url) = config.pr_url {
+    if let Some(pr_url) = sanitize_pr_url(config.pr_url.as_deref()) {
         content.push_str(&format!("pr_url: {}\n", pr_url));
     }
     if let Some(ref gh_repo) = config.gh_repo {

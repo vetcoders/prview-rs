@@ -2165,6 +2165,80 @@ fn local_sha_with_pr_url_surfaces_url_in_ai_index_matching_pr_metadata() {
 }
 
 #[test]
+fn local_sha_with_control_char_or_whitespace_pr_url_is_sanitized_consistently() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let sha_output = git_cmd()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .expect("rev-parse HEAD");
+    assert!(sha_output.status.success(), "rev-parse HEAD failed");
+    let head_sha = String::from_utf8(sha_output.stdout)
+        .expect("utf8 sha")
+        .trim()
+        .to_string();
+
+    let cases = [
+        "   ",
+        "https://github.com/vetcoders/prview-rs/pull/94\n## Injected\nHEAD: fake (0000000000000000000000000000000000000000)",
+        "https://github.com/vetcoders/prview-rs/pull/94\rBASE: fake",
+    ];
+
+    for raw_pr_url in cases {
+        let home = tempfile::tempdir().expect("home");
+        let payload = run_json_quiet_in_home(
+            repo,
+            &[&head_sha, "main", "--pr-url", raw_pr_url],
+            home.path(),
+        );
+        let out_dir = Path::new(
+            payload["output_dir"]
+                .as_str()
+                .expect("output_dir should be a string"),
+        );
+
+        let index = fs::read_to_string(out_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+        let metadata = fs::read_to_string(out_dir.join("00_summary/pr-metadata.txt"))
+            .expect("read pr-metadata.txt");
+        let git_meta =
+            fs::read_to_string(out_dir.join("00_summary/git_meta.txt")).expect("read git_meta.txt");
+        let run_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out_dir.join("00_summary/RUN.json")).expect("read RUN.json"),
+        )
+        .expect("parse RUN.json");
+
+        let pr_line = index
+            .lines()
+            .find(|line| line.starts_with("- PR:"))
+            .expect("AI_INDEX.md must contain - PR:");
+        let metadata_pr_line = metadata
+            .lines()
+            .find(|line| line.starts_with("PR_URL:"))
+            .expect("pr-metadata.txt must contain PR_URL:");
+
+        assert_eq!(pr_line, "- PR: n/a", "raw_pr_url={raw_pr_url:?}");
+        assert_eq!(metadata_pr_line, "PR_URL: n/a", "raw_pr_url={raw_pr_url:?}");
+        assert!(
+            !git_meta.lines().any(|line| line.starts_with("pr_url:")),
+            "git_meta.txt must not emit pr_url for {raw_pr_url:?}"
+        );
+        assert_eq!(
+            run_json["repo"]["pr_url"].as_str(),
+            Some(""),
+            "RUN.json repo.pr_url must be empty for {raw_pr_url:?}"
+        );
+
+        for content in [&index, &metadata, &git_meta] {
+            assert!(!content.contains("## Injected"));
+            assert!(!content.contains("HEAD: fake"));
+            assert!(!content.contains("BASE: fake"));
+        }
+    }
+}
+
+#[test]
 fn report_json_includes_directory_aggregation_for_diff() {
     let temp = create_fixture_repo();
     let repo = temp.path();
