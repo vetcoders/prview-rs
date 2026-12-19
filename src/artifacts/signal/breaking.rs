@@ -581,6 +581,14 @@ pub fn write_breaking_changes_with_api(
             view.counts.unknown,
         );
 
+        if !view.diagnostics.is_empty() {
+            md.push_str("## Analysis diagnostics\n\n");
+            for diagnostic in &view.diagnostics {
+                let _ = writeln!(md, "- {diagnostic}");
+            }
+            md.push('\n');
+        }
+
         for kind in [
             ApiDeltaKind::Removed,
             ApiDeltaKind::Changed,

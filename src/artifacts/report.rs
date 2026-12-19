@@ -2970,6 +2970,7 @@ test result: FAILED. 0 passed; 1 failed
                     unknown: 0,
                 },
                 findings: vec![],
+                diagnostics: vec![],
             });
             let report = skip_as_zero_report(&ctx, None, false);
             let api = &report["quality"]["breaking_changes"];
@@ -3011,6 +3012,7 @@ test result: FAILED. 0 passed; 1 failed
                     unknown,
                 },
                 findings: vec![],
+                diagnostics: vec![],
             });
             let report = skip_as_zero_report(&ctx, None, false);
             let evidence = &report["quality"]["breaking_changes"];

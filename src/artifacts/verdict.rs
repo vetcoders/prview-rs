@@ -5590,6 +5590,7 @@ mod tests {
                 unknown,
             },
             findings,
+            diagnostics: Vec::new(),
         }
     }
 
