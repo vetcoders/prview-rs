@@ -4462,7 +4462,7 @@ definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
 `source_test_change_match/selftest-v6` definition adds `.sh` scripts to source
 code classification, recognizes `-selftest`/`_selftest`/`.selftest` test stem
-suffixes (and pairs `*-selftest.*`/`*_selftest.*` with their source files), and
+suffixes (and pairs `*-selftest.*`/`*_selftest.*`/`*.selftest.*` with their source files), and
 preserves Swift's case-insensitive extension classification and CamelCase `Tests`
 matching. It preserves the existing confidence rules: a stem match across
 different modules remains low confidence. Previous v2/v3/v4/v5 metrics retain

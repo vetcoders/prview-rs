@@ -534,9 +534,9 @@ fn find_matching_test<'a>(
             .or_else(|| test_stem.strip_suffix("_tests"))
             .or_else(|| test_stem.strip_suffix(".test"))
             .or_else(|| test_stem.strip_suffix(".spec"))
-            .or_else(|| test_stem.strip_suffix("-selftest"))
-            .or_else(|| test_stem.strip_suffix("_selftest"))
-            .or_else(|| test_stem.strip_suffix(".selftest"))
+            .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, "-selftest"))
+            .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, "_selftest"))
+            .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, ".selftest"))
             .or_else(|| test_stem.strip_prefix("test_"))
             .or_else(|| {
                 test_stem.strip_suffix("Tests").filter(|_| {
@@ -688,6 +688,110 @@ fn coverage_module_key(path: &str) -> Vec<String> {
     components
 }
 
+fn strip_ascii_case_insensitive_suffix<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let prefix_len = value.len().checked_sub(suffix.len())?;
+    let (prefix, tail) = value.split_at_checked(prefix_len)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(prefix)
+}
+
+fn extract_shell_source_target(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("source")
+        .or_else(|| trimmed.strip_prefix('.'))?
+        .strip_prefix([' ', '\t'])?
+        .trim_start_matches([' ', '\t']);
+
+    let (word, remainder) = parse_shell_word(rest)?;
+    if word == "--" {
+        let next = remainder.trim_start_matches([' ', '\t']);
+        parse_shell_word(next).map(|(target, _)| target)
+    } else {
+        Some(word)
+    }
+}
+
+fn parse_shell_word(input: &str) -> Option<(String, &str)> {
+    if input.is_empty() || input.starts_with('#') {
+        return None;
+    }
+
+    let mut word = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut cmd_subst_depth = 0usize;
+    let mut prev_dollar = false;
+    let mut end_idx = input.len();
+
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            prev_dollar = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                word.push(ch);
+            }
+            prev_dollar = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => {
+                    escaped = true;
+                    prev_dollar = false;
+                }
+                '"' => {
+                    in_double = false;
+                    prev_dollar = false;
+                }
+                _ => {
+                    word.push(ch);
+                    prev_dollar = false;
+                }
+            }
+            continue;
+        }
+        if prev_dollar && ch == '(' {
+            cmd_subst_depth += 1;
+            word.push(ch);
+            prev_dollar = false;
+            continue;
+        }
+        prev_dollar = false;
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => escaped = true,
+            '$' => {
+                prev_dollar = true;
+                word.push(ch);
+            }
+            ')' if cmd_subst_depth > 0 => {
+                cmd_subst_depth -= 1;
+                word.push(ch);
+            }
+            c if cmd_subst_depth == 0
+                && (c.is_ascii_whitespace() || matches!(c, '#' | ';' | '&' | '|' | ')')) =>
+            {
+                end_idx = idx;
+                break;
+            }
+            _ => word.push(ch),
+        }
+    }
+
+    if in_single || in_double || escaped || cmd_subst_depth > 0 || word.is_empty() {
+        return None;
+    }
+
+    Some((word, &input[end_idx..]))
+}
+
 /// Import recovery: find a test file that imports the source module.
 ///
 /// Only called for source files that had no filename-heuristic match.
@@ -730,6 +834,11 @@ fn find_test_by_import<'a>(
         return None;
     }
 
+    let is_shell_source = Path::new(&source.path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"));
+
     for test in test_files {
         if !compatible_test_language(&source.path, &test.path) {
             continue;
@@ -742,6 +851,32 @@ fn find_test_by_import<'a>(
         // Only scan import-related lines for efficiency
         for line in content.lines() {
             let trimmed = line.trim();
+
+            if is_shell_source {
+                let Some(target) = extract_shell_source_target(trimmed) else {
+                    continue;
+                };
+                let has_sh_ext = Path::new(&target)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"));
+                if !has_sh_ext {
+                    continue;
+                }
+                let target_stem = Path::new(&target)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("");
+                if target_stem == src_stem
+                    && needles
+                        .iter()
+                        .any(|needle| contains_token_match(&target, needle))
+                {
+                    return Some((test, CoverageMatchTier::Medium));
+                }
+                continue;
+            }
+
             let is_import = trimmed.starts_with("import ")
                 || trimmed.starts_with("from ")
                 || trimmed.starts_with("use ")
@@ -810,18 +945,33 @@ fn find_ghost_test_on_disk(source_path: &str, repo_root: &Path) -> Option<String
             candidates.push(format!("{}/__tests__/{}.{}", parent, stem, e));
             candidates.push(format!("{}/test_{}.{}", parent, stem, e));
             candidates.push(format!("{}/{}_test.{}", parent, stem, e));
-            candidates.push(format!("{}/{}-selftest.{}", parent, stem, e));
-            candidates.push(format!("{}/{}_selftest.{}", parent, stem, e));
-            candidates.push(format!("{}/{}.selftest.{}", parent, stem, e));
-        } else {
-            candidates.push(format!("{}-selftest.{}", stem, e));
-            candidates.push(format!("{}_selftest.{}", stem, e));
-            candidates.push(format!("{}.selftest.{}", stem, e));
         }
         candidates.push(format!("tests/test_{}.{}", stem, e));
         candidates.push(format!("tests/{}_test.{}", stem, e));
-        candidates.push(format!("tests/{}-selftest.{}", stem, e));
-        candidates.push(format!("tests/{}_selftest.{}", stem, e));
+    }
+
+    if !ext.is_empty() {
+        const SELFTEST_SUFFIXES: [&str; 3] = ["-selftest", "_selftest", ".selftest"];
+        if !parent.is_empty() {
+            for suffix in SELFTEST_SUFFIXES {
+                candidates.push(format!("{}/{}{}.{}", parent, stem, suffix, ext));
+            }
+            if ext == "rs" {
+                let tests_dir = parent.replace("src", "tests");
+                if tests_dir != parent && tests_dir != "tests" {
+                    for suffix in SELFTEST_SUFFIXES {
+                        candidates.push(format!("{}/{}{}.{}", tests_dir, stem, suffix, ext));
+                    }
+                }
+            }
+        } else {
+            for suffix in SELFTEST_SUFFIXES {
+                candidates.push(format!("{}{}.{}", stem, suffix, ext));
+            }
+        }
+        for suffix in SELFTEST_SUFFIXES {
+            candidates.push(format!("tests/{}{}.{}", stem, suffix, ext));
+        }
     }
 
     candidates
@@ -1268,7 +1418,7 @@ mod tests {
             mock_file_change("hooks/check.py", FileStatus::Modified, 10, 2),
             mock_file_change("hooks/check_selftest.py", FileStatus::Modified, 12, 1),
             mock_file_change("install.sh", FileStatus::Modified, 10, 2),
-            mock_file_change("install_selftest.sh", FileStatus::Modified, 12, 1),
+            mock_file_change("install.selftest.sh", FileStatus::Modified, 12, 1),
             mock_file_change("scripts/deploy.sh", FileStatus::Modified, 8, 1),
         ]);
 
@@ -1278,6 +1428,116 @@ mod tests {
         assert_eq!(signal.non_code_count, 0);
         assert_eq!(signal.coverage_pct, Some(66));
         assert_eq!(signal.uncovered_files, vec!["scripts/deploy.sh"]);
+        assert!(signal.covered_files.contains(&(
+            "hooks/check.py".to_string(),
+            "hooks/check_selftest.py".to_string(),
+            CoverageMatchTier::High,
+        )));
+        assert!(signal.covered_files.contains(&(
+            "install.sh".to_string(),
+            "install.selftest.sh".to_string(),
+            CoverageMatchTier::High,
+        )));
+    }
+
+    #[test]
+    fn coverage_pairs_mixed_case_selftest_suffixes() {
+        for (source, test) in [
+            ("install.sh", "install-SelfTest.sh"),
+            ("install.sh", "install.SelfTest.sh"),
+            ("hooks/check.py", "hooks/check_SELFTEST.py"),
+        ] {
+            let diff = mock_diff(vec![
+                mock_file_change(source, FileStatus::Modified, 10, 2),
+                mock_file_change(test, FileStatus::Modified, 12, 1),
+            ]);
+            let signal = compute_coverage_signal(&[diff], None, None);
+            assert_eq!(signal.total_source_files, 1, "{source} / {test}");
+            assert_eq!(signal.covered_count, 1, "{source} / {test}");
+            assert!(signal.uncovered_files.is_empty(), "{source} / {test}");
+            assert_eq!(
+                signal.covered_files,
+                vec![(
+                    source.to_string(),
+                    test.to_string(),
+                    CoverageMatchTier::High,
+                )],
+                "{source} / {test}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_shell_import_recovery_matches_source_and_dot_commands() {
+        let source = mock_file_change("scripts/deploy.sh", FileStatus::Modified, 10, 2);
+        let test = mock_file_change("tests/smoke.sh", FileStatus::Modified, 15, 1);
+
+        for line in [
+            "source ./scripts/deploy.sh",
+            "  source   \"$ROOT/scripts/deploy.sh\"",
+            "source '${SCRIPT_DIR}/deploy.sh' --dry-run",
+            ". ./scripts/deploy.sh",
+            "  .   \"./scripts/deploy.sh\" # load helper",
+            "source -- ./scripts/deploy.sh",
+            ". $(dirname \"$0\")/deploy.sh",
+        ] {
+            let content = format!("#!/usr/bin/env bash\nset -euo pipefail\n{line}\n");
+            let contents = HashMap::from([(test.path.clone(), content)]);
+            let matched = find_test_by_import(&source, &[&test], &contents);
+            assert_eq!(
+                matched.map(|(fc, tier)| (fc.path.as_str(), tier)),
+                Some(("tests/smoke.sh", CoverageMatchTier::Medium)),
+                "expected shell import match for: {line}"
+            );
+        }
+
+        // End-to-end via compute_coverage_signal with on-disk test content
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("tests")).unwrap();
+        fs::write(
+            tmp.path().join("tests/smoke.sh"),
+            "#!/usr/bin/env bash\n. \"./scripts/deploy.sh\"\n",
+        )
+        .unwrap();
+        let diff = mock_diff(vec![source.clone(), test.clone()]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+        assert_eq!(signal.covered_count, 1);
+        assert!(signal.uncovered_files.is_empty());
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                "scripts/deploy.sh".to_string(),
+                "tests/smoke.sh".to_string(),
+                CoverageMatchTier::Medium,
+            )]
+        );
+    }
+
+    #[test]
+    fn coverage_shell_import_recovery_ignores_comments_prose_and_unrelated_lines() {
+        let source = mock_file_change("scripts/deploy.sh", FileStatus::Modified, 10, 2);
+        let test = mock_file_change("tests/smoke.sh", FileStatus::Modified, 15, 1);
+
+        for line in [
+            "# source ./scripts/deploy.sh",
+            "# . ./scripts/deploy.sh",
+            "echo \"source ./scripts/deploy.sh\"",
+            "source_file=\"./scripts/deploy.sh\"",
+            "./scripts/deploy.sh",
+            "source ./scripts/other.sh # ./scripts/deploy.sh",
+            ". ./scripts/other-deploy.sh",
+            ". ./scripts/deploy_helper.sh",
+            ". deploy is a plain sentence",
+            ". # ./scripts/deploy.sh",
+            "source \"./scripts/deploy.sh",
+        ] {
+            let content = format!("#!/usr/bin/env bash\n{line}\n");
+            let contents = HashMap::from([(test.path.clone(), content)]);
+            assert!(
+                find_test_by_import(&source, &[&test], &contents).is_none(),
+                "unexpected shell import match for: {line}"
+            );
+        }
     }
 
     #[test]
@@ -1303,6 +1563,79 @@ mod tests {
             vec![(
                 "scripts/installer.sh".to_string(),
                 "scripts/installer-selftest.sh".to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn coverage_ghost_test_detects_dot_selftest_under_tests_and_rust_selftest() {
+        // tests/{stem}.selftest.{ext}
+        let tmp_sh = TempDir::new().unwrap();
+        fs::create_dir_all(tmp_sh.path().join("tests")).unwrap();
+        fs::write(
+            tmp_sh.path().join("tests/deploy.selftest.sh"),
+            "#!/usr/bin/env sh\n",
+        )
+        .unwrap();
+        let diff_sh = mock_diff(vec![mock_file_change(
+            "scripts/deploy.sh",
+            FileStatus::Deleted,
+            15,
+            0,
+        )]);
+        let signal_sh = compute_coverage_signal(&[diff_sh], Some(tmp_sh.path()), None);
+        assert_eq!(
+            signal_sh.ghost_tests,
+            vec![(
+                "scripts/deploy.sh".to_string(),
+                "tests/deploy.selftest.sh".to_string(),
+            )]
+        );
+
+        // Rust selftest: src/parser-selftest.rs
+        let tmp_rs = TempDir::new().unwrap();
+        fs::create_dir_all(tmp_rs.path().join("src")).unwrap();
+        fs::write(
+            tmp_rs.path().join("src/parser-selftest.rs"),
+            "#[test] fn t() {}\n",
+        )
+        .unwrap();
+        let diff_rs = mock_diff(vec![mock_file_change(
+            "src/parser.rs",
+            FileStatus::Deleted,
+            20,
+            0,
+        )]);
+        let signal_rs = compute_coverage_signal(&[diff_rs], Some(tmp_rs.path()), None);
+        assert_eq!(
+            signal_rs.ghost_tests,
+            vec![(
+                "src/parser.rs".to_string(),
+                "src/parser-selftest.rs".to_string(),
+            )]
+        );
+
+        // Rust selftest under tests/: tests/parser.selftest.rs
+        let tmp_rs_tests = TempDir::new().unwrap();
+        fs::create_dir_all(tmp_rs_tests.path().join("tests")).unwrap();
+        fs::write(
+            tmp_rs_tests.path().join("tests/parser.selftest.rs"),
+            "#[test] fn t() {}\n",
+        )
+        .unwrap();
+        let diff_rs_tests = mock_diff(vec![mock_file_change(
+            "src/parser.rs",
+            FileStatus::Deleted,
+            20,
+            0,
+        )]);
+        let signal_rs_tests =
+            compute_coverage_signal(&[diff_rs_tests], Some(tmp_rs_tests.path()), None);
+        assert_eq!(
+            signal_rs_tests.ghost_tests,
+            vec![(
+                "src/parser.rs".to_string(),
+                "tests/parser.selftest.rs".to_string(),
             )]
         );
     }
