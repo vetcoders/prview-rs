@@ -4460,12 +4460,13 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/xctest-v5` definition classifies Swift source extensions
-case-insensitively and strips the CamelCase `Tests` suffix only for Swift
-matching, so `FooTests.SWIFT` can pair with `Foo.SwIfT`.
-It preserves the existing confidence rules: a stem match across different
-modules remains low confidence. Previous v2/v3/v4 metrics retain their provenance
-but are not compared to v5. Otherwise
+`source_test_change_match/selftest-v6` definition adds `.sh` scripts to source
+code classification, recognizes `-selftest`/`_selftest`/`.selftest` test stem
+suffixes (and pairs `*-selftest.*`/`*_selftest.*`/`*.selftest.*` with their source files), and
+preserves Swift's case-insensitive extension classification and CamelCase `Tests`
+matching. It preserves the existing confidence rules: a stem match across
+different modules remains low confidence. Previous v2/v3/v4/v5 metrics retain
+their provenance but are not compared to v6. Otherwise
 `comparison_status` is `not_comparable` (fingerprint missing or different, the
 previous run recorded another or no `meta.repo.full_name`, or either side has
 no measured ratio: a count-only previous record or a current run without
@@ -4539,9 +4540,10 @@ C/C++ (including headers), and Java/Kotlin each form a compatible family.
 Unrelated languages such as JavaScript and Rust cannot match each other:
 
 - High confidence: normalized source/test names in the corresponding module or
-  mirrored test path. Test suffixes include `_test`, `_tests`, `.test`, `.spec`
-  and the `test_` prefix. A real inline Rust test at the target revision is also
-  high-confidence evidence; a test-only helper or import alone is insufficient.
+  mirrored test path. Test suffixes include `_test`, `_tests`, `.test`, `.spec`,
+  `-selftest`, `_selftest`, `.selftest` and the `test_` prefix. A real inline Rust
+  test at the target revision is also high-confidence evidence; a test-only
+  helper or import alone is insufficient.
 - Medium confidence: an explicit import of the source module in a test file
   read from the target revision.
 - Low confidence: matching stems outside the corresponding module, or keyword
@@ -4555,17 +4557,18 @@ Test files are recognised by one shared rule set, `regression::tests::is_test_fi
 which every consumer reads (report `diff.files` categories, dashboard filters,
 this matching, risk/breaking/perf signals and the regression analysis): the
 `tests/`, `test/`, `__tests__/`, `e2e/`, `spec/`, `__mocks__/`, `__fixtures__/`
-directory markers, the `_test`/`_tests`/`.test`/`_spec`/`.spec` stem suffixes,
-the `test_` basename prefix, a bare `tests`/`test` stem, and the Swift XCTest
-convention: a `.swift` file inside a `<Target>Tests/` directory or named
-`SomethingTests.swift`. `Tests` is a CamelCase word boundary there, so
+directory markers, the `_test`/`_tests`/`.test`/`_spec`/`.spec`/`-selftest`/`_selftest`/`.selftest`
+stem suffixes, the `test_` basename prefix, a bare `tests`/`test` stem, and the
+Swift XCTest convention: a `.swift` file inside a `<Target>Tests/` directory or
+named `SomethingTests.swift`. `Tests` is a CamelCase word boundary there, so
 `Protests.swift` is not a test; and the XCTest rule is Swift-only, so a README
 or JSON fixture inside the test target stays non-code. The boundary is a plain
 suffix check, so a domain name ending in `Tests` (`BloodTests.swift`, a
 `LabTests/` feature folder) is classified as a test as well; Objective-C XCTest
-files are not covered. The 184-path reference
-fixture `tests/fixtures/review_file_paths/codescribe_pr225.paths` pins the
-corrected classification (86 code / 83 test / 15 other).
+files are not covered. Shell scripts (`.sh`) are classified as code unless
+matched as tests. The 184-path reference fixture
+`tests/fixtures/review_file_paths/codescribe_pr225.paths` pins the corrected
+classification (88 code / 83 test / 13 other).
 
 #### signal/diffs.rs — per-file diff generation
 
