@@ -806,6 +806,13 @@ pub(crate) fn generate_pr_review(
                     findings.len(),
                     ids
                 ));
+            } else if cargo_audit_report_advisory_keys(&wc.output).is_none()
+                && let Some(summary) = cargo_audit_cli_summary(&wc.output)
+            {
+                warnings.push(format!(
+                    "Cargo audit: {} — see `20_quality/cargo_audit.log`",
+                    summary
+                ));
             } else {
                 warnings.push(format!("{} produced warnings", wc.name));
             }

@@ -10384,3 +10384,194 @@ fn reporting_prv08_unlocated_cargo_test_failure_remains_general_log_evidence() {
         }
     }
 }
+
+#[test]
+fn prv_31_cargo_audit_infra_failure_pack_distinguishes_scanner_unavailability_from_vulnerabilities()
+{
+    let db_error_output = "\nerror: couldn't fetch advisory database: git operation failed: An IO error occurred when talking to the server\n\
+Caused by:\n  -> An IO error occurred when talking to the server\n  -> error sending request for url (https://127.0.0.1:1/nonexistent.git/info/refs?service=git-upload-pack)\n";
+
+    let audit = CheckResult {
+        name: "Cargo audit".to_string(),
+        status: CheckStatus::Failed,
+        duration: Duration::from_secs(2),
+        output: db_error_output.to_string(),
+        cached: false,
+        provenance: Some(CheckProvenance {
+            command: "cargo audit --json".to_string(),
+            tool_version: None,
+            cwd: ".".to_string(),
+            target_sha: None,
+            tree_state: None,
+            exit_code: Some(1),
+            started_at: String::new(),
+            finished_at: String::new(),
+            hard_fail_signatures: vec![],
+            cache_key: None,
+            executed_scope: None,
+        }),
+    };
+
+    let (_home, gate, report, dashboard, pack) =
+        cargo_audit_pack_inner(&[], "prv-31-infra", true, audit);
+
+    // Fail-closed blocking semantics remain intact in MERGE_GATE.json and report.json.
+    assert_eq!(gate["decision"]["verdict"].as_str(), Some("BLOCK"));
+    assert_eq!(gate["decision"]["allow_merge"].as_bool(), Some(false));
+    assert_eq!(
+        gate["decision"]["policy_allow_merge"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(report["gate"]["verdict"].as_str(), Some("BLOCK"));
+    assert_eq!(report["gate"]["allow_merge"].as_bool(), Some(false));
+    assert_dashboard_verdict(&dashboard, "BLOCK");
+
+    let blocking = gate["decision"]["blocking_issues"]
+        .as_array()
+        .expect("blocking_issues");
+    assert!(
+        blocking.iter().any(|item| {
+            item.as_str().is_some_and(|s| {
+                s.contains("current-unavailable") && s.contains("no readable advisory report")
+            })
+        }),
+        "expected current-unavailable blocking issue, got: {blocking:?}"
+    );
+    let caveats = gate["decision"]["review_caveats"]
+        .as_array()
+        .expect("review_caveats");
+    assert!(
+        caveats.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|s| s.contains("Cargo audit baseline: status=current-unavailable"))
+        }),
+        "expected current-unavailable baseline caveat, got: {caveats:?}"
+    );
+
+    // report.json must not miscount error URLs as findings.
+    let report_audit = report["checks"]
+        .as_array()
+        .expect("report checks")
+        .iter()
+        .find(|row| row["id"] == "cargo_audit")
+        .expect("cargo_audit report row");
+    assert_eq!(report_audit["status"].as_str(), Some("FAIL"));
+    assert!(
+        report_audit.get("finding_stats").is_none(),
+        "infra failure URL must not fabricate finding_stats: {report_audit}"
+    );
+    assert!(
+        report_audit["error_excerpt"]
+            .as_str()
+            .is_some_and(|s| s.contains("couldn't fetch advisory database")),
+        "expected infra error excerpt in report.json: {report_audit}"
+    );
+
+    // Check markdown summaries and dashboard surfaces.
+    let failures_summary =
+        fs::read_to_string(pack.join("00_summary/FAILURES_SUMMARY.md")).expect("FAILURES_SUMMARY");
+    assert!(
+        failures_summary.contains("scanner unavailable")
+            && failures_summary.contains("audit result unknown"),
+        "FAILURES_SUMMARY.md must describe scanner unavailability: {failures_summary}"
+    );
+    assert!(
+        failures_summary.contains("couldn't fetch advisory database"),
+        "FAILURES_SUMMARY.md must preserve DB fetch evidence: {failures_summary}"
+    );
+    assert!(!failures_summary.contains("### Advisories"));
+
+    let merge_gate_md =
+        fs::read_to_string(pack.join("00_summary/MERGE_GATE.md")).expect("MERGE_GATE.md");
+    assert!(merge_gate_md.contains("`BLOCK`"));
+    assert!(merge_gate_md.contains("current-unavailable"));
+
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    assert!(
+        pr_review.contains("scanner unavailable") && pr_review.contains("audit result unknown"),
+        "PR_REVIEW.md must describe scanner unavailability: {pr_review}"
+    );
+    assert!(!pr_review.contains("dependency security issue"));
+
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    assert!(review_summary.contains("`BLOCK`"));
+    assert!(review_summary.contains("scanner unavailable"));
+
+    let ai_index = fs::read_to_string(pack.join("AI_INDEX.md")).expect("AI_INDEX.md");
+    assert!(ai_index.contains("`BLOCK`"));
+    assert!(ai_index.contains("Allow merge: `false`"));
+    assert!(ai_index.contains("current-unavailable"));
+
+    assert!(
+        dashboard.contains("Scanner unavailable (advisory DB error)"),
+        "dashboard must show scanner unavailability on security card"
+    );
+
+    // Sweep EVERY published file in the pack: none may emit vulnerability-found or cargo-audit-fix copy.
+    for (path, content) in pack_text_files(&pack) {
+        assert!(
+            !content.contains("Security vulnerabilities found"),
+            "unexpected 'Security vulnerabilities found' in {}: {content}",
+            path.display()
+        );
+        assert!(
+            !content.contains("cargo audit fix"),
+            "unexpected 'cargo audit fix' in {}: {content}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn prv_31_cargo_audit_real_vulnerabilities_pack_reports_advisories_and_remediation() {
+    let audit = CheckResult {
+        name: "Cargo audit".to_string(),
+        status: CheckStatus::Failed,
+        duration: Duration::from_secs(2),
+        output: sample_cargo_audit_output(),
+        cached: false,
+        provenance: Some(CheckProvenance {
+            command: "cargo audit --json".to_string(),
+            tool_version: None,
+            cwd: ".".to_string(),
+            target_sha: None,
+            tree_state: None,
+            exit_code: Some(1),
+            started_at: String::new(),
+            finished_at: String::new(),
+            hard_fail_signatures: vec![],
+            cache_key: None,
+            executed_scope: None,
+        }),
+    };
+
+    // Dirty lockfile prevents pre-existing downgrade so the positive control
+    // exercises a blocking vulnerability pack end to end.
+    let (_home, gate, report, dashboard, pack) =
+        cargo_audit_pack_inner(&["Cargo.lock"], "prv-31-positive", true, audit);
+
+    assert_eq!(gate["decision"]["verdict"].as_str(), Some("BLOCK"));
+    assert_eq!(gate["decision"]["allow_merge"].as_bool(), Some(false));
+
+    let report_audit = report["checks"]
+        .as_array()
+        .expect("report checks")
+        .iter()
+        .find(|row| row["id"] == "cargo_audit")
+        .expect("cargo_audit report row");
+    assert_eq!(report_audit["finding_stats"]["total_findings"], 2);
+
+    let failures_summary =
+        fs::read_to_string(pack.join("00_summary/FAILURES_SUMMARY.md")).expect("FAILURES_SUMMARY");
+    assert!(failures_summary.contains("2 security advisories affecting 2 locked dependencies"));
+    assert!(failures_summary.contains("### Advisories"));
+    assert!(failures_summary.contains("RUSTSEC-2024-0001"));
+    assert!(failures_summary.contains("Fix: `>=0.3.2`"));
+
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    assert!(pr_review.contains("dependency security issue in `Cargo.lock`"));
+    assert!(pr_review.contains("RUSTSEC-2024-0001, RUSTSEC-2024-0002"));
+
+    assert!(dashboard.contains("2 vulnerabilities"));
+}
