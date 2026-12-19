@@ -366,7 +366,7 @@ fn heuristics_gate_status(
 
     if total_files == 0 {
         CheckStatus::Skipped
-    } else if let Some(reg) = regression.filter(|reg| reg.base_scanned_files != Some(0)) {
+    } else if let Some(reg) = regression.filter(|reg| has_measured_baseline(reg)) {
         if reg.regression_detected {
             CheckStatus::Warnings
         } else {
@@ -412,7 +412,7 @@ pub(super) fn build_heuristics_check(
             } else if let Some(reg) = heuristics
                 .regression
                 .as_ref()
-                .filter(|reg| reg.base_scanned_files != Some(0))
+                .filter(|reg| has_measured_baseline(reg))
             {
                 format!(
                     "dead_exports={}, cycles={}, unused_symbols={}, exact_twins={}, total_files={}, total_loc={}, net_deltas=(dead_exports={:+}, cycles={:+}, unused_symbols={:+}), finding_identities_compared=false",
@@ -2225,6 +2225,11 @@ fn generate_heuristics_gate_result(
                 if reg.regression_detected { "YES" } else { "no" },
                 if reg.improvement_detected { "YES" } else { "no" },
             ));
+            if !has_measured_baseline(reg) {
+                text.push_str("  Baseline comparison: unavailable (baseline scan unmeasured)\n");
+            }
+        } else {
+            text.push_str("Finding identities compared: no (baseline comparison unavailable)\n");
         }
         text
     } else {

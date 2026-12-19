@@ -7119,6 +7119,12 @@ fn loctree_net_improvement_with_uncompared_identities_passes_without_warning() {
         note.contains("finding identities were not compared"),
         "note: {note}"
     );
+    let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+        .expect("read heuristics_loctree.log");
+    assert!(
+        log.contains("Finding identities compared: no"),
+        "log should document uncompared identities:\n{log}"
+    );
 
     let inline = InlineFindingsSummary {
         cargo_audit: None,
@@ -7289,6 +7295,12 @@ fn loctree_zero_delta_no_regression_passes_while_recording_uncompared_identities
             .as_str()
             .is_some_and(|note| note.contains("finding identities were not compared"))
     );
+    let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+        .expect("read heuristics_loctree.log");
+    assert!(
+        log.contains("Finding identities compared: no"),
+        "log should document uncompared identities:\n{log}"
+    );
 }
 
 #[test]
@@ -7455,6 +7467,399 @@ fn loctree_metric_regression_still_emits_warnings_and_review_signal() {
             std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read PR_REVIEW.md");
         assert!(
             pr_review.contains("heuristics_loctree produced warnings"),
+            "{label}:\n{pr_review}"
+        );
+    }
+}
+
+#[test]
+fn loctree_without_regression_baseline_warns_and_marks_comparison_not_available() {
+    use crate::heuristics::{HeuristicsResult, HeuristicsSummary};
+
+    for (label, dead, cycles) in [("dead_exports_only", 4, 0), ("cycles_only", 0, 2)] {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.run_heuristics = true;
+
+        let heuristics = HeuristicsResult {
+            loctree: Some(make_loctree_analysis_fixture(40, dead, cycles, 3)),
+            summary: HeuristicsSummary {
+                total_files: 40,
+                total_loc: 2000,
+                dead_exports: dead,
+                circular_imports: cycles,
+                dead_parrots: 3,
+                exact_twins: 0,
+            },
+            analysis_root: Some("/tmp/prview/repo/2222222-1".to_string()),
+            analysis_sha: Some("2222222222222222222222222222222222222222".to_string()),
+            regression: None,
+            ..Default::default()
+        };
+
+        let check = build_heuristics_check(Some(&heuristics), &config);
+        assert_eq!(check.status, CheckStatus::Warnings, "{label}");
+        assert!(!check.output.contains("net_deltas="), "{label}");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        generate_heuristics_gate_result(tmp.path(), Some(&heuristics))
+            .expect("generate_heuristics_gate_result");
+        let result: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("heuristics_loctree.result.json"))
+                .expect("read result"),
+        )
+        .expect("parse result");
+        assert_eq!(result["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(result["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            result["evidence_scope"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                result["evidence_scope"][field].is_null(),
+                "{label}: evidence_scope.{field} must be null"
+            );
+        }
+        assert!(
+            result["diagnostic_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Baseline count comparison unavailable")),
+            "{label}: {:?}",
+            result["diagnostic_note"]
+        );
+
+        let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+            .expect("read heuristics_loctree.log");
+        assert!(
+            log.contains("Finding identities compared: no"),
+            "{label}:\n{log}"
+        );
+
+        let inline = InlineFindingsSummary {
+            cargo_audit: None,
+            status: "passed".to_string(),
+            findings_count: 0,
+            dashboard_findings: vec![],
+        };
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        let resolved_target = ResolvedRef {
+            name: "feature".to_string(),
+            commit_id: "2222222222222222222222222222222222222222".to_string(),
+            is_remote: false,
+        };
+        let resolved_bases = vec![ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "1111111111111111111111111111111111111111".to_string(),
+            is_remote: false,
+        }];
+        let all_checks = [check];
+        let diffs = [source_only_diff(
+            &resolved_bases[0].commit_id,
+            &resolved_target.commit_id,
+        )];
+        let ledger = crate::ledger::TaskLedger::new();
+        generate_merge_gate(MergeGateInput {
+            dir: tmp.path(),
+            config: &config,
+            ledger: &ledger,
+            scope: None,
+            checks: &all_checks,
+            heuristics: Some(&heuristics),
+            inline: &inline,
+            breaking: &[],
+            rust_api_delta: None,
+            coverage: &coverage,
+            diffs: &diffs,
+            skipped_checks: &[],
+            resolved_target: &resolved_target,
+            resolved_bases: &resolved_bases,
+            clean_comparison: CleanComparison::for_test(false, true),
+            snapshot_integrity: None,
+        })
+        .expect("merge gate");
+
+        let gate: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("MERGE_GATE.json")).expect("read gate"),
+        )
+        .expect("parse gate");
+        assert_eq!(
+            gate["decision"]["verdict"].as_str(),
+            Some("CONDITIONAL"),
+            "{label}"
+        );
+        assert_eq!(
+            gate["loctree_evidence"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                gate["loctree_evidence"][field].is_null(),
+                "{label}: loctree_evidence.{field} must be null"
+            );
+        }
+        assert!(
+            gate["decision"]["review_caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| {
+                    c.as_str().is_some_and(|s| {
+                        s.starts_with("heuristics_loctree returned warnings")
+                            && s.contains("baseline count comparison unavailable")
+                            && !s.contains("net count deltas")
+                    })
+                })),
+            "{label}: {:?}",
+            gate["decision"]["review_caveats"]
+        );
+
+        generate_pr_review(
+            tmp.path(),
+            &config,
+            &[],
+            &all_checks,
+            &[],
+            &coverage,
+            Some(&heuristics),
+        )
+        .expect("generate_pr_review");
+        let pr_review =
+            std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read PR_REVIEW.md");
+        assert!(
+            pr_review.contains("heuristics_loctree produced warnings")
+                && pr_review.contains("baseline count comparison unavailable")
+                && !pr_review.contains("net count deltas")
+                && !pr_review.contains("Loctree structural delta"),
+            "{label}:\n{pr_review}"
+        );
+    }
+}
+
+#[test]
+fn loctree_unmeasured_baseline_zero_or_none_warns_without_contradictions() {
+    use crate::heuristics::{HeuristicsRegression, HeuristicsResult, HeuristicsSummary};
+
+    for (label, base_scanned_files) in [
+        ("zero_scanned_files", Some(0)),
+        ("unknown_scanned_files", None),
+    ] {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.run_heuristics = true;
+
+        let regression = HeuristicsRegression {
+            base_scanned_files,
+            base_sha: "1111111111111111111111111111111111111111".to_string(),
+            target_sha: "2222222222222222222222222222222222222222".to_string(),
+            dead_exports_delta: -2,
+            cycles_delta: 0,
+            dead_parrots_delta: -1,
+            base_dead_exports: 12,
+            target_dead_exports: 10,
+            base_circular_imports: 2,
+            target_circular_imports: 2,
+            base_dead_parrots: 5,
+            target_dead_parrots: 4,
+            regression_detected: false,
+            improvement_detected: true,
+        };
+
+        let heuristics = HeuristicsResult {
+            loctree: Some(make_loctree_analysis_fixture(40, 10, 2, 4)),
+            summary: HeuristicsSummary {
+                total_files: 40,
+                total_loc: 2000,
+                dead_exports: 10,
+                circular_imports: 2,
+                dead_parrots: 4,
+                exact_twins: 0,
+            },
+            analysis_root: Some("/tmp/prview/repo/2222222-1".to_string()),
+            analysis_sha: Some("2222222222222222222222222222222222222222".to_string()),
+            regression: Some(regression),
+            ..Default::default()
+        };
+
+        let check = build_heuristics_check(Some(&heuristics), &config);
+        assert_eq!(check.status, CheckStatus::Warnings, "{label}");
+        assert!(!check.output.contains("net_deltas="), "{label}");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        generate_heuristics_gate_result(tmp.path(), Some(&heuristics))
+            .expect("generate_heuristics_gate_result");
+
+        let result: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("heuristics_loctree.result.json"))
+                .expect("read result"),
+        )
+        .expect("parse result");
+        assert_eq!(result["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(result["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            result["evidence_scope"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                result["evidence_scope"][field].is_null(),
+                "{label}: evidence_scope.{field} must be null"
+            );
+        }
+        assert!(
+            result["diagnostic_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Baseline count comparison unavailable")),
+            "{label}: {:?}",
+            result["diagnostic_note"]
+        );
+
+        let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+            .expect("read heuristics_loctree.log");
+        assert!(
+            log.contains("Finding identities compared: no"),
+            "{label}:\n{log}"
+        );
+        assert!(
+            log.contains("Baseline comparison: unavailable"),
+            "{label}:\n{log}"
+        );
+
+        let inline = InlineFindingsSummary {
+            cargo_audit: None,
+            status: "passed".to_string(),
+            findings_count: 0,
+            dashboard_findings: vec![],
+        };
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        let resolved_target = ResolvedRef {
+            name: "feature".to_string(),
+            commit_id: "2222222222222222222222222222222222222222".to_string(),
+            is_remote: false,
+        };
+        let resolved_bases = vec![ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "1111111111111111111111111111111111111111".to_string(),
+            is_remote: false,
+        }];
+        let all_checks = [check];
+        let diffs = [source_only_diff(
+            &resolved_bases[0].commit_id,
+            &resolved_target.commit_id,
+        )];
+        let ledger = crate::ledger::TaskLedger::new();
+        generate_merge_gate(MergeGateInput {
+            dir: tmp.path(),
+            config: &config,
+            ledger: &ledger,
+            scope: None,
+            checks: &all_checks,
+            heuristics: Some(&heuristics),
+            inline: &inline,
+            breaking: &[],
+            rust_api_delta: None,
+            coverage: &coverage,
+            diffs: &diffs,
+            skipped_checks: &[],
+            resolved_target: &resolved_target,
+            resolved_bases: &resolved_bases,
+            clean_comparison: CleanComparison::for_test(false, true),
+            snapshot_integrity: None,
+        })
+        .expect("merge gate");
+
+        let gate: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("MERGE_GATE.json")).expect("read gate"),
+        )
+        .expect("parse gate");
+        let gate_row = gate["checks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == "heuristics_loctree"))
+            .expect("heuristics_loctree check");
+        assert_eq!(gate_row["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(gate_row["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            gate["decision"]["verdict"].as_str(),
+            Some("CONDITIONAL"),
+            "{label}"
+        );
+        assert_eq!(
+            gate["loctree_evidence"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                gate["loctree_evidence"][field].is_null(),
+                "{label}: loctree_evidence.{field} must be null"
+            );
+        }
+        assert!(
+            gate["decision"]["review_caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| {
+                    c.as_str().is_some_and(|s| {
+                        s.starts_with("heuristics_loctree returned warnings")
+                            && s.contains("baseline count comparison unavailable")
+                            && !s.contains("net count deltas")
+                    })
+                })),
+            "{label}: {:?}",
+            gate["decision"]["review_caveats"]
+        );
+
+        generate_pr_review(
+            tmp.path(),
+            &config,
+            &[],
+            &all_checks,
+            &[],
+            &coverage,
+            Some(&heuristics),
+        )
+        .expect("generate_pr_review");
+        let pr_review =
+            std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read PR_REVIEW.md");
+        assert!(
+            pr_review.contains("heuristics_loctree produced warnings")
+                && pr_review.contains("baseline count comparison unavailable")
+                && !pr_review.contains("net count deltas")
+                && !pr_review.contains("Loctree structural delta"),
             "{label}:\n{pr_review}"
         );
     }

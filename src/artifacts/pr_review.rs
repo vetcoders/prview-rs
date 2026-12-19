@@ -474,7 +474,7 @@ pub(crate) fn generate_pr_review(
         if let Some(reg) = h
             .regression
             .as_ref()
-            .filter(|reg| reg.base_scanned_files != Some(0) && !reg.regression_detected)
+            .filter(|reg| has_measured_baseline(reg) && !reg.regression_detected)
         {
             let delta_label = if reg.improvement_detected {
                 "net improvement, no regression"
