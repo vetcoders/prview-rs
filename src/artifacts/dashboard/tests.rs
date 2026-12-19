@@ -1558,21 +1558,21 @@ fn test_is_security_check() {
 #[test]
 fn test_extract_security_metric_audit_json() {
     let output = r#"{"vulnerabilities":{"count":2,"list":[{},{}]}}"#;
-    let metric = extract_security_metric("Cargo audit", output);
+    let metric = extract_security_metric("Cargo audit", CheckStatus::Failed, output);
     assert_eq!(metric, "2 vulnerabilities");
 }
 
 #[test]
 fn test_extract_security_metric_audit_zero() {
     let output = r#"{"vulnerabilities":{"count":0,"list":[]}}"#;
-    let metric = extract_security_metric("Cargo audit", output);
+    let metric = extract_security_metric("Cargo audit", CheckStatus::Passed, output);
     assert_eq!(metric, "0 vulnerabilities");
 }
 
 #[test]
 fn test_extract_security_metric_geiger() {
     let output = "3/15 unsafe expressions in 2 crates";
-    let metric = extract_security_metric("Cargo geiger", output);
+    let metric = extract_security_metric("Cargo geiger", CheckStatus::Warnings, output);
     assert!(metric.contains("unsafe"), "Should extract unsafe ratio");
 }
 
@@ -1873,6 +1873,22 @@ fn security_cards_never_report_a_metric_for_a_check_that_did_not_run() {
                 !html.contains("0 vulnerabilities"),
                 "{:?} security card must not report a scanned metric",
                 status
+            );
+        } else if status == CheckStatus::Failed {
+            // A failed check with a zero-vulnerability payload ran (so it must
+            // not say "not executed"), yet must not misleadingly display
+            // "0 vulnerabilities" on a FAIL card — it directs readers to the log.
+            assert!(
+                !html.contains(r#"data-i18n-template="message.notExecutedHere""#),
+                "Failed security card ran and must not say it was not executed"
+            );
+            assert!(
+                !html.contains("0 vulnerabilities"),
+                "Failed security card must not misleadingly claim 0 vulnerabilities"
+            );
+            assert!(
+                html.contains(r#"data-i18n-template="message.seeLogForDetails""#),
+                "Failed security card with 0-vulnerability JSON must direct to the log"
             );
         } else {
             assert!(
@@ -2265,7 +2281,7 @@ fn review80_breaking_navigation_has_actual_dom_target() {
 fn test_extract_security_metric_audit_infra_failure() {
     let output = "\nerror: couldn't fetch advisory database: git operation failed: An IO error occurred\n\
 Caused by:\n  -> error sending request for url (https://127.0.0.1:1/nonexistent.git)\n";
-    let metric = extract_security_metric("Cargo audit", output);
+    let metric = extract_security_metric("Cargo audit", CheckStatus::Failed, output);
     assert_eq!(metric, "Scanner unavailable (advisory DB error)");
     assert!(!metric.contains("vulnerabilit"));
 }
@@ -2279,6 +2295,68 @@ fn test_extract_security_metric_audit_multiline_json() {
     "list": [{}, {}]
   }
 }"#;
-    let metric = extract_security_metric("Cargo audit", output);
+    let metric = extract_security_metric("Cargo audit", CheckStatus::Failed, output);
     assert_eq!(metric, "2 vulnerabilities");
+}
+
+#[test]
+fn test_extract_security_metric_audit_plain_text_zero_vulnerabilities() {
+    let found_zero = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+Loaded 650 security advisories (from /tmp/advisory-db)\n\
+found 0 vulnerabilities\n";
+    assert_eq!(
+        extract_security_metric("Cargo audit", CheckStatus::Passed, found_zero),
+        "0 vulnerabilities"
+    );
+    assert_eq!(
+        extract_security_metric(
+            "Cargo audit",
+            CheckStatus::Passed,
+            "No vulnerabilities found\n"
+        ),
+        "0 vulnerabilities"
+    );
+}
+
+#[test]
+fn test_extract_security_metric_audit_failed_status_guards_zero_and_unreadable() {
+    let zero_json = r#"{"vulnerabilities":{"found":false,"count":0,"list":[]}}"#;
+    assert_eq!(
+        extract_security_metric("Cargo audit", CheckStatus::Failed, zero_json),
+        "See log for details"
+    );
+    assert_eq!(
+        extract_security_metric("Cargo audit", CheckStatus::Error, zero_json),
+        "See log for details"
+    );
+    assert_eq!(
+        extract_security_metric(
+            "Cargo audit",
+            CheckStatus::Failed,
+            "found 0 vulnerabilities\n"
+        ),
+        "See log for details"
+    );
+
+    let missing_lock = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+error: couldn't load Cargo.lock: No such file or directory\n";
+    assert_eq!(
+        extract_security_metric("Cargo audit", CheckStatus::Failed, missing_lock),
+        "See log for details"
+    );
+
+    let plain_text_vuln = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+ID: RUSTSEC-2024-0001\n\
+error: 1 vulnerability found!\n";
+    assert_eq!(
+        extract_security_metric("Cargo audit", CheckStatus::Failed, plain_text_vuln),
+        "error: 1 vulnerability found!"
+    );
+
+    let db_fetch_err = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+error: failed to fetch advisory database: timed out\n";
+    assert_eq!(
+        extract_security_metric("Cargo audit", CheckStatus::Failed, db_fetch_err),
+        "Scanner unavailable (advisory DB error)"
+    );
 }
