@@ -135,6 +135,7 @@ pub(crate) fn analyze_env_requirements_in_patch(
     let mut active_file = String::new();
     let mut active_dialect: Option<EnvDialect> = None;
     let mut current_hunk: Vec<HunkLine<'_>> = Vec::new();
+    let mut in_hunk = false;
 
     for line in patch.lines() {
         if let Some(header) = sides.read(line) {
@@ -143,6 +144,9 @@ pub(crate) fn analyze_env_requirements_in_patch(
                     analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
                 }
                 current_hunk.clear();
+            }
+            if header == LegacyPatchHeader::Section {
+                in_hunk = false;
             }
             active_file = sides.new.clone();
             active_dialect =
@@ -161,13 +165,18 @@ pub(crate) fn analyze_env_requirements_in_patch(
                 analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
                 current_hunk.clear();
             }
+            in_hunk = true;
             continue;
         }
 
-        if line.starts_with("---") || line.starts_with("+++") || line.starts_with('\\') {
+        if !in_hunk
+            && (line.starts_with("---")
+                || line.starts_with("+++")
+                || (!line.starts_with('+') && !line.starts_with('-')))
+        {
             continue;
         }
-        if line.starts_with('-') {
+        if line.starts_with('\\') || line.starts_with('-') {
             continue;
         }
         if let Some(content) = line.strip_prefix('+') {
@@ -226,6 +235,7 @@ struct LineCtx<'a> {
     stmt: &'a str,
     cur_start: usize,
     cur_end: usize,
+    stmt_end_idx: usize,
     clean_lines: &'a [&'a str],
     indents: &'a [usize],
     idx: usize,
@@ -267,17 +277,7 @@ fn analyze_hunk(
             EnvDialect::Python => {
                 if !clean.is_empty() && !is_comment_only_line(clean, dialect) {
                     while let Some(top) = py_guards.last() {
-                        let is_try_continuation = top.is_try_keyerror
-                            && indent == top.indent
-                            && (clean.starts_with("except")
-                                || clean.starts_with("else:")
-                                || clean.starts_with("finally:"));
-                        let is_if_continuation = !top.is_try_keyerror
-                            && indent == top.indent
-                            && (clean.starts_with("elif ") || clean.starts_with("else:"));
-                        if indent < top.indent
-                            || (indent == top.indent && !is_try_continuation && !is_if_continuation)
-                        {
+                        if indent <= top.indent {
                             py_guards.pop();
                         } else {
                             break;
@@ -304,11 +304,11 @@ fn analyze_hunk(
         }
 
         // Build statement window once for non-comment code lines.
-        let (stmt, cur_start, cur_end) =
+        let (stmt, cur_start, cur_end, stmt_end_idx) =
             if !clean.is_empty() && !is_comment_only_line(clean, dialect) {
                 statement_window(&clean_lines, idx, dialect)
             } else {
-                (String::new(), 0, 0)
+                (String::new(), 0, 0, idx)
             };
 
         // Explicit `REQUIRED_ENV` / standalone `.env` marker on added lines.
@@ -348,6 +348,7 @@ fn analyze_hunk(
             stmt: &stmt,
             cur_start,
             cur_end,
+            stmt_end_idx,
             clean_lines: &clean_lines,
             indents: &indents,
             idx,
@@ -411,7 +412,7 @@ fn analyze_hunk(
             dialect,
             EnvDialect::Rust | EnvDialect::JsTs | EnvDialect::OtherCode
         ) {
-            let (opens, closes) = count_braces(clean);
+            let (opens, closes) = count_braces(clean, dialect);
             let prev_depth = brace_depth;
             brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
 
@@ -580,13 +581,12 @@ fn strip_inline_comment(line: &str, dialect: EnvDialect) -> &str {
         match b {
             b'"' | b'\'' | b'`' => {
                 // Rust lifetimes `'a` / `'static` are not string literals.
-                if dialect == EnvDialect::Rust && b == b'\'' {
-                    let is_char_lit =
-                        bytes.get(i + 1) == Some(&b'\\') || bytes.get(i + 2) == Some(&b'\'');
-                    if !is_char_lit {
-                        i += 1;
-                        continue;
-                    }
+                if dialect == EnvDialect::Rust
+                    && b == b'\''
+                    && !is_rust_char_literal_start(bytes, i)
+                {
+                    i += 1;
+                    continue;
                 }
                 quote = Some(b);
             }
@@ -641,12 +641,18 @@ fn leading_closing_braces(trimmed: &str) -> usize {
     trimmed.bytes().take_while(|b| *b == b'}').count()
 }
 
-fn count_braces(line: &str) -> (usize, usize) {
+fn is_rust_char_literal_start(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i) == Some(&b'\'')
+        && (bytes.get(i + 1) == Some(&b'\\') || bytes.get(i + 2) == Some(&b'\''))
+}
+
+fn count_braces(line: &str, dialect: EnvDialect) -> (usize, usize) {
     let mut opens = 0usize;
     let mut closes = 0usize;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
-    for b in line.bytes() {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -662,7 +668,15 @@ fn count_braces(line: &str) -> (usize, usize) {
             continue;
         }
         match b {
-            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'"' | b'\'' | b'`' => {
+                if dialect == EnvDialect::Rust
+                    && b == b'\''
+                    && !is_rust_char_literal_start(bytes, i)
+                {
+                    continue;
+                }
+                quote = Some(b);
+            }
             b'{' => opens += 1,
             b'}' => closes += 1,
             _ => {}
@@ -671,11 +685,12 @@ fn count_braces(line: &str) -> (usize, usize) {
     (opens, closes)
 }
 
-fn paren_bracket_balance(text: &str) -> i32 {
+fn delim_balance(text: &str, include_braces: bool, dialect: EnvDialect) -> i32 {
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
-    for b in text.bytes() {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -691,9 +706,20 @@ fn paren_bracket_balance(text: &str) -> i32 {
             continue;
         }
         match b {
-            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'"' | b'\'' => {
+                if dialect == EnvDialect::Rust
+                    && b == b'\''
+                    && !is_rust_char_literal_start(bytes, i)
+                {
+                    continue;
+                }
+                quote = Some(b);
+            }
+            b'`' if dialect != EnvDialect::Python => quote = Some(b),
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth -= 1,
+            b'{' if include_braces => depth += 1,
+            b'}' if include_braces => depth -= 1,
             _ => {}
         }
     }
@@ -704,23 +730,45 @@ fn statement_window(
     clean_lines: &[&str],
     idx: usize,
     dialect: EnvDialect,
-) -> (String, usize, usize) {
+) -> (String, usize, usize, usize) {
     let mut start = idx;
-    for back in 1..=4 {
-        let Some(prev_idx) = idx.checked_sub(back) else {
-            break;
-        };
-        let prev = clean_lines[prev_idx];
-        if prev.is_empty() || is_comment_only_line(prev, dialect) {
-            break;
+    if dialect == EnvDialect::Python {
+        // In Python, statements do not end with `;`. Walk backward only when an
+        // earlier line leaves `()`/`[]`/`{}` open or explicitly continues with `\`.
+        let mut trailing_balance = 0i32;
+        for back in 1..=4 {
+            let Some(prev_idx) = idx.checked_sub(back) else {
+                break;
+            };
+            let prev = clean_lines[prev_idx];
+            if prev.is_empty() || is_comment_only_line(prev, dialect) {
+                break;
+            }
+            if prev.ends_with(';') || prev.ends_with(':') {
+                break;
+            }
+            let bal = delim_balance(prev, true, EnvDialect::Python);
+            if (prev.ends_with('\\') && start == prev_idx + 1)
+                || (bal > 0 && bal + trailing_balance > 0)
+            {
+                start = prev_idx;
+            }
+            trailing_balance += bal;
         }
-        if prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') {
-            break;
+    } else {
+        for back in 1..=4 {
+            let Some(prev_idx) = idx.checked_sub(back) else {
+                break;
+            };
+            let prev = clean_lines[prev_idx];
+            if prev.is_empty() || is_comment_only_line(prev, dialect) {
+                break;
+            }
+            if prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') {
+                break;
+            }
+            start = prev_idx;
         }
-        if dialect == EnvDialect::Python && prev.ends_with(':') {
-            break;
-        }
-        start = prev_idx;
     }
 
     let mut parts: Vec<&str> = Vec::new();
@@ -742,39 +790,302 @@ fn statement_window(
         parts.push(*line);
     }
 
-    for next in clean_lines
+    let mut end_idx = idx;
+    for (offset, next) in clean_lines
         .iter()
         .take(clean_lines.len().min(idx + 7))
         .skip(idx + 1)
         .copied()
+        .enumerate()
     {
         if next.is_empty() || is_comment_only_line(next, dialect) {
             break;
         }
         let prev_line = parts.last().copied().unwrap_or("");
-        let balance = paren_bracket_balance(&acc);
-        let continuation_token = next.starts_with('.')
-            || next.starts_with("?.")
-            || next.starts_with("??")
-            || next.starts_with("||")
-            || next.starts_with("&&")
-            || next.starts_with("else")
-            || next.starts_with('?')
-            || next.starts_with(':')
-            || next.starts_with(')')
-            || next.starts_with(']');
-        if prev_line.ends_with(';') && !continuation_token {
-            break;
-        }
-        if balance <= 0 && !continuation_token {
-            break;
+        if dialect == EnvDialect::Python {
+            let balance = delim_balance(&acc, true, EnvDialect::Python);
+            if balance <= 0 && !prev_line.ends_with('\\') {
+                break;
+            }
+        } else {
+            let balance = delim_balance(&acc, false, dialect);
+            let continuation_token = next.starts_with('.')
+                || next.starts_with("?.")
+                || next.starts_with("??")
+                || next.starts_with("||")
+                || next.starts_with("&&")
+                || next.starts_with("else")
+                || next.starts_with('?')
+                || next.starts_with(':')
+                || next.starts_with(')')
+                || next.starts_with(']');
+            if prev_line.ends_with(';') && !continuation_token {
+                break;
+            }
+            if balance <= 0 && !continuation_token {
+                break;
+            }
         }
         acc.push(' ');
         acc.push_str(next);
         parts.push(next);
+        end_idx = idx + 1 + offset;
     }
 
-    (acc, cur_start, cur_end)
+    (acc, cur_start, cur_end, end_idx)
+}
+
+/// Find the first `{` at paren/bracket depth 0 (outside string/char literals).
+fn find_top_level_open_brace(s: &str, dialect: EnvDialect) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || (b == b'`' && dialect != EnvDialect::Python) {
+            i = skip_quoted_any(s, i);
+            continue;
+        }
+        if b == b'\'' && (dialect != EnvDialect::Rust || is_rust_char_literal_start(bytes, i)) {
+            i = skip_quoted_any(s, i);
+            continue;
+        }
+        match b {
+            b'(' | b'[' => paren_depth += 1,
+            b')' | b']' => paren_depth = paren_depth.saturating_sub(1),
+            b'{' if paren_depth == 0 => return Some(i),
+            b';' if paren_depth == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Collect a brace-balanced `{ ... }` block starting either from the first
+/// top-level `{` in `initial` or, if `initial` contains no `{`, from the next
+/// non-empty line starting with `{` at `next_idx`.
+/// Returns `(block_text, end_line_idx, trailing_after_close_brace)`.
+fn collect_braced_block(
+    initial: &str,
+    clean_lines: &[&str],
+    next_idx: usize,
+    max_lines: usize,
+    dialect: EnvDialect,
+) -> Option<(String, usize, String)> {
+    let (first_seg, mut cur_line_idx, mut scan_next_idx) =
+        if let Some(open_pos) = find_top_level_open_brace(initial, dialect) {
+            (&initial[open_pos..], next_idx.saturating_sub(1), next_idx)
+        } else {
+            // Only look ahead for an opening `{` on the next non-empty line if
+            // `initial` didn't already terminate a statement.
+            if initial.contains(';') {
+                return None;
+            }
+            let mut found = None;
+            for (j, &l) in clean_lines.iter().enumerate().skip(next_idx).take(2) {
+                if l.is_empty() || is_comment_only_line(l, dialect) {
+                    continue;
+                }
+                if let Some(open_pos) = find_top_level_open_brace(l, dialect)
+                    && l[..open_pos].trim().is_empty()
+                {
+                    found = Some((&l[open_pos..], j, j + 1));
+                }
+                break;
+            }
+            found?
+        };
+
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut seg = first_seg;
+    let mut lines_read = 0usize;
+
+    loop {
+        let bytes = seg.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' || (b == b'`' && dialect != EnvDialect::Python) {
+                i = skip_quoted_any(seg, i);
+                continue;
+            }
+            if b == b'\'' && (dialect != EnvDialect::Rust || is_rust_char_literal_start(bytes, i)) {
+                i = skip_quoted_any(seg, i);
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&seg[..=i]);
+                    return Some((out, cur_line_idx, seg[i + 1..].to_owned()));
+                }
+            }
+            i += 1;
+        }
+
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(seg);
+        lines_read += 1;
+        if lines_read >= max_lines || scan_next_idx >= clean_lines.len() {
+            return Some((out, cur_line_idx, String::new()));
+        }
+        seg = clean_lines[scan_next_idx];
+        cur_line_idx = scan_next_idx;
+        scan_next_idx += 1;
+    }
+}
+
+/// Collect a single braceless statement (e.g. `return;` or `throw new Error(...)`),
+/// stopping at top-level `;` or end of a complete line.
+fn collect_single_statement(
+    initial: &str,
+    clean_lines: &[&str],
+    next_idx: usize,
+    max_lines: usize,
+    dialect: EnvDialect,
+) -> (String, usize, String) {
+    let trimmed_init = initial.trim_start();
+    let (first_seg, mut cur_line_idx, mut scan_next_idx) = if !trimmed_init.is_empty() {
+        (trimmed_init, next_idx.saturating_sub(1), next_idx)
+    } else {
+        let mut found = None;
+        for (j, &l) in clean_lines.iter().enumerate().skip(next_idx).take(2) {
+            if l.is_empty() || is_comment_only_line(l, dialect) {
+                continue;
+            }
+            found = Some((l, j, j + 1));
+            break;
+        }
+        match found {
+            Some(f) => f,
+            None => return (String::new(), next_idx.saturating_sub(1), String::new()),
+        }
+    };
+
+    let mut out = String::new();
+    let mut depth = 0i32;
+    let mut seg = first_seg;
+    let mut lines_read = 0usize;
+
+    loop {
+        let bytes = seg.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' || b == b'`' {
+                i = skip_quoted_any(seg, i);
+                continue;
+            }
+            if b == b'\'' && (dialect != EnvDialect::Rust || is_rust_char_literal_start(bytes, i)) {
+                i = skip_quoted_any(seg, i);
+                continue;
+            }
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b';' if depth <= 0 => {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&seg[..=i]);
+                    return (out, cur_line_idx, seg[i + 1..].to_owned());
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(seg);
+        lines_read += 1;
+        let seg_trim = seg.trim_end();
+        let continues = depth > 0
+            || seg_trim.ends_with("&&")
+            || seg_trim.ends_with("||")
+            || seg_trim.ends_with("??")
+            || seg_trim.ends_with(',')
+            || seg_trim.ends_with('=')
+            || seg_trim.ends_with('?')
+            || seg_trim.ends_with(':')
+            || seg_trim.ends_with('.');
+        if !continues || lines_read >= max_lines || scan_next_idx >= clean_lines.len() {
+            return (out, cur_line_idx, String::new());
+        }
+        seg = clean_lines[scan_next_idx];
+        cur_line_idx = scan_next_idx;
+        scan_next_idx += 1;
+    }
+}
+
+/// Extract an immediately following `else` body (excluding `else if`) after a
+/// closing `}` or single-statement `if` branch.
+fn extract_trailing_else_after(
+    trailing: &str,
+    end_line_idx: usize,
+    clean_lines: &[&str],
+    dialect: EnvDialect,
+) -> Option<String> {
+    fn check_else(s: &str) -> Option<&str> {
+        let t = s.trim_start();
+        let rest = t.strip_prefix("else")?;
+        if rest.is_empty()
+            || (!is_ident_byte(rest.as_bytes()[0])
+                && !rest.trim_start().starts_with("if ")
+                && !rest.trim_start().starts_with("if("))
+        {
+            Some(rest)
+        } else {
+            None
+        }
+    }
+
+    if let Some(after_else) = check_else(trailing) {
+        if let Some((block, _, _)) =
+            collect_braced_block(after_else, clean_lines, end_line_idx + 1, 16, dialect)
+        {
+            return Some(block);
+        }
+        let (stmt, _, _) =
+            collect_single_statement(after_else, clean_lines, end_line_idx + 1, 6, dialect);
+        return if stmt.is_empty() { None } else { Some(stmt) };
+    }
+
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+
+    for (j, &l) in clean_lines
+        .iter()
+        .enumerate()
+        .skip(end_line_idx + 1)
+        .take(2)
+    {
+        if l.is_empty() || is_comment_only_line(l, dialect) {
+            continue;
+        }
+        if let Some(after_else) = check_else(l) {
+            if let Some((block, _, _)) =
+                collect_braced_block(after_else, clean_lines, j + 1, 16, dialect)
+            {
+                return Some(block);
+            }
+            let (stmt, _, _) = collect_single_statement(after_else, clean_lines, j + 1, 6, dialect);
+            return if stmt.is_empty() { None } else { Some(stmt) };
+        }
+        break;
+    }
+    None
 }
 
 fn is_braceless_if_header(clean: &str) -> bool {
@@ -796,14 +1107,21 @@ fn process_rust_line(
         if call.span_start < ctx.cur_start || call.span_start >= ctx.cur_end {
             continue;
         }
-        if ctx.active_guards.contains(&call.var) {
+        if ctx.active_guards.contains(&call.var) || new_early_guards.contains(&call.var) {
             continue;
         }
 
         let prefix = ctx.stmt[..call.call_start].trim_end();
         let tail = extract_rust_chain_tail(&ctx.stmt[call.span_end..]);
-        let classification =
-            classify_rust_env_call(&call, prefix, tail, ctx.stmt, ctx.clean_lines, ctx.idx);
+        let classification = classify_rust_env_call(
+            &call,
+            prefix,
+            tail,
+            ctx.stmt,
+            ctx.clean_lines,
+            ctx.idx,
+            ctx.stmt_end_idx,
+        );
 
         match classification {
             RustEnvOutcome::OptionalGuard => {
@@ -863,15 +1181,12 @@ fn find_rust_env_calls(stmt: &str) -> Vec<RustEnvCall> {
             i += 1;
             continue;
         }
-        if bytes[i] == b'\'' {
-            let is_char_lit = bytes.get(i + 1) == Some(&b'\\') || bytes.get(i + 2) == Some(&b'\'');
-            if is_char_lit {
-                i = skip_quoted_any(stmt, i);
-                continue;
-            }
+        if bytes[i] == b'\'' && is_rust_char_literal_start(bytes, i) {
+            i = skip_quoted_any(stmt, i);
+            continue;
         }
         if bytes[i] == b'"' {
-            i = skip_double_quoted(stmt, i);
+            i = skip_quoted_any(stmt, i);
             continue;
         }
         let mut matched = None;
@@ -925,7 +1240,7 @@ fn extract_rust_chain_tail(after: &str) -> &str {
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                i = skip_double_quoted(after, i);
+                i = skip_quoted_any(after, i);
                 continue;
             }
             b'(' | b'[' => depth += 1,
@@ -951,6 +1266,7 @@ fn classify_rust_env_call(
     stmt: &str,
     clean_lines: &[&str],
     idx: usize,
+    stmt_end_idx: usize,
 ) -> RustEnvOutcome {
     if call.callee == RustEnvCallee::EnvMacro {
         return if is_cargo_builtin_env(&call.var) {
@@ -960,6 +1276,11 @@ fn classify_rust_env_call(
         };
     }
 
+    let starts_as_option = matches!(
+        call.callee,
+        RustEnvCallee::VarOs | RustEnvCallee::OptionEnvMacro
+    );
+
     // `if let Ok(...) = env::var(...)` / `if let Some(...) = env::var_os(...)`
     if prefix.ends_with('=')
         && (prefix.contains("if let Ok(")
@@ -967,15 +1288,52 @@ fn classify_rust_env_call(
             || prefix.contains("if let Some(")
             || prefix.contains("while let Some("))
     {
+        if (prefix.contains("if let Ok(") || prefix.contains("if let Some("))
+            && let Some((_, end_line, trailing)) = collect_braced_block(
+                &stmt[call.span_end..],
+                clean_lines,
+                stmt_end_idx + 1,
+                24,
+                EnvDialect::Rust,
+            )
+            && let Some(else_body) =
+                extract_trailing_else_after(&trailing, end_line, clean_lines, EnvDialect::Rust)
+            && rust_body_fails(&else_body)
+        {
+            return RustEnvOutcome::Required;
+        }
         return RustEnvOutcome::OptionalGuard;
+    }
+
+    // `if let Err(...) = env::var(...) { ... }` / `if let None = env::var_os(...) { ... }`
+    if prefix.ends_with('=')
+        && (prefix.contains("if let Err(")
+            || (prefix.contains("if let ") && contains_token_word(prefix, "None")))
+    {
+        let body = collect_braced_block(
+            &stmt[call.span_end..],
+            clean_lines,
+            stmt_end_idx + 1,
+            16,
+            EnvDialect::Rust,
+        )
+        .map(|(b, _, _)| b)
+        .unwrap_or_default();
+        return if rust_body_fails(&body) {
+            RustEnvOutcome::Required
+        } else if rust_body_exits_control_flow(&body) {
+            RustEnvOutcome::EarlyReturnGuard
+        } else {
+            RustEnvOutcome::Optional
+        };
     }
 
     // `let Ok(...) = env::var(...) else { ... };`
     if prefix.ends_with('=')
         && (prefix.contains("let Ok(") || prefix.contains("let Some("))
-        && stmt.contains(" else")
+        && stmt[call.span_end..].contains(" else")
     {
-        let else_body = collect_rust_else_body(stmt, clean_lines, idx);
+        let else_body = collect_rust_else_body(stmt, call.span_end, clean_lines, stmt_end_idx);
         return if rust_body_fails(&else_body) {
             RustEnvOutcome::Required
         } else {
@@ -983,34 +1341,71 @@ fn classify_rust_env_call(
         };
     }
 
-    if prefix.ends_with("match") || prefix.contains("match ") {
-        let match_body = collect_block_window(clean_lines, idx, 8);
-        if match_body.contains("Err(") && match_body.contains("panic!") {
+    // Direct `match std::env::var(...) { ... }` scrutinee (not inside an arm of another `match`).
+    if is_direct_match_scrutinee(prefix) {
+        match analyze_rust_chain(tail, starts_as_option) {
+            RustChainResult::Required => return RustEnvOutcome::Required,
+            RustChainResult::OptionalFallback => return RustEnvOutcome::Optional,
+            _ => {}
+        }
+        let scrutinee_is_option = starts_as_option || tail.contains(".ok()");
+        if let Some((match_block, _, _)) = collect_braced_block(
+            &stmt[call.span_end..],
+            clean_lines,
+            stmt_end_idx + 1,
+            24,
+            EnvDialect::Rust,
+        ) && rust_match_missing_arm_fails(&match_block, scrutinee_is_option)
+        {
             return RustEnvOutcome::Required;
         }
         return RustEnvOutcome::Optional;
     }
 
     // Scan method chain left-to-right.
-    let chain = analyze_rust_chain(
-        tail,
-        matches!(
-            call.callee,
-            RustEnvCallee::VarOs | RustEnvCallee::OptionEnvMacro
-        ),
-    );
+    let chain = analyze_rust_chain(tail, starts_as_option);
     match chain {
         RustChainResult::OptionalFallback => RustEnvOutcome::Optional,
         RustChainResult::PresenceCheck(is_positive) => {
             if is_in_if_condition(prefix) {
-                if is_positive {
+                let effective_positive = if prefix.trim_end().ends_with('!') {
+                    !is_positive
+                } else {
+                    is_positive
+                };
+                if effective_positive {
+                    if let Some((_, end_line, trailing)) = collect_braced_block(
+                        &stmt[call.span_end..],
+                        clean_lines,
+                        stmt_end_idx + 1,
+                        24,
+                        EnvDialect::Rust,
+                    ) && let Some(else_body) = extract_trailing_else_after(
+                        &trailing,
+                        end_line,
+                        clean_lines,
+                        EnvDialect::Rust,
+                    ) && rust_body_fails(&else_body)
+                    {
+                        return RustEnvOutcome::Required;
+                    }
                     RustEnvOutcome::OptionalGuard
                 } else {
-                    let body = collect_block_window(clean_lines, idx, 6);
+                    let body = collect_braced_block(
+                        &stmt[call.span_end..],
+                        clean_lines,
+                        stmt_end_idx + 1,
+                        16,
+                        EnvDialect::Rust,
+                    )
+                    .map(|(b, _, _)| b)
+                    .unwrap_or_default();
                     if rust_body_fails(&body) {
                         RustEnvOutcome::Required
-                    } else {
+                    } else if rust_body_exits_control_flow(&body) {
                         RustEnvOutcome::EarlyReturnGuard
+                    } else {
+                        RustEnvOutcome::Optional
                     }
                 }
             } else {
@@ -1019,10 +1414,7 @@ fn classify_rust_env_call(
         }
         RustChainResult::Required => RustEnvOutcome::Required,
         RustChainResult::Unconsumed => {
-            if matches!(
-                call.callee,
-                RustEnvCallee::VarOs | RustEnvCallee::OptionEnvMacro
-            ) {
+            if starts_as_option {
                 return RustEnvOutcome::Optional;
             }
             // If bound to a local Result (`let r = std::env::var("FOO");`), check
@@ -1035,6 +1427,114 @@ fn classify_rust_env_call(
             RustEnvOutcome::Optional
         }
     }
+}
+
+fn is_direct_match_scrutinee(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end().trim_end_matches('&').trim_end();
+    if let Some(before) = trimmed.strip_suffix("match") {
+        before.is_empty() || !is_ident_byte(*before.as_bytes().last().unwrap())
+    } else {
+        false
+    }
+}
+
+/// Inspect the `Err(...)` (or `None` / `_`) arm(s) of a `match` block and return
+/// `true` if any missing-value arm fails (panic/bail/return Err/process::exit/etc.).
+fn rust_match_missing_arm_fails(match_block: &str, is_option: bool) -> bool {
+    let trimmed = match_block.trim();
+    let Some(interior) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+
+    let bytes = interior.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let pat_start = i;
+        let mut depth = 0usize;
+        let mut arrow_pos = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' || (b == b'\'' && is_rust_char_literal_start(bytes, i)) {
+                i = skip_quoted_any(interior, i);
+                continue;
+            }
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b'=' if depth == 0 && bytes.get(i + 1) == Some(&b'>') => {
+                    arrow_pos = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(arrow) = arrow_pos else {
+            break;
+        };
+        let pat = interior[pat_start..arrow].trim();
+        i = arrow + 2;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let body_start = i;
+        let body_end = if bytes.get(i) == Some(&b'{') {
+            if let Some(close) = find_matching_delim(interior, i, b'{', b'}') {
+                i = close + 1;
+                i
+            } else {
+                i = bytes.len();
+                i
+            }
+        } else {
+            let mut body_depth = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' || (b == b'\'' && is_rust_char_literal_start(bytes, i)) {
+                    i = skip_quoted_any(interior, i);
+                    continue;
+                }
+                match b {
+                    b'(' | b'[' | b'{' => body_depth += 1,
+                    b')' | b']' | b'}' => body_depth = body_depth.saturating_sub(1),
+                    b',' if body_depth == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i
+        };
+        let arm_body = interior[body_start..body_end].trim();
+
+        let is_missing_arm = if is_option {
+            pat == "None"
+                || pat.starts_with("None ")
+                || pat.contains("::None")
+                || pat == "_"
+                || pat.starts_with("_ ")
+        } else {
+            pat.starts_with("Err(")
+                || pat.starts_with("Err ")
+                || pat.starts_with("Err{")
+                || pat.contains("::Err(")
+                || pat == "_"
+                || pat.starts_with("_ ")
+        };
+        if is_missing_arm
+            && (rust_body_fails(arm_body)
+                || arm_body.starts_with("Err(")
+                || arm_body.contains("=> Err("))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 enum RustChainResult {
@@ -1140,25 +1640,26 @@ fn is_in_if_condition(prefix: &str) -> bool {
         || trimmed.contains(" if ")
 }
 
-fn collect_rust_else_body(stmt: &str, clean_lines: &[&str], idx: usize) -> String {
-    let mut out = String::new();
-    if let Some(pos) = stmt.find(" else") {
-        out.push_str(&stmt[pos..]);
-    }
-    out.push(' ');
-    out.push_str(&collect_block_window(clean_lines, idx, 5));
-    out
-}
-
-fn collect_block_window(clean_lines: &[&str], start_idx: usize, max_lines: usize) -> String {
-    let mut out = String::new();
-    for line in clean_lines.iter().skip(start_idx).take(max_lines) {
-        if !out.is_empty() {
-            out.push(' ');
+fn collect_rust_else_body(
+    stmt: &str,
+    after_offset: usize,
+    clean_lines: &[&str],
+    stmt_end_idx: usize,
+) -> String {
+    let rest = &stmt[after_offset..];
+    if let Some(pos) = rest.find(" else") {
+        let after_else = &rest[pos + " else".len()..];
+        if let Some((block, _, _)) = collect_braced_block(
+            after_else,
+            clean_lines,
+            stmt_end_idx + 1,
+            16,
+            EnvDialect::Rust,
+        ) {
+            return block;
         }
-        out.push_str(line);
     }
-    out
+    String::new()
 }
 
 fn rust_body_fails(body: &str) -> bool {
@@ -1169,6 +1670,12 @@ fn rust_body_fails(body: &str) -> bool {
         || body.contains("return Err(")
         || body.contains("process::exit")
         || body.contains("abort(")
+}
+
+fn rust_body_exits_control_flow(body: &str) -> bool {
+    contains_token_word(body, "return")
+        || contains_token_word(body, "continue")
+        || contains_token_word(body, "break")
 }
 
 fn extract_rust_let_ident(prefix: &str) -> Option<String> {
@@ -1219,19 +1726,27 @@ fn process_jsts_line(
     let stmt = ctx.stmt;
     let clean_lines = ctx.clean_lines;
     let idx = ctx.idx;
+    let next_idx = ctx.stmt_end_idx + 1;
     let file = ctx.file;
     let raw_trimmed = ctx.raw_trimmed;
     let is_added = ctx.is_added;
 
     // Check if an `if (<alias>)` opens a guard for a variable captured earlier.
-    if let Some((alias_var, is_positive)) = match_jsts_alias_if(stmt, js_aliases) {
-        if is_positive {
-            new_block_guards.push(alias_var);
-        } else {
-            let body = jsts_if_body(stmt, clean_lines, idx);
-            if !jsts_body_fails(&body) {
-                new_early_guards.push(alias_var);
+    if let Some((alias_var, cond_kind, cond_close)) = match_jsts_alias_if(stmt, js_aliases) {
+        let (body, else_body) =
+            collect_jsts_if_body_and_else(stmt, cond_close, clean_lines, next_idx);
+        match cond_kind {
+            JsTsCondKind::PositivePresence => {
+                if !jsts_body_fails(&body) && !else_body.as_deref().is_some_and(jsts_body_fails) {
+                    new_block_guards.push(alias_var);
+                }
             }
+            JsTsCondKind::NegatedAbsence => {
+                if !jsts_body_fails(&body) && jsts_body_exits_control_flow(&body) {
+                    new_early_guards.push(alias_var);
+                }
+            }
+            JsTsCondKind::ValueComparison => {}
         }
     }
 
@@ -1240,23 +1755,36 @@ fn process_jsts_line(
         if acc.span_start < ctx.cur_start || acc.span_start >= ctx.cur_end {
             continue;
         }
-        if ctx.active_guards.contains(&acc.var) {
+        if ctx.active_guards.contains(&acc.var) || new_early_guards.contains(&acc.var) {
             continue;
         }
 
         if acc.is_presence_check {
-            if let Some(is_pos) = classify_jsts_if_condition(stmt, acc.span_start) {
-                if is_pos {
-                    new_block_guards.push(acc.var);
-                } else {
-                    let body = jsts_if_body(stmt, clean_lines, idx);
-                    if jsts_body_fails(&body) {
-                        if is_added {
-                            push_finding(file, &acc.var, raw_trimmed, findings);
+            if let Some((cond_kind, cond_close)) =
+                classify_jsts_if_cond_at(stmt, acc.span_start, acc.span_end)
+            {
+                let (body, else_body) =
+                    collect_jsts_if_body_and_else(stmt, cond_close, clean_lines, next_idx);
+                match cond_kind {
+                    JsTsCondKind::PositivePresence => {
+                        if else_body.as_deref().is_some_and(jsts_body_fails) {
+                            if is_added {
+                                push_finding(file, &acc.var, raw_trimmed, findings);
+                            }
+                        } else {
+                            new_block_guards.push(acc.var);
                         }
-                    } else {
-                        new_early_guards.push(acc.var);
                     }
+                    JsTsCondKind::NegatedAbsence => {
+                        if jsts_body_fails(&body) {
+                            if is_added {
+                                push_finding(file, &acc.var, raw_trimmed, findings);
+                            }
+                        } else if jsts_body_exits_control_flow(&body) {
+                            new_early_guards.push(acc.var);
+                        }
+                    }
+                    JsTsCondKind::ValueComparison => {}
                 }
             }
             continue;
@@ -1266,9 +1794,9 @@ fn process_jsts_line(
             continue;
         }
 
-        if acc.is_destructured_binding {
-            js_aliases.insert(acc.var.clone(), acc.var.clone());
-            match jsts_alias_disposition(&acc.var, clean_lines, idx + 1) {
+        if let Some(alias) = acc.destructured_alias {
+            js_aliases.insert(alias.clone(), acc.var.clone());
+            match jsts_alias_disposition(&alias, clean_lines, idx + 1) {
                 AliasDisposition::Optional => continue,
                 AliasDisposition::Required | AliasDisposition::Uncertain => {
                     if is_added {
@@ -1288,18 +1816,31 @@ fn process_jsts_line(
         }
 
         // Inside `if (...)` / `else if (...)` / `while (...)` condition.
-        if let Some(is_pos) = classify_jsts_if_condition(stmt, acc.span_start) {
-            if is_pos {
-                new_block_guards.push(acc.var);
-            } else {
-                let body = jsts_if_body(stmt, clean_lines, idx);
-                if jsts_body_fails(&body) {
-                    if is_added {
-                        push_finding(file, &acc.var, raw_trimmed, findings);
+        if let Some((cond_kind, cond_close)) =
+            classify_jsts_if_cond_at(stmt, acc.span_start, acc.span_end)
+        {
+            let (body, else_body) =
+                collect_jsts_if_body_and_else(stmt, cond_close, clean_lines, next_idx);
+            match cond_kind {
+                JsTsCondKind::PositivePresence => {
+                    if else_body.as_deref().is_some_and(jsts_body_fails) {
+                        if is_added {
+                            push_finding(file, &acc.var, raw_trimmed, findings);
+                        }
+                    } else {
+                        new_block_guards.push(acc.var);
                     }
-                } else {
-                    new_early_guards.push(acc.var);
                 }
+                JsTsCondKind::NegatedAbsence => {
+                    if jsts_body_fails(&body) {
+                        if is_added {
+                            push_finding(file, &acc.var, raw_trimmed, findings);
+                        }
+                    } else if jsts_body_exits_control_flow(&body) {
+                        new_early_guards.push(acc.var);
+                    }
+                }
+                JsTsCondKind::ValueComparison => {}
             }
             continue;
         }
@@ -1343,7 +1884,7 @@ struct JsTsEnvAccess {
     span_end: usize,
     is_presence_check: bool,
     has_destructure_default: bool,
-    is_destructured_binding: bool,
+    destructured_alias: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1351,6 +1892,13 @@ enum AliasDisposition {
     Optional,
     Required,
     Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsTsCondKind {
+    PositivePresence,
+    NegatedAbsence,
+    ValueComparison,
 }
 
 fn advance_template_text(s: &str, start: usize, template_depths: &mut Vec<usize>) -> usize {
@@ -1432,15 +1980,21 @@ fn find_jsts_env_accesses(stmt: &str) -> Vec<JsTsEnvAccess> {
                         || after_in_trim.starts_with("import.meta.env")
                         || after_in_trim.starts_with("Bun.env")
                     {
-                        let end = stmt.len() - after_in_trim.len()
-                            + "process.env".len().min(after_in_trim.len());
+                        let env_len = if after_in_trim.starts_with("import.meta.env") {
+                            "import.meta.env".len()
+                        } else if after_in_trim.starts_with("Bun.env") {
+                            "Bun.env".len()
+                        } else {
+                            "process.env".len()
+                        };
+                        let end = stmt.len() - after_in_trim.len() + env_len;
                         out.push(JsTsEnvAccess {
                             var: lit.to_owned(),
                             span_start: i,
                             span_end: end,
                             is_presence_check: true,
                             has_destructure_default: false,
-                            is_destructured_binding: false,
+                            destructured_alias: None,
                         });
                         i = end_q + 1;
                         continue;
@@ -1465,7 +2019,7 @@ fn find_jsts_env_accesses(stmt: &str) -> Vec<JsTsEnvAccess> {
                         span_end: close + 1,
                         is_presence_check: false,
                         has_destructure_default: false,
-                        is_destructured_binding: false,
+                        destructured_alias: None,
                     });
                 }
                 i = close + 1;
@@ -1493,7 +2047,7 @@ fn find_jsts_env_accesses(stmt: &str) -> Vec<JsTsEnvAccess> {
                         span_end,
                         is_presence_check: is_opt_chain,
                         has_destructure_default: false,
-                        is_destructured_binding: false,
+                        destructured_alias: None,
                     });
                     i = span_end;
                     continue;
@@ -1512,21 +2066,21 @@ fn find_jsts_env_accesses(stmt: &str) -> Vec<JsTsEnvAccess> {
                             span_end: close + 1,
                             is_presence_check: is_opt_chain,
                             has_destructure_default: false,
-                            is_destructured_binding: false,
+                            destructured_alias: None,
                         });
                     }
                     i = close + 1;
                     continue;
                 }
             } else if let Some(destructured) = parse_js_destructure(stmt, i) {
-                for (var, has_default) in destructured {
+                for (var, local_alias, has_default) in destructured {
                     out.push(JsTsEnvAccess {
                         var,
                         span_start: i,
                         span_end: after_idx,
                         is_presence_check: false,
                         has_destructure_default: has_default,
-                        is_destructured_binding: true,
+                        destructured_alias: Some(local_alias),
                     });
                 }
                 i = after_idx;
@@ -1540,7 +2094,7 @@ fn find_jsts_env_accesses(stmt: &str) -> Vec<JsTsEnvAccess> {
     out
 }
 
-fn parse_js_destructure(stmt: &str, env_pos: usize) -> Option<Vec<(String, bool)>> {
+fn parse_js_destructure(stmt: &str, env_pos: usize) -> Option<Vec<(String, String, bool)>> {
     let before = stmt[..env_pos].trim_end();
     let before_eq = before.strip_suffix('=')?.trim_end();
     if !before_eq.ends_with('}') {
@@ -1554,11 +2108,26 @@ fn parse_js_destructure(stmt: &str, env_pos: usize) -> Option<Vec<(String, bool)
         if p.is_empty() {
             continue;
         }
-        let has_default = p.contains('=');
-        let name = p.split(['=', ':']).next().unwrap_or("").trim();
-        if is_valid_env_var_name(name) {
-            vars.push((name.to_owned(), has_default));
+        let (raw_name, local_binding) = if let Some((lhs, rhs)) = p.split_once(':') {
+            (lhs.trim(), rhs.trim())
+        } else {
+            (p, p)
+        };
+        let has_default = local_binding.contains('=');
+        let env_name_clean = raw_name.split('=').next().unwrap_or("").trim();
+        let env_name = parse_quoted_string_literal(env_name_clean)
+            .unwrap_or_else(|| env_name_clean.to_owned());
+        if !is_valid_env_var_name(&env_name) {
+            continue;
         }
+        let alias_candidate = local_binding.split('=').next().unwrap_or("").trim();
+        let local_alias =
+            if !alias_candidate.is_empty() && alias_candidate.bytes().all(is_ident_byte) {
+                alias_candidate.to_owned()
+            } else {
+                env_name.clone()
+            };
+        vars.push((env_name, local_alias, has_default));
     }
     if vars.is_empty() { None } else { Some(vars) }
 }
@@ -1646,49 +2215,209 @@ fn jsts_is_boolean_or_comparison(before: &str, after: &str) -> bool {
         || before.ends_with('!')
 }
 
-fn classify_jsts_if_condition(stmt: &str, access_start: usize) -> Option<bool> {
-    let trimmed = stmt.trim_start();
-    let cond_open = if trimmed.starts_with("if") {
-        trimmed.find('(')?
-    } else if let Some(pos) = trimmed.find(" else if") {
-        pos + trimmed[pos..].find('(')?
-    } else if trimmed.starts_with("while") {
-        trimmed.find('(')?
-    } else {
-        return None;
-    };
-    let cond_close = find_matching_delim(trimmed, cond_open, b'(', b')')?;
-    let stmt_offset = stmt.len() - trimmed.len();
-    if access_start < stmt_offset + cond_open || access_start > stmt_offset + cond_close {
-        return None;
-    }
-    let cond = &trimmed[cond_open + 1..cond_close];
-    let access_in_cond = access_start - (stmt_offset + cond_open + 1);
-    let before = cond[..access_in_cond].trim_end();
-    let after = cond[access_in_cond..].trim_start();
-
-    let is_negated = before.ends_with('!') && !before.ends_with("!!")
-        || before.ends_with("!(")
-        || after.contains("=== undefined")
-        || after.contains("== undefined")
-        || after.contains("=== null")
-        || after.contains("== null")
-        || after.contains("!== \"string\"")
-        || after.contains("!== 'string'");
-
-    Some(!is_negated)
+fn jsts_rhs_is_empty_or_nullish(rhs: &str) -> bool {
+    let t = rhs.trim_start();
+    let starts_word =
+        |w: &str| t.starts_with(w) && t.as_bytes().get(w.len()).is_none_or(|b| !is_ident_byte(*b));
+    starts_word("undefined")
+        || starts_word("null")
+        || t.starts_with("\"\"")
+        || t.starts_with("''")
+        || t.starts_with("``")
 }
 
-fn jsts_if_body(stmt: &str, clean_lines: &[&str], idx: usize) -> String {
-    let mut out = String::new();
-    if let Some(cond_open) = stmt.find('(')
-        && let Some(cond_close) = find_matching_delim(stmt, cond_open, b'(', b')')
-    {
-        out.push_str(&stmt[cond_close + 1..]);
+fn jsts_rhs_is_string_type(rhs: &str) -> bool {
+    let t = rhs.trim_start();
+    t.starts_with("\"string\"") || t.starts_with("'string'")
+}
+
+fn jsts_rhs_is_undefined_type(rhs: &str) -> bool {
+    let t = rhs.trim_start();
+    t.starts_with("\"undefined\"") || t.starts_with("'undefined'")
+}
+
+fn strip_jsts_eq_op(s: &str) -> Option<(bool, &str)> {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix("===") {
+        Some((true, rest.trim_start()))
+    } else if let Some(rest) = t.strip_prefix("!==") {
+        Some((false, rest.trim_start()))
+    } else if let Some(rest) = t.strip_prefix("==") {
+        Some((true, rest.trim_start()))
+    } else if let Some(rest) = t.strip_prefix("!=") {
+        Some((false, rest.trim_start()))
+    } else {
+        None
     }
-    out.push(' ');
-    out.push_str(&collect_block_window(clean_lines, idx + 1, 5));
-    out
+}
+
+fn jsts_is_nullish_or_empty_comparison(before: &str, after: &str) -> bool {
+    let t_after = skip_js_member_chain(after.trim_start()).trim_start();
+    if before.ends_with("typeof") {
+        if let Some((_, rhs)) = strip_jsts_eq_op(t_after) {
+            return jsts_rhs_is_string_type(rhs) || jsts_rhs_is_undefined_type(rhs);
+        }
+        return false;
+    }
+    if let Some((_, rhs)) = strip_jsts_eq_op(t_after) {
+        return jsts_rhs_is_empty_or_nullish(rhs);
+    }
+    false
+}
+
+fn find_enclosing_jsts_if_cond(
+    stmt: &str,
+    expr_start: usize,
+    expr_end: usize,
+) -> Option<(usize, usize)> {
+    let bytes = stmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            i = skip_quoted_any(stmt, i);
+            continue;
+        }
+        let kw_len = if stmt[i..].starts_with("if")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && bytes.get(i + 2).is_none_or(|c| !is_ident_byte(*c))
+        {
+            Some(2)
+        } else if stmt[i..].starts_with("while")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && bytes.get(i + 5).is_none_or(|c| !is_ident_byte(*c))
+        {
+            Some(5)
+        } else {
+            None
+        };
+        if let Some(len) = kw_len {
+            let mut j = i + len;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'(')
+                && let Some(close) = find_matching_delim(stmt, j, b'(', b')')
+                && expr_start > j
+                && expr_end <= close
+            {
+                return Some((j, close));
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn classify_jsts_cond_expr(cond: &str, expr_start: usize, expr_end: usize) -> JsTsCondKind {
+    let before = cond[..expr_start].trim_end();
+    let after = cond[expr_end..].trim_start();
+    let is_prefix_negated =
+        (before.ends_with('!') && !before.ends_with("!!")) || before.ends_with("!(");
+
+    // `typeof x !== "string"` / `typeof x === "undefined"` / `typeof x === "string"`
+    if before.ends_with("typeof") {
+        if let Some((is_eq, rhs)) = strip_jsts_eq_op(after) {
+            if jsts_rhs_is_string_type(rhs) {
+                return if is_eq {
+                    JsTsCondKind::PositivePresence
+                } else {
+                    JsTsCondKind::NegatedAbsence
+                };
+            }
+            if jsts_rhs_is_undefined_type(rhs) {
+                return if is_eq {
+                    JsTsCondKind::NegatedAbsence
+                } else {
+                    JsTsCondKind::PositivePresence
+                };
+            }
+        }
+        return JsTsCondKind::ValueComparison;
+    }
+
+    // `x.length === 0` / `!x.length` / `x.length > 0`
+    if let Some(after_len) = after
+        .strip_prefix(".length")
+        .or_else(|| after.strip_prefix("?.length"))
+        .filter(|rest| rest.as_bytes().first().is_none_or(|b| !is_ident_byte(*b)))
+    {
+        let t_len = after_len.trim_start();
+        if is_prefix_negated {
+            return JsTsCondKind::NegatedAbsence;
+        }
+        if t_len.starts_with("=== 0")
+            || t_len.starts_with("== 0")
+            || t_len.starts_with("<= 0")
+            || t_len.starts_with("< 1")
+        {
+            return JsTsCondKind::NegatedAbsence;
+        }
+        if t_len.starts_with("> 0")
+            || t_len.starts_with(">= 1")
+            || t_len.starts_with("!== 0")
+            || t_len.starts_with("!= 0")
+        {
+            return JsTsCondKind::PositivePresence;
+        }
+        return JsTsCondKind::ValueComparison;
+    }
+
+    // Comparisons: `x === undefined`, `x == null`, `x.trim() === ""`, vs `x === "legacy"`
+    let after_chain = skip_js_member_chain(after).trim_start();
+    if let Some((is_eq, rhs)) = strip_jsts_eq_op(after_chain) {
+        if jsts_rhs_is_empty_or_nullish(rhs) {
+            return if is_eq {
+                JsTsCondKind::NegatedAbsence
+            } else {
+                JsTsCondKind::PositivePresence
+            };
+        }
+        return JsTsCondKind::ValueComparison;
+    }
+
+    if is_prefix_negated {
+        JsTsCondKind::NegatedAbsence
+    } else {
+        JsTsCondKind::PositivePresence
+    }
+}
+
+fn classify_jsts_if_cond_at(
+    stmt: &str,
+    expr_start: usize,
+    expr_end: usize,
+) -> Option<(JsTsCondKind, usize)> {
+    let (cond_open, cond_close) = find_enclosing_jsts_if_cond(stmt, expr_start, expr_end)?;
+    let cond = &stmt[cond_open + 1..cond_close];
+    let rel_start = expr_start - (cond_open + 1);
+    let rel_end = expr_end - (cond_open + 1);
+    Some((
+        classify_jsts_cond_expr(cond, rel_start, rel_end),
+        cond_close,
+    ))
+}
+
+fn collect_jsts_if_body_and_else(
+    stmt: &str,
+    cond_close: usize,
+    clean_lines: &[&str],
+    next_idx: usize,
+) -> (String, Option<String>) {
+    let after_cond = &stmt[cond_close + 1..];
+    if let Some((block, end_line, trailing)) =
+        collect_braced_block(after_cond, clean_lines, next_idx, 16, EnvDialect::JsTs)
+    {
+        let else_body =
+            extract_trailing_else_after(&trailing, end_line, clean_lines, EnvDialect::JsTs);
+        return (block, else_body);
+    }
+    let (single, end_line, trailing) =
+        collect_single_statement(after_cond, clean_lines, next_idx, 6, EnvDialect::JsTs);
+    let else_body = extract_trailing_else_after(&trailing, end_line, clean_lines, EnvDialect::JsTs);
+    (single, else_body)
 }
 
 fn jsts_body_fails(body: &str) -> bool {
@@ -1696,6 +2425,25 @@ fn jsts_body_fails(body: &str) -> bool {
         || body.contains("process.exit(")
         || body.contains("Deno.exit(")
         || body.contains("reject(")
+}
+
+fn jsts_body_exits_control_flow(body: &str) -> bool {
+    contains_token_word(body, "return")
+        || contains_token_word(body, "continue")
+        || contains_token_word(body, "break")
+}
+
+fn jsts_body_reassigns_alias(body: &str, alias: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = find_token_word(&body[start..], alias) {
+        let pos = start + rel;
+        let after = body[pos + alias.len()..].trim_start();
+        if after.starts_with('=') && !after.starts_with("==") {
+            return true;
+        }
+        start = pos + alias.len();
+    }
+    false
 }
 
 fn extract_jsts_binding_ident(before: &str) -> Option<String> {
@@ -1714,37 +2462,64 @@ fn extract_jsts_binding_ident(before: &str) -> Option<String> {
 fn jsts_alias_disposition(alias: &str, clean_lines: &[&str], start_idx: usize) -> AliasDisposition {
     let mut saw_optional = false;
     for (offset, line) in clean_lines.iter().skip(start_idx).take(12).enumerate() {
-        let Some(pos) = find_token_word(line, alias) else {
+        if find_token_word(line, alias).is_none() {
             continue;
-        };
-        // `if (!alias) throw ...` -> required!
-        {
-            let before = line[..pos].trim_end();
-            let after = line[pos + alias.len()..].trim_start();
-            let negated_if = (line.contains("if ") || line.contains("if("))
-                && (before.ends_with('!')
-                    || before.ends_with("!(")
-                    || after.starts_with("=== undefined")
-                    || after.starts_with("== null")
-                    || after.starts_with("=== null"));
-            if negated_if {
-                let body = jsts_if_body(line, clean_lines, start_idx + offset);
-                if jsts_body_fails(&body) {
-                    return AliasDisposition::Required;
+        }
+        let line_idx = start_idx + offset;
+        let (line_stmt, cur_start, cur_end, stmt_end_idx) =
+            statement_window(clean_lines, line_idx, EnvDialect::JsTs);
+        let slice = &line_stmt[cur_start..cur_end];
+        let mut search_from = 0;
+        while let Some(rel) = find_token_word(&slice[search_from..], alias) {
+            let pos = cur_start + search_from + rel;
+            let end = pos + alias.len();
+            search_from += rel + alias.len();
+
+            if let Some((cond_kind, cond_close)) = classify_jsts_if_cond_at(&line_stmt, pos, end) {
+                let (body, else_body) = collect_jsts_if_body_and_else(
+                    &line_stmt,
+                    cond_close,
+                    clean_lines,
+                    stmt_end_idx + 1,
+                );
+                let body_fails = jsts_body_fails(&body);
+                match cond_kind {
+                    JsTsCondKind::NegatedAbsence => {
+                        if body_fails {
+                            return AliasDisposition::Required;
+                        }
+                        if jsts_body_exits_control_flow(&body)
+                            || jsts_body_reassigns_alias(&body, alias)
+                            || else_body.as_deref().is_some_and(|eb| !jsts_body_fails(eb))
+                        {
+                            saw_optional = true;
+                        }
+                    }
+                    JsTsCondKind::PositivePresence => {
+                        if else_body.as_deref().is_some_and(jsts_body_fails) {
+                            return AliasDisposition::Required;
+                        }
+                        if !body_fails {
+                            saw_optional = true;
+                        }
+                    }
+                    JsTsCondKind::ValueComparison => {
+                        // Value checks like `if (token === "legacy")` are not optionality guards.
+                    }
                 }
-                saw_optional = true;
                 continue;
             }
-            if ((line.contains("if ") || line.contains("if(")) && !before.ends_with('!'))
-                || after.starts_with("??")
+
+            let before = line_stmt[..pos].trim_end();
+            let after = line_stmt[end..].trim_start();
+            if after.starts_with("??")
                 || after.starts_with("||")
                 || after.starts_with("?.")
-                || after.starts_with('?')
+                || (after.starts_with('?') && !after.starts_with("?."))
                 || after.starts_with("&&")
-                || after.starts_with("===")
-                || after.starts_with("!==")
                 || before.ends_with("Boolean(")
                 || before.ends_with("!!")
+                || jsts_is_nullish_or_empty_comparison(before, after)
             {
                 saw_optional = true;
             }
@@ -1757,19 +2532,22 @@ fn jsts_alias_disposition(alias: &str, clean_lines: &[&str], start_idx: usize) -
     }
 }
 
-fn match_jsts_alias_if(stmt: &str, js_aliases: &HashMap<String, String>) -> Option<(String, bool)> {
-    let trimmed = stmt.trim_start();
-    if !trimmed.starts_with("if ") && !trimmed.starts_with("if(") {
-        return None;
+fn match_jsts_alias_if(
+    stmt: &str,
+    js_aliases: &HashMap<String, String>,
+) -> Option<(String, JsTsCondKind, usize)> {
+    for (alias, env_var) in js_aliases {
+        let mut search_from = 0;
+        while let Some(rel) = find_token_word(&stmt[search_from..], alias) {
+            let pos = search_from + rel;
+            let end = pos + alias.len();
+            search_from = end;
+            if let Some((cond_kind, cond_close)) = classify_jsts_if_cond_at(stmt, pos, end) {
+                return Some((env_var.clone(), cond_kind, cond_close));
+            }
+        }
     }
-    let open = trimmed.find('(')?;
-    let close = find_matching_delim(trimmed, open, b'(', b')')?;
-    let cond = trimmed[open + 1..close].trim();
-    if let Some(rest) = cond.strip_prefix('!') {
-        let ident = rest.trim();
-        return js_aliases.get(ident).map(|var| (var.clone(), false));
-    }
-    js_aliases.get(cond).map(|var| (var.clone(), true))
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1803,6 +2581,9 @@ fn process_python_line(
 
     let accesses = find_python_env_accesses(stmt);
     for acc in accesses {
+        if acc.span_start < ctx.cur_start || acc.span_start >= ctx.cur_end {
+            continue;
+        }
         if ctx.active_guards.contains(&acc.var) {
             continue;
         }
@@ -1862,6 +2643,7 @@ enum PythonEnvKind {
 struct PythonEnvAccess {
     var: String,
     kind: PythonEnvKind,
+    span_start: usize,
 }
 
 fn find_python_env_accesses(stmt: &str) -> Vec<PythonEnvAccess> {
@@ -1884,6 +2666,7 @@ fn find_python_env_accesses(stmt: &str) -> Vec<PythonEnvAccess> {
                     out.push(PythonEnvAccess {
                         var: lit.to_owned(),
                         kind: PythonEnvKind::MembershipIn,
+                        span_start: i,
                     });
                     i = end_q + 1;
                     continue;
@@ -1912,6 +2695,7 @@ fn find_python_env_accesses(stmt: &str) -> Vec<PythonEnvAccess> {
                     out.push(PythonEnvAccess {
                         var,
                         kind: PythonEnvKind::OptionalGet,
+                        span_start: i,
                     });
                 }
                 i = close + 1;
@@ -1927,6 +2711,7 @@ fn find_python_env_accesses(stmt: &str) -> Vec<PythonEnvAccess> {
                     out.push(PythonEnvAccess {
                         var,
                         kind: PythonEnvKind::DirectIndex,
+                        span_start: i,
                     });
                 }
                 i = close + 1;
@@ -1944,7 +2729,7 @@ fn py_try_catches_keyerror(
     try_idx: usize,
     try_indent: usize,
 ) -> bool {
-    for offset in 1..=12 {
+    for offset in 1..=24 {
         let j = try_idx + offset;
         let Some(&line) = clean_lines.get(j) else {
             break;
@@ -1954,12 +2739,23 @@ fn py_try_catches_keyerror(
         }
         let l_indent = indents[j];
         if l_indent < try_indent {
-            return false;
+            break;
         }
-        if l_indent == try_indent && line.starts_with("except") {
-            return line.starts_with("except:")
-                || line.contains("KeyError")
-                || line.contains("Exception");
+        if l_indent == try_indent {
+            if line.starts_with("except") {
+                let catches_key_error = line.starts_with("except:")
+                    || line.contains("KeyError")
+                    || line.contains("Exception");
+                if catches_key_error {
+                    let body = collect_py_body(clean_lines, indents, j, l_indent);
+                    return !py_body_fails(&body);
+                }
+                continue;
+            }
+            if line.starts_with("else:") || line.starts_with("finally:") {
+                continue;
+            }
+            break;
         }
     }
     false
@@ -2053,6 +2849,33 @@ fn shell_closes_if(clean: &str) -> bool {
     clean == "fi" || clean.starts_with("fi ") || clean.starts_with("fi;")
 }
 
+fn shell_closes_inline_if(clean: &str) -> bool {
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'') {
+            i = skip_quoted_any(clean, i);
+            continue;
+        }
+        if bytes[i] == b';' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if clean[j..].starts_with("fi") {
+                let after = j + 2;
+                let end_ok = after >= bytes.len()
+                    || matches!(bytes[after], b' ' | b'\t' | b';' | b'&' | b'|' | b')');
+                if end_ok {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn process_shell_line(
     ctx: &LineCtx<'_>,
     shell_depth: &mut usize,
@@ -2072,25 +2895,65 @@ fn process_shell_line(
         }
     }
 
-    // 2. Conditional `[ -n ... ]` / `[[ -n ... ]]` / `[[ -v ... ]]` / `[ -z ... ]`.
-    if let Some((var, is_positive)) = find_shell_conditional_var(clean) {
+    // 2. Conditional `[ -n ... ]` / `[[ -n ... ]]` / `[[ -v ... ]]` / `[ -z ... ]` / `test ...`.
+    if let Some((var, is_positive, test_end)) = find_shell_conditional_var(clean) {
         if is_positive {
             if opens_if {
                 shell_guards.push(ShellIfGuard {
                     depth: *shell_depth,
                     vars: vec![var],
                 });
+            } else if let Some(or_body) =
+                collect_shell_short_circuit_body(&clean[test_end..], "||", ctx.clean_lines, ctx.idx)
+                && shell_body_fails(&or_body)
+                && !ctx.active_guards.contains(&var)
+                && ctx.is_added
+            {
+                push_finding(ctx.file, &var, ctx.raw_trimmed, findings);
             }
         } else {
             let body = if opens_if {
-                collect_shell_if_body(ctx.clean_lines, ctx.idx)
+                Some(collect_shell_if_body(ctx.clean_lines, ctx.idx))
             } else {
-                clean.to_owned()
+                collect_shell_short_circuit_body(&clean[test_end..], "&&", ctx.clean_lines, ctx.idx)
             };
-            if shell_body_fails(&body) && !ctx.active_guards.contains(&var) && ctx.is_added {
+            if let Some(body) = body
+                && shell_body_fails(&body)
+                && !ctx.active_guards.contains(&var)
+                && ctx.is_added
+            {
                 push_finding(ctx.file, &var, ctx.raw_trimmed, findings);
             }
         }
+    }
+
+    // Close one-line `if ...; then ...; fi` (or trailing `; fi`) on the same line.
+    if !shell_closes_if(clean) && shell_closes_inline_if(clean) {
+        shell_guards.retain(|g| g.depth < *shell_depth);
+        *shell_depth = shell_depth.saturating_sub(1);
+    }
+}
+
+fn collect_shell_short_circuit_body(
+    after_test: &str,
+    op: &str,
+    clean_lines: &[&str],
+    idx: usize,
+) -> Option<String> {
+    let trimmed = after_test.trim_start();
+    let rhs = trimmed.strip_prefix(op)?.trim_start();
+    if rhs.starts_with('{') && !rhs.contains('}') {
+        let mut out = rhs.to_owned();
+        for line in clean_lines.iter().skip(idx + 1).take(6) {
+            out.push(' ');
+            out.push_str(line);
+            if line.contains('}') {
+                break;
+            }
+        }
+        Some(out)
+    } else {
+        Some(rhs.to_owned())
     }
 }
 
@@ -2119,14 +2982,125 @@ fn find_shell_required_expansions(clean: &str) -> Vec<String> {
     out
 }
 
-fn find_shell_conditional_var(clean: &str) -> Option<(String, bool)> {
-    let is_positive = clean.contains("-n ") || clean.contains("[[ -v ") || clean.contains(" -v ");
-    let is_negative = clean.contains("-z ") || clean.contains("! -v ");
+/// Extract an actual shell test expression (`[[ ... ]]`, `[ ... ]`, or `test ...`)
+/// at a command boundary, returning `(inner_expr, negated_outer, end_byte_offset)`.
+fn extract_shell_test_expr(clean: &str) -> Option<(&str, bool, usize)> {
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    let mut at_cmd_start = true;
+    let mut negated = false;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if at_cmd_start {
+            // Command prefixes that precede the test command: `if`, `elif`, `!`.
+            if clean[i..].starts_with("if ") || clean[i..].starts_with("if\t") {
+                i += 2;
+                continue;
+            }
+            if clean[i..].starts_with("elif ") || clean[i..].starts_with("elif\t") {
+                i += 4;
+                continue;
+            }
+            if clean[i..].starts_with("! ") || clean[i..].starts_with("!\t") {
+                negated = !negated;
+                i += 1;
+                continue;
+            }
+
+            if clean[i..].starts_with("[[ ") || clean[i..].starts_with("[[\t") {
+                if let Some(rel_close) = clean[i + 2..].find("]]") {
+                    let inner = clean[i + 2..i + 2 + rel_close].trim();
+                    return Some((inner, negated, i + 2 + rel_close + 2));
+                }
+                return None;
+            }
+            if clean[i..].starts_with("[ ") || clean[i..].starts_with("[\t") {
+                if let Some(rel_close) = clean[i + 1..].find(" ]") {
+                    let inner = clean[i + 1..i + 1 + rel_close].trim();
+                    return Some((inner, negated, i + 1 + rel_close + 2));
+                }
+                return None;
+            }
+            if clean[i..].starts_with("test ") || clean[i..].starts_with("test\t") {
+                let start = i + 4;
+                let mut end = start;
+                while end < bytes.len() {
+                    if matches!(bytes[end], b'"' | b'\'') {
+                        end = skip_quoted_any(clean, end);
+                        continue;
+                    }
+                    if bytes[end] == b';'
+                        || clean[end..].starts_with("&&")
+                        || clean[end..].starts_with("||")
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                let inner = clean[start..end].trim();
+                return Some((inner, negated, end));
+            }
+            at_cmd_start = false;
+            negated = false;
+        }
+
+        if matches!(bytes[i], b'"' | b'\'') {
+            i = skip_quoted_any(clean, i);
+            continue;
+        }
+        if bytes[i] == b';' {
+            at_cmd_start = true;
+            negated = false;
+            i += 1;
+            continue;
+        }
+        if clean[i..].starts_with("&&") || clean[i..].starts_with("||") {
+            at_cmd_start = true;
+            negated = false;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_shell_conditional_var(clean: &str) -> Option<(String, bool, usize)> {
+    let (test_expr, negated_outer, test_end) = extract_shell_test_expr(clean)?;
+    let has_flag = |flag: &str| {
+        let mut start = 0;
+        while let Some(rel) = test_expr[start..].find(flag) {
+            let pos = start + rel;
+            let prev_ok = pos == 0 || test_expr.as_bytes()[pos - 1].is_ascii_whitespace();
+            if prev_ok {
+                return true;
+            }
+            start = pos + 1;
+        }
+        false
+    };
+
+    let has_neg_inside = test_expr.starts_with("! ") || test_expr.contains(" ! ");
+    let is_positive = has_flag("-n ") || has_flag("-v ");
+    let is_negative = has_flag("-z ");
     if !is_positive && !is_negative {
         return None;
     }
-    let var = extract_shell_var_in_test(clean)?;
-    Some((var, is_positive && !is_negative))
+    let var = extract_shell_var_in_test(test_expr)?;
+    let mut effective_positive = is_positive && !is_negative;
+    if has_neg_inside {
+        effective_positive = !effective_positive;
+    }
+    if negated_outer {
+        effective_positive = !effective_positive;
+    }
+    Some((var, effective_positive, test_end))
 }
 
 fn extract_shell_var_in_test(clean: &str) -> Option<String> {
@@ -2172,12 +3146,15 @@ fn extract_shell_var_in_test(clean: &str) -> Option<String> {
 
 fn collect_shell_if_body(clean_lines: &[&str], if_idx: usize) -> String {
     let mut out = String::new();
-    for line in clean_lines.iter().skip(if_idx).take(6) {
-        if shell_closes_if(line) {
+    for (offset, line) in clean_lines.iter().skip(if_idx).take(6).enumerate() {
+        if offset > 0 && shell_closes_if(line) {
             break;
         }
         out.push_str(line);
         out.push(' ');
+        if shell_closes_inline_if(line) {
+            break;
+        }
     }
     out
 }
@@ -2192,29 +3169,6 @@ fn shell_body_fails(body: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Quote & delimiter helpers
 // ---------------------------------------------------------------------------
-
-fn skip_double_quoted(s: &str, start: usize) -> usize {
-    let bytes = s.as_bytes();
-    let mut i = start + 1;
-    let mut escaped = false;
-    while i < bytes.len() {
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
 
 fn find_closing_quote(s: &str, start: usize, quote: u8) -> Option<usize> {
     let bytes = s.as_bytes();
@@ -2687,6 +3641,411 @@ mod tests {
         assert_eq!(
             env_vars(&analyze_non_js_non_rust_env_requirements(&[p_py])),
             vec!["PY_UTF8_REQ".to_string()]
+        );
+    }
+
+    #[test]
+    fn python_unchanged_context_is_not_reported_as_new_env_requirement() {
+        let p_ctx = "diff --git a/src/app.py b/src/app.py\n\
+--- a/src/app.py\n\
++++ b/src/app.py\n\
+@@ -1,2 +1,3 @@\n\
+ secret = os.environ[\"EXISTING_VAR\"]\n\
++print(\"ok\")\n"
+            .to_string();
+        assert_zero_env_and_no_escalation(
+            &analyze_non_js_non_rust_env_requirements(&[p_ctx]),
+            "python unchanged context line above added print",
+        );
+
+        let p_multiline_ctx = "diff --git a/src/app.py b/src/app.py\n\
+--- a/src/app.py\n\
++++ b/src/app.py\n\
+@@ -1,3 +1,4 @@\n\
+ cfg = {\n\
+     \"k\": os.environ[\"EXISTING_DICT\"],\n\
++    \"b\": 1,\n\
+ }\n"
+        .to_string();
+        assert_zero_env_and_no_escalation(
+            &analyze_non_js_non_rust_env_requirements(&[p_multiline_ctx]),
+            "python unchanged env inside multiline dict context",
+        );
+
+        let p_multiline_added = "diff --git a/src/app.py b/src/app.py\n\
+--- a/src/app.py\n\
++++ b/src/app.py\n\
+@@ -1,3 +1,4 @@\n\
+ val = (\n\
+     \"prefix\"\n\
++    + os.environ[\"ADDED_MULTILINE\"]\n\
+ )\n"
+        .to_string();
+        assert_eq!(
+            env_vars(&analyze_non_js_non_rust_env_requirements(&[
+                p_multiline_added
+            ])),
+            vec!["ADDED_MULTILINE".to_string()]
+        );
+    }
+
+    #[test]
+    fn non_returning_if_does_not_suppress_subsequent_required_env_in_rust_and_jsts() {
+        let p_ts_log = patch(
+            "src/db.ts",
+            &[
+                "if (!process.env.DATABASE_URL) {",
+                "  console.warn(\"missing\");",
+                "}",
+                "connect(process.env.DATABASE_URL);",
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_js_ts_breaking_changes(&[p_ts_log])),
+            vec!["DATABASE_URL".to_string()]
+        );
+
+        let p_ts_alias_log = patch(
+            "src/db.ts",
+            &[
+                "const db = process.env.DATABASE_URL_ALIAS;",
+                "if (!db) { console.warn(\"missing\"); }",
+                "connect(db);",
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_js_ts_breaking_changes(&[p_ts_alias_log])),
+            vec!["DATABASE_URL_ALIAS".to_string()]
+        );
+
+        let p_rs_log = patch(
+            "src/db.rs",
+            &[
+                r#"if std::env::var("API_KEY").is_err() {"#,
+                r#"    warn!("missing");"#,
+                "}",
+                r#"let k = std::env::var("API_KEY").expect("req");"#,
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_rust_env_requirements(&[p_rs_log])),
+            vec!["API_KEY".to_string()]
+        );
+
+        // Returning guards remain optional.
+        let p_ts_ret = patch(
+            "src/db.ts",
+            &[
+                "if (!process.env.OPT_URL) { return; }",
+                "connect(process.env.OPT_URL);",
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_js_ts_breaking_changes(&[p_ts_ret]),
+            "ts early return guard",
+        );
+
+        let p_rs_ret = patch(
+            "src/db.rs",
+            &[
+                r#"if std::env::var("OPT_KEY").is_err() {"#,
+                "    return Ok(());",
+                "}",
+                r#"let k = std::env::var("OPT_KEY").expect("checked");"#,
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_rust_env_requirements(&[p_rs_ret]),
+            "rust early return guard",
+        );
+    }
+
+    #[test]
+    fn rust_match_and_if_let_required_vs_optional_env() {
+        let p_req = patch(
+            "src/cfg.rs",
+            &[
+                r#"let x = match mode { A => std::env::var("REQ_ARM").expect("req"), _ => String::new() };"#,
+                r#"let a = match std::env::var("REQ_RET_ERR") { Ok(v) => v, Err(e) => return Err(e.into()) };"#,
+                r#"let b = match std::env::var("REQ_BAIL") {"#,
+                r#"    Ok(v) => v,"#,
+                r#"    Err(_) => {"#,
+                r#"        bail!("missing REQ_BAIL");"#,
+                r#"    }"#,
+                r#"};"#,
+                r#"let c = match std::env::var("REQ_EXIT") { Ok(v) => v, Err(_) => process::exit(1) };"#,
+                r#"if let Err(_) = std::env::var("REQ_IF_LET_ERR_PANIC") { panic!("missing"); }"#,
+                r#"if let Err(_) = std::env::var("REQ_IF_LET_ERR_BAIL") { bail!("missing"); }"#,
+                r#"if let Ok(v) = std::env::var("REQ_IF_LET_OK_ELSE") {"#,
+                r#"    use_it(v);"#,
+                r#"} else {"#,
+                r#"    return Err(anyhow!("missing"));"#,
+                r#"}"#,
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_rust_env_requirements(&[p_req])),
+            vec![
+                "REQ_ARM".to_string(),
+                "REQ_RET_ERR".to_string(),
+                "REQ_BAIL".to_string(),
+                "REQ_EXIT".to_string(),
+                "REQ_IF_LET_ERR_PANIC".to_string(),
+                "REQ_IF_LET_ERR_BAIL".to_string(),
+                "REQ_IF_LET_OK_ELSE".to_string(),
+            ]
+        );
+
+        let p_opt = patch(
+            "src/cfg.rs",
+            &[
+                r#"let a = match std::env::var("OPT_MATCH") {"#,
+                r#"    Ok(v) => { if v.is_empty() { return Err("bad"); } v },"#,
+                r#"    Err(_) => "default".to_string(),"#,
+                r#"};"#,
+                r#"if let Ok(v) = std::env::var("OPT_IF_LET_ELSE") {"#,
+                r#"    use_it(v);"#,
+                r#"} else {"#,
+                r#"    use_default();"#,
+                r#"}"#,
+                r#"if let Err(_) = std::env::var("OPT_IF_LET_ERR_RET") {"#,
+                r#"    return Ok(());"#,
+                r#"}"#,
+                r#"let _ = std::env::var("OPT_IF_LET_ERR_RET").expect("checked");"#,
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_rust_env_requirements(&[p_opt]),
+            "rust match and if-let optional controls",
+        );
+    }
+
+    #[test]
+    fn jsts_alias_disposition_typeof_length_and_literal_comparison() {
+        let p_req = patch(
+            "src/auth.ts",
+            &[
+                "const a = process.env.REQ_TYPEOF;",
+                "if (typeof a !== \"string\") {",
+                "  throw new Error(\"missing\");",
+                "}",
+                "const b = process.env.REQ_LEN_ZERO;",
+                "if (b.length === 0) throw new Error(\"empty\");",
+                "const c = process.env.REQ_NOT_LEN;",
+                "if (!c.length) {",
+                "  throw new Error(\"empty\");",
+                "}",
+                "const token = process.env.REQ_LEGACY;",
+                "if (token === \"legacy\") {",
+                "  migrate(token);",
+                "}",
+                "connect(token);",
+                "const d = process.env.REQ_POS_ELSE;",
+                "if (d) {",
+                "  use(d);",
+                "} else {",
+                "  throw new Error(\"missing\");",
+                "}",
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_js_ts_breaking_changes(&[p_req])),
+            vec![
+                "REQ_TYPEOF".to_string(),
+                "REQ_LEN_ZERO".to_string(),
+                "REQ_NOT_LEN".to_string(),
+                "REQ_LEGACY".to_string(),
+                "REQ_POS_ELSE".to_string(),
+            ]
+        );
+
+        let p_opt = patch(
+            "src/auth.ts",
+            &[
+                "const a = process.env.OPT_TYPEOF;",
+                "if (typeof a === \"string\") { use(a); }",
+                "const b = process.env.OPT_LEN;",
+                "if (b && b.length > 0) { use(b); }",
+                "const c = process.env.OPT_TYPEOF_RET;",
+                "if (typeof c !== \"string\") return;",
+                "use(c);",
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_js_ts_breaking_changes(&[p_opt]),
+            "ts alias optional typeof/length controls",
+        );
+    }
+
+    #[test]
+    fn bounded_if_and_else_block_window_ignores_unrelated_later_failures() {
+        let p_ts = patch(
+            "src/ci.ts",
+            &[
+                "if (!process.env.GITHUB_STEP_SUMMARY) return;",
+                "if (!isValid) {",
+                "  throw new Error(\"unrelated\");",
+                "}",
+                "if (!process.env.OPT_BRACED) {",
+                "  return;",
+                "}",
+                "throw new Error(\"also unrelated\");",
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_js_ts_breaking_changes(&[p_ts]),
+            "ts bounded if body ignores later throw",
+        );
+
+        let p_rs = patch(
+            "src/ci.rs",
+            &[
+                r#"if std::env::var("OPT_RS_ERR").is_err() {"#,
+                "    return Ok(());",
+                "}",
+                "if bad {",
+                r#"    return Err(anyhow!("unrelated"));"#,
+                "}",
+                r#"let Ok(v) = std::env::var("OPT_LET_ELSE") else {"#,
+                "    return Ok(());",
+                "};",
+                r#"return Err(anyhow!("unrelated"));"#,
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_rust_env_requirements(&[p_rs]),
+            "rust bounded block ignores later return Err",
+        );
+    }
+
+    #[test]
+    fn python_try_except_multiple_clauses_raise_and_else_scope() {
+        let p_req = patch(
+            "src/cfg.py",
+            &[
+                "try:",
+                "    token = os.environ[\"REQ_RERAISE\"]",
+                "except KeyError as exc:",
+                "    raise RuntimeError(\"missing\") from exc",
+                "try:",
+                "    num = int(os.environ[\"REQ_SECOND_RAISE\"])",
+                "except ValueError:",
+                "    num = 0",
+                "except KeyError:",
+                "    raise",
+                "if os.environ.get(\"REQ_IN_ELSE\"):",
+                "    use(os.environ[\"REQ_IN_ELSE\"])",
+                "else:",
+                "    fallback = os.environ[\"REQ_IN_ELSE\"]",
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_non_js_non_rust_env_requirements(&[p_req])),
+            vec![
+                "REQ_RERAISE".to_string(),
+                "REQ_SECOND_RAISE".to_string(),
+                "REQ_IN_ELSE".to_string(),
+            ]
+        );
+
+        let p_opt = patch(
+            "src/cfg.py",
+            &[
+                "try:",
+                "    num = int(os.environ[\"OPT_SECOND_RECOVER\"])",
+                "except ValueError:",
+                "    raise RuntimeError(\"bad int\")",
+                "except KeyError:",
+                "    num = 0",
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_non_js_non_rust_env_requirements(&[p_opt]),
+            "python second except KeyError recovers",
+        );
+    }
+
+    #[test]
+    fn shell_short_circuit_test_requirement_and_oneline_if_scope() {
+        let p_req = patch(
+            "scripts/deploy.sh",
+            &[
+                r#"[ -n "${API_KEY:-}" ] || exit 1"#,
+                r#"[[ -n "${API_KEY_DBL:-}" ]] || exit 1"#,
+                r#"test -n "${API_KEY_TEST:-}" || die "missing""#,
+                r#"if [ -n "${LEAK_CHECK:-}" ]; then echo "ok"; fi"#,
+                r#": "${LEAK_CHECK:?required}""#,
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_non_js_non_rust_env_requirements(&[p_req])),
+            vec![
+                "API_KEY".to_string(),
+                "API_KEY_DBL".to_string(),
+                "API_KEY_TEST".to_string(),
+                "LEAK_CHECK".to_string(),
+            ]
+        );
+
+        let p_opt = patch(
+            "scripts/deploy.sh",
+            &[
+                r#"grep -z "$PATTERN_VAR" file.txt || exit 1"#,
+                r#"[ -n "${OPT_SH:-}" ] || return 0"#,
+                r#"if [ -z "${OPT_ONELINE:-}" ]; then return 0; fi"#,
+                r#"other_cmd || exit 1"#,
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_non_js_non_rust_env_requirements(&[p_opt]),
+            "shell grep -z and optional short-circuit controls",
+        );
+    }
+
+    #[test]
+    fn jsts_aliased_destructuring_tracks_local_alias() {
+        let p_opt = patch(
+            "src/ci.ts",
+            &[
+                "const { GITHUB_STEP_SUMMARY: summary } = process.env;",
+                "if (summary) {",
+                "  fs.appendFileSync(summary, line);",
+                "}",
+            ],
+        );
+        assert_zero_env_and_no_escalation(
+            &analyze_js_ts_breaking_changes(&[p_opt]),
+            "ts aliased destructuring optional guard",
+        );
+
+        let p_req = patch(
+            "src/ci.ts",
+            &[
+                "const { API_SECRET: secret, DB_URL: dbUrl } = process.env;",
+                "if (!secret) {",
+                "  throw new Error(\"missing secret\");",
+                "}",
+                "connect(dbUrl);",
+            ],
+        );
+        assert_eq!(
+            env_vars(&analyze_js_ts_breaking_changes(&[p_req])),
+            vec!["API_SECRET".to_string(), "DB_URL".to_string()]
+        );
+    }
+
+    #[test]
+    fn unified_diff_triple_plus_inside_hunk_is_not_skipped_as_header() {
+        let p = "diff --git a/src/counter.ts b/src/counter.ts\n\
+--- a/src/counter.ts\n\
++++ b/src/counter.ts\n\
+@@ -1,2 +1,3 @@\n\
+ let counter = 0;\n\
++++counter; const v = process.env.TRIPLE_PLUS_REQ;\n"
+            .to_string();
+        assert_eq!(
+            env_vars(&analyze_js_ts_breaking_changes(&[p])),
+            vec!["TRIPLE_PLUS_REQ".to_string()]
         );
     }
 }
