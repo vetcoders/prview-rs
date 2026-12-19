@@ -11647,13 +11647,17 @@ mod tests {
             "expected only 2 SymlinkProvenance (base+target) + 2 changed_opaque OpaqueReturnAutoTraits (base+target), not 40+ multiplied unknowns: {:?}",
             delta.unknown
         );
-        assert_eq!(
-            delta
-                .unknown
+        let symlink_findings: Vec<_> = delta
+            .unknown
+            .iter()
+            .filter(|finding| finding.identity.name == "SymlinkProvenance")
+            .collect();
+        assert_eq!(symlink_findings.len(), 2);
+        assert!(
+            symlink_findings
                 .iter()
-                .filter(|finding| finding.identity.name == "SymlinkProvenance")
-                .count(),
-            2
+                .all(|finding| finding.identity.crate_name == "macros"),
+            "macros/schema.json must be attributed to local owner macros, not api: {symlink_findings:?}"
         );
         assert_eq!(
             delta
@@ -11663,5 +11667,269 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_scope_symlink_target_mutation_remains_reported_without_explosion() {
+        use std::fmt::Write as _;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = git2::Repository::init(tmp.path()).unwrap();
+        let signature = git2::Signature::now("Test", "test@test.com").unwrap();
+
+        fs::create_dir_all(tmp.path().join("api/src")).unwrap();
+        fs::create_dir_all(tmp.path().join("macros/src")).unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"api\", \"macros\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(
+            tmp.path().join("api/Cargo.toml"),
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("macros/Cargo.toml"),
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("macros/src/lib.rs"),
+            "#[proc_macro_derive(Expose)]\npub fn expose(_: proc_macro::TokenStream) -> proc_macro::TokenStream { proc_macro::TokenStream::new() }\n",
+        )
+        .unwrap();
+        let mut api_src = String::new();
+        for i in 0..10 {
+            let _ = writeln!(
+                api_src,
+                "#[derive(macros::Expose)]\npub struct Item{i}(pub u8);\npub async fn steady_{i}() {{}}\n"
+            );
+        }
+        fs::write(tmp.path().join("api/src/lib.rs"), &api_src).unwrap();
+        std::os::unix::fs::symlink(
+            "../../outside-repo/v1.json",
+            tmp.path().join("macros/schema.json"),
+        )
+        .unwrap();
+
+        let mut index = git.index().unwrap();
+        for rel in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "api/Cargo.toml",
+            "api/src/lib.rs",
+            "macros/Cargo.toml",
+            "macros/src/lib.rs",
+            "macros/schema.json",
+        ] {
+            index.add_path(Path::new(rel)).unwrap();
+        }
+        index.write().unwrap();
+        let base_tree_id = index.write_tree().unwrap();
+        let base_tree = git.find_tree(base_tree_id).unwrap();
+        let base_oid = git
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "base",
+                &base_tree,
+                &[],
+            )
+            .unwrap();
+        drop(base_tree);
+
+        // Mutate ONLY the in-scope symlink target between base and target.
+        fs::remove_file(tmp.path().join("macros/schema.json")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../outside-repo/v2.json",
+            tmp.path().join("macros/schema.json"),
+        )
+        .unwrap();
+        let mut index = git.index().unwrap();
+        index.add_path(Path::new("macros/schema.json")).unwrap();
+        index.write().unwrap();
+        let target_tree_id = index.write_tree().unwrap();
+        let target_tree = git.find_tree(target_tree_id).unwrap();
+        let parent = git.find_commit(base_oid).unwrap();
+        let target_oid = git
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "mutate symlink target",
+                &target_tree,
+                &[&parent],
+            )
+            .unwrap();
+        drop(target_tree);
+        drop(parent);
+        drop(git);
+
+        let repo = Repository::open(tmp.path()).unwrap();
+        let delta = compare_rust_api_revisions(
+            &repo,
+            &[make_diff_with_ids(
+                base_oid.to_string(),
+                target_oid.to_string(),
+                Vec::new(),
+            )],
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            delta.unknown.len(),
+            2,
+            "mutating an in-scope symlink target must remain visible as base+target SymlinkProvenance without exploding across steady items: {:?}",
+            delta.unknown
+        );
+        assert!(delta.unknown.iter().all(|finding| {
+            finding.identity.name == "SymlinkProvenance"
+                && finding.identity.crate_name == "macros"
+                && finding
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("macros/schema.json"))
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_package_nested_and_stem_modules_detect_api_changes_with_unrelated_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = git2::Repository::init(tmp.path()).unwrap();
+        let signature = git2::Signature::now("Test", "test@test.com").unwrap();
+
+        fs::create_dir_all(tmp.path().join("outer")).unwrap();
+        fs::create_dir_all(tmp.path().join("foo")).unwrap();
+        fs::create_dir_all(tmp.path().join(".grok/skills")).unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(
+            tmp.path().join("lib.rs"),
+            "pub mod outer { pub mod inner; }\npub mod foo;\npub async fn steady() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("outer/inner.rs"),
+            "pub fn removed_fn() {}\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join("foo.rs"), "pub mod bar;\n").unwrap();
+        fs::write(
+            tmp.path().join("foo/bar.rs"),
+            "pub fn existing_fn() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../outside-repo/codescribe",
+            tmp.path().join(".grok/skills/codescribe"),
+        )
+        .unwrap();
+
+        let mut index = git.index().unwrap();
+        for rel in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "lib.rs",
+            "outer/inner.rs",
+            "foo.rs",
+            "foo/bar.rs",
+            ".grok/skills/codescribe",
+        ] {
+            index.add_path(Path::new(rel)).unwrap();
+        }
+        index.write().unwrap();
+        let base_tree_id = index.write_tree().unwrap();
+        let base_tree = git.find_tree(base_tree_id).unwrap();
+        let base_oid = git
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "base",
+                &base_tree,
+                &[],
+            )
+            .unwrap();
+        drop(base_tree);
+
+        fs::write(tmp.path().join("outer/inner.rs"), "// removed_fn deleted\n").unwrap();
+        fs::write(
+            tmp.path().join("foo/bar.rs"),
+            "pub fn existing_fn() -> u64 { 1 }\npub fn added_fn() {}\n",
+        )
+        .unwrap();
+        let mut index = git.index().unwrap();
+        for rel in ["outer/inner.rs", "foo/bar.rs"] {
+            index.add_path(Path::new(rel)).unwrap();
+        }
+        index.write().unwrap();
+        let target_tree_id = index.write_tree().unwrap();
+        let target_tree = git.find_tree(target_tree_id).unwrap();
+        let parent = git.find_commit(base_oid).unwrap();
+        let target_oid = git
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "update root submodules",
+                &target_tree,
+                &[&parent],
+            )
+            .unwrap();
+        drop(target_tree);
+        drop(parent);
+        drop(git);
+
+        let repo = Repository::open(tmp.path()).unwrap();
+        let delta = compare_rust_api_revisions(
+            &repo,
+            &[make_diff_with_ids(
+                base_oid.to_string(),
+                target_oid.to_string(),
+                Vec::new(),
+            )],
+        )
+        .unwrap()
+        .unwrap();
+
+        let counts = delta.counts();
+        assert_eq!(
+            counts.removed, 1,
+            "outer::inner::removed_fn removal must be detected: {:?}",
+            delta.removed
+        );
+        assert_eq!(
+            counts.changed, 1,
+            "foo::bar::existing_fn signature change must be detected: {:?}",
+            delta.changed
+        );
+        assert_eq!(
+            counts.added, 1,
+            "foo::bar::added_fn addition must be detected: {:?}",
+            delta.added
+        );
+        assert_eq!(
+            counts.unknown, 2,
+            "editing root submodules in-scope must invalidate steady's opaque digest cleanly (base+target) without unrelated symlink explosion: {:?}",
+            delta.unknown
+        );
+        assert!(
+            delta
+                .unknown
+                .iter()
+                .all(|finding| finding.identity.name == "OpaqueReturnAutoTraits")
+        );
+        assert_eq!(delta.diagnostics.len(), 1);
+        assert!(delta.diagnostics[0].contains(".grok/skills/codescribe"));
     }
 }

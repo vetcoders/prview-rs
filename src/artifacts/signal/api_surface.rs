@@ -820,7 +820,7 @@ struct SnapshotBuilder<'a> {
     reexports: Vec<RustApiReexport>,
     unknowns: Vec<RustApiUnknown>,
     diagnostics: Vec<String>,
-    cargo_relevant_symlink_owners: Vec<(CargoInputSet, Option<String>)>,
+    cargo_relevant_symlink_owners: Vec<SymlinkOwner>,
     symbols: BTreeMap<SymbolKey, Vec<RawSymbol>>,
     uses: Vec<UseEdge>,
     private_uses: Vec<UseEdge>,
@@ -1474,12 +1474,20 @@ impl<'a> SnapshotBuilder<'a> {
             if already_reported {
                 continue;
             }
-            if let Some((_, crate_name)) = self
+            let owner = self
                 .cargo_relevant_symlink_owners
                 .iter()
-                .find(|(scope, _)| scope.covers_path(&path))
-            {
-                let crate_name = crate_name.clone();
+                .filter(|owner| {
+                    path_is_within(&path, &owner.package_dir) && owner.scope.covers_path(&path)
+                })
+                .max_by_key(|owner| owner.package_dir.len())
+                .or_else(|| {
+                    self.cargo_relevant_symlink_owners
+                        .iter()
+                        .find(|owner| owner.scope.covers_path(&path))
+                });
+            if let Some(owner) = owner {
+                let crate_name = owner.crate_name.clone();
                 self.unknown(
                     RustApiUnknownKind::SymlinkProvenance,
                     crate_name.as_deref(),
@@ -8113,21 +8121,6 @@ fn reject_unresolved_symlinks_at_paths<'a>(
     Ok(())
 }
 
-#[cfg(test)]
-fn reject_unresolved_symlinks_in_entries<'a>(
-    entries: impl IntoIterator<Item = (&'a String, &'a RevisionEntry)>,
-) -> Result<(), String> {
-    if let Some((path, _)) = entries
-        .into_iter()
-        .find(|(_, entry)| is_live_symlink_entry(entry))
-    {
-        return Err(format!(
-            "tracked symlink {path} has unresolved target provenance"
-        ));
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ExternalDependencySpec {
     package: String,
@@ -9773,7 +9766,6 @@ fn opaque_implementation_digest(
     opaque_implementation_preconditions(source, inventory, manifests, allowed)?;
     let mut model = CargoInputModel::new(source, inventory, manifests, allowed);
     let scope = model.scope(allowed);
-    reject_unresolved_symlinks_in_entries(scope.entries(inventory))?;
     model.opaque_digest(&scope)
 }
 
@@ -9849,7 +9841,6 @@ fn proc_macro_implementation_digest(
     let substrate = ProcMacroSubstrate::new(source, inventory, manifests, allowed)?;
     let mut model = CargoInputModel::new(source, inventory, manifests, allowed);
     let scope = model.scope(allowed);
-    reject_unresolved_symlinks_in_entries(scope.entries(inventory))?;
     Ok(substrate.digest(&model, &scope))
 }
 
@@ -10137,9 +10128,15 @@ fn package_crate_name_for_manifest(manifest: &toml::Value) -> Option<String> {
     ))
 }
 
+struct SymlinkOwner {
+    package_dir: String,
+    scope: CargoInputSet,
+    crate_name: Option<String>,
+}
+
 struct PackageImplementationOutcome {
     digests: BTreeMap<String, PackageImplementationDigests>,
-    symlink_owners: Vec<(CargoInputSet, Option<String>)>,
+    symlink_owners: Vec<SymlinkOwner>,
 }
 
 #[cfg(test)]
@@ -10184,7 +10181,11 @@ fn package_implementation_digests_with_scopes(
             .parsed
             .get(&manifest)
             .and_then(package_crate_name_for_manifest);
-        symlink_owners.push((model.bounded_symlink_scope(&manifest), crate_name));
+        symlink_owners.push(SymlinkOwner {
+            package_dir: parent_manifest_dir(&manifest),
+            scope: model.bounded_symlink_scope(&manifest),
+            crate_name,
+        });
         let scope = model.scope(&BTreeSet::from([manifest.clone()]));
         let package = match by_scope.get(&scope) {
             Some(package) => package.clone(),
@@ -10268,6 +10269,10 @@ impl CargoInputSet {
 
     fn covers_path(&self, path: &str) -> bool {
         self.covers_subtree(path)
+            || self
+                .subtrees
+                .iter()
+                .any(|root| is_proper_ancestor(path, root))
             || self
                 .files
                 .iter()
@@ -10595,16 +10600,14 @@ impl<'a> CargoInputModel<'a> {
                 }
             }
             if file_dir.is_empty() {
-                for module_path in &scan.module_declarations {
-                    if let Some((name, ancestors)) = module_path.split_last()
-                        && ancestors.is_empty()
-                    {
-                        for suffix in [format!("{name}.rs"), format!("{name}/mod.rs")] {
-                            if inventory.get(&suffix).is_some_and(is_live_regular_entry) {
-                                walk.add_module_root(inventory, suffix, false);
-                            }
-                        }
-                    }
+                for candidate in module_declaration_candidates(
+                    inventory,
+                    &file,
+                    &file_dir,
+                    &package_dir,
+                    &scan.module_declarations,
+                ) {
+                    walk.add_module_root(inventory, candidate, false);
                 }
             }
         }
@@ -10655,42 +10658,13 @@ impl<'a> CargoInputModel<'a> {
                     rest,
                 ));
             }
-            let stem_base = Path::new(&file)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .filter(|stem| !matches!(*stem, "lib" | "main" | "mod" | "build"))
-                .and_then(|stem| safe_join_repo_path(&file_dir, stem).ok());
-            for module_path in &scan.module_declarations {
-                let Some((name, ancestors)) = module_path.split_last() else {
-                    continue;
-                };
-                let mut bases = vec![file_dir.clone()];
-                if let Some(base) = &stem_base {
-                    bases.push(base.clone());
-                }
-                bases.push(package_dir.to_owned());
-                bases.sort();
-                bases.dedup();
-                for base in bases {
-                    let base = if ancestors.is_empty() {
-                        base
-                    } else {
-                        safe_join_repo_path(&base, &ancestors.join("/"))
-                            .expect("parser-derived inline module path stays repository-relative")
-                    };
-                    for suffix in [format!("{name}.rs"), format!("{name}/mod.rs")] {
-                        let candidate = safe_join_repo_path(&base, &suffix)
-                            .expect("parser-derived module name stays repository-relative");
-                        if self
-                            .inventory
-                            .get(&candidate)
-                            .is_some_and(is_live_regular_entry)
-                        {
-                            pending.push(candidate);
-                        }
-                    }
-                }
-            }
+            pending.extend(module_declaration_candidates(
+                self.inventory,
+                &file,
+                &file_dir,
+                package_dir,
+                &scan.module_declarations,
+            ));
         }
         Ok(closure)
     }
@@ -10983,6 +10957,53 @@ fn path_attribute_candidates(
             .filter(|(path, entry)| path.ends_with(&suffix) && is_live_regular_entry(entry))
             .map(|(path, _)| path.clone()),
     );
+    candidates
+}
+
+/// Revision-backed candidate files for external `mod name;` declarations in
+/// `file`, accounting for inline module ancestry (`mod outer { mod inner; }`),
+/// non-root file stems (`foo.rs` -> `foo/bar.rs`), and the owning package dir.
+fn module_declaration_candidates(
+    inventory: &BTreeMap<String, RevisionEntry>,
+    file: &str,
+    file_dir: &str,
+    package_dir: &str,
+    module_declarations: &[Vec<String>],
+) -> Vec<String> {
+    let stem_base = Path::new(file)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !matches!(*stem, "lib" | "main" | "mod" | "build"))
+        .and_then(|stem| safe_join_repo_path(file_dir, stem).ok());
+    let mut bases = vec![file_dir.to_owned()];
+    if let Some(base) = stem_base {
+        bases.push(base);
+    }
+    bases.push(package_dir.to_owned());
+    bases.sort();
+    bases.dedup();
+
+    let mut candidates = Vec::new();
+    for module_path in module_declarations {
+        let Some((name, ancestors)) = module_path.split_last() else {
+            continue;
+        };
+        for base in &bases {
+            let base = if ancestors.is_empty() {
+                base.clone()
+            } else {
+                safe_join_repo_path(base, &ancestors.join("/"))
+                    .expect("parser-derived inline module path stays repository-relative")
+            };
+            for suffix in [format!("{name}.rs"), format!("{name}/mod.rs")] {
+                let candidate = safe_join_repo_path(&base, &suffix)
+                    .expect("parser-derived module name stays repository-relative");
+                if inventory.get(&candidate).is_some_and(is_live_regular_entry) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
     candidates
 }
 
@@ -20077,12 +20098,13 @@ mod tests {
 
     #[test]
     fn implementation_proofs_reject_unresolved_tracked_symlinks() {
-        let source = MemorySource::new(&[
+        let base_files: &[(&str, &[u8])] = &[
             (
                 "Cargo.toml",
                 b"[workspace]\nmembers=['api','macros']\nresolver='2'\n",
             ),
             ("Cargo.lock", b"version = 4\n"),
+            (".cargo/config.toml", b"[build]\njobs = 1\n"),
             (
                 "api/Cargo.toml",
                 b"[package]\nname='api'\nversion='0.0.0'\n[lib]\npath='src/lib.rs'\n[dependencies]\nmacros={path='../macros'}\n",
@@ -20100,31 +20122,505 @@ mod tests {
                 b"#[proc_macro_attribute] pub fn expose(_: proc_macro::TokenStream, input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }\n",
             ),
             ("macros/schema.json", b"../../outside-repo/schema.json"),
-        ]);
-        let mut inventory = source
-            .entries()
-            .into_iter()
-            .map(|entry| (entry.path.clone(), entry))
-            .collect::<BTreeMap<_, _>>();
-        let symlink = inventory.get_mut("macros/schema.json").unwrap();
-        symlink.kind = RevisionEntryKind::Symlink;
-        symlink.mode = 0o120000;
-        symlink.state = RevisionEntryState::NonRegular {
-            kind: RevisionEntryKind::Symlink,
-        };
+        ];
         let manifests = vec![
             "Cargo.toml".to_owned(),
             "api/Cargo.toml".to_owned(),
             "macros/Cargo.toml".to_owned(),
         ];
         let allowed = BTreeSet::from(["api/Cargo.toml".to_owned(), "macros/Cargo.toml".to_owned()]);
-        let macro_error =
+
+        // Tracked symlinks on manifest, lock, or Cargo config paths fail
+        // preconditions and mark package implementation digests unresolved.
+        for authority_path in ["Cargo.lock", ".cargo/config.toml", "macros/Cargo.toml"] {
+            let mut source = MemorySource::new(base_files);
+            source.states.insert(
+                authority_path.to_owned(),
+                RevisionEntryState::NonRegular {
+                    kind: RevisionEntryKind::Symlink,
+                },
+            );
+            let inventory = inventory_of(&source);
+            assert!(
+                opaque_implementation_preconditions(&source, &inventory, &manifests, &allowed)
+                    .is_err(),
+                "opaque preconditions must reject symlink at {authority_path}"
+            );
+            assert!(
+                opaque_implementation_digest(&source, &inventory, &manifests, &allowed).is_err(),
+                "opaque digest must reject symlink at {authority_path}"
+            );
+            assert!(
+                proc_macro_implementation_digest(&source, &inventory, &manifests, &allowed)
+                    .is_err(),
+                "proc-macro digest must reject symlink at {authority_path}"
+            );
+            let outcome = package_implementation_digests_with_scopes(
+                &source, &inventory, &manifests, &allowed,
+            );
+            let api_digests = &outcome.digests["api/Cargo.toml"];
+            assert!(
+                api_digests.opaque_implementation.starts_with("unresolved:"),
+                "api opaque digest must be unresolved for symlink {authority_path}: {api_digests:?}"
+            );
+            assert!(
+                api_digests.macro_implementation.starts_with("unresolved:"),
+                "api macro digest must be unresolved for symlink {authority_path}: {api_digests:?}"
+            );
+            assert!(
+                api_digests.macro_invocation.starts_with("unresolved:"),
+                "api macro invocation digest must be unresolved for symlink {authority_path}: {api_digests:?}"
+            );
+        }
+
+        // An ancestor directory symlink above a Cargo config is rejected by
+        // reject_unresolved_symlinks_at_paths during preconditions.
+        {
+            let mut source = MemorySource::new(base_files);
+            source.states.insert(
+                ".cargo".to_owned(),
+                RevisionEntryState::NonRegular {
+                    kind: RevisionEntryKind::Symlink,
+                },
+            );
+            let inventory = inventory_of(&source);
+            let opaque_err =
+                opaque_implementation_preconditions(&source, &inventory, &manifests, &allowed)
+                    .unwrap_err();
+            assert!(
+                opaque_err.contains("tracked symlink .cargo"),
+                "{opaque_err}"
+            );
+            let macro_err =
+                proc_macro_implementation_digest(&source, &inventory, &manifests, &allowed)
+                    .unwrap_err();
+            assert!(macro_err.contains("tracked symlink .cargo"), "{macro_err}");
+        }
+
+        // A tracked symlink inside a package directory (not manifest/lock/config)
+        // does not poison implementation proofs; production keeps sha256 digests
+        // and records a single SymlinkProvenance unknown owned by the local crate.
+        let mut source = MemorySource::new(base_files);
+        source.states.insert(
+            "macros/schema.json".to_owned(),
+            RevisionEntryState::NonRegular {
+                kind: RevisionEntryKind::Symlink,
+            },
+        );
+        let inventory = inventory_of(&source);
+        opaque_implementation_preconditions(&source, &inventory, &manifests, &allowed).unwrap();
+        assert!(
+            opaque_implementation_digest(&source, &inventory, &manifests, &allowed)
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert!(
             proc_macro_implementation_digest(&source, &inventory, &manifests, &allowed)
-                .unwrap_err();
-        assert!(macro_error.contains("tracked symlink macros/schema.json"));
-        let opaque_error =
-            opaque_implementation_digest(&source, &inventory, &manifests, &allowed).unwrap_err();
-        assert!(opaque_error.contains("tracked symlink macros/schema.json"));
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        let outcome =
+            package_implementation_digests_with_scopes(&source, &inventory, &manifests, &allowed);
+        for manifest in ["api/Cargo.toml", "macros/Cargo.toml"] {
+            let digests = &outcome.digests[manifest];
+            assert!(
+                digests.opaque_implementation.starts_with("sha256:"),
+                "{manifest}: {digests:?}"
+            );
+            assert!(
+                digests.macro_implementation.starts_with("sha256:"),
+                "{manifest}: {digests:?}"
+            );
+            assert!(
+                digests.macro_invocation.starts_with("sha256:"),
+                "{manifest}: {digests:?}"
+            );
+        }
+
+        let snapshot = snapshot_rust_api(&source);
+        let symlink_unknowns: Vec<_> = snapshot
+            .unknowns
+            .iter()
+            .filter(|unknown| unknown.kind == RustApiUnknownKind::SymlinkProvenance)
+            .collect();
+        assert_eq!(symlink_unknowns.len(), 1, "{symlink_unknowns:#?}");
+        assert_eq!(symlink_unknowns[0].source_path, "macros/schema.json");
+        assert_eq!(symlink_unknowns[0].crate_name.as_deref(), Some("macros"));
+        assert!(
+            snapshot.unknowns.iter().all(|unknown| {
+                !unknown
+                    .evidence
+                    .contains("opaque-implementation-digest:unresolved:")
+                    && !unknown
+                        .evidence
+                        .contains("macro-implementation-digest:unresolved:")
+            }),
+            "in-package symlink must not taint item proofs: {:#?}",
+            snapshot.unknowns
+        );
+    }
+
+    #[test]
+    fn root_package_module_declarations_cover_inline_ancestors_and_non_root_stems() {
+        let with_unrelated_symlink = |files: &[(&str, &[u8])]| {
+            let mut all = files.to_vec();
+            all.push((".grok/skills/codescribe", b"../../outside/codescribe"));
+            let mut source = MemorySource::new(&all);
+            source.states.insert(
+                ".grok/skills/codescribe".to_owned(),
+                RevisionEntryState::NonRegular {
+                    kind: RevisionEntryKind::Symlink,
+                },
+            );
+            source
+        };
+
+        // (a) Inline ancestor module in root lib.rs: mod outer { mod inner; } -> outer/inner.rs
+        let inline_base = with_unrelated_symlink(&[
+            (
+                "Cargo.toml",
+                b"[package]\nname='rootpkg'\nversion='0.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            (
+                "lib.rs",
+                b"pub mod outer { pub mod inner; }\npub async fn steady() {}\n",
+            ),
+            ("outer/inner.rs", b"pub fn helper() -> u32 { 1 }\n"),
+        ]);
+        let inline_changed = with_unrelated_symlink(&[
+            (
+                "Cargo.toml",
+                b"[package]\nname='rootpkg'\nversion='0.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            (
+                "lib.rs",
+                b"pub mod outer { pub mod inner; }\npub async fn steady() {}\n",
+            ),
+            (
+                "outer/inner.rs",
+                b"pub fn helper() -> u32 { 2 }\nfn internal_change() {}\n",
+            ),
+        ]);
+        let inv = inventory_of(&inline_base);
+        let (manifests, allowed) = product_manifests(&inline_base, &inv);
+        let mut model = CargoInputModel::new(&inline_base, &inv, &manifests, &allowed);
+        let scope = model.scope(&allowed);
+        assert!(
+            scope.covers_path("outer/inner.rs"),
+            "root inline ancestor module outer/inner.rs must enter CargoInputSet: {scope:?}"
+        );
+        assert!(
+            !scope.covers_path(".grok/skills/codescribe"),
+            "unrelated symlink must remain outside CargoInputSet: {scope:?}"
+        );
+        assert_ne!(
+            package_digests_of(&inline_base)["Cargo.toml"].opaque_implementation,
+            package_digests_of(&inline_changed)["Cargo.toml"].opaque_implementation,
+            "editing outer/inner.rs must change the root package implementation digest"
+        );
+        let snap = snapshot_rust_api(&inline_base);
+        assert!(
+            snap.items.iter().any(|item| {
+                item.key.module_path == ["outer", "inner"] && item.key.external_name == "helper"
+            }),
+            "outer::inner::helper must be extracted"
+        );
+        assert!(
+            snap.unknowns
+                .iter()
+                .all(|unknown| unknown.kind != RustApiUnknownKind::SymlinkProvenance),
+            "unrelated symlink must not become SymlinkProvenance: {:#?}",
+            snap.unknowns
+        );
+        assert!(
+            snap.diagnostics
+                .iter()
+                .any(|diag| diag.contains(".grok/skills/codescribe")),
+            "unrelated symlink must be recorded in diagnostics: {:#?}",
+            snap.diagnostics
+        );
+
+        // (b) Non-root stem file in repo root: lib.rs -> mod foo; -> foo.rs -> mod bar; -> foo/bar.rs
+        let stem_base = with_unrelated_symlink(&[
+            (
+                "Cargo.toml",
+                b"[package]\nname='rootpkg'\nversion='0.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            ("lib.rs", b"pub mod foo;\npub async fn steady() {}\n"),
+            ("foo.rs", b"pub mod bar;\n"),
+            ("foo/bar.rs", b"pub fn nested() -> u32 { 1 }\n"),
+        ]);
+        let stem_changed = with_unrelated_symlink(&[
+            (
+                "Cargo.toml",
+                b"[package]\nname='rootpkg'\nversion='0.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            ("lib.rs", b"pub mod foo;\npub async fn steady() {}\n"),
+            ("foo.rs", b"pub mod bar;\n"),
+            (
+                "foo/bar.rs",
+                b"pub fn nested() -> u32 { 2 }\nfn internal_change() {}\n",
+            ),
+        ]);
+        let inv = inventory_of(&stem_base);
+        let (manifests, allowed) = product_manifests(&stem_base, &inv);
+        let mut model = CargoInputModel::new(&stem_base, &inv, &manifests, &allowed);
+        let scope = model.scope(&allowed);
+        assert!(
+            scope.covers_path("foo.rs") && scope.covers_path("foo/bar.rs"),
+            "root non-root-stem submodule foo/bar.rs must enter CargoInputSet: {scope:?}"
+        );
+        assert!(
+            !scope.covers_path(".grok/skills/codescribe"),
+            "unrelated symlink must remain outside CargoInputSet: {scope:?}"
+        );
+        assert_ne!(
+            package_digests_of(&stem_base)["Cargo.toml"].opaque_implementation,
+            package_digests_of(&stem_changed)["Cargo.toml"].opaque_implementation,
+            "editing foo/bar.rs must change the root package implementation digest"
+        );
+        let snap = snapshot_rust_api(&stem_base);
+        assert!(
+            snap.items.iter().any(|item| {
+                item.key.module_path == ["foo", "bar"] && item.key.external_name == "nested"
+            }),
+            "foo::bar::nested must be extracted"
+        );
+        assert!(
+            snap.unknowns
+                .iter()
+                .all(|unknown| unknown.kind != RustApiUnknownKind::SymlinkProvenance)
+        );
+
+        // (c) Subpackage pointing at a root-level Rust file via #[path = "../../shared_root.rs"]
+        let subpkg_base = with_unrelated_symlink(&[
+            (
+                "Cargo.toml",
+                b"[workspace]\nmembers=['api']\nresolver='2'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            (
+                "api/Cargo.toml",
+                b"[package]\nname='api'\nversion='0.0.0'\n",
+            ),
+            (
+                "api/src/lib.rs",
+                b"#[path = \"../../shared_root.rs\"]\npub mod shared;\npub async fn api() {}\n",
+            ),
+            ("shared_root.rs", b"pub mod bar;\n"),
+            ("shared_root/bar.rs", b"pub fn sub() -> u32 { 1 }\n"),
+        ]);
+        let subpkg_changed = with_unrelated_symlink(&[
+            (
+                "Cargo.toml",
+                b"[workspace]\nmembers=['api']\nresolver='2'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            (
+                "api/Cargo.toml",
+                b"[package]\nname='api'\nversion='0.0.0'\n",
+            ),
+            (
+                "api/src/lib.rs",
+                b"#[path = \"../../shared_root.rs\"]\npub mod shared;\npub async fn api() {}\n",
+            ),
+            ("shared_root.rs", b"pub mod bar;\n"),
+            (
+                "shared_root/bar.rs",
+                b"pub fn sub() -> u32 { 2 }\nfn internal_change() {}\n",
+            ),
+        ]);
+        let inv = inventory_of(&subpkg_base);
+        let (manifests, allowed) = product_manifests(&subpkg_base, &inv);
+        let mut model = CargoInputModel::new(&subpkg_base, &inv, &manifests, &allowed);
+        let scope = model.scope(&allowed);
+        assert!(
+            scope.covers_path("shared_root.rs") && scope.covers_path("shared_root/bar.rs"),
+            "subpackage #[path] into root must cover shared_root/bar.rs: {scope:?}"
+        );
+        assert!(!scope.covers_path(".grok/skills/codescribe"));
+        assert_ne!(
+            package_digests_of(&subpkg_base)["api/Cargo.toml"].opaque_implementation,
+            package_digests_of(&subpkg_changed)["api/Cargo.toml"].opaque_implementation,
+            "editing shared_root/bar.rs must change api's implementation digest"
+        );
+    }
+
+    #[test]
+    fn cargo_input_set_covers_proper_ancestors_of_subtrees() {
+        let set = CargoInputSet {
+            subtrees: BTreeSet::from(["crates/api".to_owned(), "vendor/proto/v1".to_owned()]),
+            files: BTreeSet::new(),
+        };
+        assert!(set.covers_path("crates"));
+        assert!(set.covers_path("vendor"));
+        assert!(set.covers_path("vendor/proto"));
+        assert!(set.covers_path("crates/api"));
+        assert!(set.covers_path("crates/api/src/lib.rs"));
+        assert!(!set.covers_path("crate"));
+        assert!(!set.covers_path(""));
+        assert!(!set.covers_path("other"));
+
+        // Verify a tracked symlink acting as a proper ancestor of a watched
+        // subtree is recorded as SymlinkProvenance rather than skipped into
+        // diagnostics.
+        let mut source = MemorySource::new(&[
+            (
+                "Cargo.toml",
+                b"[workspace]\nmembers=['crates/api']\nresolver='2'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            (
+                "crates/api/Cargo.toml",
+                b"[package]\nname='api'\nversion='0.0.0'\nbuild='build.rs'\n",
+            ),
+            (
+                "crates/api/build.rs",
+                b"fn main() { println!(\"cargo:rerun-if-changed=../../vendor/proto/v1\"); }\n",
+            ),
+            ("crates/api/src/lib.rs", b"pub fn api() {}\n"),
+            ("vendor/proto/v1/schema.proto", b"syntax = \"proto3\";\n"),
+            ("vendor", b"../outside-vendor"),
+        ]);
+        source.states.insert(
+            "vendor".to_owned(),
+            RevisionEntryState::NonRegular {
+                kind: RevisionEntryKind::Symlink,
+            },
+        );
+        let snapshot = snapshot_rust_api(&source);
+        assert!(
+            snapshot.unknowns.iter().any(|unknown| {
+                unknown.kind == RustApiUnknownKind::SymlinkProvenance
+                    && unknown.source_path == "vendor"
+            }),
+            "ancestor symlink 'vendor' of watched subtree must be SymlinkProvenance: {:#?}",
+            snapshot.unknowns
+        );
+        assert!(
+            snapshot
+                .diagnostics
+                .iter()
+                .all(|diag| !diag.contains("tracked symlink vendor")),
+            "ancestor symlink 'vendor' must not be dropped into diagnostics: {:#?}",
+            snapshot.diagnostics
+        );
+    }
+
+    #[test]
+    fn record_tracked_symlink_issues_prefers_local_package_owner() {
+        // 1. Subpackage symlink is attributed to its owning package (`macros`),
+        //    not an alphabetically earlier dependent (`api`).
+        // 2. Shared external asset watched by `api/build.rs` falls back to covering owner `api`.
+        let mut source = MemorySource::new(&[
+            (
+                "Cargo.toml",
+                b"[workspace]\nmembers=['api','macros']\nresolver='2'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            (
+                "api/Cargo.toml",
+                b"[package]\nname='api'\nversion='0.0.0'\nbuild='build.rs'\n[dependencies]\nmacros={path='../macros'}\n",
+            ),
+            (
+                "api/build.rs",
+                b"fn main() { println!(\"cargo:rerun-if-changed=../assets/banner.txt\"); }\n",
+            ),
+            ("api/src/lib.rs", b"pub fn api() {}\n"),
+            (
+                "macros/Cargo.toml",
+                b"[package]\nname='macros'\nversion='0.0.0'\n[lib]\nproc-macro=true\n",
+            ),
+            ("macros/src/lib.rs", b"pub fn expose() {}\n"),
+            ("macros/schema.json", b"../../outside/schema.json"),
+            ("assets/banner.txt", b"../../outside/banner.txt"),
+        ]);
+        source.states.insert(
+            "macros/schema.json".to_owned(),
+            RevisionEntryState::NonRegular {
+                kind: RevisionEntryKind::Symlink,
+            },
+        );
+        source.states.insert(
+            "assets/banner.txt".to_owned(),
+            RevisionEntryState::NonRegular {
+                kind: RevisionEntryKind::Symlink,
+            },
+        );
+        let snapshot = snapshot_rust_api(&source);
+        let schema_owner = snapshot
+            .unknowns
+            .iter()
+            .find(|unknown| {
+                unknown.kind == RustApiUnknownKind::SymlinkProvenance
+                    && unknown.source_path == "macros/schema.json"
+            })
+            .expect("macros/schema.json must be recorded as SymlinkProvenance");
+        assert_eq!(schema_owner.crate_name.as_deref(), Some("macros"));
+
+        let banner_owner = snapshot
+            .unknowns
+            .iter()
+            .find(|unknown| {
+                unknown.kind == RustApiUnknownKind::SymlinkProvenance
+                    && unknown.source_path == "assets/banner.txt"
+            })
+            .expect("assets/banner.txt must be recorded as SymlinkProvenance");
+        assert_eq!(banner_owner.crate_name.as_deref(), Some("api"));
+
+        // 3. Root package vs lexicographically earlier member (`App/Cargo.toml` < `Cargo.toml`):
+        //    `src/local.json` belongs to `root_pkg`, `App/local.json` belongs to `app_pkg`.
+        let mut root_ws = MemorySource::new(&[
+            (
+                "Cargo.toml",
+                b"[workspace]\nmembers=['App']\nresolver='2'\n[package]\nname='root-pkg'\nversion='0.0.0'\n",
+            ),
+            ("Cargo.lock", b"version = 4\n"),
+            ("src/lib.rs", b"pub fn root_fn() {}\n"),
+            ("src/local.json", b"../outside/root.json"),
+            (
+                "App/Cargo.toml",
+                b"[package]\nname='app-pkg'\nversion='0.0.0'\n[dependencies]\nroot-pkg={path='..'}\n",
+            ),
+            ("App/src/lib.rs", b"pub fn app_fn() {}\n"),
+            ("App/local.json", b"../outside/app.json"),
+        ]);
+        root_ws.states.insert(
+            "src/local.json".to_owned(),
+            RevisionEntryState::NonRegular {
+                kind: RevisionEntryKind::Symlink,
+            },
+        );
+        root_ws.states.insert(
+            "App/local.json".to_owned(),
+            RevisionEntryState::NonRegular {
+                kind: RevisionEntryKind::Symlink,
+            },
+        );
+        let root_snap = snapshot_rust_api(&root_ws);
+        let root_local = root_snap
+            .unknowns
+            .iter()
+            .find(|unknown| {
+                unknown.kind == RustApiUnknownKind::SymlinkProvenance
+                    && unknown.source_path == "src/local.json"
+            })
+            .expect("src/local.json must be recorded as SymlinkProvenance");
+        assert_eq!(root_local.crate_name.as_deref(), Some("root_pkg"));
+
+        let app_local = root_snap
+            .unknowns
+            .iter()
+            .find(|unknown| {
+                unknown.kind == RustApiUnknownKind::SymlinkProvenance
+                    && unknown.source_path == "App/local.json"
+            })
+            .expect("App/local.json must be recorded as SymlinkProvenance");
+        assert_eq!(app_local.crate_name.as_deref(), Some("app_pkg"));
     }
 
     const CARGO_INPUT_API_LIB: &str = concat!(
