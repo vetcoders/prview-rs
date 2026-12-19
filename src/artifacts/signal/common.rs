@@ -445,7 +445,7 @@ fn strip_git_side_prefix(path: &str) -> Option<&str> {
 
 /// Parse one Git path token, including the C-style quoted form emitted when a
 /// path contains whitespace, quotes, backslashes, or non-ASCII bytes.
-fn parse_git_path_token(input: &mut &str) -> Option<String> {
+pub(crate) fn parse_git_path_token(input: &mut &str) -> Option<String> {
     *input = input.trim_start();
     if !input.starts_with('"') {
         let end = input.find(char::is_whitespace).unwrap_or(input.len());

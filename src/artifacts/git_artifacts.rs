@@ -724,41 +724,51 @@ fn parse_diff_git_target_path(line: &str) -> Option<String> {
         return None;
     }
 
-    if rest.starts_with('"') || rest.contains(" \"") {
-        let mut tokens = Vec::with_capacity(2);
+    // Quoted old path (with either quoted or unquoted new path).
+    if rest.starts_with('"') {
         let mut cursor = rest;
-        while !cursor.is_empty() && tokens.len() < 2 {
-            cursor = cursor.trim_start();
-            if let Some(after_open) = cursor.strip_prefix('"') {
-                let mut escaped = false;
-                let mut end = None;
-                for (idx, ch) in after_open.char_indices() {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        end = Some(idx);
-                        break;
-                    }
-                }
-                let end = end?;
-                tokens.push(&after_open[..end]);
-                cursor = &after_open[end + 1..];
-            } else {
-                let end = cursor.find(char::is_whitespace).unwrap_or(cursor.len());
-                tokens.push(&cursor[..end]);
-                cursor = &cursor[end..];
-            }
+        let _old = signal::parse_git_path_token(&mut cursor)?;
+        let after_old = cursor.strip_prefix(' ')?;
+        if after_old.is_empty() {
+            return None;
         }
-        if tokens.len() == 2 && cursor.trim().is_empty() {
-            let new_tok = tokens[1];
+        if after_old.starts_with('"') {
+            let mut new_cursor = after_old;
+            let new_tok = signal::parse_git_path_token(&mut new_cursor)?;
+            if !new_cursor.is_empty() || new_tok.is_empty() {
+                return None;
+            }
             return Some(
-                strip_git_mnemonic_prefix(new_tok)
-                    .unwrap_or(new_tok)
+                strip_git_mnemonic_prefix(&new_tok)
+                    .unwrap_or(&new_tok)
                     .to_string(),
             );
         }
+        return Some(
+            strip_git_mnemonic_prefix(after_old)
+                .unwrap_or(after_old)
+                .to_string(),
+        );
+    }
+
+    // Unquoted old path (possibly containing spaces) + quoted new path.
+    // Git always C-quotes any path containing `"`, so the first ` "` marks
+    // the opening quote of the new path even if the new path ends in a space.
+    if let Some(idx) = rest.find(" \"") {
+        let old_part = &rest[..idx];
+        if old_part.is_empty() {
+            return None;
+        }
+        let mut new_cursor = &rest[idx + 1..];
+        let new_tok = signal::parse_git_path_token(&mut new_cursor)?;
+        if !new_cursor.is_empty() || new_tok.is_empty() {
+            return None;
+        }
+        return Some(
+            strip_git_mnemonic_prefix(&new_tok)
+                .unwrap_or(&new_tok)
+                .to_string(),
+        );
     }
 
     if rest.len() % 2 == 1 {
@@ -795,13 +805,13 @@ fn parse_diff_git_target_path(line: &str) -> Option<String> {
         }
     }
 
-    let mut parts = rest.split_whitespace();
-    let _old = parts.next()?;
-    let new_tok = parts.next()?;
-    if parts.next().is_none() {
+    let mut cursor = rest;
+    let old_tok = signal::parse_git_path_token(&mut cursor)?;
+    let new_tok = signal::parse_git_path_token(&mut cursor)?;
+    if !old_tok.is_empty() && !new_tok.is_empty() && cursor.trim().is_empty() {
         return Some(
-            strip_git_mnemonic_prefix(new_tok)
-                .unwrap_or(new_tok)
+            strip_git_mnemonic_prefix(&new_tok)
+                .unwrap_or(&new_tok)
                 .to_string(),
         );
     }
@@ -1541,26 +1551,47 @@ fn select_dominant_topic(
     Some(best_topic)
 }
 
-fn score_descriptions(
+fn select_dominant_description_topic(
     batch: &[crate::git::CommitInfo],
     groups: &[&[(BatchTopic, &[&str])]],
-) -> std::collections::BTreeMap<BatchTopic, usize> {
-    let mut scores = std::collections::BTreeMap::new();
+) -> Option<BatchTopic> {
+    if batch.is_empty() {
+        return None;
+    }
+
+    let mut commit_counts: std::collections::BTreeMap<BatchTopic, usize> =
+        std::collections::BTreeMap::new();
     for commit in batch {
         let description = strip_commit_prefix(&commit.message).to_ascii_lowercase();
+        let mut matched_topics = std::collections::BTreeSet::new();
         for group in groups {
             for &(topic, keywords) in *group {
-                let hits = keywords
+                if keywords
                     .iter()
-                    .filter(|kw| signal::contains_path_token_match(&description, kw))
-                    .count();
-                if hits > 0 {
-                    *scores.entry(topic).or_insert(0) += hits;
+                    .any(|kw| signal::contains_path_token_match(&description, kw))
+                {
+                    matched_topics.insert(topic);
                 }
             }
         }
+        for topic in matched_topics {
+            *commit_counts.entry(topic).or_insert(0) += 1;
+        }
     }
-    scores
+
+    let total_votes: usize = commit_counts.values().sum();
+    if total_votes == 0 {
+        return None;
+    }
+
+    let (&best_topic, &best_commits) = commit_counts.iter().max_by_key(|&(_, count)| count)?;
+    let min_commits = if batch.len() > 1 { 2 } else { 1 };
+    let denominator = batch.len().max(total_votes);
+    if best_commits < min_commits || best_commits * 100 < denominator * DOMINANT_BATCH_TOPIC_PERCENT
+    {
+        return None;
+    }
+    Some(best_topic)
 }
 
 /// Infer a human-readable batch topic from actual changed files and churn weights,
@@ -1585,18 +1616,15 @@ pub(super) fn infer_batch_theme(
         let Some(dominant) = select_dominant_topic(&scores) else {
             return "mixed changes".to_string();
         };
-        if dominant == BatchTopic::CoreAndApplicationCode {
-            let desc_scores = score_descriptions(batch, &[CODE_DOMAIN_KEYWORDS]);
-            if let Some(refined) = select_dominant_topic(&desc_scores) {
-                return refined.label().to_string();
-            }
+        if dominant == BatchTopic::CoreAndApplicationCode
+            && let Some(refined) = select_dominant_description_topic(batch, &[CODE_DOMAIN_KEYWORDS])
+        {
+            return refined.label().to_string();
         }
         return dominant.label().to_string();
     }
 
-    let desc_scores =
-        score_descriptions(batch, &[CODE_DOMAIN_KEYWORDS, FALLBACK_NON_CODE_KEYWORDS]);
-    select_dominant_topic(&desc_scores)
+    select_dominant_description_topic(batch, &[CODE_DOMAIN_KEYWORDS, FALLBACK_NON_CODE_KEYWORDS])
         .map(|topic| topic.label().to_string())
         .unwrap_or_else(|| "mixed changes".to_string())
 }

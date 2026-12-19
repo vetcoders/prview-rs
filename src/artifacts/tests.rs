@@ -2357,6 +2357,156 @@ fn prv3_identical_hooks_prefixes_derive_topics_from_changed_files() {
 }
 
 #[test]
+fn infer_batch_theme_does_not_let_single_commit_keyword_hijack_multi_commit_batch() {
+    let batch_with_one_accidental_keyword: Vec<CommitInfo> = [
+        "fix(core): stabilize retry backoff",
+        "refactor(core): tighten state transitions",
+        "fix(core): guard shutdown cleanup",
+        "refactor(core): normalize default options",
+        "fix(core): rename internal panel view helper",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(idx, msg)| CommitInfo {
+        id: format!("{idx}"),
+        short_id: format!("100000{idx}"),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: (*msg).into(),
+    })
+    .collect();
+
+    let generic_code_stats = vec![
+        ("src/core/engine.rs".to_string(), 40, 10),
+        ("src/core/state.rs".to_string(), 30, 5),
+    ];
+
+    // 1 of 5 commits mentioning "panel"/"view" must not override a CoreAndApplicationCode batch.
+    assert_eq!(
+        infer_batch_theme(&batch_with_one_accidental_keyword, &generic_code_stats),
+        "core and application code"
+    );
+    // Nor should 1 of 5 commits hijack an empty-diff fallback batch.
+    assert_eq!(
+        infer_batch_theme(&batch_with_one_accidental_keyword, &[]),
+        "mixed changes"
+    );
+
+    // 2 of 5 commits (40% < 60%) with the same topic still must not hijack the whole batch.
+    let mut two_of_five = batch_with_one_accidental_keyword;
+    two_of_five[3].message = "fix(core): adjust layout margin".into();
+    assert_eq!(
+        infer_batch_theme(&two_of_five, &generic_code_stats),
+        "core and application code"
+    );
+    assert_eq!(infer_batch_theme(&two_of_five, &[]), "mixed changes");
+}
+
+#[test]
+fn infer_batch_theme_refines_consistent_batch_and_single_commit_descriptions() {
+    let cohesive_batch: Vec<CommitInfo> = [
+        "feat(core): add sqlite persistence layer",
+        "fix(core): harden database transaction retry",
+        "refactor(core): simplify cache invalidation",
+        "chore(core): clean up helper naming",
+        "fix(core): tighten error propagation",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(idx, msg)| CommitInfo {
+        id: format!("{idx}"),
+        short_id: format!("200000{idx}"),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: (*msg).into(),
+    })
+    .collect();
+
+    let generic_code_stats = vec![
+        ("src/core/engine.rs".to_string(), 45, 12),
+        ("src/core/state.rs".to_string(), 20, 4),
+    ];
+
+    // 3 of 5 commits (60%, >= 2 commits) consistently describe storage/persistence.
+    assert_eq!(
+        infer_batch_theme(&cohesive_batch, &generic_code_stats),
+        "storage and persistence"
+    );
+    assert_eq!(
+        infer_batch_theme(&cohesive_batch, &[]),
+        "storage and persistence"
+    );
+
+    // A single-commit batch with a clear domain description still refines cleanly.
+    let single_commit = vec![cohesive_batch[0].clone()];
+    assert_eq!(
+        infer_batch_theme(&single_commit, &generic_code_stats),
+        "storage and persistence"
+    );
+    assert_eq!(
+        infer_batch_theme(&single_commit, &[]),
+        "storage and persistence"
+    );
+
+    // A single-commit batch with competing tied domain keywords does not pick an arbitrary winner.
+    let tied_single = vec![CommitInfo {
+        id: "9".into(),
+        short_id: "9999999".into(),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: "feat(core): wire search panel".into(),
+    }];
+    assert_eq!(
+        infer_batch_theme(&tied_single, &generic_code_stats),
+        "core and application code"
+    );
+    assert_eq!(infer_batch_theme(&tied_single, &[]), "mixed changes");
+}
+
+#[test]
+fn infer_batch_theme_caps_lockfile_weight_so_code_topic_wins() {
+    let neutral_batch = vec![CommitInfo {
+        id: "1".into(),
+        short_id: "3000001".into(),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: "chore: refresh dependencies alongside change".into(),
+    }];
+
+    // Real code file churn = 40 -> weight = 2; Cargo.lock churn = 3500 -> capped to weight = 1.
+    // 2 / (2 + 1) = 66.7% >= 60% -> search infrastructure wins (would fail if lockfile weight >= 2).
+    let cargo_lock_stats = vec![
+        ("Cargo.lock".to_string(), 2000, 1500),
+        ("src/search/bm25.rs".to_string(), 30, 10),
+    ];
+    assert_eq!(
+        infer_batch_theme(&neutral_batch, &cargo_lock_stats),
+        "search infrastructure"
+    );
+
+    // Same cap holds for package-lock.json against UI source changes.
+    let npm_lock_stats = vec![
+        ("package-lock.json".to_string(), 5000, 3000),
+        ("src/ui/dashboard.tsx".to_string(), 30, 10),
+    ];
+    assert_eq!(
+        infer_batch_theme(&neutral_batch, &npm_lock_stats),
+        "ui and tui polish"
+    );
+
+    // A lockfile-only batch still classifies as dependencies and security (weight = 1, not 0).
+    let lock_only_stats = vec![("Cargo.lock".to_string(), 500, 400)];
+    assert_eq!(
+        infer_batch_theme(&neutral_batch, &lock_only_stats),
+        "dependencies and security"
+    );
+}
+
+#[test]
 fn prv3_batched_commits_derive_content_topics_and_preserve_order_and_patches_on_rerun() {
     let repo_dir = tempfile::tempdir().expect("repo tempdir");
     let raw = git2::Repository::init(repo_dir.path()).expect("init local fixture");
@@ -5722,6 +5872,83 @@ rename to src/new.rs
         vec![
             ("src/hooks/audio.rs".to_string(), 2, 0),
             ("src/new.rs".to_string(), 1, 1),
+        ]
+    );
+}
+
+#[test]
+fn compute_diff_stat_handles_quoted_utf8_mixed_rename_and_no_prefix() {
+    let patch = "\
+diff --git \"a/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\" \"b/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\"
+--- \"a/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\"
++++ \"b/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\"
+@@ -1 +1,2 @@
+ pub fn a() {}
++pub fn b() {}
+diff --git a/old file.rs \"b/new\\tfile.rs\"
+similarity index 90%
+rename from old file.rs
+rename to new\\tfile.rs
+--- a/old file.rs
++++ \"b/new\\tfile.rs\"
+@@ -1 +1 @@
+-old();
++new();
+diff --git \"a/old\\tdir/file.rs\" b/new dir/file.rs
+similarity index 90%
+--- \"a/old\\tdir/file.rs\"
++++ b/new dir/file.rs
+@@ -1 +1,2 @@
+ keep();
++added();
+diff --git a/old file.rs \"b/trailing \"
+--- a/old file.rs
++++ \"b/trailing \"
+@@ -0,0 +1 @@
++pub fn trailing() {}
+diff --git src/app.rs src/app.rs
+--- src/app.rs
++++ src/app.rs
+@@ -1 +1,2 @@
+ fn main() {}
++fn extra() {}
+diff --git src/my file.rs src/my file.rs
+--- src/my file.rs
++++ src/my file.rs
+@@ -1 +1 @@
+-a();
++b();
+diff --git src/old_mod.rs src/new_mod.rs
+--- src/old_mod.rs
++++ src/new_mod.rs
+@@ -1 +1 @@
+-old_mod();
++new_mod();
+diff --git \"src/za\\305\\274.rs\" \"src/za\\305\\274.rs\"
+--- \"src/za\\305\\274.rs\"
++++ \"src/za\\305\\274.rs\"
+@@ -0,0 +1 @@
++pub fn pl() {}
+diff --git src/old file.rs \"src/new\\tfile.rs\"
+--- src/old file.rs
++++ \"src/new\\tfile.rs\"
+@@ -1 +1 @@
+-x();
++y();
+";
+    let stats = compute_diff_stat(patch);
+    assert_eq!(
+        stats,
+        vec![
+            ("src/zażółć.rs".to_string(), 1, 0),
+            ("new\tfile.rs".to_string(), 1, 1),
+            ("new dir/file.rs".to_string(), 1, 0),
+            ("trailing ".to_string(), 1, 0),
+            ("src/app.rs".to_string(), 1, 0),
+            ("src/my file.rs".to_string(), 1, 1),
+            ("src/new_mod.rs".to_string(), 1, 1),
+            ("src/zaż.rs".to_string(), 1, 0),
+            ("src/new\tfile.rs".to_string(), 1, 1),
         ]
     );
 }
