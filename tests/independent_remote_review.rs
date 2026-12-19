@@ -512,3 +512,45 @@ fn remote_only_no_fetch_rejects_missing_target_sha_without_network_fetch() {
         "--no-fetch must never contact origin"
     );
 }
+
+#[test]
+fn remote_only_no_fetch_preserves_remote_ref_error_for_missing_hex_only_branch() {
+    let parent = tempfile::tempdir().unwrap();
+    let (caller, _foreign) = fixture(parent.path());
+    let pack = parent.path().join("pack-hex-branch");
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("prview"));
+    cmd.current_dir(&caller)
+        .env("PRVIEW_HOME", parent.path().join("home"))
+        .args([
+            "--allow-project-execution",
+            "topic",
+            "deadbeef",
+            "--remote-only",
+            "--no-fetch",
+            "--no-cache",
+            "--skip-security",
+            "--no-zip",
+            "--no-dashboard",
+            "--profile",
+            "generic",
+            "--no-color",
+            "--deadline",
+            "30s",
+            "--output-dir",
+        ])
+        .arg(&pack);
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Could not resolve remote ref: origin/deadbeef"),
+        "expected original remote ref resolution error on stderr, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("ref 'deadbeef' does not point to a commit"),
+        "hex-only branch name must not be misclassified as a full OID: {stderr}"
+    );
+    assert!(
+        !stderr.contains("is not a full commit object id"),
+        "hex-only branch name must not enter explicit OID resolution: {stderr}"
+    );
+}

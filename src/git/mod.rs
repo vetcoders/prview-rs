@@ -60,6 +60,18 @@ pub fn short_sha(sha: &str) -> &str {
     if sha.len() >= 7 { &sha[..7] } else { sha }
 }
 
+/// Parse a strict 40-character hexadecimal Git object ID.
+///
+/// `git2::Oid::from_str` delegates to `git_oid_fromstrn` and accepts any
+/// 1..=40 hex prefix (zero-padding the tail), which would misclassify short
+/// SHAs or hex-only branch names such as `deadbeef` as full OIDs.
+pub(crate) fn parse_full_oid(spec: &str) -> Option<git2::Oid> {
+    if spec.len() != 40 || !spec.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    git2::Oid::from_str(spec).ok()
+}
+
 fn hex_bytes(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
@@ -476,13 +488,7 @@ impl Repository {
 
             // Try local first, then remote
             let result = if config.remote_only {
-                self.resolve_remote_ref(base).or_else(|remote_err| {
-                    if git2::Oid::from_str(base).is_ok() {
-                        self.resolve_explicit_commit_oid(base).map(|id| (id, false))
-                    } else {
-                        Err(remote_err)
-                    }
-                })
+                self.resolve_remote_only_base(base)
             } else if config.local_only {
                 self.resolve_ref(base).map(|id| (id, false))
             } else {
@@ -871,10 +877,23 @@ impl Repository {
         Ok(commit.id().to_string())
     }
 
+    /// Resolve a base under `--remote-only`: check `origin/<base>` first, and
+    /// fall back to an explicit full 40-character commit OID without masking
+    /// missing remote-ref errors for non-OID or hex-only branch names.
+    fn resolve_remote_only_base(&self, base: &str) -> Result<(String, bool)> {
+        self.resolve_remote_ref(base).or_else(|remote_err| {
+            if parse_full_oid(base).is_some() {
+                self.resolve_explicit_commit_oid(base).map(|id| (id, false))
+            } else {
+                Err(remote_err)
+            }
+        })
+    }
+
     /// Resolve an explicit full commit OID (e.g. a SHA passed on the CLI or
     /// pinned by `prview gate`) without falling back to local branch names.
     fn resolve_explicit_commit_oid(&self, spec: &str) -> Result<String> {
-        let oid = git2::Oid::from_str(spec)
+        let oid = parse_full_oid(spec)
             .with_context(|| format!("'{}' is not a full commit object id", spec))?;
         self.peel_to_commit_id(oid, spec)
     }
@@ -2689,6 +2708,59 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].name, merge_base);
         assert_eq!(resolved[0].commit_id, merge_base);
+    }
+
+    #[test]
+    fn parse_full_oid_requires_exact_40_hex_chars() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        let full_upper = "0123456789ABCDEF0123456789ABCDEF01234567";
+        assert_eq!(
+            parse_full_oid(full).map(|oid| oid.to_string()),
+            Some(full.to_string())
+        );
+        assert_eq!(
+            parse_full_oid(full_upper).map(|oid| oid.to_string()),
+            Some(full.to_string())
+        );
+        assert!(parse_full_oid("deadbeef").is_none());
+        assert!(parse_full_oid("cafe").is_none());
+        assert!(parse_full_oid("").is_none());
+        assert!(parse_full_oid(&full[..39]).is_none());
+        assert!(parse_full_oid(&format!("{full}0")).is_none());
+        assert!(parse_full_oid("0123456789abcdef0123456789abcdef0123456g").is_none());
+    }
+
+    #[test]
+    fn remote_only_resolve_base_preserves_remote_ref_error_for_hex_only_branch_name() {
+        let (tmp, merge_base, _target, _base_tip) = init_repo_with_advanced_base();
+        let repo = Repository::open(tmp.path()).expect("open repo");
+        let short_prefix = &merge_base[..8];
+
+        let hex_branch_err = repo
+            .resolve_remote_only_base("deadbeef")
+            .expect_err("missing hex-only branch must fail");
+        assert_eq!(
+            hex_branch_err.to_string(),
+            "Could not resolve remote ref: origin/deadbeef"
+        );
+
+        let short_sha_err = repo
+            .resolve_remote_only_base(short_prefix)
+            .expect_err("short commit prefix must not bypass remote ref lookup");
+        assert_eq!(
+            short_sha_err.to_string(),
+            format!("Could not resolve remote ref: origin/{short_prefix}")
+        );
+
+        let explicit_err = repo
+            .resolve_explicit_commit_oid("deadbeef")
+            .expect_err("short hex string is not a full commit OID");
+        assert!(
+            explicit_err
+                .to_string()
+                .contains("'deadbeef' is not a full commit object id"),
+            "unexpected error: {explicit_err:#}"
+        );
     }
 
     #[test]

@@ -432,7 +432,7 @@ fn requested_commit_oids(
 
     let mut missing = Vec::new();
     for spec in candidates {
-        let Ok(oid) = git2::Oid::from_str(spec) else {
+        let Some(oid) = crate::git::parse_full_oid(spec) else {
             continue;
         };
         if missing.contains(&oid) {
@@ -2524,5 +2524,34 @@ mod tests {
             .resolve_target(&workspace.config(&config).unwrap())
             .expect_err("missing target SHA must fail");
         assert!(err.to_string().contains(missing_sha), "{err:#}");
+    }
+
+    #[test]
+    fn requested_commit_oids_ignores_hex_only_branch_names_and_short_prefixes() {
+        let (caller, home, mut config) = crate::checks::caller_guard_tests::fixture();
+        let source = git2::Repository::open(caller.path()).unwrap();
+        let destination = git2::Repository::init(home.path().join("dest")).unwrap();
+        let head = source.head().unwrap().peel_to_commit().unwrap();
+        let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let unref = source
+            .commit(
+                None,
+                &sig,
+                &sig,
+                "unreferenced",
+                &head.tree().unwrap(),
+                &[&head],
+            )
+            .unwrap();
+        let full = unref.to_string();
+        let short_prefix = full[..8].to_string();
+
+        config.target = Some(short_prefix);
+        config.bases = vec!["deadbeef".to_string(), "cafe".to_string()];
+
+        assert!(
+            requested_commit_oids(&config, &source, &destination).is_empty(),
+            "short hex prefixes and hex-only branch names must not be classified as full OIDs"
+        );
     }
 }
