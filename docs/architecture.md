@@ -4440,9 +4440,14 @@ Requested mode, cached evidence, fresh execution, runtime skips and errors stay
 separate. The public CLI JSON and regression Rust structs keep their shapes.
 
 `artifacts::evidence_scope` describes source/test-change matching, counts weak
-associations and explains Loctree whole-repository warnings. Loctree's comparison
-is a net count delta, not a set-identity comparison: zero never clears warnings.
-The same pure projections feed gate/report/RUN and the narrative warning.
+associations and explains Loctree whole-repository scope and net count deltas
+(`finding_identities_compared: false`, not a set-identity comparison). When a
+measured baseline comparison reports `regression_detected: false` (net
+improvement or no count increase), `heuristics_loctree` emits `passed`/`PASS`
+and records the uncompared-identities note explicitly instead of flagging a
+warning; measured metric regressions (`regression_detected: true`) and
+uncompared runs with dead exports or cycles still warn. The same pure projections
+feed gate/report/RUN, `heuristics_loctree.result.json`, and narrative warnings.
 
 `artifacts::history` loads the previous metric and its report path/run ID once;
 its original review-range and run-freshness metadata travel to report/RUN under

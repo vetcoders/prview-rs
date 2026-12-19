@@ -471,6 +471,24 @@ pub(crate) fn generate_pr_review(
             "- Loctree twins: {} exact twin pair(s) and {} unused symbol(s).",
             exact_twins, dead_parrots
         )?;
+        if let Some(reg) = h
+            .regression
+            .as_ref()
+            .filter(|reg| has_measured_baseline(reg) && !reg.regression_detected)
+        {
+            let delta_label = if reg.improvement_detected {
+                "net improvement, no regression"
+            } else {
+                "no count regression"
+            };
+            writeln!(
+                md,
+                "- Loctree structural delta ({delta_label}): dead exports {:+}, cycles {:+}, unused symbols {:+} (whole-repository net count comparison; finding identities not compared).",
+                reg.dead_exports_delta,
+                reg.cycles_delta,
+                reg.unused_symbols_delta(),
+            )?;
+        }
 
         // Show twin pair details if available
         if let Some(loctree) = &h.loctree
