@@ -2135,6 +2135,76 @@ fn generated_merge_gate_reports_not_run_and_skip_when_no_inline_scanner_runs() {
 }
 
 #[test]
+fn merge_gate_validator_preserves_legacy_3_0_not_run_pass_and_enforces_3_2_skip() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let payload = run_json_quiet(repo, &["--skip-security", "feature/json-contract", "main"]);
+    let output_dir = Path::new(
+        payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+    let gate_path = output_dir.join("00_summary/MERGE_GATE.json");
+    let gate_3_2_skip: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&gate_path).expect("read merge gate"))
+            .expect("parse merge gate");
+    assert_eq!(gate_3_2_skip["schema_version"].as_str(), Some("3.2"));
+    assert_eq!(
+        gate_3_2_skip["inline_findings"]["status"].as_str(),
+        Some("not_run")
+    );
+    assert_eq!(
+        gate_3_2_skip["inline_findings"]["effective_class"].as_str(),
+        Some("SKIP")
+    );
+
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/validate_merge_gate.py");
+
+    // 3.2 with not_run + SKIP -> PASS.
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&gate_path)
+        .assert()
+        .success();
+
+    // 3.2 with not_run + PASS -> REJECT.
+    let mut gate_3_2_pass = gate_3_2_skip.clone();
+    gate_3_2_pass["inline_findings"]["effective_class"] = serde_json::json!("PASS");
+    let path_3_2_pass = temp.path().join("gate-3-2-pass.json");
+    fs::write(
+        &path_3_2_pass,
+        serde_json::to_vec(&gate_3_2_pass).expect("serialize 3.2 pass"),
+    )
+    .expect("write 3.2 pass");
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&path_3_2_pass)
+        .assert()
+        .failure();
+
+    // Legacy 3.0 with not_run + PASS -> PASS (backward compatibility for v0.8.0 packs).
+    let mut gate_3_0_pass = gate_3_2_pass;
+    gate_3_0_pass["schema_version"] = serde_json::json!("3.0");
+    if let Some(obj) = gate_3_0_pass.as_object_mut() {
+        obj.remove("security_scope");
+        obj.remove("coverage_evidence");
+        obj.remove("loctree_evidence");
+    }
+    let path_3_0_pass = temp.path().join("gate-3-0-pass.json");
+    fs::write(
+        &path_3_0_pass,
+        serde_json::to_vec(&gate_3_0_pass).expect("serialize 3.0 pass"),
+    )
+    .expect("write 3.0 pass");
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&path_3_0_pass)
+        .assert()
+        .success();
+}
+
+#[test]
 fn generated_artifacts_include_valid_inline_findings_sarif() {
     let temp = create_fixture_repo();
     let repo = temp.path();

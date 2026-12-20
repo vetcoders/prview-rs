@@ -323,18 +323,43 @@ class EvidenceScopeContractTests(unittest.TestCase):
 
 
 class InlineFindingsNotRunContractTests(unittest.TestCase):
-    """Unexecuted inline scanners must report not_run + SKIP, never PASS."""
+    """Schema >= 3.2 enforces not_run -> SKIP; legacy < 3.2 keeps not_run -> PASS readable."""
 
     def make_gate(
         self,
         *,
         status: str,
         effective_class: str,
+        schema_version: str = "3.2",
         findings_count: int = 0,
         file_path: str | None = None,
         disposition: str = "clean",
     ) -> dict:
         gate = json.loads((FIXTURES / "valid_base.json").read_text(encoding="utf-8"))
+        gate["schema_version"] = schema_version
+        if schema_version == "3.2":
+            gate.update({
+                "security_scope": {
+                    "requested": "disabled",
+                    "source": "recorded_check_results",
+                    "checks": [],
+                },
+                "coverage_evidence": {
+                    "kind": "source_test_change_match",
+                    "execution_coverage_measured": False,
+                    "measured_field_meaning": "heuristic_evaluated",
+                    "weak_match_count": 0,
+                },
+                "loctree_evidence": {
+                    "scope": "whole_repository",
+                    "comparison_kind": "not_available",
+                    "finding_identities_compared": False,
+                    "net_counts_unchanged": None,
+                    "count_deltas": None,
+                    "base_sha": None,
+                    "target_sha": None,
+                },
+            })
         gate["inline_findings"] = {
             "file": file_path,
             "file_exists": file_path is not None,
@@ -356,20 +381,34 @@ class InlineFindingsNotRunContractTests(unittest.TestCase):
             path.write_text(json.dumps(gate), encoding="utf-8")
             return MODULE.validate(path)
 
-    def test_not_run_with_skip_and_no_sarif_validates(self) -> None:
-        gate = self.make_gate(status="not_run", effective_class="SKIP")
+    def test_schema_3_2_not_run_with_skip_and_no_sarif_validates(self) -> None:
+        gate = self.make_gate(
+            schema_version="3.2", status="not_run", effective_class="SKIP"
+        )
         self.assertEqual(self.issues(gate), [])
 
-    def test_not_run_with_pass_is_rejected(self) -> None:
-        gate = self.make_gate(status="not_run", effective_class="PASS")
+    def test_schema_3_2_not_run_with_pass_is_rejected(self) -> None:
+        gate = self.make_gate(
+            schema_version="3.2", status="not_run", effective_class="PASS"
+        )
         issues = self.issues(gate)
         self.assertTrue(
             any("cannot accompany effective_class" in issue for issue in issues),
             issues,
         )
 
+    def test_legacy_schema_3_0_and_3_1_not_run_with_pass_remains_valid(self) -> None:
+        for version in ("3.0", "3.1"):
+            with self.subTest(schema_version=version):
+                gate = self.make_gate(
+                    schema_version=version, status="not_run", effective_class="PASS"
+                )
+                self.assertEqual(self.issues(gate), [])
+
     def test_passed_with_skip_is_rejected(self) -> None:
-        gate = self.make_gate(status="passed", effective_class="SKIP")
+        gate = self.make_gate(
+            schema_version="3.2", status="passed", effective_class="SKIP"
+        )
         issues = self.issues(gate)
         self.assertTrue(
             any("cannot accompany effective_class" in issue for issue in issues),
@@ -378,6 +417,7 @@ class InlineFindingsNotRunContractTests(unittest.TestCase):
 
     def test_not_run_with_nonzero_findings_is_rejected(self) -> None:
         gate = self.make_gate(
+            schema_version="3.2",
             status="not_run",
             effective_class="SKIP",
             findings_count=1,

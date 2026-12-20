@@ -217,14 +217,23 @@ the harmless warnings-only exception.
 |---|---|---|
 | `file` | string \| null | `"30_context/INLINE_FINDINGS.sarif"` when `findings_count > 0`, else `null` |
 | `file_exists` | boolean | `findings_count > 0` |
-| `status` | string | Inline analysis status (`passed` \| `warnings` \| `failed` \| `not_run`); `not_run` when no inline diagnostic/security scanner executed |
+| `status` | string | Inline analysis status (`passed` \| `warnings` \| `failed` \| `not_run`); `not_run` when no inline diagnostic/security scanner executed cleanly or emitted parsed findings |
 | `severity` | string | `block` \| `warn` \| `ignore` |
 | `blocking` | boolean | Whether inline findings block the merge |
-| `effective_class` | string | `PASS` \| `SKIP` \| `INFO` \| `FAIL` — the emitter-side class after trusted pre-existing policy (`SKIP` when `status` is `not_run`) |
+| `effective_class` | string | `PASS` \| `SKIP` \| `INFO` \| `FAIL` — the emitter-side class after trusted pre-existing policy (`SKIP` when `status` is `not_run` in schema 3.2+; legacy `< 3.2` packs may carry `PASS`) |
 | `enforcement_disposition` | string | Per-source `clean` \| `warnings_only` \| `review_required` \| `block` proof (required from schema 2.3) |
 | `findings_count` | integer | Total inline findings |
 | `introduced_count` | integer | Findings this diff introduced (`in_diff == true`) |
 | `preexisting_count` | integer | Pre-existing whole-repo findings (`in_diff == false`) |
+
+`checks[]` and `inline_findings` are distinct axes: `checks[]` records every
+configured gate check (including skipped, errored, and summary-only checks such
+as `heuristics_loctree` and `public_api_diff`), whereas `inline_findings`
+aggregates only inline diagnostic and security scanners that actually passed
+cleanly or produced parseable scanner output/findings. When every inline scanner
+was skipped, errored, disabled, or failed without producing parseable findings,
+`inline_findings.status` is `"not_run"` (never `"passed"`) and
+`inline_findings.effective_class` is `"SKIP"` (never `"PASS"`).
 
 Repository-wide Loctree summaries are general context, not source-line findings.
 They remain available with the check results and as dashboard notes, but do not
@@ -285,11 +294,14 @@ and `P = preexisting_count`, the complete count model is:
 | Raw status | Required count shape | Possible effective classes |
 |---|---|---|
 | `passed` | `F = 0` | `PASS` |
-| `not_run` | `F = 0` | `SKIP` |
+| `not_run` | `F = 0` | `SKIP` (required from schema 3.2; legacy schemas `< 3.2` — e.g. `2.3`, `3.0`, `3.1` from released `v0.7.0`/`v0.8.0` packs — also allow `PASS`) |
 | `warnings` | `F > 0` | `INFO`; also `PASS` only when `I = 0` and `F = P` |
 | `failed` | `F > 0` | `FAIL`; also `INFO` only when `F >= 2` and `P >= 1`; also `PASS` only when `I = 0` and `F = P` |
 
-Every row additionally requires `I + P <= F`. The `failed`/`INFO` condition is
+Every row additionally requires `I + P <= F`. Schema `3.2` and newer strictly
+reject `status: "not_run"` paired with `effective_class: "PASS"`, while readers
+and validators preserve backward compatibility for already-published `< 3.2`
+packs that recorded `not_run` alongside `PASS`. The `failed`/`INFO` condition is
 necessary because the raw error must be pre-existing while a distinct warning
 remains effective. An all-pre-existing count does **not** prove `PASS`, because
 the effective downgrade also depends on baseline/trust provenance that the
@@ -530,6 +542,15 @@ The emitter and validator share this per-source disposition table:
 | `effective_class: FAIL`, non-blocking | `review_required` |
 | `effective_class: INFO`, or a raw `warnings` status with effective `PASS` | `warnings_only` |
 | effective `PASS` with raw `passed` or `failed`, or effective `SKIP` with raw `not_run` | `clean` |
+
+`inline_findings.enforcement_disposition` stays `"clean"` when `status` is
+`"not_run"` and `effective_class` is `"SKIP"`: this field measures only the
+per-source disposition of emitted inline findings, and an unexecuted inline
+scanner emits no findings to enforce on this axis. Skipped gate checks and
+scanners are enforced independently on the `checks[]` axis (`class: "SKIP"`,
+`confidence_impact: "degraded"`, `merge_impact: "review_required"`), which
+escalates `decision.enforcement_disposition` and `decision.verdict` without
+double-counting through `inline_findings`.
 
 `blocking` itself is checked against `policy.mode`, inline severity, and
 effective class exactly like `PolicyConfig::is_blocking`: shadow never blocks;

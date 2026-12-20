@@ -2428,7 +2428,6 @@ fn merge_gate_blocks_failed_cargo_audit_in_warn_mode_when_severity_is_block() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -2510,7 +2509,6 @@ fn merge_gate_executed_cargo_check_carries_real_evidence_and_log() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -3620,7 +3618,6 @@ fn merge_gate_marks_heuristics_disabled_as_not_run() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -3685,7 +3682,6 @@ fn merge_gate_files_field_omits_inline_findings_path_when_no_findings() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -3744,7 +3740,6 @@ fn merge_gate_includes_inline_findings_path_when_sarif_exists() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -3819,7 +3814,6 @@ fn merge_gate_surfaces_review_caveats_when_merge_needs_review() {
         covered: vec![],
         non_code_count: 0,
         ghost_tests: vec![],
-        inline_tests_checked: false,
     };
     let resolved_target = ResolvedRef {
         name: "main".to_string(),
@@ -3883,7 +3877,6 @@ fn build_review_caveats_include_orphaned_test_candidates() {
             test_path: "tests/foo_test.rs".to_string(),
             tier: crate::artifacts::signal::CoverageMatchTier::High,
         }],
-        inline_tests_checked: false,
     };
 
     let caveats = build_review_caveats(&[], &coverage, 0);
@@ -3936,7 +3929,6 @@ fn merge_gate_splits_introduced_and_preexisting_inline_findings() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -4031,7 +4023,6 @@ fn merge_gate_splits_preexisting_quality_failures_from_inline_findings() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -4138,7 +4129,6 @@ fn merge_gate_reason_mentions_preexisting_failures_under_merge_with_review() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -4218,7 +4208,6 @@ fn merge_gate_marks_skipped_rust_quality_signals_as_review_caveats() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &skipped,
         &resolved_target,
@@ -4287,7 +4276,6 @@ fn merge_gate_surfaces_skipped_cargo_geiger_when_security_was_requested() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &skipped_checks,
         &resolved_target,
@@ -4361,7 +4349,6 @@ fn merge_gate_surfaces_runtime_skipped_cargo_geiger() {
                 covered: vec![],
                 non_code_count: 0,
                 ghost_tests: vec![],
-                inline_tests_checked: false,
             },
             &[], // no pre-run skipped_checks — the skip happened at runtime
             &resolved_target,
@@ -4432,7 +4419,6 @@ fn merge_gate_surfaces_cargo_audit_informational_warnings_as_review_caveat() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -4539,7 +4525,6 @@ fn merge_gate_names_the_origin_of_every_quality_failure_entry() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -4625,7 +4610,6 @@ fn merge_gate_does_not_fail_fast_remote_only_for_expected_rust_gaps() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -4710,7 +4694,6 @@ fn merge_gate_blocks_missing_rust_quality_signal_when_policy_sets_block() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &skipped,
         &resolved_target,
@@ -4777,7 +4760,6 @@ fn merge_gate_skipped_cargo_geiger_with_ignore_severity_produces_no_caveat() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &skipped,
         &resolved_target,
@@ -5330,7 +5312,6 @@ fn pr_review_summarizes_cargo_audit_without_dumping_json() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         None,
     )
@@ -5421,7 +5402,6 @@ fn pr_review_surfaces_cargo_audit_informational_warnings_when_check_passes() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         None,
     )
@@ -5596,7 +5576,6 @@ fn ai_index_coverage_signal_says_not_measured_for_zero_of_zero() {
         covered: vec![],
         non_code_count: 0,
         ghost_tests: vec![],
-        inline_tests_checked: false,
     };
     generate_ai_index(out, &config, &diffs, &[], &empty).expect("ai index");
     let index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md");
@@ -5620,7 +5599,6 @@ fn ai_index_coverage_signal_says_not_measured_for_zero_of_zero() {
         covered: vec![],
         non_code_count: 0,
         ghost_tests: vec![],
-        inline_tests_checked: false,
     };
     generate_ai_index(out, &config, &diffs, &[], &measured).expect("ai index");
     let index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md");
@@ -5672,7 +5650,6 @@ fn generate_ai_index_writes_reading_order_and_verdict() {
         covered: vec![],
         non_code_count: 0,
         ghost_tests: vec![],
-        inline_tests_checked: false,
     };
 
     generate_ai_index(out, &config, &diffs, &[], &coverage).expect("ai index");
@@ -5936,7 +5913,6 @@ fn pr_review_counts_code_test_and_non_code_separately() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         Some(&heuristics),
     )
@@ -6002,7 +5978,6 @@ fn pr_review_uses_coverage_delta_for_warning_summary() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         None,
     )
@@ -6079,7 +6054,6 @@ fn pr_review_surfaces_quick_wins_for_rust_signal_gaps_and_cargo_audit() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         None,
     )
@@ -7172,7 +7146,6 @@ fn preexisting_failures_do_not_block_gate() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -7283,7 +7256,6 @@ fn introduced_failures_still_block_gate() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -7411,7 +7383,6 @@ fn mixed_failures_include_both_preexisting_and_introduced_in_output() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         &[],
         &resolved_target,
@@ -7508,7 +7479,6 @@ fn the_human_artifacts_state_the_test_scope_in_every_mode() {
                 covered: vec![],
                 non_code_count: 0,
                 ghost_tests: vec![],
-                inline_tests_checked: false,
             },
             None,
         )
@@ -8675,7 +8645,6 @@ fn informational_notes_keep_current_and_historical_counts_comparable() {
                 covered: vec![],
                 non_code_count: 0,
                 ghost_tests: vec![],
-                inline_tests_checked: false,
             },
             diff_dir: out_dir,
             skipped_checks: Vec::new(),
@@ -8702,6 +8671,11 @@ fn informational_notes_keep_current_and_historical_counts_comparable() {
         resolved_target: &resolved_target,
         resolved_bases: &resolved_bases,
         ctx: &previous_ctx,
+        inline_status: &inline.status,
+        inline_effective_class: gate_class_to_str(effective_inline_gate_class(
+            &inline,
+            &CleanComparison::for_test(true, true),
+        )),
         run_started_at: "2026-01-01T00:00:00Z",
         heuristics: None,
         regression: None,
@@ -8835,7 +8809,6 @@ fn snapshot_integrity_gate_preserves_check_results_and_dashboard_parity() {
             covered: Vec::new(),
             non_code_count: 0,
             ghost_tests: Vec::new(),
-            inline_tests_checked: false,
         };
         let ledger = crate::ledger::TaskLedger::new();
         generate_merge_gate(MergeGateInput {
@@ -9088,7 +9061,6 @@ fn rendered_checklist(checks: &[CheckResult]) -> String {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         None,
     )
@@ -9245,7 +9217,6 @@ fn multiline_git_path_cannot_create_another_pr_template() {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         },
         Some(&heuristics),
     )
@@ -9806,7 +9777,6 @@ fn pr_review_does_not_claim_zero_twins_when_heuristics_did_not_measure() {
                 covered: vec![],
                 non_code_count: 0,
                 ghost_tests: vec![],
-                inline_tests_checked: false,
             },
             Some(&heuristics),
         )
@@ -9925,7 +9895,6 @@ fn reporting_empty_coverage() -> CoverageDelta {
         covered: vec![],
         non_code_count: 0,
         ghost_tests: vec![],
-        inline_tests_checked: false,
     }
 }
 
@@ -10502,6 +10471,7 @@ fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_a
         gate.get("policy"),
         gate["decision"].get("quality_failure_details"),
         true,
+        true,
         &mut reader_caveats,
     );
     assert!(
@@ -10513,6 +10483,10 @@ fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_a
         "gate reader must emit no inline inconsistency caveats: {reader_caveats:?}"
     );
 
+    let clean_comparison = CleanComparison::for_test(true, true);
+    let inline_effective_class =
+        gate_class_to_str(effective_inline_gate_class(&inline, &clean_comparison));
+    assert_eq!(inline_effective_class, "SKIP");
     let ctx = build_dashboard_context(DashboardContextInput {
         review_range: &ReviewRange::default(),
         config: &config,
@@ -10527,13 +10501,11 @@ fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_a
         out_dir: out,
         diffs: &diffs,
         ownership_map: vec![],
-        clean_comparison: CleanComparison::for_test(true, true),
+        clean_comparison,
         snapshot_integrity: None,
         provenance: &ProvenanceConsistency::default(),
         scope: None,
     });
-    assert_eq!(ctx.inline_status, "not_run");
-    assert_eq!(ctx.inline_effective_class, "SKIP");
 
     report::generate(&report::ReportInput {
         dir: out,
@@ -10543,6 +10515,8 @@ fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_a
         resolved_target: &resolved_target,
         resolved_bases: &resolved_bases,
         ctx: &ctx,
+        inline_status: &inline.status,
+        inline_effective_class,
         run_started_at: "2026-01-01T00:00:00Z",
         heuristics: None,
         regression: None,
@@ -10559,6 +10533,7 @@ fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_a
     assert_eq!(report_json["quality"]["sarif"]["effective_class"], "SKIP");
     assert_eq!(report_json["quality"]["sarif"]["findings_count"], 0);
     assert!(report_json["quality"]["sarif"].get("sarif_path").is_none());
+    assert_eq!(report_json["quality"]["consistency"]["consistent"], true);
 
     generate_ai_index(out, &config, &diffs, &checks, &coverage).expect("ai index");
     let ai_index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("read ai index");
@@ -10577,125 +10552,5 @@ fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_a
     assert!(
         !ai_index.contains("10_diff/full.patch"),
         "AI_INDEX.md must not advertise non-existent full.patch, got:\n{ai_index}"
-    );
-}
-
-#[test]
-fn inline_rust_test_warning_matches_real_coverage_inspection() {
-    let repo_dir = tempfile::tempdir().expect("repo dir");
-    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
-    std::fs::write(
-        repo_dir.path().join("src/self_tested.rs"),
-        "pub fn alpha() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_alpha() { assert_eq!(super::alpha(), 1); }\n}\n",
-    )
-    .expect("write self_tested.rs");
-    std::fs::write(
-        repo_dir.path().join("src/untested.rs"),
-        "pub fn beta() -> i32 { 2 }\n",
-    )
-    .expect("write untested.rs");
-
-    let diffs = vec![Diff {
-        target: "feature/rust-cov".to_string(),
-        base: "main".to_string(),
-        target_commit_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-        base_commit_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
-        files: vec![
-            FileChange {
-                path: "src/self_tested.rs".to_string(),
-                status: FileStatus::Modified,
-                additions: 6,
-                deletions: 0,
-            },
-            FileChange {
-                path: "src/untested.rs".to_string(),
-                status: FileStatus::Modified,
-                additions: 1,
-                deletions: 0,
-            },
-        ],
-        stats: DiffStats {
-            files_changed: 2,
-            additions: 7,
-            deletions: 0,
-            copied: 0,
-        },
-        commits: vec![],
-    }];
-
-    // Case 1: source files readable on disk -> inline tests were verified, so
-    // `src/self_tested.rs` is recovered and `src/untested.rs` is proven to lack
-    // inline tests. Neither PR_REVIEW.md nor MERGE_GATE caveats may claim the
-    // heuristic missed inline #[cfg(test)] modules.
-    let inspected_signal =
-        crate::artifacts::signal::compute_coverage_signal(&diffs, Some(repo_dir.path()), None);
-    assert!(inspected_signal.inline_tests_checked);
-    assert_eq!(inspected_signal.inline_tested_count, 1);
-    assert_eq!(inspected_signal.uncovered_files, vec!["src/untested.rs"]);
-    let inspected_delta = CoverageDelta::from_signal(&inspected_signal);
-    assert!(inspected_delta.inline_tests_checked);
-
-    let out_inspected = tempfile::tempdir().expect("out inspected");
-    let config = create_test_config(PolicyConfig::default());
-    generate_pr_review(
-        out_inspected.path(),
-        &config,
-        &diffs,
-        &[],
-        &[],
-        &inspected_delta,
-        None,
-    )
-    .expect("pr review inspected");
-    let pr_review_inspected =
-        std::fs::read_to_string(out_inspected.path().join("PR_REVIEW.md")).expect("read");
-    assert!(
-        !pr_review_inspected.contains("may miss inline `#[cfg(test)]`"),
-        "inspected Rust files must not emit false blind-spot caveat:\n{pr_review_inspected}"
-    );
-    let caveats_inspected = build_review_caveats(&[], &inspected_delta, 0);
-    assert!(
-        !caveats_inspected
-            .iter()
-            .any(|c| c.contains("inline #[cfg(test)]")),
-        "inspected Rust files must not emit gate blind-spot caveat: {caveats_inspected:?}"
-    );
-
-    // Case 2: source files unreadable (missing file on disk) -> inline tests
-    // could NOT be verified, so both PR_REVIEW.md and MERGE_GATE caveats MUST
-    // warn about the blind spot.
-    let empty_root = tempfile::tempdir().expect("empty root");
-    let unreadable_signal =
-        crate::artifacts::signal::compute_coverage_signal(&diffs, Some(empty_root.path()), None);
-    assert!(
-        !unreadable_signal.inline_tests_checked,
-        "missing source files must leave inline_tests_checked=false"
-    );
-    let unreadable_delta = CoverageDelta::from_signal(&unreadable_signal);
-    assert!(!unreadable_delta.inline_tests_checked);
-
-    let out_unreadable = tempfile::tempdir().expect("out unreadable");
-    generate_pr_review(
-        out_unreadable.path(),
-        &config,
-        &diffs,
-        &[],
-        &[],
-        &unreadable_delta,
-        None,
-    )
-    .expect("pr review unreadable");
-    let pr_review_unreadable =
-        std::fs::read_to_string(out_unreadable.path().join("PR_REVIEW.md")).expect("read");
-    assert!(
-        pr_review_unreadable.contains("may miss inline `#[cfg(test)]`"),
-        "unreadable Rust files must keep blind-spot caveat:\n{pr_review_unreadable}"
-    );
-    let caveats_unreadable = build_review_caveats(&[], &unreadable_delta, 0);
-    assert!(
-        caveats_unreadable
-            .iter()
-            .any(|c| c.contains("inline #[cfg(test)]")),
-        "unreadable Rust files must emit gate blind-spot caveat: {caveats_unreadable:?}"
     );
 }

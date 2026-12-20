@@ -386,6 +386,8 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
     }
     let enforcement_required =
         crate::gate::schema_requires_enforcement_disposition(value.get("schema_version"));
+    let require_not_run_skip =
+        crate::gate::schema_requires_inline_not_run_skip(value.get("schema_version"));
 
     // Legacy root-as-decision vs. mandatory `decision` object: one rule, shared
     // with the MCP adapter, because the two readers answering it differently is
@@ -504,6 +506,7 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
         value.get("policy"),
         decision.get("quality_failure_details"),
         enforcement_required,
+        require_not_run_skip,
         &mut caveats,
     );
     // Whether the verdict below is what the pack said or what this reader had to
@@ -2489,7 +2492,7 @@ mod tests {
                             ("PASS", "approve", true)
                         };
                     let candidate = pack_with_value(serde_json::json!({
-                        "schema_version":"2.3",
+                        "schema_version":"3.2",
                         "policy":{"mode":"shadow"},
                         "decision":{
                             "verdict":verdict,

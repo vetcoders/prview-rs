@@ -389,6 +389,8 @@ def inline_class_counts_coherent(
     findings: int,
     introduced: int,
     preexisting: int,
+    *,
+    require_not_run_skip: bool = True,
 ) -> bool:
     """Whether the aggregate tuple is possible, without deriving its class."""
     if introduced + preexisting > findings:
@@ -396,7 +398,8 @@ def inline_class_counts_coherent(
     if status == "passed":
         return findings == 0 and effective_class == "PASS"
     if status == "notrun":
-        return findings == 0 and effective_class == "SKIP"
+        allowed_classes = {"SKIP"} if require_not_run_skip else {"SKIP", "PASS"}
+        return findings == 0 and effective_class in allowed_classes
     if status == "warnings" and findings > 0:
         if effective_class == "INFO":
             return True
@@ -1174,6 +1177,9 @@ def validate(path: Path) -> list[str]:
                     findings_count,
                     introduced_count,
                     preexisting_count,
+                    require_not_run_skip=schema_at_least(
+                        data.get("schema_version"), (3, 2)
+                    ),
                 ):
                     issues.append(
                         "inline_findings status/counts cannot accompany effective_class"

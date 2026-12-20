@@ -426,11 +426,10 @@ pub(super) fn gate_class_to_str(class: GateClass) -> &'static str {
 }
 
 pub(super) fn coverage_has_rust_inline_test_blind_spot(coverage: &CoverageDelta) -> bool {
-    !coverage.inline_tests_checked
-        && coverage
-            .uncovered
-            .iter()
-            .any(|file| file.path.ends_with(".rs"))
+    coverage
+        .uncovered
+        .iter()
+        .any(|file| file.path.ends_with(".rs"))
 }
 
 pub(super) fn skipped_requested_security_review_caveats(
@@ -687,12 +686,6 @@ pub(super) fn generate_inline_findings_with_execution(
             continue;
         }
 
-        if check_id != "heuristics_loctree"
-            && !matches!(check.status, crate::checks::CheckStatus::Error)
-        {
-            executed_inline_scanners += 1;
-        }
-
         // Cargo audit has its own structured contract. Process it independently
         // of the raw check status so a passing head can still report advisories
         // resolved relative to the base, and never let its JSON fall through to
@@ -700,6 +693,12 @@ pub(super) fn generate_inline_findings_with_execution(
         if check.name.eq_ignore_ascii_case("cargo audit") {
             let audit_findings = parse_cargo_audit_findings(&check.output);
             let current_advisories = cargo_audit_report_advisory_keys(&check.output);
+            if check.status == crate::checks::CheckStatus::Passed
+                || (!matches!(check.status, crate::checks::CheckStatus::Error)
+                    && (current_advisories.is_some() || !audit_findings.is_empty()))
+            {
+                executed_inline_scanners += 1;
+            }
             let cargo_lock_changed = cargo_audit_lock_changed(repo, diffs, cargo_root);
             let base_audit_cache =
                 if allow_project_execution && cargo_lock_changed && current_advisories.is_some() {
@@ -833,14 +832,11 @@ pub(super) fn generate_inline_findings_with_execution(
             continue;
         }
 
-        let class = gate_class_for_check(check.status);
-        if !matches!(class, GateClass::Fail | GateClass::Info) {
-            continue;
-        }
-
-        // Dispatch to structured parsers first.
-        match check_id.as_str() {
-            "heuristics_loctree" => {
+        if check_id == "heuristics_loctree" {
+            if matches!(
+                gate_class_for_check(check.status),
+                GateClass::Fail | GateClass::Info
+            ) {
                 // A repository-wide summary is not a diagnostic at a source line.
                 // Preserve it as context without inventing an inline location.
                 dashboard_findings.push(DashboardFinding {
@@ -852,8 +848,22 @@ pub(super) fn generate_inline_findings_with_execution(
                     message: check.output.trim().to_string(),
                     in_diff: None,
                 });
-                continue;
             }
+            continue;
+        }
+
+        if check.status == crate::checks::CheckStatus::Passed {
+            executed_inline_scanners += 1;
+            continue;
+        }
+
+        let class = gate_class_for_check(check.status);
+        if !matches!(class, GateClass::Fail | GateClass::Info) {
+            continue;
+        }
+
+        // Dispatch to structured parsers first.
+        match check_id.as_str() {
             "pytest" => {
                 let parsed = parse_pytest_failures(&check.output);
                 if parsed.is_empty() {
@@ -1037,6 +1047,7 @@ pub(super) fn generate_inline_findings_with_execution(
                 "source": &check_id,
             }
         }));
+        executed_inline_scanners += 1;
     }
 
     // Build one aggregate SARIF run from parsed findings. Per-source details
@@ -1145,6 +1156,7 @@ pub(super) fn generate_inline_findings_with_execution(
         }
 
         if emitted_count > 0 {
+            executed_inline_scanners += 1;
             sarif_rules.push(json!({
                 "id": format!("prview.summary.{}", tool_set.source),
                 "shortDescription": { "text": format!("{} summary", tool_set.tool_name) },
@@ -3277,26 +3289,92 @@ FAILED tests/test_parser.py::test_roundtrip\n\
     }
 
     #[test]
-    fn rust_inline_test_blind_spot_respects_inline_tests_checked() {
-        let base_uncovered = vec![crate::artifacts::signal::CoverageFile {
-            status: 'M',
-            path: "src/lib.rs".to_string(),
-        }];
-        let unchecked = crate::artifacts::signal::CoverageDelta {
-            total_source: 1,
-            covered_count: 0,
-            pct: Some(0),
-            uncovered: base_uncovered.clone(),
-            covered: vec![],
-            non_code_count: 0,
-            ghost_tests: vec![],
-            inline_tests_checked: false,
-        };
-        let checked = crate::artifacts::signal::CoverageDelta {
-            inline_tests_checked: true,
-            ..unchecked.clone()
-        };
-        assert!(coverage_has_rust_inline_test_blind_spot(&unchecked));
-        assert!(!coverage_has_rust_inline_test_blind_spot(&checked));
+    fn unparsed_failed_or_warning_scanners_never_report_passed_or_pass() {
+        let cases: Vec<(&str, Vec<CheckResult>)> = vec![
+            (
+                "semgrep failed with empty output",
+                vec![CheckResult {
+                    name: "Semgrep scan".to_string(),
+                    status: crate::checks::CheckStatus::Failed,
+                    duration: std::time::Duration::from_millis(10),
+                    output: String::new(),
+                    cached: false,
+                    provenance: None,
+                }],
+            ),
+            (
+                "semgrep failed with unparseable output",
+                vec![CheckResult {
+                    name: "Semgrep scan".to_string(),
+                    status: crate::checks::CheckStatus::Failed,
+                    duration: std::time::Duration::from_millis(10),
+                    output: "fatal: malformed rule config (no SARIF/JSON emitted)".to_string(),
+                    cached: false,
+                    provenance: None,
+                }],
+            ),
+            (
+                "semgrep warnings with unparseable output",
+                vec![CheckResult {
+                    name: "Semgrep scan".to_string(),
+                    status: crate::checks::CheckStatus::Warnings,
+                    duration: std::time::Duration::from_millis(10),
+                    output: "warning: rule pack fetch timed out".to_string(),
+                    cached: false,
+                    provenance: None,
+                }],
+            ),
+            (
+                "pytest failed without parseable traceback",
+                vec![CheckResult {
+                    name: "Pytest".to_string(),
+                    status: crate::checks::CheckStatus::Failed,
+                    duration: std::time::Duration::from_millis(10),
+                    output: "INTERNALERROR> plugin initialization crashed".to_string(),
+                    cached: false,
+                    provenance: None,
+                }],
+            ),
+            (
+                "cargo audit failed with truncated json",
+                vec![CheckResult {
+                    name: "Cargo audit".to_string(),
+                    status: crate::checks::CheckStatus::Failed,
+                    duration: std::time::Duration::from_millis(10),
+                    output: r#"{"vulnerabilities": {"list": [{"advisory": "#.to_string(),
+                    cached: false,
+                    provenance: None,
+                }],
+            ),
+        ];
+
+        for (label, checks) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let inline =
+                generate_inline_findings(tmp.path(), &checks, &[], None, None).expect("findings");
+            assert_ne!(
+                inline.status, "passed",
+                "case `{label}` must never claim inline_findings.status = passed"
+            );
+            assert_eq!(
+                inline.status, "not_run",
+                "case `{label}` with 0 parsed findings must report not_run"
+            );
+            assert_eq!(inline.findings_count, 0, "case `{label}` findings_count");
+            assert_ne!(
+                effective_inline_gate_class(&inline, &clean()),
+                GateClass::Pass,
+                "case `{label}` effective class must never be PASS"
+            );
+            assert_eq!(
+                effective_inline_gate_class(&inline, &clean()),
+                GateClass::Skip,
+                "case `{label}` effective class must be SKIP"
+            );
+            assert!(
+                !tmp.path().join("INLINE_FINDINGS.sarif").exists(),
+                "case `{label}` must not write an empty SARIF file"
+            );
+        }
     }
 }

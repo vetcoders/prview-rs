@@ -953,7 +953,6 @@ mod tests {
             covered: Vec::new(),
             non_code_count: 0,
             ghost_tests: Vec::new(),
-            inline_tests_checked: false,
         }
     }
 
@@ -1333,6 +1332,11 @@ mod tests {
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &dashboard,
+            inline_status: &inline.status,
+            inline_effective_class: gate_class_to_str(effective_inline_gate_class(
+                &inline,
+                &CleanComparison::for_test(true, true),
+            )),
             run_started_at: "2026-09-11T00:00:00Z",
             heuristics: None,
             regression: None,

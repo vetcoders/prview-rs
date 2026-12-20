@@ -101,8 +101,6 @@ pub(crate) struct DashboardContext {
     /// and never fall back to the unfiltered
     /// `InlineFindingsSummary::dashboard_findings`.
     pub findings: Vec<DashboardFinding>,
-    pub inline_status: String,
-    pub inline_effective_class: &'static str,
     pub per_file_diff_files: Vec<String>,
     pub skipped_checks: Vec<crate::checks::SkippedCheck>,
     pub previous_run: Option<PreviousRunDelta>,
@@ -206,7 +204,7 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
     // Inline findings blocking — THREAD 7: gate on introduced/unclassified
     // findings, not the raw error count, so the dashboard agrees with the merge
     // gate and a pre-existing-only scan does not block.
-    let inline_gate = apply_inline_gate_outcome(
+    apply_inline_gate_outcome(
         config,
         inline,
         &clean_comparison,
@@ -442,8 +440,6 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
         rust_api_delta,
         coverage,
         findings,
-        inline_status: inline.status.clone(),
-        inline_effective_class: gate_class_to_str(inline_gate.class),
         per_file_diff_files,
         skipped_checks,
         previous_run,
@@ -496,7 +492,6 @@ mod api_comparison_tests {
                     covered: vec![],
                     non_code_count: 0,
                     ghost_tests: vec![],
-                    inline_tests_checked: false,
                 },
                 diff_dir: dir.path(),
                 skipped_checks: vec![],

@@ -370,7 +370,6 @@ mod tests {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
-            inline_tests_checked: false,
         }
     }
 

@@ -39,6 +39,7 @@ pub(crate) fn generate_ai_index(
         .iter()
         .filter(|check| matches!(check.status, CheckStatus::Warnings))
         .count();
+    let sarif_exists = dir.join("30_context/INLINE_FINDINGS.sarif").is_file();
 
     let mut md = String::new();
     writeln!(md, "# AI Review Index\n")?;
@@ -87,7 +88,6 @@ pub(crate) fn generate_ai_index(
         if let Some(allow) = allow {
             writeln!(md, "- Allow merge: `{}`", allow)?;
         }
-        let sarif_exists = dir.join("30_context/INLINE_FINDINGS.sarif").is_file();
         let inline_status = gate["inline_findings"]["status"].as_str();
         let inline_class = gate["inline_findings"]["effective_class"].as_str();
         if inline_status.is_some_and(|s| s.eq_ignore_ascii_case("not_run"))
@@ -181,7 +181,7 @@ pub(crate) fn generate_ai_index(
         step
     )?;
     step += 1;
-    if dir.join("30_context/INLINE_FINDINGS.sarif").exists() {
+    if sarif_exists {
         writeln!(
             md,
             "{}. `30_context/INLINE_FINDINGS.sarif` — tool observations: source diagnostics, dependency advisories and general check evidence.",
@@ -216,7 +216,6 @@ pub(crate) fn generate_ai_index(
     }
     writeln!(md)?;
 
-    let sarif_exists = dir.join("30_context/INLINE_FINDINGS.sarif").is_file();
     writeln!(md, "## Layout\n")?;
     writeln!(
         md,
