@@ -356,6 +356,13 @@ pub(super) fn effective_inline_gate_class(
         GateClass::Fail
     } else if new_warnings > 0 {
         GateClass::Info
+    } else if inline
+        .status
+        .trim()
+        .replace('_', "")
+        .eq_ignore_ascii_case("notrun")
+    {
+        GateClass::Skip
     } else {
         GateClass::Pass
     }
@@ -419,10 +426,11 @@ pub(super) fn gate_class_to_str(class: GateClass) -> &'static str {
 }
 
 pub(super) fn coverage_has_rust_inline_test_blind_spot(coverage: &CoverageDelta) -> bool {
-    coverage
-        .uncovered
-        .iter()
-        .any(|file| file.path.ends_with(".rs"))
+    !coverage.inline_tests_checked
+        && coverage
+            .uncovered
+            .iter()
+            .any(|file| file.path.ends_with(".rs"))
 }
 
 pub(super) fn skipped_requested_security_review_caveats(
@@ -652,9 +660,38 @@ pub(super) fn generate_inline_findings_with_execution(
 
     let mut tool_findings_sets: Vec<ToolFindings> = Vec::new();
     let mut cargo_audit_evidence: Option<CargoAuditGateEvidence> = None;
+    let mut executed_inline_scanners = 0usize;
 
     for check in checks {
         let check_id = check_id_from_name(&check.name);
+
+        // A public API summary is dashboard context even when its check passes
+        // or skips. Typed deltas still drive breaking escalation and uncertainty
+        // in the merge gate independently of inline SARIF.
+        if check_id == "public_api_diff" {
+            dashboard_findings.push(DashboardFinding {
+                file: None,
+                line: None,
+                level: "note",
+                check_name: check.name.clone(),
+                check_id: check_id.clone(),
+                message: check.output.trim().to_string(),
+                in_diff: None,
+            });
+            continue;
+        }
+
+        // Skipped checks never ran an inline scan and must not fabricate a
+        // baseline note or turn an empty SARIF stream into a clean PASS.
+        if check.status == crate::checks::CheckStatus::Skipped {
+            continue;
+        }
+
+        if check_id != "heuristics_loctree"
+            && !matches!(check.status, crate::checks::CheckStatus::Error)
+        {
+            executed_inline_scanners += 1;
+        }
 
         // Cargo audit has its own structured contract. Process it independently
         // of the raw check status so a passing head can still report advisories
@@ -793,22 +830,6 @@ pub(super) fn generate_inline_findings_with_execution(
                 ));
             }
             cargo_audit_evidence = Some(evidence);
-            continue;
-        }
-
-        // A public API summary is dashboard context even when its check passes
-        // or skips. Typed deltas still drive breaking escalation and uncertainty
-        // in the merge gate independently of inline SARIF.
-        if check_id == "public_api_diff" {
-            dashboard_findings.push(DashboardFinding {
-                file: None,
-                line: None,
-                level: "note",
-                check_name: check.name.clone(),
-                check_id: check_id.clone(),
-                message: check.output.trim().to_string(),
-                in_diff: None,
-            });
             continue;
         }
 
@@ -1177,6 +1198,8 @@ pub(super) fn generate_inline_findings_with_execution(
         "failed"
     } else if warning_count > 0 {
         "warnings"
+    } else if executed_inline_scanners == 0 {
+        "not_run"
     } else {
         "passed"
     }
@@ -3137,5 +3160,143 @@ FAILED tests/test_parser.py::test_roundtrip\n\
             effective_inline_gate_class(&summary(vec![warn]), &clean()),
             GateClass::Info
         );
+    }
+
+    #[test]
+    fn inline_findings_without_executed_scanners_reports_not_run_and_skip() {
+        let cases: Vec<(&str, Vec<CheckResult>)> = vec![
+            ("empty checks", vec![]),
+            (
+                "all skipped including cargo audit and semgrep",
+                vec![
+                    CheckResult {
+                        name: "Cargo audit".to_string(),
+                        status: crate::checks::CheckStatus::Skipped,
+                        duration: std::time::Duration::ZERO,
+                        output: "project execution not authorized".to_string(),
+                        cached: false,
+                        provenance: None,
+                    },
+                    CheckResult {
+                        name: "Semgrep scan".to_string(),
+                        status: crate::checks::CheckStatus::Skipped,
+                        duration: std::time::Duration::ZERO,
+                        output: "security disabled".to_string(),
+                        cached: false,
+                        provenance: None,
+                    },
+                    CheckResult {
+                        name: "Clippy".to_string(),
+                        status: crate::checks::CheckStatus::Skipped,
+                        duration: std::time::Duration::ZERO,
+                        output: "skipped".to_string(),
+                        cached: false,
+                        provenance: None,
+                    },
+                ],
+            ),
+            (
+                "summary-only non-scanner checks",
+                vec![
+                    CheckResult {
+                        name: "heuristics_loctree".to_string(),
+                        status: crate::checks::CheckStatus::Passed,
+                        duration: std::time::Duration::ZERO,
+                        output: "loctree clean".to_string(),
+                        cached: false,
+                        provenance: None,
+                    },
+                    CheckResult {
+                        name: "public_api_diff".to_string(),
+                        status: crate::checks::CheckStatus::Passed,
+                        duration: std::time::Duration::ZERO,
+                        output: "no public API changes".to_string(),
+                        cached: false,
+                        provenance: None,
+                    },
+                ],
+            ),
+            (
+                "crashed semgrep with zero parsed findings",
+                vec![CheckResult {
+                    name: "Semgrep scan".to_string(),
+                    status: crate::checks::CheckStatus::Error,
+                    duration: std::time::Duration::ZERO,
+                    output: "semgrep exited with fatal runtime error".to_string(),
+                    cached: false,
+                    provenance: None,
+                }],
+            ),
+        ];
+
+        for (label, checks) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let inline =
+                generate_inline_findings(tmp.path(), &checks, &[], None, None).expect("findings");
+            assert_eq!(
+                inline.status, "not_run",
+                "case `{label}` must report not_run, never passed"
+            );
+            assert_eq!(inline.findings_count, 0, "case `{label}` findings_count");
+            assert_eq!(
+                effective_inline_gate_class(&inline, &clean()),
+                GateClass::Skip,
+                "case `{label}` effective class must be SKIP, never PASS"
+            );
+            assert!(
+                !tmp.path().join("INLINE_FINDINGS.sarif").exists(),
+                "case `{label}` must not write an empty SARIF file"
+            );
+            assert!(
+                inline.cargo_audit.is_none(),
+                "case `{label}` must not fabricate cargo_audit baseline evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_findings_with_executed_clean_scanner_reports_passed_and_pass() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let checks = vec![CheckResult {
+            name: "Semgrep scan".to_string(),
+            status: crate::checks::CheckStatus::Passed,
+            duration: std::time::Duration::from_millis(12),
+            output: r#"{"results": [], "errors": []}"#.to_string(),
+            cached: false,
+            provenance: None,
+        }];
+        let inline =
+            generate_inline_findings(tmp.path(), &checks, &[], None, None).expect("findings");
+        assert_eq!(inline.status, "passed");
+        assert_eq!(inline.findings_count, 0);
+        assert_eq!(
+            effective_inline_gate_class(&inline, &clean()),
+            GateClass::Pass
+        );
+        assert!(!tmp.path().join("INLINE_FINDINGS.sarif").exists());
+    }
+
+    #[test]
+    fn rust_inline_test_blind_spot_respects_inline_tests_checked() {
+        let base_uncovered = vec![crate::artifacts::signal::CoverageFile {
+            status: 'M',
+            path: "src/lib.rs".to_string(),
+        }];
+        let unchecked = crate::artifacts::signal::CoverageDelta {
+            total_source: 1,
+            covered_count: 0,
+            pct: Some(0),
+            uncovered: base_uncovered.clone(),
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+            inline_tests_checked: false,
+        };
+        let checked = crate::artifacts::signal::CoverageDelta {
+            inline_tests_checked: true,
+            ..unchecked.clone()
+        };
+        assert!(coverage_has_rust_inline_test_blind_spot(&unchecked));
+        assert!(!coverage_has_rust_inline_test_blind_spot(&checked));
     }
 }

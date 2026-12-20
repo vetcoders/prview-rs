@@ -2444,7 +2444,8 @@ mod tests {
                 return false;
             }
             match status {
-                "passed" | "not_run" => findings == 0 && class == "PASS",
+                "passed" => findings == 0 && class == "PASS",
+                "not_run" => findings == 0 && class == "SKIP",
                 "warnings" if findings > 0 => match class {
                     "INFO" => true,
                     "PASS" => introduced == 0 && findings == preexisting,
@@ -2471,7 +2472,7 @@ mod tests {
         count_cases.extend([(u64::MAX, u64::MAX, 0), (u64::MAX, u64::MAX, 1)]);
 
         for status in ["passed", "not_run", "warnings", "failed"] {
-            for class in ["PASS", "INFO", "FAIL"] {
+            for class in ["PASS", "SKIP", "INFO", "FAIL"] {
                 for &(findings, introduced, preexisting) in &count_cases {
                     let expected = realizable(status, class, findings, introduced, preexisting);
                     let source_disposition = if class == "FAIL" {

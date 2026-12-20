@@ -788,7 +788,8 @@ fn operator_policy_rank_invariants_validator_inline_count_truth_table() {
             return false;
         }
         match status {
-            "passed" | "not_run" => findings == 0 && class == "PASS",
+            "passed" => findings == 0 && class == "PASS",
+            "not_run" => findings == 0 && class == "SKIP",
             "warnings" if findings > 0 => match class {
                 "INFO" => true,
                 "PASS" => introduced == 0 && findings == preexisting,
@@ -824,7 +825,7 @@ fn operator_policy_rank_invariants_validator_inline_count_truth_table() {
 
     let mut vectors = Vec::new();
     for status in ["passed", "not_run", "warnings", "failed"] {
-        for class in ["PASS", "INFO", "FAIL"] {
+        for class in ["PASS", "SKIP", "INFO", "FAIL"] {
             for &(findings, introduced, preexisting) in &count_cases {
                 let expected = realizable(status, class, findings, introduced, preexisting);
                 let source_disposition = if class == "FAIL" {
@@ -892,7 +893,7 @@ fn operator_policy_rank_invariants_validator_inline_count_truth_table() {
             }
         }
     }
-    assert_eq!(vectors.len(), 264);
+    assert_eq!(vectors.len(), 352);
 
     let vectors_path = temp.path().join("inline-count-vectors.json");
     fs::write(
@@ -938,7 +939,7 @@ print(f"validator-inline-count-truth-table-ok vectors={len(vectors)}")
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "validator-inline-count-truth-table-ok vectors=264",
+            "validator-inline-count-truth-table-ok vectors=352",
         ));
 }
 
@@ -1998,6 +1999,19 @@ fn generated_merge_gate_nulls_inline_findings_path_when_sarif_is_absent() {
     let gate: serde_json::Value = serde_json::from_str(&raw).expect("parse merge gate");
 
     assert_eq!(gate["inline_findings"]["findings_count"].as_u64(), Some(0));
+    assert_eq!(
+        gate["inline_findings"]["status"].as_str(),
+        Some("passed"),
+        "when the contract scanner runs cleanly with 0 findings, inline_findings.status is passed"
+    );
+    assert_eq!(
+        gate["inline_findings"]["effective_class"].as_str(),
+        Some("PASS")
+    );
+    assert_eq!(
+        gate["inline_findings"]["file_exists"].as_bool(),
+        Some(false)
+    );
     assert!(
         gate["inline_findings"]["file"].is_null(),
         "inline_findings.file should be null when no SARIF file is written"
@@ -2005,6 +2019,118 @@ fn generated_merge_gate_nulls_inline_findings_path_when_sarif_is_absent() {
     assert!(
         gate["files"]["inline_findings"].is_null(),
         "files.inline_findings should be null when no SARIF file is written"
+    );
+    assert!(
+        !output_dir.join("30_context/INLINE_FINDINGS.sarif").exists(),
+        "no SARIF file may exist when no scanner produced findings"
+    );
+
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("parse report.json");
+    assert_eq!(
+        report["quality"]["sarif"]["status"].as_str(),
+        Some("passed")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["effective_class"].as_str(),
+        Some("PASS")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["findings_count"].as_u64(),
+        Some(0)
+    );
+    assert!(report["quality"]["sarif"].get("sarif_path").is_none());
+
+    let ai_index = fs::read_to_string(output_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+    assert!(
+        ai_index
+            .contains("Inline findings: `passed` (`PASS`; 0 findings, no SARIF artifact emitted)"),
+        "AI_INDEX.md must report clean zero-finding status honestly, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("contextual scanners and SARIF"),
+        "AI_INDEX.md must never advertise SARIF when no SARIF file was emitted, got:\n{ai_index}"
+    );
+    assert!(
+        ai_index.contains("no `INLINE_FINDINGS.sarif` emitted for this run"),
+        "AI_INDEX.md layout must state that no SARIF file was emitted, got:\n{ai_index}"
+    );
+}
+
+#[test]
+fn generated_merge_gate_reports_not_run_and_skip_when_no_inline_scanner_runs() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let payload = run_json_quiet(repo, &["--skip-security", "feature/json-contract", "main"]);
+    let output_dir = Path::new(
+        payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+    let merge_gate = output_dir.join("00_summary/MERGE_GATE.json");
+    let gate: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&merge_gate).expect("read merge gate"))
+            .expect("parse merge gate");
+
+    assert_eq!(gate["inline_findings"]["findings_count"].as_u64(), Some(0));
+    assert_eq!(
+        gate["inline_findings"]["status"].as_str(),
+        Some("not_run"),
+        "when no inline scanner executed, inline_findings.status must be not_run, never passed"
+    );
+    assert_eq!(
+        gate["inline_findings"]["effective_class"].as_str(),
+        Some("SKIP"),
+        "when no inline scanner executed, inline_findings.effective_class must be SKIP, never PASS"
+    );
+    assert_eq!(
+        gate["inline_findings"]["file_exists"].as_bool(),
+        Some(false)
+    );
+    assert!(gate["inline_findings"]["file"].is_null());
+    assert!(gate["files"]["inline_findings"].is_null());
+    assert!(!output_dir.join("30_context/INLINE_FINDINGS.sarif").exists());
+
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/validate_merge_gate.py");
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&merge_gate)
+        .assert()
+        .success();
+
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("parse report.json");
+    assert_eq!(
+        report["quality"]["sarif"]["status"].as_str(),
+        Some("not_run")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["effective_class"].as_str(),
+        Some("SKIP")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["findings_count"].as_u64(),
+        Some(0)
+    );
+    assert!(report["quality"]["sarif"].get("sarif_path").is_none());
+
+    let ai_index = fs::read_to_string(output_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+    assert!(
+        ai_index.contains("Inline findings: `not_run` (`SKIP`"),
+        "AI_INDEX.md must surface inline_findings not_run/SKIP status, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("contextual scanners and SARIF"),
+        "AI_INDEX.md must never advertise SARIF when absent, got:\n{ai_index}"
+    );
+    assert!(
+        ai_index.contains("no `INLINE_FINDINGS.sarif` emitted for this run"),
+        "AI_INDEX.md layout must state that no SARIF file was emitted, got:\n{ai_index}"
     );
 }
 

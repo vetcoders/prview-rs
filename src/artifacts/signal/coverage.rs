@@ -57,6 +57,9 @@ pub struct CoverageDelta {
     pub covered: Vec<CoveragePair>,
     pub non_code_count: usize,
     pub ghost_tests: Vec<CoveragePair>,
+    /// True only when source contents of every uncovered `.rs` file were read
+    /// and checked for inline `#[cfg(test)]` test modules.
+    pub inline_tests_checked: bool,
 }
 
 impl CoverageDelta {
@@ -97,6 +100,7 @@ impl CoverageDelta {
                 })
                 .collect(),
             non_code_count: signal.non_code_count,
+            inline_tests_checked: signal.inline_tests_checked,
         }
     }
 }
@@ -249,7 +253,7 @@ pub fn compute_coverage_signal(
     let mut inline_tested_paths: Vec<String> = Vec::new();
     let mut inline_tests_checked = false;
     if repo_root.is_some() || repo.is_some() {
-        inline_tests_checked = true;
+        let mut all_rust_sources_read = true;
         let target_commit = diffs.first().map(|d| d.target_commit_id.as_str());
         let mut inline_set: HashSet<&str> = HashSet::new();
         for src in &uncovered {
@@ -263,15 +267,20 @@ pub fn compute_coverage_signal(
             } else {
                 None
             };
+            let Some(text) = content else {
+                all_rust_sources_read = false;
+                continue;
+            };
             // Require an actual test, not merely a `#[cfg(test)]` attribute: a
             // file with only a `#[cfg(test)] use ...;` import or a cfg(test)
             // helper (and no `#[test]`) is NOT self-covered. Counting it would
             // inflate coverage_pct with a false PASS.
-            if content.as_deref().is_some_and(has_inline_rust_tests) {
+            if has_inline_rust_tests(&text) {
                 inline_set.insert(src.path.as_str());
                 inline_tested_paths.push(src.path.clone());
             }
         }
+        inline_tests_checked = all_rust_sources_read;
         if !inline_set.is_empty() {
             uncovered.retain(|s| !inline_set.contains(s.path.as_str()));
         }

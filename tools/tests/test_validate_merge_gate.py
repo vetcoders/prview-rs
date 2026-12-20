@@ -322,5 +322,73 @@ class EvidenceScopeContractTests(unittest.TestCase):
             self.assertTrue(self.issues(gate), (field, bad))
 
 
+class InlineFindingsNotRunContractTests(unittest.TestCase):
+    """Unexecuted inline scanners must report not_run + SKIP, never PASS."""
+
+    def make_gate(
+        self,
+        *,
+        status: str,
+        effective_class: str,
+        findings_count: int = 0,
+        file_path: str | None = None,
+        disposition: str = "clean",
+    ) -> dict:
+        gate = json.loads((FIXTURES / "valid_base.json").read_text(encoding="utf-8"))
+        gate["inline_findings"] = {
+            "file": file_path,
+            "file_exists": file_path is not None,
+            "status": status,
+            "severity": "warn",
+            "blocking": False,
+            "effective_class": effective_class,
+            "enforcement_disposition": disposition,
+            "findings_count": findings_count,
+            "introduced_count": 0,
+            "preexisting_count": 0,
+        }
+        gate["files"]["inline_findings"] = file_path
+        return gate
+
+    def issues(self, gate: dict) -> list[str]:
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "MERGE_GATE.json"
+            path.write_text(json.dumps(gate), encoding="utf-8")
+            return MODULE.validate(path)
+
+    def test_not_run_with_skip_and_no_sarif_validates(self) -> None:
+        gate = self.make_gate(status="not_run", effective_class="SKIP")
+        self.assertEqual(self.issues(gate), [])
+
+    def test_not_run_with_pass_is_rejected(self) -> None:
+        gate = self.make_gate(status="not_run", effective_class="PASS")
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("cannot accompany effective_class" in issue for issue in issues),
+            issues,
+        )
+
+    def test_passed_with_skip_is_rejected(self) -> None:
+        gate = self.make_gate(status="passed", effective_class="SKIP")
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("cannot accompany effective_class" in issue for issue in issues),
+            issues,
+        )
+
+    def test_not_run_with_nonzero_findings_is_rejected(self) -> None:
+        gate = self.make_gate(
+            status="not_run",
+            effective_class="SKIP",
+            findings_count=1,
+            file_path="30_context/INLINE_FINDINGS.sarif",
+        )
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("cannot accompany effective_class" in issue for issue in issues),
+            issues,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

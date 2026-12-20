@@ -132,8 +132,11 @@ pub(super) fn mock_ctx() -> DashboardContext {
             covered: vec![],
             non_code_count: 0,
             ghost_tests: vec![],
+            inline_tests_checked: false,
         },
         findings: vec![],
+        inline_status: "passed".into(),
+        inline_effective_class: "PASS",
         per_file_diff_files: vec!["abc12345__src~2Fmain.rs.patch".into()],
         skipped_checks: vec![SkippedCheck {
             id: "cargo_geiger".into(),
@@ -453,6 +456,7 @@ fn test_header_merge_chip_shows_review_caveat() {
         covered: vec![],
         non_code_count: 18,
         ghost_tests: vec![],
+        inline_tests_checked: false,
     };
     let html = build_header(&config, Some(&diff), &ctx, Path::new("20260308-031035"), "");
 
@@ -624,6 +628,7 @@ fn test_merge_decision_card_review_caveats() {
         covered: vec![],
         non_code_count: 18,
         ghost_tests: vec![],
+        inline_tests_checked: false,
     };
     ctx.findings = vec![super::super::DashboardFinding {
         level: "warning",
@@ -2053,6 +2058,7 @@ fn automatic_merge_and_real_failures_reach_all_rendered_surfaces() {
         covered: vec![],
         non_code_count: 0,
         ghost_tests: vec![],
+        inline_tests_checked: false,
     };
     let clean = CleanComparison::for_test(true, true);
     let summary_dir = dir.path().join("00_summary");

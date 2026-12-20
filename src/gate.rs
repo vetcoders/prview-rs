@@ -255,7 +255,8 @@ fn inline_class_counts_coherent(
     }
 
     match status {
-        "passed" | "notrun" => findings == 0 && effective_class == "PASS",
+        "passed" => findings == 0 && effective_class == "PASS",
+        "notrun" => findings == 0 && effective_class == "SKIP",
         "warnings" if findings > 0 => match effective_class {
             "INFO" => true,
             "PASS" => introduced == 0 && findings == preexisting,
@@ -793,7 +794,7 @@ pub(crate) fn read_pack_warning_tally(
                 let effective_class = read_required_inline_axis(
                     inline,
                     "effective_class",
-                    &["PASS", "INFO", "FAIL"],
+                    &["PASS", "SKIP", "INFO", "FAIL"],
                     caveats,
                 );
                 let inline_disposition = read_required_inline_axis(
@@ -858,12 +859,12 @@ pub(crate) fn read_pack_warning_tally(
                     (_, Some(true), _) => Some("block"),
                     (Some("FAIL"), Some(false), _) => Some("review_required"),
                     (Some("INFO"), Some(false), _) => Some("warnings_only"),
-                    (Some("PASS"), Some(false), Some("warnings")) => Some("warnings_only"),
-                    (Some("PASS"), Some(false), _) => Some("clean"),
+                    (Some("PASS" | "SKIP"), Some(false), Some("warnings")) => Some("warnings_only"),
+                    (Some("PASS" | "SKIP"), Some(false), _) => Some("clean"),
                     (Some("FAIL"), None, _) => Some("review_required"),
                     (Some("INFO"), None, _) => Some("warnings_only"),
-                    (Some("PASS"), None, Some("warnings")) => Some("warnings_only"),
-                    (Some("PASS"), None, _) => Some("clean"),
+                    (Some("PASS" | "SKIP"), None, Some("warnings")) => Some("warnings_only"),
+                    (Some("PASS" | "SKIP"), None, _) => Some("clean"),
                     _ => None,
                 };
                 if expected_disposition.is_some() && inline_disposition != expected_disposition {

@@ -217,10 +217,10 @@ the harmless warnings-only exception.
 |---|---|---|
 | `file` | string \| null | `"30_context/INLINE_FINDINGS.sarif"` when `findings_count > 0`, else `null` |
 | `file_exists` | boolean | `findings_count > 0` |
-| `status` | string | Inline analysis status |
+| `status` | string | Inline analysis status (`passed` \| `warnings` \| `failed` \| `not_run`); `not_run` when no inline diagnostic/security scanner executed |
 | `severity` | string | `block` \| `warn` \| `ignore` |
 | `blocking` | boolean | Whether inline findings block the merge |
-| `effective_class` | string | `PASS` \| `INFO` \| `FAIL` — the emitter-side class after trusted pre-existing policy |
+| `effective_class` | string | `PASS` \| `SKIP` \| `INFO` \| `FAIL` — the emitter-side class after trusted pre-existing policy (`SKIP` when `status` is `not_run`) |
 | `enforcement_disposition` | string | Per-source `clean` \| `warnings_only` \| `review_required` \| `block` proof (required from schema 2.3) |
 | `findings_count` | integer | Total inline findings |
 | `introduced_count` | integer | Findings this diff introduced (`in_diff == true`) |
@@ -284,7 +284,8 @@ and `P = preexisting_count`, the complete count model is:
 
 | Raw status | Required count shape | Possible effective classes |
 |---|---|---|
-| `passed` / `not_run` | `F = 0` | `PASS` |
+| `passed` | `F = 0` | `PASS` |
+| `not_run` | `F = 0` | `SKIP` |
 | `warnings` | `F > 0` | `INFO`; also `PASS` only when `I = 0` and `F = P` |
 | `failed` | `F > 0` | `FAIL`; also `INFO` only when `F >= 2` and `P >= 1`; also `PASS` only when `I = 0` and `F = P` |
 
@@ -528,7 +529,7 @@ The emitter and validator share this per-source disposition table:
 | `blocking: true` | `block` |
 | `effective_class: FAIL`, non-blocking | `review_required` |
 | `effective_class: INFO`, or a raw `warnings` status with effective `PASS` | `warnings_only` |
-| effective `PASS` with raw `passed`, `failed`, or `not_run` | `clean` |
+| effective `PASS` with raw `passed` or `failed`, or effective `SKIP` with raw `not_run` | `clean` |
 
 `blocking` itself is checked against `policy.mode`, inline severity, and
 effective class exactly like `PolicyConfig::is_blocking`: shadow never blocks;

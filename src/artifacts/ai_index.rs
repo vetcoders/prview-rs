@@ -87,6 +87,26 @@ pub(crate) fn generate_ai_index(
         if let Some(allow) = allow {
             writeln!(md, "- Allow merge: `{}`", allow)?;
         }
+        let sarif_exists = dir.join("30_context/INLINE_FINDINGS.sarif").is_file();
+        let inline_status = gate["inline_findings"]["status"].as_str();
+        let inline_class = gate["inline_findings"]["effective_class"].as_str();
+        if inline_status.is_some_and(|s| s.eq_ignore_ascii_case("not_run"))
+            || inline_class == Some("SKIP")
+        {
+            writeln!(
+                md,
+                "- Inline findings: `not_run` (`SKIP`; no inline scanner executed, no SARIF artifact emitted)"
+            )?;
+        } else if let (Some(status), Some(class)) = (inline_status, inline_class) {
+            if !sarif_exists && status.eq_ignore_ascii_case("passed") {
+                writeln!(
+                    md,
+                    "- Inline findings: `{status}` (`{class}`; 0 findings, no SARIF artifact emitted)"
+                )?;
+            } else {
+                writeln!(md, "- Inline findings: `{status}` (`{class}`)")?;
+            }
+        }
         append_review_signals(
             &mut md,
             gate["decision"]["review_caveats"]
@@ -196,6 +216,7 @@ pub(crate) fn generate_ai_index(
     }
     writeln!(md)?;
 
+    let sarif_exists = dir.join("30_context/INLINE_FINDINGS.sarif").is_file();
     writeln!(md, "## Layout\n")?;
     writeln!(
         md,
@@ -209,7 +230,17 @@ pub(crate) fn generate_ai_index(
         md,
         "- `20_quality/` — check logs and quality signal reports."
     )?;
-    writeln!(md, "- `30_context/` — contextual scanners and SARIF.")?;
+    if sarif_exists {
+        writeln!(
+            md,
+            "- `30_context/` — contextual artifacts and `INLINE_FINDINGS.sarif`."
+        )?;
+    } else if dir.join("30_context").is_dir() {
+        writeln!(
+            md,
+            "- `30_context/` — contextual artifacts (no `INLINE_FINDINGS.sarif` emitted for this run)."
+        )?;
+    }
     writeln!(md, "- `report.json` — machine-readable aggregate report.")?;
     if !config.create_dashboard {
         writeln!(md, "- `review.html` — standard browser review export.")?;
@@ -225,8 +256,13 @@ pub(crate) fn generate_ai_index(
         "`00_summary/SANITY.json` and `00_summary/CONSISTENCY_CHECK.json` check selected artifact invariants, counters, provenance and checklist consistency. Manifest verification samples at most five files. Passing self-checks do not independently validate classifier or matching results, security-scan completeness, or the reviewed code.\n"
     )?;
     writeln!(md, "## If you need deeper context\n")?;
-    writeln!(md, "- `20_quality/full-checks.log` — combined quality log.")?;
-    writeln!(md, "- `10_diff/full.patch` — canonical patch text.")?;
+    if dir.join("20_quality/full-checks.log").is_file() {
+        writeln!(md, "- `20_quality/full-checks.log` — combined quality log.")?;
+    }
+    let has_full_patch = dir.join("10_diff/full.patch").is_file();
+    if has_full_patch {
+        writeln!(md, "- `10_diff/full.patch` — canonical patch text.")?;
+    }
     if dir.join("10_diff/per-commit-diffs/00-SUMMARY.md").is_file() {
         if commit_count > MAX_COMMITS_FOR_PER_COMMIT_DIFFS {
             writeln!(
@@ -240,10 +276,15 @@ pub(crate) fn generate_ai_index(
                 "- `10_diff/per-commit-diffs/00-SUMMARY.md` — index of generated individual or batched commit patches."
             )?;
         }
-    } else {
+    } else if has_full_patch {
         writeln!(
             md,
             "- `10_diff/per-commit-diffs/` — no per-commit context was emitted for this run; use `10_diff/full.patch`."
+        )?;
+    } else {
+        writeln!(
+            md,
+            "- `10_diff/per-commit-diffs/` — no per-commit context was emitted for this run."
         )?;
     }
     if dir.join("00_summary/file-status.txt").exists() {

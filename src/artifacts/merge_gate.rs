@@ -953,6 +953,7 @@ mod tests {
             covered: Vec::new(),
             non_code_count: 0,
             ghost_tests: Vec::new(),
+            inline_tests_checked: false,
         }
     }
 

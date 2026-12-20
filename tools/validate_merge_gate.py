@@ -393,8 +393,10 @@ def inline_class_counts_coherent(
     """Whether the aggregate tuple is possible, without deriving its class."""
     if introduced + preexisting > findings:
         return False
-    if status in {"passed", "notrun"}:
+    if status == "passed":
         return findings == 0 and effective_class == "PASS"
+    if status == "notrun":
+        return findings == 0 and effective_class == "SKIP"
     if status == "warnings" and findings > 0:
         if effective_class == "INFO":
             return True
@@ -1108,9 +1110,9 @@ def validate(path: Path) -> list[str]:
             inline_disposition = inline.get("enforcement_disposition")
             introduced_count = inline.get("introduced_count")
             preexisting_count = inline.get("preexisting_count")
-            if effective_class not in {"PASS", "INFO", "FAIL"}:
+            if effective_class not in {"PASS", "SKIP", "INFO", "FAIL"}:
                 issues.append(
-                    "inline_findings.effective_class must be one of PASS|INFO|FAIL (schema 2.3)"
+                    "inline_findings.effective_class must be one of PASS|SKIP|INFO|FAIL (schema 2.3)"
                 )
             if inline_disposition not in VALID_ENFORCEMENT_DISPOSITIONS:
                 issues.append(
@@ -1144,7 +1146,7 @@ def validate(path: Path) -> list[str]:
                 expected_inline_disposition = "review_required"
             elif effective_class == "INFO" or normalized_status == "warnings":
                 expected_inline_disposition = "warnings_only"
-            elif effective_class == "PASS":
+            elif effective_class in {"PASS", "SKIP"}:
                 expected_inline_disposition = "clean"
             if (
                 expected_inline_disposition is not None
