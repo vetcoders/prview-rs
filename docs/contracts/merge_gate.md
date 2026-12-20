@@ -803,8 +803,8 @@ authoritative axes — `analysis_status` (confidence) and `merge_recommendation`
 | `enforcement_disposition` | string | `clean` \| `warnings_only` \| `review_required` \| `block` (required from schema 2.3) |
 | `allow_merge` | boolean | Derived: `true` **iff** `verdict == "PASS"` |
 | `policy_allow_merge` | boolean | Whether policy hard-blocked (no blocking issues); NOT the same as `allow_merge` |
-| `quality_status` | string | Additive (3.2): `passed` \| `failed` \| `not_evaluated` \| `incomplete` — separates passing executed quality checks from failed, unexecuted, or incomplete evaluation |
-| `quality_pass` | boolean | `true` iff `quality_status == "passed"` (executed quality checks passed with no new failures; never `true` when zero checks executed and skips degraded analysis) |
+| `quality_status` | string | Additive (3.2): `passed` \| `failed` \| `not_evaluated` \| `incomplete` — separates passing executed quality checks from failed, unexecuted, or incomplete evaluation. `not_evaluated` accompanies `analysis_status != "complete"` when zero non-heuristic checks executed alongside degraded/incomplete skips (standalone `heuristics_loctree: passed` with zero skipped checks still yields `passed`); `incomplete` accompanies `analysis_status == "incomplete"` when at least one non-heuristic check executed without new failures |
+| `quality_pass` | boolean | `true` iff `quality_status == "passed"` (executed quality checks passed with no new failures; never `true` when zero non-heuristic checks executed and skips degraded analysis). Readers (`read_merge_gate_summary`, `read_decision`) treat any stated `quality_status` contradicting `quality_pass` or `analysis_status` as `core_inconsistency` |
 | `recommended_merge` | boolean | Legacy flag: `merge_recommendation == approve` |
 | `recommended_label` | string | Human gate label (e.g. `MERGE`, `MERGE WITH REVIEW`, `HOLD`, `BLOCK`) |
 | `quality_failures` | string[] | Names of quality failures |
@@ -1360,6 +1360,15 @@ verdict is already `CONDITIONAL` or `BLOCK`; that reuse preserves the caveat and
 additive `review_range` object: `current_only`, `explicit_bases`, and a
 `comparisons` array. Each comparison names the requested base SHA, effective
 base SHA, target SHA, base name, and status:
+
+To keep the requested base tip separate from the effective diff baseline
+(`merge-base`) on every machine-readable surface, `RUN.json` (`freshness` and
+`refs.bases[]`), `PROVENANCE.json` (root and `bases[]`), and `report.json`
+(`meta.range`) all publish both `requested_base_sha` and `effective_base_sha`.
+All four pack summaries (`MERGE_GATE.json`, `RUN.json`, `PROVENANCE.json`,
+`report.json`) also publish the canonical `checks_summary` object
+(`{ executed, passed, failed, warned, skipped, total }`) so executed vs
+skipped/not-run counts never drift across artifacts.
 
 - `self_diff`: requested base and target are the same commit. Only explicit
   selection raises the review-required signal.

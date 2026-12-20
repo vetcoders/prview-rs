@@ -493,6 +493,121 @@ class QualityStatusAndChecksSummaryContractTests(unittest.TestCase):
         issues = self.issues(gate)
         self.assertTrue(any("checks_summary" in issue for issue in issues), issues)
 
+    def test_incomplete_quality_status_requires_incomplete_analysis_status(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks"] = [
+            {
+                "id": "semgrep_scan",
+                "name": "Semgrep scan",
+                "status": "passed",
+                "execution_state": "executed",
+                "outcome": "passed",
+                "class": "PASS",
+                "severity": "warn",
+                "policy_conclusion": "satisfied",
+                "confidence_impact": "complete",
+                "merge_impact": "approve",
+                "blocking": False,
+                "duration_secs": 0.2,
+                "cached": False,
+                "reason": None,
+                "evidence": "20_quality/semgrep_scan.result.json",
+                "log": "20_quality/semgrep_scan.log",
+            },
+        ]
+        gate["checks_summary"] = {
+            "executed": 1,
+            "passed": 1,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 0,
+            "total": 1,
+        }
+        gate["decision"]["quality_status"] = "incomplete"
+        gate["decision"]["quality_pass"] = False
+        for bad_analysis in ("complete", "degraded"):
+            with self.subTest(analysis_status=bad_analysis):
+                mutated = copy.deepcopy(gate)
+                mutated["decision"]["analysis_status"] = bad_analysis
+                issues = self.issues(mutated)
+                self.assertTrue(
+                    any("analysis_status == 'incomplete'" in issue for issue in issues),
+                    issues,
+                )
+
+    def test_not_evaluated_quality_status_rejects_complete_analysis_status(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["decision"]["analysis_status"] = "complete"
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("analysis_status != 'complete'" in issue for issue in issues),
+            issues,
+        )
+
+    def test_heuristics_only_with_degraded_code_skips_accepts_not_evaluated_and_rejects_passed(
+        self,
+    ) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks"] = [
+            {
+                "id": "heuristics_loctree",
+                "name": "heuristics_loctree",
+                "status": "passed",
+                "execution_state": "executed",
+                "outcome": "passed",
+                "class": "PASS",
+                "severity": "warn",
+                "policy_conclusion": "satisfied",
+                "confidence_impact": "complete",
+                "merge_impact": "approve",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": False,
+                "reason": None,
+                "evidence": "20_quality/heuristics_loctree.result.json",
+                "log": "20_quality/heuristics_loctree.log",
+            },
+            {
+                "id": "cargo",
+                "name": "Cargo check",
+                "status": "skipped",
+                "execution_state": "skipped",
+                "outcome": "skipped",
+                "class": "SKIP",
+                "severity": "warn",
+                "policy_conclusion": "advisory",
+                "confidence_impact": "degraded",
+                "merge_impact": "review_required",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": None,
+                "reason": "fast remote-only preset",
+                "evidence": "fast remote-only preset",
+                "log": None,
+            },
+        ]
+        gate["checks_summary"] = {
+            "executed": 1,
+            "passed": 1,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 1,
+            "total": 2,
+        }
+        gate["decision"]["analysis_status"] = "degraded"
+        gate["decision"]["quality_status"] = "not_evaluated"
+        gate["decision"]["quality_pass"] = False
+        self.assertEqual(self.issues(gate), [])
+
+        forged_pass = copy.deepcopy(gate)
+        forged_pass["decision"]["quality_status"] = "passed"
+        forged_pass["decision"]["quality_pass"] = True
+        issues = self.issues(forged_pass)
+        self.assertTrue(
+            any("heuristics_loctree" in issue for issue in issues),
+            issues,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

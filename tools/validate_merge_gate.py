@@ -207,6 +207,17 @@ def check_quality_pass_agrees_with_details(
         if isinstance(checks, list)
         else None
     )
+    non_heuristic_executed_count = (
+        sum(
+            1
+            for check in checks
+            if isinstance(check, dict)
+            and check.get("status") != "skipped"
+            and check.get("id") != "heuristics_loctree"
+        )
+        if isinstance(checks, list)
+        else None
+    )
     has_non_trivial_skip = (
         any(
             isinstance(check, dict)
@@ -220,6 +231,7 @@ def check_quality_pass_agrees_with_details(
         if isinstance(checks, list)
         else False
     )
+    analysis_status = decision.get("analysis_status")
 
     if schema_at_least(schema_version, (3, 0)) and "quality_status" in decision:
         quality_status = decision.get("quality_status")
@@ -244,6 +256,15 @@ def check_quality_pass_agrees_with_details(
                     "decision.quality_status cannot be 'passed' when zero checks executed "
                     "and skipped/not-run checks degraded analysis"
                 )
+            elif (
+                non_heuristic_executed_count == 0
+                and executed_count
+                and has_non_trivial_skip
+            ):
+                issues.append(
+                    "decision.quality_status cannot be 'passed' when only synthetic "
+                    "heuristics_loctree executed and skipped/not-run checks degraded analysis"
+                )
         elif quality_status == "failed":
             if quality_pass:
                 issues.append(
@@ -264,9 +285,22 @@ def check_quality_pass_agrees_with_details(
                     "decision.quality_status cannot be 'not_evaluated' with gating failure details: "
                     f"{sorted(map(str, gating))}"
                 )
-            if executed_count is not None and executed_count > 0:
+            if analysis_status == "complete":
                 issues.append(
-                    "decision.quality_status 'not_evaluated' requires zero executed checks, "
+                    "decision.quality_status 'not_evaluated' requires decision.analysis_status != 'complete', "
+                    "got 'complete'"
+                )
+            if non_heuristic_executed_count is not None and (
+                non_heuristic_executed_count > 0
+                or (
+                    executed_count is not None
+                    and executed_count > 0
+                    and not has_non_trivial_skip
+                )
+            ):
+                issues.append(
+                    "decision.quality_status 'not_evaluated' requires zero executed checks "
+                    "(or only synthetic heuristics_loctree alongside degraded skips), "
                     f"got {executed_count}"
                 )
         elif quality_status == "incomplete":
@@ -278,6 +312,15 @@ def check_quality_pass_agrees_with_details(
                 issues.append(
                     "decision.quality_status cannot be 'incomplete' with gating failure details: "
                     f"{sorted(map(str, gating))}"
+                )
+            if (
+                isinstance(analysis_status, str)
+                and analysis_status in VALID_ANALYSIS_STATUSES
+                and analysis_status != "incomplete"
+            ):
+                issues.append(
+                    "decision.quality_status 'incomplete' requires decision.analysis_status == 'incomplete', "
+                    f"got {analysis_status!r}"
                 )
             if executed_count == 0:
                 issues.append(
@@ -295,12 +338,12 @@ def check_quality_pass_agrees_with_details(
     if (
         schema_at_least(schema_version, (3, 0))
         and quality_pass
-        and executed_count == 0
+        and non_heuristic_executed_count == 0
         and has_non_trivial_skip
     ):
         return [
-            "decision.quality_pass cannot be true when zero checks executed and "
-            "skipped/not-run checks degraded analysis"
+            "decision.quality_pass cannot be true when zero checks executed (or only synthetic "
+            "heuristics_loctree executed) and skipped/not-run checks degraded analysis"
         ]
     if not quality_pass and not gating:
         return [

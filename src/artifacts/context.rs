@@ -191,9 +191,11 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
     }
 
     // Heuristics gate — only add if not already present via synthetic check in all_checks
-    if !checks
+    // or in skipped_checks (mirrors merge_gate.rs so both surfaces derive identical counts).
+    let synthetic_heuristics = if !policy_summary
+        .evaluations
         .iter()
-        .any(|c| check_id_from_name(&c.name) == "heuristics_loctree")
+        .any(|eval| eval.check_id == "heuristics_loctree")
     {
         let result = super::build_heuristics_check(heuristics, config);
         let evaluation = engine.evaluate_run(&result);
@@ -212,10 +214,23 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
             class: gate_class_to_str(evaluation.gate_class),
             severity: policy_severity_to_str(evaluation.severity),
         });
-    }
+        Some(result)
+    } else {
+        None
+    };
 
     let check_confidence = worst_confidence;
-    let (check_counts, _) = summarize_checks(checks, &skipped_checks);
+    let effective_checks_storage;
+    let effective_checks: &[CheckResult] = if let Some(ref synth) = synthetic_heuristics {
+        let mut combined = checks.to_vec();
+        combined.push(synth.clone());
+        effective_checks_storage = combined;
+        &effective_checks_storage
+    } else {
+        checks
+    };
+    let (check_counts, _) = summarize_checks(effective_checks, &skipped_checks);
+    let non_heuristic_executed = non_heuristic_executed_from_checks(effective_checks);
 
     // Inline findings blocking — THREAD 7: gate on introduced/unclassified
     // findings, not the raw error count, so the dashboard agrees with the merge
@@ -233,15 +248,15 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
     // quality_pass: only new/indeterminate failures or unevaluated/incomplete
     // check analysis keep quality from passing — pre-existing failures do not
     // fail the change, and skipped/not-run suites cannot claim PASS.
-    let quality_status =
-        evaluate_quality_status(&quality_failures, &check_counts, check_confidence);
+    let quality_status = evaluate_quality_status(
+        &quality_failures,
+        &check_counts,
+        non_heuristic_executed,
+        check_confidence,
+    );
     let quality_pass = quality_status.is_pass();
 
-    if matches!(
-        quality_status,
-        QualityEvaluationStatus::Failed | QualityEvaluationStatus::NotEvaluated
-    ) && worst_merge == MergeRecommendation::Approve
-    {
+    if !quality_pass && worst_merge == MergeRecommendation::Approve {
         worst_merge = MergeRecommendation::ReviewRequired;
     }
     if quality_status == QualityEvaluationStatus::Failed

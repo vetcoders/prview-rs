@@ -208,25 +208,28 @@ pub(crate) fn summarize_checks(
 
     let mut counts = CheckCounts::default();
     let mut skipped = Vec::new();
-    let mut seen_skipped_ids = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
 
     for check in checks {
+        let id = crate::check_id::check_id_from_name(&check.name);
         match check.status {
             crate::checks::CheckStatus::Passed => {
+                seen_ids.insert(id);
                 counts.executed += 1;
                 counts.passed += 1;
             }
             crate::checks::CheckStatus::Failed | crate::checks::CheckStatus::Error => {
+                seen_ids.insert(id);
                 counts.executed += 1;
                 counts.failed += 1;
             }
             crate::checks::CheckStatus::Warnings => {
+                seen_ids.insert(id);
                 counts.executed += 1;
                 counts.warned += 1;
             }
             crate::checks::CheckStatus::Skipped => {
-                let id = crate::check_id::check_id_from_name(&check.name);
-                if seen_skipped_ids.insert(id.clone()) {
+                if seen_ids.insert(id.clone()) {
                     let reason = skip_reason_from_check(check);
                     let empty_scope = check.provenance.as_ref().is_some_and(|p| {
                         matches!(
@@ -252,7 +255,7 @@ pub(crate) fn summarize_checks(
 
     for entry in skipped_checks {
         let id = crate::check_id::check_id_from_name(&entry.name);
-        if seen_skipped_ids.insert(id.clone()) {
+        if seen_ids.insert(id.clone()) {
             let reason = normalize_skip_reason(&entry.reason);
             let execution_state =
                 crate::policy::engine::classify_skip_execution_state(&reason.to_lowercase(), false)
@@ -299,25 +302,57 @@ pub(crate) fn check_counts_from_gate_rows(gate_checks: &[serde_json::Value]) -> 
     counts
 }
 
-/// Evaluate quality gate status honestly from executed/skipped counts, new
-/// quality failures, and check-level policy confidence.
+/// Count executed non-heuristic checks from a `CheckResult` slice.
+///
+/// Synthetic `heuristics_loctree` is excluded so that a run where only
+/// heuristics executed alongside degraded/skipped code/lint/test checks cannot
+/// claim `QualityEvaluationStatus::Passed`.
+pub(crate) fn non_heuristic_executed_from_checks(checks: &[crate::checks::CheckResult]) -> usize {
+    checks
+        .iter()
+        .filter(|check| {
+            check.status != crate::checks::CheckStatus::Skipped
+                && crate::check_id::check_id_from_name(&check.name) != "heuristics_loctree"
+        })
+        .count()
+}
+
+/// Count executed non-heuristic checks from serialized `MERGE_GATE.json` rows.
+pub(crate) fn non_heuristic_executed_from_gate_rows(gate_checks: &[serde_json::Value]) -> usize {
+    gate_checks
+        .iter()
+        .filter(|row| {
+            matches!(
+                row["status"].as_str(),
+                Some("passed" | "failed" | "error" | "warnings")
+            ) && row["id"].as_str() != Some("heuristics_loctree")
+        })
+        .count()
+}
+
+/// Evaluate quality gate status honestly from executed/skipped counts,
+/// non-heuristic executed count, new quality failures, and check-level policy
+/// confidence.
 ///
 /// - Any new/mixed/unclassified failure -> `Failed` (`quality_pass = false`)
-/// - Zero executed checks when check-level confidence is `Degraded` or
-///   `Incomplete` (i.e. non-trivial skipped/not-run/unavailable checks) ->
-///   `NotEvaluated` (`quality_pass = false`)
-/// - Some executed checks while check-level confidence is `Incomplete`
-///   (required check skipped/unavailable, system error, or missing project
-///   execution consent) -> `Incomplete` (`quality_pass = false`)
-/// - Otherwise -> `Passed` (`quality_pass = true`)
+/// - Zero executed checks (or only synthetic `heuristics_loctree` executed
+///   while skipped code/lint/test checks degraded or incompleted check-level
+///   confidence) -> `NotEvaluated` (`quality_pass = false`)
+/// - At least one non-heuristic check executed while check-level confidence is
+///   `Incomplete` (required check skipped/unavailable, system error, or missing
+///   project execution consent) -> `Incomplete` (`quality_pass = false`)
+/// - Otherwise -> `Passed` (`quality_pass = true`), including a standalone
+///   `heuristics_loctree: Passed` when `skipped == 0` and confidence is
+///   `Complete`.
 pub(crate) fn evaluate_quality_status(
     quality_failures: &QualityFailureSummary,
     counts: &CheckCounts,
+    non_heuristic_executed: usize,
     check_confidence: crate::policy::engine::AnalysisStatus,
 ) -> QualityEvaluationStatus {
     if quality_failures.has_new_failures() {
         QualityEvaluationStatus::Failed
-    } else if counts.executed == 0
+    } else if (counts.executed == 0 || (non_heuristic_executed == 0 && counts.skipped > 0))
         && check_confidence != crate::policy::engine::AnalysisStatus::Complete
     {
         QualityEvaluationStatus::NotEvaluated
@@ -6068,5 +6103,110 @@ mod decision_readout_tests {
         assert!(summary.starts_with("Automatic merge: NO · Introduced failures: UNKNOWN"));
         let missing = serde_json::json!({"decision": {"allow_merge": false, "quality_failures": ["Rustfmt"]}});
         assert!(gate_readout_summary(&missing).contains("Pre-existing failures: UNKNOWN"));
+    }
+
+    #[test]
+    fn evaluate_quality_status_heuristics_only_with_degraded_code_skips_is_not_evaluated() {
+        let checks = vec![CheckResult {
+            name: "heuristics_loctree".to_string(),
+            status: CheckStatus::Passed,
+            duration: std::time::Duration::ZERO,
+            output: "dead_exports=0, cycles=0, unused_symbols=0, exact_twins=0, total_files=4, total_loc=120".to_string(),
+            cached: false,
+            provenance: None,
+        }];
+        let skipped = vec![crate::checks::SkippedCheck {
+            id: "cargo".to_string(),
+            name: "Cargo check".to_string(),
+            reason: "fast remote-only preset".to_string(),
+        }];
+        let (counts, _) = summarize_checks(&checks, &skipped);
+        let non_heuristic_executed = non_heuristic_executed_from_checks(&checks);
+        assert_eq!(counts.executed, 1);
+        assert_eq!(counts.skipped, 1);
+        assert_eq!(non_heuristic_executed, 0);
+
+        let status = evaluate_quality_status(
+            &QualityFailureSummary::default(),
+            &counts,
+            non_heuristic_executed,
+            crate::policy::engine::AnalysisStatus::Degraded,
+        );
+        assert_eq!(status, QualityEvaluationStatus::NotEvaluated);
+        assert!(!status.is_pass());
+    }
+
+    #[test]
+    fn evaluate_quality_status_heuristics_only_without_skipped_checks_remains_passed() {
+        let checks = vec![CheckResult {
+            name: "heuristics_loctree".to_string(),
+            status: CheckStatus::Passed,
+            duration: std::time::Duration::ZERO,
+            output: "dead_exports=0, cycles=0, unused_symbols=0, exact_twins=0, total_files=4, total_loc=120".to_string(),
+            cached: false,
+            provenance: None,
+        }];
+        let (counts, _) = summarize_checks(&checks, &[]);
+        let non_heuristic_executed = non_heuristic_executed_from_checks(&checks);
+        assert_eq!(counts.executed, 1);
+        assert_eq!(counts.skipped, 0);
+        assert_eq!(non_heuristic_executed, 0);
+
+        let status = evaluate_quality_status(
+            &QualityFailureSummary::default(),
+            &counts,
+            non_heuristic_executed,
+            crate::policy::engine::AnalysisStatus::Complete,
+        );
+        assert_eq!(status, QualityEvaluationStatus::Passed);
+        assert!(status.is_pass());
+    }
+
+    #[test]
+    fn summarize_checks_deduplicates_overlap_between_checks_and_skipped_checks() {
+        let checks = vec![
+            CheckResult {
+                name: "Cargo test".to_string(),
+                status: CheckStatus::Skipped,
+                duration: std::time::Duration::ZERO,
+                output: "tests disabled".to_string(),
+                cached: false,
+                provenance: None,
+            },
+            CheckResult {
+                name: "Clippy".to_string(),
+                status: CheckStatus::Passed,
+                duration: std::time::Duration::from_millis(10),
+                output: String::new(),
+                cached: false,
+                provenance: None,
+            },
+        ];
+        let skipped = vec![
+            crate::checks::SkippedCheck {
+                id: "cargo_test".to_string(),
+                name: "Cargo test".to_string(),
+                reason: "tests disabled".to_string(),
+            },
+            crate::checks::SkippedCheck {
+                id: "clippy".to_string(),
+                name: "Clippy".to_string(),
+                reason: "stale duplicate".to_string(),
+            },
+        ];
+        let (counts, normalized) = summarize_checks(&checks, &skipped);
+        assert_eq!(
+            counts,
+            CheckCounts {
+                executed: 1,
+                passed: 1,
+                failed: 0,
+                warned: 0,
+                skipped: 1,
+                total: 2,
+            }
+        );
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].id, "cargo_test");
     }
 }

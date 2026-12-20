@@ -791,6 +791,13 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
         &mut unknown_signal_caveats,
     )
     .and_then(|v| v.as_bool());
+    let raw_quality_status = readable_signal(
+        "quality_status",
+        decision.get("quality_status"),
+        JsonKind::String,
+        &mut unknown_signal_caveats,
+    )
+    .and_then(|v| v.as_str().map(str::to_string));
     // The confidence and blocker axes, mirroring the CLI. All three are read
     // here so a mistyped one reaches `mistyped_signal` below; `blocking_issues`
     // was previously read only at the very end, for passthrough, so a stated
@@ -911,6 +918,29 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
     let quality_rank = (raw_quality_pass == Some(false)
         || warning_tally.has_new_quality_failure_signal)
         .then_some(2);
+    let quality_status_rank = match raw_quality_status.as_deref() {
+        Some(raw) if crate::gate::known_quality_status(raw) => {
+            crate::gate::rank_from_quality_status(raw)
+        }
+        Some(raw) => {
+            unknown_signal_caveats.push(format!(
+                "unknown_quality_status: MERGE_GATE.json quality_status `{raw}` is not in the \
+                 passed/failed/not_evaluated/incomplete vocabulary; normalized to review_required"
+            ));
+            Some(2)
+        }
+        None => None,
+    };
+    let quality_status_contradicts = raw_quality_status.as_deref().is_some_and(|status| {
+        crate::gate::known_quality_status(status)
+            && (raw_quality_pass.is_some_and(|qp| qp != (status == "passed"))
+                || (status == "incomplete"
+                    && raw_analysis_status.as_deref().is_some_and(|a| {
+                        crate::gate::known_analysis_status(a) && a != "incomplete"
+                    }))
+                || (status == "not_evaluated"
+                    && raw_analysis_status.as_deref() == Some("complete")))
+    });
     if warning_tally.has_new_quality_failure_signal && raw_quality_pass != Some(false) {
         unknown_signal_caveats.push(
             "quality_failure_inconsistency: typed introduced/mixed/unclassified failure details \
@@ -949,6 +979,7 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
         verdict_rank,
         allow_rank,
         quality_rank,
+        quality_status_rank,
         analysis_rank,
         check_review_rank,
         blocker_rank,
@@ -971,6 +1002,7 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
     if final_rank == 3 {
         enforcement_disposition.raise_to(crate::policy::engine::EnforcementDisposition::Block);
     } else if raw_quality_pass == Some(false)
+        || quality_status_rank.is_some()
         || analysis_rank.is_some()
         || check_review_rank.is_some()
         || blocker_rank.is_some()
@@ -1030,8 +1062,8 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
     // call every healthy BLOCK pack inconsistent with itself. It contradicts the
     // decision only when the DERIVED flag disagrees with the stated one.
     let textual_ranks: Vec<u8> = [merge_rank, verdict_rank].into_iter().flatten().collect();
-    let signals_disagree =
-        !normalized_to_block && textual_ranks.iter().any(|&rank| rank != final_rank);
+    let signals_disagree = !normalized_to_block
+        && (textual_ranks.iter().any(|&rank| rank != final_rank) || quality_status_contradicts);
     let allow_contradicts =
         !normalized_to_block && raw_allow.map(|a| a != allow_merge).unwrap_or(false);
     // An ignored signal is itself a normalization: the returned decision is not
@@ -1053,7 +1085,8 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
     if signals_disagree || allow_contradicts {
         caveats.push(format!(
             "core_inconsistency: original allow_merge={}, merge_recommendation={}, verdict={}, \
-             quality_pass={}, analysis_status={}, blocking_issues={}, policy_allow_merge={}",
+             quality_pass={}, quality_status={}, analysis_status={}, blocking_issues={}, \
+             policy_allow_merge={}",
             raw_allow
                 .map(|b| b.to_string())
                 .unwrap_or_else(|| "null".to_string()),
@@ -1062,6 +1095,7 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
             raw_quality_pass
                 .map(|b| b.to_string())
                 .unwrap_or_else(|| "null".to_string()),
+            raw_quality_status.as_deref().unwrap_or("null"),
             raw_analysis_status.as_deref().unwrap_or("null"),
             raw_blocking_issues
                 .map(|len| len.to_string())
@@ -2269,5 +2303,31 @@ mod tests {
         assert!(commit_matches("aaaa111abcdef", "aaaa111"));
         assert!(!commit_matches("aaaa111", "bbbb222"));
         assert!(!commit_matches("", "aaaa111"));
+    }
+
+    #[test]
+    fn read_decision_flags_quality_status_contradicting_quality_pass() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let summary_dir = tmp.path().join("00_summary");
+        std::fs::create_dir_all(&summary_dir).expect("mkdir");
+        std::fs::write(
+            summary_dir.join("MERGE_GATE.json"),
+            r#"{"decision":{"verdict":"CONDITIONAL","merge_recommendation":"review_required","allow_merge":false,"analysis_status":"degraded","quality_status":"not_evaluated","quality_pass":true}}"#,
+        )
+        .expect("write gate");
+
+        let decision = read_decision(tmp.path()).expect("read decision");
+        assert!(decision.normalized);
+        assert_eq!(decision.verdict, "CONDITIONAL");
+        assert!(!decision.allow_merge);
+        assert!(
+            decision
+                .caveats
+                .iter()
+                .any(|c| c.starts_with("core_inconsistency:")
+                    && c.contains("quality_status=not_evaluated")),
+            "expected core_inconsistency caveat, got: {:?}",
+            decision.caveats
+        );
     }
 }

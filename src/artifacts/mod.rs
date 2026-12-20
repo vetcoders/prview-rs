@@ -2277,17 +2277,22 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
     } = input;
 
     let (check_counts, _) = summarize_checks(checks, skipped_checks);
-    let mut seen_skipped_ids = std::collections::BTreeSet::new();
-    let executed = checks.iter().map(|c| {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut check_rows: Vec<serde_json::Value> =
+        Vec::with_capacity(checks.len() + skipped_checks.len());
+    for c in checks {
         let id = check_id_from_name(&c.name);
-        let prov = c.provenance.as_ref();
         let skipped_reason = if c.status == crate::checks::CheckStatus::Skipped {
-            seen_skipped_ids.insert(id.clone());
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
             serde_json::Value::String(skip_reason_from_check(c))
         } else {
+            seen_ids.insert(id.clone());
             serde_json::Value::Null
         };
-        json!({
+        let prov = c.provenance.as_ref();
+        check_rows.push(json!({
             "id": id,
             "cwd": prov.map(|p| p.cwd.as_str()),
             "target_sha": prov.and_then(|p| p.target_sha.as_deref()),
@@ -2300,20 +2305,19 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
             // rather than by a missing key: null means the check ran, while any
             // runtime-skipped check carries a guaranteed non-empty reason.
             "skipped": skipped_reason,
-        })
-    });
+        }));
+    }
     // A check ruled out before it ran read no tree, so every substrate field is
     // null — but it was configured, and silence about it is indistinguishable
     // from never having been scheduled. The reason is what makes the row worth
     // reading.
-    let mut check_rows: Vec<serde_json::Value> = executed.collect();
     for s in skipped_checks {
         let id = check_id_from_name(&s.name);
-        if !seen_skipped_ids.insert(id) {
+        if !seen_ids.insert(id.clone()) {
             continue;
         }
         check_rows.push(json!({
-            "id": s.id,
+            "id": id,
             "cwd": serde_json::Value::Null,
             "target_sha": serde_json::Value::Null,
             "tree_state": serde_json::Value::Null,
@@ -2491,13 +2495,21 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         coverage_history,
     } = input;
 
-    let policy_summary =
-        crate::policy::engine::PolicyEngine::new(config).evaluate_all(checks, skipped_checks);
+    let engine = crate::policy::engine::PolicyEngine::new(config);
     let (check_counts, normalized_skipped) = summarize_checks(checks, skipped_checks);
+    let mut seen_run_ids = std::collections::BTreeSet::new();
     let check_results: Vec<serde_json::Value> = checks
         .iter()
-        .zip(&policy_summary.evaluations)
-        .map(|(c, evaluation)| {
+        .filter_map(|c| {
+            let id = check_id_from_name(&c.name);
+            if c.status == crate::checks::CheckStatus::Skipped {
+                if !seen_run_ids.insert(id) {
+                    return None;
+                }
+            } else {
+                seen_run_ids.insert(id);
+            }
+            let evaluation = engine.evaluate_run(c);
             let mut entry = json!({
                 "gate": evaluation.check_id,
                 "name": c.name,
@@ -2529,7 +2541,7 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
             if let Some(report) = scope.and_then(|scope| scope.report_for_check(c)) {
                 entry["scope"] = json!(report);
             }
-            entry
+            Some(entry)
         })
         .collect();
 

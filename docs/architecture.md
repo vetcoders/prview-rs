@@ -1911,17 +1911,26 @@ The per-check rows answer "what did *this gate* read". `PROVENANCE.json` answers
 
 - `target_sha` — commit whose tree the pack judges;
 - `bases[]` — every baseline the pack's patches were generated from, as
-  `{name, sha}` in diff order. Each `sha` is the anchor commit taken from its
-  diff (`Diff.base_commit_id`) — normally the **merge base**, or the pinned base
-  itself under `--exact-base` — not the tip of the base branch. The two differ
-  whenever the base moved ahead of the branch point, and the patch, the
-  changed-file list and every diff-scoped gate are all computed against the merge
-  base — so recording the tip would describe a comparison the pack never made. A
-  multi-base run (`--base a --base b`) produces one patch per base, so it gets
-  one row per base; with no diff at all the resolved base refs are the only
-  baselines there are and fill the array instead;
+  `{name, sha, effective_base_sha, requested_base_sha}` in diff order. Each `sha`
+  (`effective_base_sha`) is the anchor commit taken from its diff
+  (`Diff.base_commit_id`) — normally the **merge base**, or the pinned base
+  itself under `--exact-base` — while `requested_base_sha` preserves the resolved
+  tip of the requested base branch. Root `requested_base_sha` and
+  `effective_base_sha` mirror the primary comparison across `PROVENANCE.json`,
+  `RUN.json`, and `report.json` (`meta.range`). The two differ whenever the base
+  moved ahead of the branch point, and the patch, the changed-file list and every
+  diff-scoped gate are all computed against the merge base — so recording only
+  the tip would describe a comparison the pack never made. A multi-base run
+  (`--base a --base b`) produces one patch per base, so it gets one row per base;
+  with no diff at all the resolved base refs are the only baselines there are and
+  fill the array instead;
 - `base_sha` — the first entry's `sha`, kept for consumers that predate
   `bases[]`. It is derived from that array, so the two cannot disagree;
+- `checks_summary` — canonical `{executed, passed, failed, warned, skipped, total}`
+  check-count summary shared across `PROVENANCE.json`, `RUN.json`,
+  `MERGE_GATE.json`, and `report.json`; runtime-skipped checks (`CheckStatus::Skipped`)
+  are counted under `skipped` (never `executed`) and carry a non-empty `skipped`
+  reason string;
 - `worktree_head_sha` — operator checkout commit captured before checks,
   during the same capture phase as `operator_worktree`. It can differ from
   `target_sha` under `--pr`/`--remote`. A later checkout or commit cannot replace

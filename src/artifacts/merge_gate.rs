@@ -218,9 +218,11 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
     }
 
     // Only add heuristics gate check if not already present via synthetic check in all_checks
-    let has_heuristics = checks
+    // or in skipped_checks.
+    let has_heuristics = policy_summary
+        .evaluations
         .iter()
-        .any(|c| check_id_from_name(&c.name) == "heuristics_loctree");
+        .any(|eval| eval.check_id == "heuristics_loctree");
     if !has_heuristics {
         let (heuristics_check, heuristics_issue, heuristics_disposition) =
             build_heuristics_gate_check(config, heuristics);
@@ -234,6 +236,7 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
 
     let check_confidence = worst_confidence;
     let check_counts = check_counts_from_gate_rows(&gate_checks);
+    let non_heuristic_executed = non_heuristic_executed_from_gate_rows(&gate_checks);
 
     // THREAD 7: gate on introduced/unclassified findings, not the raw error
     // count — a scan with only pre-existing errors must not block the merge.
@@ -266,15 +269,15 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
 
     let policy_allow_merge = blocking_issues.is_empty();
 
-    let quality_status =
-        evaluate_quality_status(&quality_failures, &check_counts, check_confidence);
+    let quality_status = evaluate_quality_status(
+        &quality_failures,
+        &check_counts,
+        non_heuristic_executed,
+        check_confidence,
+    );
     let quality_pass = quality_status.is_pass();
 
-    if matches!(
-        quality_status,
-        QualityEvaluationStatus::Failed | QualityEvaluationStatus::NotEvaluated
-    ) && worst_merge == MergeRecommendation::Approve
-    {
+    if !quality_pass && worst_merge == MergeRecommendation::Approve {
         worst_merge = MergeRecommendation::ReviewRequired;
     }
     if quality_status == QualityEvaluationStatus::Failed

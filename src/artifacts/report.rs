@@ -854,13 +854,21 @@ fn build_report_for_range(
     };
 
     // -- checks --
+    let mut seen_report_ids = std::collections::BTreeSet::new();
     let check_entries: Vec<CheckEntry> = checks
         .iter()
-        .map(|c| {
+        .filter_map(|c| {
             let gate_entry = ctx.check_gates.iter().find(|g| g.name == c.name);
             let id = gate_entry
                 .map(|g| g.id.clone())
                 .unwrap_or_else(|| crate::check_id::check_id_from_name(&c.name));
+            if c.status == CheckStatus::Skipped {
+                if !seen_report_ids.insert(id.clone()) {
+                    return None;
+                }
+            } else {
+                seen_report_ids.insert(id.clone());
+            }
             let blocking = gate_entry.map(|g| g.blocking).unwrap_or(false);
 
             let status_str = match c.status {
@@ -921,7 +929,7 @@ fn build_report_for_range(
                 Vec::new()
             };
 
-            CheckEntry {
+            Some(CheckEntry {
                 id: id.clone(),
                 name: c.name.clone(),
                 status: status_str,
@@ -951,7 +959,7 @@ fn build_report_for_range(
                     log_path: Some(format!("20_quality/{}.log", id)),
                     result_json_path: Some(format!("20_quality/{}.result.json", id)),
                 },
-            }
+            })
         })
         .collect();
 
@@ -1205,8 +1213,14 @@ fn build_report_for_range(
             // as before, could never catch a mismatch.
             let disk = read_disk_artifact_counters(input.dir);
             let mut consistency = ArtifactCounters {
-                files_changed_diff: Some(all_files.len()),
-                files_changed_report: Some(diff_section.stats.files_changed),
+                // `report.json` is not on disk yet, so leave diff-vs-report
+                // file/commit counts unset here rather than self-comparing
+                // `all_files.len()` / `total_commits` against `diff_section.stats`
+                // built from the same slice; `CONSISTENCY_CHECK.json` runs right
+                // after `report.json` is written and independently checks both
+                // against the serialized file on disk.
+                files_changed_diff: None,
+                files_changed_report: None,
                 findings_count_sarif: disk.findings_count_sarif,
                 findings_count_gate: disk.findings_count_gate,
                 findings_count_report: Some(sarif_findings_count),
@@ -1216,8 +1230,8 @@ fn build_report_for_range(
                 executed_checks_report: Some(check_counts.executed),
                 skipped_checks_gate: disk.skipped_checks_gate,
                 skipped_checks_report: Some(check_counts.skipped),
-                commit_count_diff: Some(total_commits),
-                commit_count_report: Some(diff_section.stats.commits),
+                commit_count_diff: None,
+                commit_count_report: None,
                 coverage_pct_signal: None,
                 coverage_pct_report: None,
                 verdict_gate: disk.verdict_gate,

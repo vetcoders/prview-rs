@@ -1262,6 +1262,24 @@ pub(crate) fn known_analysis_status(s: &str) -> bool {
     matches!(s, "complete" | "degraded" | "incomplete")
 }
 
+/// Whether a stated `quality_status` is one this contract defines.
+pub(crate) fn known_quality_status(s: &str) -> bool {
+    matches!(s, "passed" | "failed" | "not_evaluated" | "incomplete")
+}
+
+/// Conservativeness rank of a stated `quality_status`, or `None` when the
+/// value states nothing this contract can rank.
+///
+/// Like `quality_pass: true`, `"passed"` is a precondition of `PASS`, not a
+/// grant of it — so it stays silent. `"failed"`, `"not_evaluated"`, and
+/// `"incomplete"` rule `PASS` out and rank 2.
+pub(crate) fn rank_from_quality_status(s: &str) -> Option<u8> {
+    match s {
+        "failed" | "not_evaluated" | "incomplete" => Some(2),
+        _ => None,
+    }
+}
+
 pub fn merge_rec_from_rank(rank: u8) -> &'static str {
     match rank {
         3 => "block",

@@ -511,8 +511,17 @@ impl<'a> PolicyEngine<'a> {
         let mut merge_recommendation = MergeRecommendation::Approve;
         let mut blocking_issues = Vec::new();
         let mut review_caveats = Vec::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
 
         for check in checks {
+            let id = check_id_from_name(&check.name);
+            if check.status == CheckStatus::Skipped {
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+            } else {
+                seen_ids.insert(id);
+            }
             let eval = self.evaluate_run(check);
             bump_summary_status(&mut analysis_status, &mut merge_recommendation, &eval);
             if eval.conclusion == PolicyConclusion::Blocked {
@@ -528,6 +537,10 @@ impl<'a> PolicyEngine<'a> {
         }
 
         for skipped in skipped_checks {
+            let id = check_id_from_name(&skipped.name);
+            if !seen_ids.insert(id) {
+                continue;
+            }
             let eval = self.evaluate_skip(skipped);
             bump_summary_status(&mut analysis_status, &mut merge_recommendation, &eval);
             if eval.conclusion == PolicyConclusion::Blocked {
