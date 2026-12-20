@@ -264,26 +264,39 @@ pub(super) fn build_header(
     );
 
     // Quality badge next to merge chip
-    let quality_badge = if ctx.check_gates.is_empty() {
+    let quality_badge = if ctx.check_gates.is_empty() && ctx.skipped_checks.is_empty() {
         String::new()
-    } else if ctx.quality_pass {
-        format!(
-            r#"<span class="badge badge-success">{}</span>"#,
-            i18n_template("badge.qualityPass", "Change quality: PASS", &[])
-        )
     } else {
-        format!(
-            r#"<span class="badge badge-error" title="{} introduced failed check(s); mixed and unclassified listed separately">{}</span>"#,
-            crate::artifacts::DecisionReadout::count_label(
-                crate::artifacts::build_decision_readout(
-                    ctx.allow_merge,
-                    &ctx.quality_failures,
-                    &ctx.quality_failure_details,
-                )
-                .introduced_failures,
+        match ctx.effective_quality_status() {
+            crate::artifacts::QualityEvaluationStatus::Passed => format!(
+                r#"<span class="badge badge-success">{}</span>"#,
+                i18n_template("badge.qualityPass", "Change quality: PASS", &[])
             ),
-            i18n_template("badge.qualityFail", "Change quality: FAIL", &[])
-        )
+            crate::artifacts::QualityEvaluationStatus::Failed => format!(
+                r#"<span class="badge badge-error" title="{} introduced failed check(s); mixed and unclassified listed separately">{}</span>"#,
+                crate::artifacts::DecisionReadout::count_label(
+                    crate::artifacts::build_decision_readout(
+                        ctx.allow_merge,
+                        &ctx.quality_failures,
+                        &ctx.quality_failure_details,
+                    )
+                    .introduced_failures,
+                ),
+                i18n_template("badge.qualityFail", "Change quality: FAIL", &[])
+            ),
+            crate::artifacts::QualityEvaluationStatus::NotEvaluated => format!(
+                r#"<span class="badge badge-warning">{}</span>"#,
+                i18n_template(
+                    "badge.qualityNotEvaluated",
+                    "Change quality: NOT EVALUATED",
+                    &[]
+                )
+            ),
+            crate::artifacts::QualityEvaluationStatus::Incomplete => format!(
+                r#"<span class="badge badge-warning">{}</span>"#,
+                i18n_template("badge.qualityIncomplete", "Change quality: INCOMPLETE", &[])
+            ),
+        }
     };
 
     let blocking_detail = if !ctx.blocking_issues.is_empty() {
@@ -589,24 +602,35 @@ pub(super) fn build_delta_section(ctx: &DashboardContext, checks: &[CheckResult]
 
     // Quality pass status change
     {
+        let current_status = ctx.effective_quality_status();
         let class = match (prev.quality_pass_before, ctx.quality_pass) {
             (false, true) => "delta-better",
             (true, false) => "delta-worse",
             _ => "delta-same",
         };
-        let state = |passed| {
-            if passed {
+        let before = if prev.quality_pass_before {
+            r#"<span class="green">PASS</span>"#
+        } else {
+            r#"<span class="red">FAIL</span>"#
+        };
+        let after = match current_status {
+            crate::artifacts::QualityEvaluationStatus::Passed => {
                 r#"<span class="green">PASS</span>"#
-            } else {
-                r#"<span class="red">FAIL</span>"#
+            }
+            crate::artifacts::QualityEvaluationStatus::Failed => r#"<span class="red">FAIL</span>"#,
+            crate::artifacts::QualityEvaluationStatus::NotEvaluated => {
+                r#"<span style="color:var(--warn)">NOT EVALUATED</span>"#
+            }
+            crate::artifacts::QualityEvaluationStatus::Incomplete => {
+                r#"<span style="color:var(--warn)">INCOMPLETE</span>"#
             }
         };
         let _ = write!(
             badges,
             r#"<span class="delta-badge {cls}"><span class="delta-label" data-i18n="label.quality">Quality</span> {before}&#x2192;{after}</span>"#,
             cls = class,
-            before = state(prev.quality_pass_before),
-            after = state(ctx.quality_pass),
+            before = before,
+            after = after,
         );
     }
 
@@ -3446,16 +3470,27 @@ pub(super) fn build_merge_decision_card(ctx: &DashboardContext) -> String {
     };
 
     // Quality badge
-    let (quality_class, quality_label) = if ctx.quality_pass {
-        (
+    let (quality_class, quality_label) = match ctx.effective_quality_status() {
+        crate::artifacts::QualityEvaluationStatus::Passed => (
             "mdb-pass",
             i18n_template("badge.qualityPass", "Change quality: PASS", &[]),
-        )
-    } else {
-        (
+        ),
+        crate::artifacts::QualityEvaluationStatus::Failed => (
             "mdb-fail",
             i18n_template("badge.qualityFail", "Change quality: FAIL", &[]),
-        )
+        ),
+        crate::artifacts::QualityEvaluationStatus::NotEvaluated => (
+            "mdb-hold",
+            i18n_template(
+                "badge.qualityNotEvaluated",
+                "Change quality: NOT EVALUATED",
+                &[],
+            ),
+        ),
+        crate::artifacts::QualityEvaluationStatus::Incomplete => (
+            "mdb-hold",
+            i18n_template("badge.qualityIncomplete", "Change quality: INCOMPLETE", &[]),
+        ),
     };
 
     // Merge badge: GO / HOLD / BLOCK

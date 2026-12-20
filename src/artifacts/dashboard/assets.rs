@@ -2668,7 +2668,12 @@ const JS_SUFFIX: &str = r##"
             var comment = '## PR Review Summary\n\n';
             var mergeLabel = gate.recommended_label || (gate.recommended_merge ? 'MERGE' : (gate.allow_merge ? 'HOLD' : 'BLOCK'));
             comment += decisionReadoutComment(report);
-            comment += '**Gate:** ' + (gate.status || 'N/A') + ' | **' + t('readout.changeQuality') + ':** ' + (gate.quality_pass ? 'PASS' : 'FAIL') + ' | **' + t('readout.reviewRecommendation') + ':** ' + mergeLabel + '\n\n';
+            var qualityLabel = gate.quality_status === 'not_evaluated'
+                ? 'NOT_EVALUATED'
+                : (gate.quality_status === 'incomplete'
+                    ? 'INCOMPLETE'
+                    : (gate.quality_pass ? 'PASS' : 'FAIL'));
+            comment += '**Gate:** ' + (gate.status || 'N/A') + ' | **' + t('readout.changeQuality') + ':** ' + qualityLabel + ' | **' + t('readout.reviewRecommendation') + ':** ' + mergeLabel + '\n\n';
             if (gate.summary) {
                 comment += '**Decision:** ' + gate.summary + '\n\n';
             }
@@ -2679,7 +2684,16 @@ const JS_SUFFIX: &str = r##"
             var passed = checks.filter(function(c) { return c.status === 'PASS'; }).length;
             var failed = checks.filter(function(c) { return c.status === 'FAIL' || c.status === 'ERROR'; }).length;
             var warned = checks.filter(function(c) { return c.status === 'WARN'; }).length;
-            comment += '**' + t('readout.allChecks') + ':** ' + passed + ' ' + t('readout.passed') + ', ' + failed + ' ' + t('readout.failed') + ', ' + warned + ' ' + t('readout.warningChecks') + '\n\n';
+            var skippedCount = (report.checks_summary && typeof report.checks_summary.skipped === 'number')
+                ? report.checks_summary.skipped
+                : ((Array.isArray(report.checks_skipped) && report.checks_skipped.length > 0)
+                    ? report.checks_skipped.length
+                    : checks.filter(function(c) { return c.status === 'SKIP'; }).length);
+            var checksLine = '**' + t('readout.allChecks') + ':** ' + passed + ' ' + t('readout.passed') + ', ' + failed + ' ' + t('readout.failed') + ', ' + warned + ' ' + t('readout.warningChecks');
+            if (skippedCount > 0) {
+                checksLine += ', ' + skippedCount + ' ' + t('readout.skippedChecks');
+            }
+            comment += checksLine + '\n\n';
             [['semgrep_scan', 'readout.sourceScan'], ['cargo_audit', 'readout.dependencyAudit']].forEach(function(scope) {
                 var statuses = checks.filter(function(c) { return c.id === scope[0]; }).map(function(c) {
                     return typeof c.status === 'string' && c.status.trim() ? c.status : t('readout.unknown');

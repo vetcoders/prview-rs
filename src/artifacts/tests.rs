@@ -2021,6 +2021,7 @@ macro_rules! generate_run_json_test {
             heuristics: $heuristics,
             resolved_target: $resolved_target,
             resolved_bases: $resolved_bases,
+            review_range: None,
             run_started_at: $run_started_at,
             total_duration_secs: $total_duration_secs,
             stage_timings: $stage_timings,
@@ -2652,6 +2653,7 @@ fn run_json_publishes_the_test_scope_on_the_checks_that_own_one() {
         context_command_timings: &[],
         ledger: &crate::ledger::TaskLedger::new(),
         scope: Some(&scope),
+        review_range: None,
         regression: None,
         coverage_history: None,
     })
@@ -10383,4 +10385,520 @@ fn reporting_prv08_unlocated_cargo_test_failure_remains_general_log_evidence() {
             assert!(index.contains("0 source, 0 dependency, 1 general, 0 unknown"));
         }
     }
+}
+
+#[test]
+fn zero_executed_twelve_skipped_fast_remote_pack_is_consistent_across_all_surfaces() {
+    use crate::checks::SkippedCheck;
+
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+    let (repo, merge_base, target_sha) = init_advanced_base_fixture();
+    let governor = crate::governor::ResourceGovernor::new();
+    let output_dir = publication_home.path().join("zero-exec-pack");
+
+    let mut config = test_config_builder()
+        .repo_root(repo.path())
+        .target(Some("feature"))
+        .bases(&["main"])
+        .profile(test_rust_profile(true))
+        .execution_mode(ExecutionMode::Standard)
+        .run_tests(false)
+        .run_lint(false)
+        .do_fetch(false)
+        .use_cache(false)
+        .create_zip(false)
+        .build();
+    config.remote_only = true;
+    config.run_bundle = false;
+    config.run_security = false;
+    config.run_heuristics = false;
+    config.create_dashboard = true;
+    config.quiet = true;
+    config.output_dir = Some(output_dir.clone());
+
+    let resolved_target = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: target_sha.clone(),
+        is_remote: false,
+    };
+    let resolved_bases = [ResolvedRef {
+        name: "main".to_string(),
+        commit_id: merge_base.clone(),
+        is_remote: false,
+    }];
+    let skipped_checks = vec![
+        ("Cargo check", "fast remote-only preset"),
+        ("Clippy", "fast remote-only preset"),
+        ("Rustfmt", "fast remote-only preset"),
+        (
+            "Cargo test",
+            "project execution not authorized; use --allow-project-execution (NOT_RUN)",
+        ),
+        ("Semgrep scan", "security disabled"),
+        ("Cargo audit", "security disabled"),
+        ("Cargo deny", "security disabled"),
+        ("Cargo geiger", "security disabled"),
+        ("TypeScript", "fast remote-only preset"),
+        ("ESLint", "fast remote-only preset"),
+        ("Vitest", "fast remote-only preset"),
+    ]
+    .into_iter()
+    .map(|(name, reason)| SkippedCheck {
+        id: check_id_from_name(name),
+        name: name.to_string(),
+        reason: reason.to_string(),
+    })
+    .collect();
+
+    let pack = generate(GenerateInput {
+        config: &config,
+        ledger: &TaskLedger::new(),
+        scope: None,
+        diffs: &[],
+        checks: &[],
+        heuristics: None,
+        resolved_target: &resolved_target,
+        resolved_bases: &resolved_bases,
+        run_start: Instant::now(),
+        skipped_checks,
+        worktree_clean: Some(true),
+        worktree_status_digest: None,
+        worktree_dirty_paths: Some(std::collections::BTreeSet::new()),
+        worktree_head_sha: Some(target_sha),
+        governor: &governor,
+    })
+    .expect("generate 0-executed / 12-skipped pack");
+
+    let run: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/RUN.json")).unwrap())
+            .unwrap();
+    let gate: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/MERGE_GATE.json")).unwrap())
+            .unwrap();
+    let provenance: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/PROVENANCE.json")).unwrap())
+            .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).unwrap()).unwrap();
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).unwrap(),
+    )
+    .unwrap();
+    let sanity: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/SANITY.json")).unwrap())
+            .unwrap();
+    let gate_md = fs::read_to_string(pack.join("00_summary/MERGE_GATE.md")).unwrap();
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).unwrap();
+    let failures_md = fs::read_to_string(pack.join("00_summary/FAILURES_SUMMARY.md")).unwrap();
+    let dashboard = fs::read_to_string(pack.join("dashboard.html")).unwrap();
+
+    // 1. RUN.json must report 0 executed and 12 skipped (never count runtime-skipped heuristics as executed).
+    assert_eq!(run["outcome"]["checks_run"], 0, "{run}");
+    assert_eq!(run["outcome"]["checks_executed"], 0, "{run}");
+    assert_eq!(run["outcome"]["checks_passed"], 0, "{run}");
+    assert_eq!(run["outcome"]["checks_failed"], 0, "{run}");
+    assert_eq!(run["outcome"]["checks_warned"], 0, "{run}");
+    assert_eq!(run["outcome"]["checks_skipped"], 12, "{run}");
+    assert_eq!(run["outcome"]["checks_total"], 12, "{run}");
+    assert_eq!(run["checks_summary"]["executed"], 0);
+    assert_eq!(run["checks_summary"]["skipped"], 12);
+    assert_eq!(run["checks_summary"]["total"], 12);
+    assert_eq!(
+        run["checks_skipped"]
+            .as_array()
+            .expect("checks_skipped")
+            .len(),
+        12
+    );
+    for entry in run["checks_skipped"].as_array().unwrap() {
+        assert!(
+            entry["reason"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "every RUN.json skipped entry needs a non-empty reason: {entry}"
+        );
+    }
+
+    // 2. MERGE_GATE.json must never signal quality_pass: true when 0 checks executed.
+    assert_eq!(gate["checks_summary"]["executed"], 0);
+    assert_eq!(gate["checks_summary"]["skipped"], 12);
+    assert_eq!(gate["checks_summary"]["total"], 12);
+    assert_eq!(gate["decision"]["quality_status"], "not_evaluated");
+    assert_eq!(gate["decision"]["quality_pass"], false);
+    assert_eq!(gate["decision"]["allow_merge"], false);
+    assert_eq!(gate["decision"]["verdict"], "CONDITIONAL");
+    assert_eq!(gate["decision"]["policy_allow_merge"], true);
+    for row in gate["checks"].as_array().unwrap() {
+        assert_eq!(row["status"], "skipped");
+        assert!(
+            row["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "skipped gate row must have a non-empty reason: {row}"
+        );
+    }
+
+    // Validate generated MERGE_GATE.json with tools/validate_merge_gate.py
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/validate_merge_gate.py");
+    let output = std::process::Command::new("python3")
+        .arg(&validator)
+        .arg(pack.join("00_summary/MERGE_GATE.json"))
+        .output()
+        .expect("run validate_merge_gate.py");
+    assert!(
+        output.status.success(),
+        "validate_merge_gate.py failed on 0-executed/12-skipped gate:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // 3. MERGE_GATE.md must state not_evaluated and exact counts.
+    assert!(
+        gate_md.contains("- Quality status: `not_evaluated`"),
+        "{gate_md}"
+    );
+    assert!(
+        gate_md.contains("- Quality checks passed: `false`"),
+        "{gate_md}"
+    );
+    assert!(
+        gate_md.contains("- Checks: `0` executed, `12` skipped/not run (`12` total)"),
+        "{gate_md}"
+    );
+    assert!(!gate_md.contains("Change quality gate passed"), "{gate_md}");
+
+    // 4. report.json agrees on counts, quality_status, and unified consistency checked_fields.
+    assert_eq!(report["checks_summary"]["executed"], 0);
+    assert_eq!(report["checks_summary"]["skipped"], 12);
+    assert_eq!(report["checks_summary"]["total"], 12);
+    assert_eq!(report["checks_skipped"].as_array().unwrap().len(), 12);
+    assert_eq!(report["gate"]["quality_status"], "not_evaluated");
+    assert_eq!(report["gate"]["quality_pass"], false);
+    assert_eq!(report["gate"]["allow_merge"], false);
+    assert_eq!(report["quality"]["consistency"]["consistent"], true);
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+    assert_eq!(
+        report["quality"]["consistency"]["checked_fields"], consistency["checked_fields"],
+        "report.json and CONSISTENCY_CHECK.json must evaluate the exact same field set"
+    );
+
+    // 5. PROVENANCE.json: ZERO `"skipped": null` rows; heuristics_loctree has a non-empty skip reason.
+    assert_eq!(provenance["checks_summary"]["executed"], 0);
+    assert_eq!(provenance["checks_summary"]["skipped"], 12);
+    assert_eq!(provenance["checks_summary"]["total"], 12);
+    let prov_rows = provenance["checks"].as_array().unwrap();
+    assert_eq!(prov_rows.len(), 12);
+    for row in prov_rows {
+        assert!(
+            row["skipped"]
+                .as_str()
+                .is_some_and(|reason| !reason.trim().is_empty()),
+            "PROVENANCE.json must never emit skipped: null for skipped checks: {row}"
+        );
+    }
+    assert!(
+        prov_rows
+            .iter()
+            .any(|row| row["id"] == "heuristics_loctree" && row["skipped"].is_string()),
+        "heuristics_loctree must carry an explicit skip reason in PROVENANCE.json"
+    );
+
+    // 6. PR_REVIEW.md must list ALL 12 checks (including non-profile security/JS/heuristics checks).
+    assert!(
+        pr_review.contains(
+            "Executed: 0 (0 passed, 0 failed, 0 warnings) · Skipped/Not run: 12 · Total: 12"
+        ),
+        "{pr_review}"
+    );
+    for expected_name in [
+        "Cargo check",
+        "Clippy",
+        "Rustfmt",
+        "Cargo test",
+        "Semgrep scan",
+        "Cargo audit",
+        "Cargo deny",
+        "Cargo geiger",
+        "TypeScript",
+        "ESLint",
+        "Vitest",
+        "heuristics_loctree",
+    ] {
+        assert!(
+            pr_review.contains(expected_name),
+            "PR_REVIEW.md must include skipped check {expected_name}:\n{pr_review}"
+        );
+    }
+
+    // 7. FAILURES_SUMMARY.md must report 0 executed and 12 skipped, never "1 check(s) recorded".
+    assert!(
+        failures_md.contains("0 check(s) executed; 12 check(s) skipped/not run (12 total)"),
+        "{failures_md}"
+    );
+    assert!(
+        failures_md.contains("## Skipped / Not Run Checks"),
+        "{failures_md}"
+    );
+    assert!(
+        !failures_md.contains("1 check(s) recorded"),
+        "{failures_md}"
+    );
+
+    // 8. SANITY.json includes check_counts_consistency passed.
+    assert_eq!(sanity["valid"], true, "{sanity}");
+    assert!(
+        sanity["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "check_counts_consistency" && c["passed"] == true),
+        "{sanity}"
+    );
+
+    // 9. Dashboard HTML renders NOT EVALUATED instead of PASS/FAIL (ignoring embedded i18n JSON).
+    assert!(
+        dashboard.contains(r#"data-i18n-template="badge.qualityNotEvaluated""#)
+            && dashboard.contains("Change quality: NOT EVALUATED"),
+        "dashboard must show Change quality: NOT EVALUATED"
+    );
+    assert!(
+        !dashboard.contains(r#"data-i18n-template="badge.qualityPass""#),
+        "dashboard must not render badge.qualityPass when 0 checks executed"
+    );
+    assert!(
+        !dashboard.contains(r#"data-i18n-template="badge.qualityFail""#),
+        "dashboard must not render badge.qualityFail when 0 checks executed"
+    );
+
+    // 10. Tampering report.json counts / quality_status trips CONSISTENCY_CHECK.json.
+    let mut tampered_report = report.clone();
+    tampered_report["checks_summary"]["skipped"] = serde_json::json!(0);
+    tampered_report["gate"]["quality_pass"] = serde_json::json!(true);
+    tampered_report["gate"]["quality_status"] = serde_json::json!("passed");
+    fs::write(
+        pack.join("report.json"),
+        serde_json::to_string_pretty(&tampered_report).unwrap(),
+    )
+    .unwrap();
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .unwrap();
+    let tampered_check: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tampered_check["consistent"], false, "{tampered_check}");
+    let warning_fields: Vec<&str> = tampered_check["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["field"].as_str())
+        .collect();
+    assert!(
+        warning_fields.contains(&"skipped_checks"),
+        "{warning_fields:?}"
+    );
+    assert!(
+        warning_fields.contains(&"quality_pass"),
+        "{warning_fields:?}"
+    );
+    assert!(
+        warning_fields.contains(&"quality_status"),
+        "{warning_fields:?}"
+    );
+}
+
+#[test]
+fn diverged_base_distinguishes_requested_and_effective_base_sha_across_artifacts() {
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+    let (repo, merge_base, target_sha) = init_advanced_base_fixture();
+    let main_tip = String::from_utf8(
+        crate::git::git_cmd()
+            .current_dir(repo.path())
+            .args(["rev-parse", "main"])
+            .output()
+            .expect("rev-parse main")
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_ne!(
+        main_tip, merge_base,
+        "fixture base branch must have advanced past merge-base"
+    );
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output_dir = publication_home.path().join("diverged-base-pack");
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "feature".to_string(),
+        base_commit_id: merge_base.clone(),
+        target_commit_id: target_sha.clone(),
+        files: vec![crate::git::FileChange {
+            path: "own.rs".to_string(),
+            status: crate::git::FileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+        }],
+        stats: crate::git::DiffStats {
+            files_changed: 1,
+            additions: 1,
+            deletions: 1,
+            copied: 0,
+        },
+        commits: vec![crate::git::CommitInfo {
+            id: target_sha.clone(),
+            short_id: target_sha[..7].to_string(),
+            author: "Fixture".to_string(),
+            email: "fixture@example.test".to_string(),
+            date: "2026-09-15T12:00:00Z".to_string(),
+            message: "update own".to_string(),
+        }],
+    }];
+
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo.path(),
+        &output_dir,
+        &target_sha,
+        &main_tip,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("generate diverged-base pack");
+
+    let run: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/RUN.json")).unwrap())
+            .unwrap();
+    let provenance: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/PROVENANCE.json")).unwrap())
+            .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).unwrap()).unwrap();
+
+    // RUN.json separates requested base tip from effective merge-base
+    assert_eq!(run["freshness"]["requested_base_sha"], main_tip);
+    assert_eq!(run["freshness"]["effective_base_sha"], merge_base);
+    assert_eq!(run["freshness"]["merge_base_sha"], merge_base);
+    assert_eq!(run["refs"]["bases"][0]["requested_base_sha"], main_tip);
+    assert_eq!(run["refs"]["bases"][0]["effective_base_sha"], merge_base);
+    assert_eq!(run["refs"]["bases"][0]["merge_base_sha"], merge_base);
+    assert_eq!(
+        run["review_range"]["comparisons"][0]["requested_base_sha"],
+        main_tip
+    );
+    assert_eq!(
+        run["review_range"]["comparisons"][0]["effective_base_sha"],
+        merge_base
+    );
+
+    // PROVENANCE.json separates requested base tip from effective merge-base
+    assert_eq!(provenance["requested_base_sha"], main_tip);
+    assert_eq!(provenance["effective_base_sha"], merge_base);
+    assert_eq!(provenance["base_sha"], merge_base);
+    assert_eq!(provenance["bases"][0]["requested_base_sha"], main_tip);
+    assert_eq!(provenance["bases"][0]["effective_base_sha"], merge_base);
+    assert_eq!(provenance["bases"][0]["sha"], merge_base);
+
+    // report.json meta.range separates requested base tip from effective merge-base
+    assert_eq!(report["meta"]["range"]["requested_base_sha"], main_tip);
+    assert_eq!(report["meta"]["range"]["effective_base_sha"], merge_base);
+    assert_eq!(report["meta"]["range"]["merge_base"], merge_base);
+    assert_eq!(report["meta"]["range"]["head_sha"], target_sha);
+}
+
+#[test]
+fn partial_execution_with_missing_consent_sets_incomplete_quality_status() {
+    use crate::checks::SkippedCheck;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = create_test_config(PolicyConfig::default());
+    let checks = vec![CheckResult {
+        name: "Semgrep scan".to_string(),
+        status: CheckStatus::Passed,
+        duration: Duration::from_millis(5),
+        output: "{\"results\":[]}".to_string(),
+        cached: false,
+        provenance: None,
+    }];
+    let skipped = vec![SkippedCheck {
+        id: check_id_from_name("Cargo test"),
+        name: "Cargo test".to_string(),
+        reason: "project execution not authorized; use --allow-project-execution (NOT_RUN)"
+            .to_string(),
+    }];
+    let inline = InlineFindingsSummary {
+        cargo_audit: None,
+        status: "passed".to_string(),
+        findings_count: 0,
+        dashboard_findings: vec![],
+    };
+    let resolved_target = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: "b".repeat(40),
+        is_remote: false,
+    };
+    let resolved_bases = vec![ResolvedRef {
+        name: "main".to_string(),
+        commit_id: "a".repeat(40),
+        is_remote: false,
+    }];
+
+    generate_merge_gate(MergeGateInput {
+        dir: tmp.path(),
+        config: &config,
+        ledger: &TaskLedger::new(),
+        scope: None,
+        checks: &checks,
+        heuristics: None,
+        inline: &inline,
+        breaking: &[],
+        rust_api_delta: None,
+        coverage: &reporting_empty_coverage(),
+        diffs: &[],
+        skipped_checks: &skipped,
+        resolved_target: &resolved_target,
+        resolved_bases: &resolved_bases,
+        clean_comparison: CleanComparison::for_test(true, true),
+        snapshot_integrity: None,
+    })
+    .expect("generate merge gate");
+
+    let gate: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tmp.path().join("MERGE_GATE.json")).unwrap())
+            .unwrap();
+    let gate_md = fs::read_to_string(tmp.path().join("MERGE_GATE.md")).unwrap();
+
+    assert_eq!(gate["decision"]["quality_status"], "incomplete");
+    assert_eq!(gate["decision"]["quality_pass"], false);
+    assert_eq!(gate["decision"]["verdict"], "CONDITIONAL");
+    assert_eq!(gate["decision"]["allow_merge"], false);
+    assert_eq!(gate["checks_summary"]["executed"], 1);
+    assert_eq!(gate["checks_summary"]["passed"], 1);
+    assert_eq!(gate["checks_summary"]["skipped"], 2);
+    assert_eq!(gate["checks_summary"]["total"], 3);
+    assert!(
+        gate_md.contains("- Quality status: `incomplete`"),
+        "{gate_md}"
+    );
+
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/validate_merge_gate.py");
+    let output = std::process::Command::new("python3")
+        .arg(&validator)
+        .arg(tmp.path().join("MERGE_GATE.json"))
+        .output()
+        .expect("run validate_merge_gate.py");
+    assert!(
+        output.status.success(),
+        "validate_merge_gate.py failed on incomplete quality gate:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

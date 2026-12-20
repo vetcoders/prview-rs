@@ -127,6 +127,17 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
         // Evidence/log must reference the file the artifact writer actually
         // wrote, which is keyed by the artifact-side id, not the policy id.
         let artifact_id = executed_check.map(|check| check_id_from_name(&check.name));
+        let normalized_reason = if eval.raw_status == crate::checks::CheckStatus::Skipped.as_str() {
+            Some(
+                effective_eval
+                    .reason
+                    .as_deref()
+                    .map(normalize_skip_reason)
+                    .unwrap_or_else(|| "skipped (reason unavailable)".to_string()),
+            )
+        } else {
+            effective_eval.reason.clone()
+        };
         gate_checks.push(json!({
             "id": eval.check_id,
             "name": eval.name,
@@ -148,7 +159,7 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
                 .map(|check| check.duration.as_secs_f32())
                 .unwrap_or(0.0),
             "cached": executed_check.map(|check| check.cached),
-            "reason": effective_eval.reason,
+            "reason": normalized_reason,
             "evidence": match &artifact_id {
                 Some(id) => format!("20_quality/{}.result.json", id),
                 None => eval
@@ -221,6 +232,9 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
         gate_checks.push(heuristics_check);
     }
 
+    let check_confidence = worst_confidence;
+    let check_counts = check_counts_from_gate_rows(&gate_checks);
+
     // THREAD 7: gate on introduced/unclassified findings, not the raw error
     // count — a scan with only pre-existing errors must not block the merge.
     let inline_gate = apply_inline_gate_outcome(
@@ -252,13 +266,26 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
 
     let policy_allow_merge = blocking_issues.is_empty();
 
-    let quality_pass = !quality_failures.has_new_failures();
+    let quality_status =
+        evaluate_quality_status(&quality_failures, &check_counts, check_confidence);
+    let quality_pass = quality_status.is_pass();
 
-    if !quality_pass && worst_merge == MergeRecommendation::Approve {
+    if matches!(
+        quality_status,
+        QualityEvaluationStatus::Failed | QualityEvaluationStatus::NotEvaluated
+    ) && worst_merge == MergeRecommendation::Approve
+    {
         worst_merge = MergeRecommendation::ReviewRequired;
     }
-    if !quality_pass && worst_confidence == AnalysisStatus::Complete {
+    if quality_status == QualityEvaluationStatus::Failed
+        && worst_confidence == AnalysisStatus::Complete
+    {
         worst_confidence = AnalysisStatus::Degraded;
+    }
+    if quality_status == QualityEvaluationStatus::NotEvaluated
+        && worst_confidence == AnalysisStatus::Complete
+    {
+        worst_confidence = AnalysisStatus::Incomplete;
     }
     if !quality_pass {
         enforcement_disposition.raise_to(EnforcementDisposition::ReviewRequired);
@@ -472,6 +499,7 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
             "origin": if config.policy.source.is_some() { "file" } else { "builtin-default" }
         },
         "checks": &gate_checks,
+        "checks_summary": check_counts,
         "security_scope": crate::checks::security_scope::recorded(config, checks, skipped_checks),
         "coverage_evidence": coverage_evidence(coverage),
         "loctree_evidence": loctree_evidence(heuristics),
@@ -510,6 +538,7 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
             "verdict": decision_fields.verdict,
             "allow_merge": allow_merge,
             "policy_allow_merge": policy_allow_merge,
+            "quality_status": quality_status.as_str(),
             "quality_pass": quality_pass,
             "recommended_merge": legacy_recommended_merge,
             "recommended_label": decision.state.gate_label(),
@@ -565,15 +594,34 @@ pub(super) fn generate_merge_gate(input: MergeGateInput<'_>) -> Result<()> {
         decision.reason,
     ));
     md.push_str(&format!(
-        "- Quality checks passed: `{}`\n- Policy has no hard blockers: `{}`\n- Allow merge: `{}`\n\n",
-        quality_pass, policy_allow_merge, decision_fields.allow_merge,
+        "- Quality status: `{}`\n- Quality checks passed: `{}`\n- Checks: `{}` executed, `{}` skipped/not run (`{}` total)\n- Policy has no hard blockers: `{}`\n- Allow merge: `{}`\n\n",
+        quality_status.as_str(),
+        quality_pass,
+        check_counts.executed,
+        check_counts.skipped,
+        check_counts.total,
+        policy_allow_merge,
+        decision_fields.allow_merge,
     ));
-    if decision.state == MergeDecisionState::Hold && policy_allow_merge && !quality_pass {
+    if decision.state == MergeDecisionState::Hold
+        && policy_allow_merge
+        && quality_status == QualityEvaluationStatus::Failed
+    {
         md.push_str(
             "A non-blocking check can still fail quality. `HOLD` recommends reviewing \
              that failed evidence even though policy has no hard blocker; the canonical \
              verdict above remains authoritative.\n\n",
         );
+    } else if matches!(
+        quality_status,
+        QualityEvaluationStatus::NotEvaluated | QualityEvaluationStatus::Incomplete
+    ) {
+        md.push_str(&format!(
+            "Quality status is `{}` (`{}` executed, `{}` skipped/not run): skipped or incomplete checks cannot earn a passing quality verdict.\n\n",
+            quality_status.as_str(),
+            check_counts.executed,
+            check_counts.skipped,
+        ));
     }
     if !provenance.is_empty() {
         let _ = write!(

@@ -66,6 +66,7 @@ pub(crate) struct DashboardContext {
     pub analysis_status: crate::policy::engine::AnalysisStatus,
     pub merge_recommendation: crate::policy::engine::MergeRecommendation,
     pub allow_merge: bool,
+    pub quality_status: QualityEvaluationStatus,
     pub quality_pass: bool,
     pub policy_allow_merge: bool,
     pub recommended_merge: bool,
@@ -110,6 +111,18 @@ pub(crate) struct DashboardContext {
     pub ownership_map: Vec<(String, String)>,
     pub risk_scores: Vec<signal::FileRiskScore>,
     pub i18n_delta: Option<signal::I18nDelta>,
+}
+
+impl DashboardContext {
+    /// Effective quality status, keeping legacy test fixtures that only flip
+    /// `ctx.quality_pass = false` aligned with `Failed`.
+    pub(crate) fn effective_quality_status(&self) -> QualityEvaluationStatus {
+        if !self.quality_pass && self.quality_status == QualityEvaluationStatus::Passed {
+            QualityEvaluationStatus::Failed
+        } else {
+            self.quality_status
+        }
+    }
 }
 
 pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> DashboardContext {
@@ -201,6 +214,9 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
         });
     }
 
+    let check_confidence = worst_confidence;
+    let (check_counts, _) = summarize_checks(checks, &skipped_checks);
+
     // Inline findings blocking — THREAD 7: gate on introduced/unclassified
     // findings, not the raw error count, so the dashboard agrees with the merge
     // gate and a pre-existing-only scan does not block.
@@ -214,17 +230,29 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
 
     let policy_allow_merge = blocking_issues.is_empty();
 
-    // quality_pass: only new/indeterminate failures count — pre-existing ones
-    // are not introduced by this diff and should not block the gate.
-    // (`quality_failures` is computed once, above, and shared with the effective
-    // outcome.)
-    let quality_pass = !quality_failures.has_new_failures();
+    // quality_pass: only new/indeterminate failures or unevaluated/incomplete
+    // check analysis keep quality from passing — pre-existing failures do not
+    // fail the change, and skipped/not-run suites cannot claim PASS.
+    let quality_status =
+        evaluate_quality_status(&quality_failures, &check_counts, check_confidence);
+    let quality_pass = quality_status.is_pass();
 
-    if !quality_pass && worst_merge == MergeRecommendation::Approve {
+    if matches!(
+        quality_status,
+        QualityEvaluationStatus::Failed | QualityEvaluationStatus::NotEvaluated
+    ) && worst_merge == MergeRecommendation::Approve
+    {
         worst_merge = MergeRecommendation::ReviewRequired;
     }
-    if !quality_pass && worst_confidence == AnalysisStatus::Complete {
+    if quality_status == QualityEvaluationStatus::Failed
+        && worst_confidence == AnalysisStatus::Complete
+    {
         worst_confidence = AnalysisStatus::Degraded;
+    }
+    if quality_status == QualityEvaluationStatus::NotEvaluated
+        && worst_confidence == AnalysisStatus::Complete
+    {
+        worst_confidence = AnalysisStatus::Incomplete;
     }
 
     review_caveats.extend(build_review_caveats(
@@ -422,6 +450,7 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
         analysis_status: worst_confidence,
         merge_recommendation: worst_merge,
         allow_merge: decision.allow_merge,
+        quality_status,
         quality_pass,
         policy_allow_merge,
         recommended_merge,

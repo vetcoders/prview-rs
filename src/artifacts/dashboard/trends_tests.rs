@@ -81,6 +81,7 @@ fn mock_ctx() -> DashboardContext {
         analysis_status: crate::policy::engine::AnalysisStatus::Complete,
         merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
         allow_merge: true,
+        quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
         quality_pass: true,
         policy_allow_merge: true,
         recommended_merge: true,

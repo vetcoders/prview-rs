@@ -322,5 +322,177 @@ class EvidenceScopeContractTests(unittest.TestCase):
             self.assertTrue(self.issues(gate), (field, bad))
 
 
+class QualityStatusAndChecksSummaryContractTests(unittest.TestCase):
+    """3.0+ quality_status and checks_summary prevent empty/skipped runs from passing."""
+
+    def setUp(self) -> None:
+        self.base = json.loads((FIXTURES / "valid_base.json").read_text(encoding="utf-8"))
+
+    def issues(self, gate: dict) -> list[str]:
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "MERGE_GATE.json"
+            path.write_text(json.dumps(gate), encoding="utf-8")
+            return MODULE.validate(path)
+
+    def zero_executed_gate(self) -> dict:
+        gate = copy.deepcopy(self.base)
+        gate["checks"] = [
+            {
+                "id": f"check_{idx}",
+                "name": f"Check {idx}",
+                "status": "skipped",
+                "execution_state": "skipped",
+                "outcome": "skipped",
+                "class": "SKIP",
+                "severity": "warn",
+                "policy_conclusion": "advisory",
+                "confidence_impact": "degraded",
+                "merge_impact": "review_required",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": None,
+                "reason": "fast remote-only preset",
+                "evidence": "fast remote-only preset",
+                "log": None,
+            }
+            for idx in range(12)
+        ]
+        gate["checks_summary"] = {
+            "executed": 0,
+            "passed": 0,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 12,
+            "total": 12,
+        }
+        gate["inline_findings"] = {
+            "file": None,
+            "file_exists": False,
+            "status": "not_run",
+            "severity": "warn",
+            "blocking": False,
+            "effective_class": "PASS",
+            "enforcement_disposition": "clean",
+            "findings_count": 0,
+            "introduced_count": 0,
+            "preexisting_count": 0,
+        }
+        gate["files"]["inline_findings"] = None
+        gate["decision"].update(
+            {
+                "verdict": "CONDITIONAL",
+                "allow_merge": False,
+                "analysis_status": "degraded",
+                "merge_recommendation": "review_required",
+                "policy_allow_merge": True,
+                "enforcement_disposition": "review_required",
+                "quality_status": "not_evaluated",
+                "quality_pass": False,
+                "quality_failures": [],
+                "introduced_quality_failures": [],
+                "preexisting_quality_failures": [],
+                "mixed_quality_failures": [],
+                "unclassified_quality_failures": [],
+                "quality_failure_details": [],
+                "blocking_issues": [],
+            }
+        )
+        return gate
+
+    def test_zero_executed_twelve_skipped_not_evaluated_validates(self) -> None:
+        self.assertEqual(self.issues(self.zero_executed_gate()), [])
+
+    def test_zero_executed_degraded_pack_cannot_claim_quality_pass(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["decision"]["quality_status"] = "passed"
+        gate["decision"]["quality_pass"] = True
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("zero checks executed" in issue for issue in issues), issues
+        )
+
+        # Even if quality_status is omitted on a 3.x pack, 0 executed + degraded skips cannot pass.
+        del gate["decision"]["quality_status"]
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("zero checks executed" in issue for issue in issues), issues
+        )
+
+    def test_incomplete_quality_status_validates_with_executed_check(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks"] = [
+            {
+                "id": "semgrep_scan",
+                "name": "Semgrep scan",
+                "status": "passed",
+                "execution_state": "executed",
+                "outcome": "passed",
+                "class": "PASS",
+                "severity": "warn",
+                "policy_conclusion": "satisfied",
+                "confidence_impact": "complete",
+                "merge_impact": "approve",
+                "blocking": False,
+                "duration_secs": 0.2,
+                "cached": False,
+                "reason": None,
+                "evidence": "20_quality/semgrep_scan.result.json",
+                "log": "20_quality/semgrep_scan.log",
+            },
+            {
+                "id": "cargo_test",
+                "name": "Cargo test",
+                "status": "skipped",
+                "execution_state": "skipped",
+                "outcome": "skipped",
+                "class": "SKIP",
+                "severity": "warn",
+                "policy_conclusion": "advisory",
+                "confidence_impact": "incomplete",
+                "merge_impact": "review_required",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": None,
+                "reason": "project execution not authorized; use --allow-project-execution (NOT_RUN)",
+                "evidence": "project execution not authorized; use --allow-project-execution (NOT_RUN)",
+                "log": None,
+            },
+        ]
+        gate["checks_summary"] = {
+            "executed": 1,
+            "passed": 1,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 1,
+            "total": 2,
+        }
+        gate["decision"]["analysis_status"] = "incomplete"
+        gate["decision"]["quality_status"] = "incomplete"
+        gate["decision"]["quality_pass"] = False
+        self.assertEqual(self.issues(gate), [])
+
+        # Reject not_evaluated when at least one check actually ran.
+        gate["decision"]["quality_status"] = "not_evaluated"
+        self.assertTrue(
+            any("requires zero executed checks" in issue for issue in self.issues(gate))
+        )
+
+    def test_incomplete_rejected_when_zero_checks_executed(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["decision"]["quality_status"] = "incomplete"
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("requires at least one executed check" in issue for issue in issues),
+            issues,
+        )
+
+    def test_checks_summary_mismatch_is_rejected(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks_summary"]["executed"] = 1
+        gate["checks_summary"]["total"] = 13
+        issues = self.issues(gate)
+        self.assertTrue(any("checks_summary" in issue for issue in issues), issues)
+
+
 if __name__ == "__main__":
     unittest.main()

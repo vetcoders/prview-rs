@@ -109,6 +109,7 @@ pub(super) fn mock_ctx() -> DashboardContext {
         analysis_status: crate::policy::engine::AnalysisStatus::Complete,
         merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
         allow_merge: true,
+        quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
         quality_pass: true,
         policy_allow_merge: true,
         recommended_merge: true,
@@ -2258,5 +2259,63 @@ fn review80_breaking_navigation_has_actual_dom_target() {
             1
         );
         assert!(html.contains("href=\"#section-breaking\""));
+    }
+}
+
+#[test]
+fn quality_status_badges_render_not_evaluated_and_incomplete_honestly() {
+    let config = mock_config();
+    let dir = tempfile::tempdir().unwrap();
+
+    for (status, expected_key, expected_text) in [
+        (
+            crate::artifacts::QualityEvaluationStatus::NotEvaluated,
+            "badge.qualityNotEvaluated",
+            "Change quality: NOT EVALUATED",
+        ),
+        (
+            crate::artifacts::QualityEvaluationStatus::Incomplete,
+            "badge.qualityIncomplete",
+            "Change quality: INCOMPLETE",
+        ),
+    ] {
+        let mut ctx = mock_ctx();
+        ctx.quality_status = status;
+        ctx.quality_pass = false;
+        ctx.allow_merge = false;
+        ctx.verdict = "CONDITIONAL";
+        ctx.recommended_merge = false;
+        ctx.analysis_status = crate::policy::engine::AnalysisStatus::Incomplete;
+        ctx.check_gates = vec![crate::artifacts::CheckGateEntry {
+            name: "Cargo test".into(),
+            id: "cargo_test".into(),
+            blocking: false,
+            class: "SKIP",
+            severity: "warn",
+        }];
+
+        let header = build_header(&config, None, &ctx, dir.path(), "");
+        let card = build_merge_decision_card(&ctx);
+
+        for surface in [&header, &card] {
+            assert!(
+                surface.contains(expected_key),
+                "expected i18n key {expected_key} in:\n{surface}"
+            );
+            assert!(
+                surface.contains(expected_text),
+                "expected label {expected_text} in:\n{surface}"
+            );
+            assert!(
+                !surface.contains("Change quality: PASS"),
+                "must never claim PASS for {status:?}:\n{surface}"
+            );
+            assert!(
+                !surface.contains("Change quality: FAIL"),
+                "must not mislabel {status:?} as FAIL:\n{surface}"
+            );
+        }
+        assert!(header.contains("badge-warning"), "{header}");
+        assert!(card.contains("mdb-hold"), "{card}");
     }
 }

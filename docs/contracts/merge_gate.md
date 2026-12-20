@@ -34,6 +34,7 @@ reuse. Consent does not provide a sandbox or change finding severity/score weigh
 | `profile` | string | Resolved profile kind |
 | `policy` | object | `{ version, mode, default_severity, source, origin }` |
 | `checks` | object[] | Per-check evaluation records (see below) |
+| `checks_summary` | object | Additive (3.2): canonical executed/passed/failed/warned/skipped/total counts derived from `checks[]` |
 | `security_scope` | object | Additive (3.2): requested mode and recorded security-check execution, independently of the verdict |
 | `coverage_evidence` | object | Additive (3.2): source/test-change matching method; never executed-line coverage |
 | `loctree_evidence` | object | Additive (3.2): whole-repository scope, net count comparison and identity-comparison limits |
@@ -802,7 +803,8 @@ authoritative axes — `analysis_status` (confidence) and `merge_recommendation`
 | `enforcement_disposition` | string | `clean` \| `warnings_only` \| `review_required` \| `block` (required from schema 2.3) |
 | `allow_merge` | boolean | Derived: `true` **iff** `verdict == "PASS"` |
 | `policy_allow_merge` | boolean | Whether policy hard-blocked (no blocking issues); NOT the same as `allow_merge` |
-| `quality_pass` | boolean | No new quality failures from this diff |
+| `quality_status` | string | Additive (3.2): `passed` \| `failed` \| `not_evaluated` \| `incomplete` — separates passing executed quality checks from failed, unexecuted, or incomplete evaluation |
+| `quality_pass` | boolean | `true` iff `quality_status == "passed"` (executed quality checks passed with no new failures; never `true` when zero checks executed and skips degraded analysis) |
 | `recommended_merge` | boolean | Legacy flag: `merge_recommendation == approve` |
 | `recommended_label` | string | Human gate label (e.g. `MERGE`, `MERGE WITH REVIEW`, `HOLD`, `BLOCK`) |
 | `quality_failures` | string[] | Names of quality failures |
@@ -1208,6 +1210,7 @@ an unfinished change.
 | `merge_recommendation` | 1 / 2 / 3 | `approve` \| `review_required` \| `block`, via `gate::rank_from_merge_rec` |
 | `allow_merge` | 1 / 2 | `false` rules out `PASS`; `true` ranks 1 and so never raises |
 | `quality_pass` | 2 | Only `false` ranks — `PASS` requires quality to pass |
+| `quality_status` | — | Typed projection behind `quality_pass` (`passed` ⇔ `quality_pass: true`; `failed`, `not_evaluated`, `incomplete` all accompany `quality_pass: false` and rank through `quality_pass`) |
 | `analysis_status` | 2 | Only `degraded` / `incomplete` rank — `PASS` requires `complete` |
 | `blocking_issues` | 3 | Non-empty ranks — see below |
 | `policy_allow_merge` | 3 | Only `false` ranks — the same fact as a non-empty `blocking_issues` |

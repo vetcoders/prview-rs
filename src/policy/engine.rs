@@ -229,6 +229,17 @@ pub enum CheckExecutionState {
     Unknown,
 }
 
+impl CheckExecutionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::Skipped => "skipped",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckEvaluation {
     pub check_id: String,
@@ -613,7 +624,10 @@ fn skip_outcome_for(execution_state: CheckExecutionState) -> ToolOutcome {
 /// `empty_test_scope` carries the same proof [`skip_policy_outcome`] gets, so
 /// the two cannot disagree about what a skip was: a reason that merely reads
 /// like an empty selection is classified by the rules below it, not by its text.
-fn classify_skip_execution_state(reason: &str, empty_test_scope: bool) -> CheckExecutionState {
+pub(crate) fn classify_skip_execution_state(
+    reason: &str,
+    empty_test_scope: bool,
+) -> CheckExecutionState {
     if reason.is_empty() {
         return CheckExecutionState::Unknown;
     }

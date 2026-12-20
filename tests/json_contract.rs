@@ -496,6 +496,9 @@ fn operator_policy_rank_invariants_validator_contract() {
     let clean_pack = {
         let mut gate = original.clone();
         gate["checks"] = serde_json::json!([]);
+        gate["checks_summary"] = serde_json::json!({
+            "executed": 0, "passed": 0, "failed": 0, "warned": 0, "skipped": 0, "total": 0
+        });
         gate["inline_findings"] = healthy_inline.clone();
         gate["decision"] = clean_decision.clone();
         gate
@@ -504,6 +507,9 @@ fn operator_policy_rank_invariants_validator_contract() {
 
     let mut warnings_pack = clean_pack.clone();
     warnings_pack["checks"] = serde_json::json!([warning_check.clone()]);
+    warnings_pack["checks_summary"] = serde_json::json!({
+        "executed": 1, "passed": 0, "failed": 0, "warned": 1, "skipped": 0, "total": 1
+    });
     warnings_pack["decision"]["enforcement_disposition"] = serde_json::json!("warnings_only");
     validate(&warnings_pack, true);
 
@@ -587,6 +593,9 @@ fn operator_policy_rank_invariants_validator_contract() {
         "confidence_impact":"complete", "merge_impact":"approve", "blocking":false,
         "duration_secs":0.0, "evidence":"20_quality/cargo.result.json"
     }]);
+    preexisting_failure["checks_summary"] = serde_json::json!({
+        "executed": 1, "passed": 0, "failed": 1, "warned": 0, "skipped": 0, "total": 1
+    });
     preexisting_failure["decision"]["quality_failure_details"] = serde_json::json!([{
         "name":"Cargo check", "classification":"pre-existing", "origin":"failure"
     }]);
@@ -600,6 +609,9 @@ fn operator_policy_rank_invariants_validator_contract() {
         "confidence_impact":"degraded", "merge_impact":"approve", "blocking":false,
         "duration_secs":0.0, "evidence":"20_quality/semgrep.result.json"
     }]);
+    degraded_preexisting["checks_summary"] = serde_json::json!({
+        "executed": 1, "passed": 0, "failed": 1, "warned": 0, "skipped": 0, "total": 1
+    });
     degraded_preexisting["decision"]["verdict"] = serde_json::json!("CONDITIONAL");
     degraded_preexisting["decision"]["allow_merge"] = serde_json::json!(false);
     degraded_preexisting["decision"]["analysis_status"] = serde_json::json!("degraded");
@@ -737,12 +749,16 @@ fn operator_policy_rank_invariants_validator_contract() {
         "merge_impact":"block",
         "evidence":"20_quality/RUSTFMT.md"
     }]);
+    canonical_block["checks_summary"] = serde_json::json!({
+        "executed": 1, "passed": 0, "failed": 1, "warned": 0, "skipped": 0, "total": 1
+    });
     for (key, value) in serde_json::json!({
         "verdict":"BLOCK",
         "allow_merge":false,
         "analysis_status":"incomplete",
         "merge_recommendation":"block",
         "policy_allow_merge":false,
+        "quality_status":"failed",
         "quality_pass":false,
         "quality_failure_details":[{
             "name":"Rustfmt", "classification":"introduced", "origin":"failure"
@@ -843,6 +859,9 @@ fn operator_policy_rank_invariants_validator_inline_count_truth_table() {
                 let mut gate = original.clone();
                 gate["policy"]["mode"] = serde_json::json!("shadow");
                 gate["checks"] = serde_json::json!([]);
+                gate["checks_summary"] = serde_json::json!({
+                    "executed": 0, "passed": 0, "failed": 0, "warned": 0, "skipped": 0, "total": 0
+                });
                 for (key, value) in serde_json::json!({
                     "verdict":verdict,
                     "enforcement_disposition":source_disposition,
@@ -1386,6 +1405,9 @@ fn validator_rejects_a_checks_list_that_is_not_an_array() {
     // must not be swept up by the same rule.
     let mut empty = original.clone();
     empty["checks"] = serde_json::json!([]);
+    empty["checks_summary"] = serde_json::json!({
+        "executed": 0, "passed": 0, "failed": 0, "warned": 0, "skipped": 0, "total": 0
+    });
     std::fs::write(
         &merge_gate,
         serde_json::to_string_pretty(&empty).expect("serialize gate"),
@@ -2259,17 +2281,36 @@ fn generated_pack_carries_pack_level_provenance() {
             .starts_with("sha256:")
     );
 
-    // One row per check. The rows that ran match RUN.json's checks[] exactly;
-    // the rest are checks ruled out before execution, which RUN.json does not
-    // carry and which a consumer must still be able to tell apart from a gate
-    // that was never scheduled.
+    // One row per check. Executed rows match RUN.json's executed checks[]
+    // entries, while runtime-skipped rows (e.g. heuristics_loctree) and
+    // pre-execution skipped checks both carry a non-empty string in `skipped`.
     let rows = provenance["checks"].as_array().expect("checks array");
     let run_checks = run["checks"].as_array().expect("RUN.json checks");
+    let run_executed: Vec<_> = run_checks
+        .iter()
+        .filter(|row| row["status"].as_str() != Some("skipped"))
+        .collect();
+    let run_skipped: Vec<_> = run_checks
+        .iter()
+        .filter(|row| row["status"].as_str() == Some("skipped"))
+        .collect();
     let executed: Vec<_> = rows.iter().filter(|row| row["skipped"].is_null()).collect();
-    assert_eq!(executed.len(), run_checks.len());
-    for (row, run_check) in executed.iter().zip(run_checks) {
+    assert_eq!(executed.len(), run_executed.len());
+    for (row, run_check) in executed.iter().zip(run_executed) {
         assert_eq!(row["id"], run_check["gate"]);
         assert_eq!(row["cached"], run_check["cached"]);
+    }
+    for skipped_run_check in run_skipped {
+        let matching = rows
+            .iter()
+            .find(|row| row["id"] == skipped_run_check["gate"])
+            .expect("runtime-skipped RUN.json check must appear in PROVENANCE.json");
+        assert!(
+            matching["skipped"]
+                .as_str()
+                .is_some_and(|why| !why.is_empty()),
+            "runtime-skipped check must carry a non-empty skip reason in PROVENANCE.json: {matching}"
+        );
     }
     for row in rows.iter().filter(|row| !row["skipped"].is_null()) {
         assert!(

@@ -199,6 +199,77 @@ pub(super) fn run_sanity_checks(out_dir: &Path) -> Result<SanityResult> {
     }
     check_results.push(("timings_outputs_present", failures.len() == pre_failures));
 
+    // 6. Cross-artifact check counts and skipped-reason parity.
+    // RUN.json, MERGE_GATE.json, report.json, and PROVENANCE.json are all on
+    // disk at this point; verify their executed/skipped counts agree and that
+    // no skipped check row in PROVENANCE.json carries a null/empty skip reason.
+    let pre_failures = failures.len();
+    let read_json = |path: PathBuf| -> Option<serde_json::Value> {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    };
+    if let Some(run_json) = read_json(summary_dir.join("RUN.json")) {
+        let run_executed = run_json
+            .pointer("/outcome/checks_run")
+            .and_then(serde_json::Value::as_u64);
+        let run_skipped = run_json
+            .pointer("/outcome/checks_skipped")
+            .and_then(serde_json::Value::as_u64);
+
+        for (label, path) in [
+            ("MERGE_GATE.json", summary_dir.join("MERGE_GATE.json")),
+            ("report.json", out_dir.join("report.json")),
+            ("PROVENANCE.json", summary_dir.join("PROVENANCE.json")),
+        ] {
+            if let Some(doc) = read_json(path) {
+                if let (Some(expected), Some(actual)) = (
+                    run_executed,
+                    doc.pointer("/checks_summary/executed")
+                        .and_then(serde_json::Value::as_u64),
+                ) && expected != actual
+                {
+                    failures.push(format!(
+                        "executed check count mismatch: RUN.json reports {expected}, {label} reports {actual}"
+                    ));
+                }
+                if let (Some(expected), Some(actual)) = (
+                    run_skipped,
+                    doc.pointer("/checks_summary/skipped")
+                        .and_then(serde_json::Value::as_u64),
+                ) && expected != actual
+                {
+                    failures.push(format!(
+                        "skipped check count mismatch: RUN.json reports {expected}, {label} reports {actual}"
+                    ));
+                }
+            }
+        }
+
+        if let (Some(run_checks), Some(prov_json)) = (
+            run_json["checks"].as_array(),
+            read_json(summary_dir.join("PROVENANCE.json")),
+        ) && let Some(prov_checks) = prov_json["checks"].as_array()
+        {
+            for check in run_checks {
+                if check["status"].as_str() == Some("skipped")
+                    && let Some(gate_id) = check["gate"].as_str()
+                    && let Some(prov_row) = prov_checks
+                        .iter()
+                        .find(|row| row["id"].as_str() == Some(gate_id))
+                    && prov_row["skipped"]
+                        .as_str()
+                        .is_none_or(|reason| reason.trim().is_empty())
+                {
+                    failures.push(format!(
+                        "PROVENANCE.json check '{gate_id}' was skipped in RUN.json but has null/empty skipped reason"
+                    ));
+                }
+            }
+        }
+    }
+    check_results.push(("check_counts_consistency", failures.len() == pre_failures));
+
     let checks_run = check_results.len();
     let checks_passed = check_results.iter().filter(|(_, passed)| *passed).count();
     let valid = failures.is_empty();

@@ -20,9 +20,17 @@ use std::path::Path;
 #[derive(Debug, Default)]
 pub struct DiskArtifactCounters {
     pub verdict_gate: Option<String>,
+    pub quality_pass_gate: Option<bool>,
+    pub quality_status_gate: Option<String>,
+    pub executed_checks_gate: Option<usize>,
+    pub skipped_checks_gate: Option<usize>,
     pub findings_count_gate: Option<usize>,
     pub findings_count_sarif: Option<usize>,
     pub verdict_report: Option<String>,
+    pub quality_pass_report: Option<bool>,
+    pub quality_status_report: Option<String>,
+    pub executed_checks_report: Option<usize>,
+    pub skipped_checks_report: Option<usize>,
     pub files_changed_report: Option<usize>,
     pub findings_count_report: Option<usize>,
     pub commit_count_report: Option<usize>,
@@ -64,6 +72,9 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
             .and_then(|v| v.as_str())
             .map(str::to_string)
     }
+    fn bool_at(value: &serde_json::Value, pointer: &str) -> Option<bool> {
+        value.pointer(pointer).and_then(serde_json::Value::as_bool)
+    }
     fn report_status_from_gate(raw: &str) -> Option<&'static str> {
         Some(match raw {
             "passed" => "PASS",
@@ -80,6 +91,26 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
     let gate = load_json(pack_root.join("00_summary").join("MERGE_GATE.json"));
     if let Some(gate) = gate.as_ref() {
         out.verdict_gate = string_at(gate, "/decision/verdict");
+        out.quality_pass_gate = bool_at(gate, "/decision/quality_pass");
+        out.quality_status_gate = string_at(gate, "/decision/quality_status");
+        out.executed_checks_gate = usize_at(gate, "/checks_summary/executed").or_else(|| {
+            gate.pointer("/checks")
+                .and_then(serde_json::Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|row| row["status"].as_str() != Some("skipped"))
+                        .count()
+                })
+        });
+        out.skipped_checks_gate = usize_at(gate, "/checks_summary/skipped").or_else(|| {
+            gate.pointer("/checks")
+                .and_then(serde_json::Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|row| row["status"].as_str() == Some("skipped"))
+                        .count()
+                })
+        });
         out.findings_count_gate = usize_at(gate, "/inline_findings/findings_count");
     }
     // The gate independently serializes every evaluated check. Compare the
@@ -135,6 +166,44 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
     };
     if let Some(report) = report {
         out.verdict_report = string_at(&report, "/gate/verdict");
+        out.quality_pass_report = bool_at(&report, "/gate/quality_pass");
+        out.quality_status_report = string_at(&report, "/gate/quality_status");
+        out.executed_checks_report = usize_at(&report, "/checks_summary/executed").or_else(|| {
+            report
+                .pointer("/checks")
+                .and_then(serde_json::Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|row| row["status"].as_str() != Some("SKIP"))
+                        .count()
+                })
+        });
+        out.skipped_checks_report = usize_at(&report, "/checks_summary/skipped").or_else(|| {
+            let mut ids = std::collections::BTreeSet::new();
+            if let Some(rows) = report
+                .pointer("/checks")
+                .and_then(serde_json::Value::as_array)
+            {
+                for row in rows {
+                    if row["status"].as_str() == Some("SKIP")
+                        && let Some(id) = row["id"].as_str()
+                    {
+                        ids.insert(id.to_string());
+                    }
+                }
+            }
+            if let Some(rows) = report
+                .pointer("/checks_skipped")
+                .and_then(serde_json::Value::as_array)
+            {
+                for row in rows {
+                    if let Some(id) = row["id"].as_str() {
+                        ids.insert(id.to_string());
+                    }
+                }
+            }
+            Some(ids.len())
+        });
         out.files_changed_report = usize_at(&report, "/diff/stats/files_changed");
         out.findings_count_report = usize_at(&report, "/quality/sarif/findings_count");
         out.commit_count_report = usize_at(&report, "/diff/stats/commits");
@@ -397,6 +466,8 @@ pub struct ArtifactCounters {
     pub findings_count_report: Option<usize>,
     pub breaking_count_signal: Option<usize>,
     pub breaking_count_report: Option<usize>,
+    pub executed_checks_gate: Option<usize>,
+    pub executed_checks_report: Option<usize>,
     pub skipped_checks_gate: Option<usize>,
     pub skipped_checks_report: Option<usize>,
     pub commit_count_diff: Option<usize>,
@@ -405,6 +476,10 @@ pub struct ArtifactCounters {
     pub coverage_pct_report: Option<u32>,
     pub verdict_gate: Option<String>,
     pub verdict_report: Option<String>,
+    pub quality_pass_gate: Option<bool>,
+    pub quality_pass_report: Option<bool>,
+    pub quality_status_gate: Option<String>,
+    pub quality_status_report: Option<String>,
 }
 
 impl ArtifactCounters {
@@ -460,10 +535,37 @@ impl ArtifactCounters {
 
         checked += check_pair(
             &mut warnings,
+            "executed_checks",
+            self.executed_checks_gate,
+            "MERGE_GATE",
+            self.executed_checks_report,
+            "report.json",
+        );
+
+        checked += check_pair(
+            &mut warnings,
             "skipped_checks",
             self.skipped_checks_gate,
             "MERGE_GATE",
             self.skipped_checks_report,
+            "report.json",
+        );
+
+        checked += check_pair(
+            &mut warnings,
+            "quality_pass",
+            self.quality_pass_gate,
+            "MERGE_GATE",
+            self.quality_pass_report,
+            "report.json",
+        );
+
+        checked += check_pair(
+            &mut warnings,
+            "quality_status",
+            self.quality_status_gate.as_deref(),
+            "MERGE_GATE",
+            self.quality_status_report.as_deref(),
             "report.json",
         );
 

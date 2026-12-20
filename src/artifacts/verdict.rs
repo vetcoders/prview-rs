@@ -120,6 +120,214 @@ impl QualityFailureSummary {
     }
 }
 
+/// Truthful quality evaluation status across all decision and report surfaces.
+///
+/// Separates "checks ran and passed" from "checks ran and failed", "no checks
+/// executed (`not_evaluated`)", and "some checks ran while analysis remained
+/// incomplete/degraded (`incomplete`)". Only `Passed` maps to `quality_pass: true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QualityEvaluationStatus {
+    Passed,
+    Failed,
+    NotEvaluated,
+    Incomplete,
+}
+
+impl QualityEvaluationStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NotEvaluated => "not_evaluated",
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    pub(crate) const fn is_pass(self) -> bool {
+        matches!(self, Self::Passed)
+    }
+}
+
+/// Canonical executed vs skipped/not-run check counts shared across
+/// `RUN.json`, `MERGE_GATE.json`, `report.json`, `PROVENANCE.json`,
+/// `FAILURES_SUMMARY.md`, `PR_REVIEW.md`, and `CONSISTENCY_CHECK.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CheckCounts {
+    pub executed: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub warned: usize,
+    pub skipped: usize,
+    pub total: usize,
+}
+
+/// One normalized skipped/not-run check entry with a guaranteed non-empty reason.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct NormalizedSkippedCheck {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+    pub execution_state: &'static str,
+}
+
+/// Normalize any skip reason to a single guaranteed non-empty trimmed line.
+pub(crate) fn normalize_skip_reason(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "skipped (reason unavailable)".to_string())
+}
+
+/// Extract a guaranteed non-empty skip reason from a runtime-skipped `CheckResult`.
+pub(crate) fn skip_reason_from_check(check: &crate::checks::CheckResult) -> String {
+    let reason = normalize_skip_reason(&check.output);
+    if check.name.eq_ignore_ascii_case("heuristics_loctree")
+        && reason.starts_with("no files scanned;")
+    {
+        "no files scanned".to_string()
+    } else {
+        reason
+    }
+}
+
+/// Compute canonical executed vs skipped check counts and deduplicated skipped
+/// entries from the executed/runtime-skipped `checks` slice and pre-execution
+/// `skipped_checks` slice.
+///
+/// `CheckStatus::Skipped` rows in `checks` (e.g. `heuristics_loctree` in fast
+/// remote-only preset, or an empty test-scope skip) are NEVER counted as
+/// executed; they are counted in `skipped` and included in the deduplicated
+/// skipped list alongside `skipped_checks`.
+pub(crate) fn summarize_checks(
+    checks: &[crate::checks::CheckResult],
+    skipped_checks: &[crate::checks::SkippedCheck],
+) -> (CheckCounts, Vec<NormalizedSkippedCheck>) {
+    use std::collections::BTreeSet;
+
+    let mut counts = CheckCounts::default();
+    let mut skipped = Vec::new();
+    let mut seen_skipped_ids = BTreeSet::new();
+
+    for check in checks {
+        match check.status {
+            crate::checks::CheckStatus::Passed => {
+                counts.executed += 1;
+                counts.passed += 1;
+            }
+            crate::checks::CheckStatus::Failed | crate::checks::CheckStatus::Error => {
+                counts.executed += 1;
+                counts.failed += 1;
+            }
+            crate::checks::CheckStatus::Warnings => {
+                counts.executed += 1;
+                counts.warned += 1;
+            }
+            crate::checks::CheckStatus::Skipped => {
+                let id = crate::check_id::check_id_from_name(&check.name);
+                if seen_skipped_ids.insert(id.clone()) {
+                    let reason = skip_reason_from_check(check);
+                    let empty_scope = check.provenance.as_ref().is_some_and(|p| {
+                        matches!(
+                            p.executed_scope,
+                            Some(crate::checks::scope::ExecutedScope::NothingSelected)
+                        )
+                    });
+                    let execution_state = crate::policy::engine::classify_skip_execution_state(
+                        &reason.to_lowercase(),
+                        empty_scope,
+                    )
+                    .as_str();
+                    skipped.push(NormalizedSkippedCheck {
+                        id,
+                        name: check.name.clone(),
+                        reason,
+                        execution_state,
+                    });
+                }
+            }
+        }
+    }
+
+    for entry in skipped_checks {
+        let id = crate::check_id::check_id_from_name(&entry.name);
+        if seen_skipped_ids.insert(id.clone()) {
+            let reason = normalize_skip_reason(&entry.reason);
+            let execution_state =
+                crate::policy::engine::classify_skip_execution_state(&reason.to_lowercase(), false)
+                    .as_str();
+            skipped.push(NormalizedSkippedCheck {
+                id,
+                name: entry.name.clone(),
+                reason,
+                execution_state,
+            });
+        }
+    }
+
+    counts.skipped = skipped.len();
+    counts.total = counts.executed + counts.skipped;
+    (counts, skipped)
+}
+
+/// Derive canonical `CheckCounts` directly from the final `MERGE_GATE.json`
+/// check rows so `checks_summary` always agrees 1:1 with `checks[]`.
+pub(crate) fn check_counts_from_gate_rows(gate_checks: &[serde_json::Value]) -> CheckCounts {
+    let mut counts = CheckCounts::default();
+    for row in gate_checks {
+        match row["status"].as_str() {
+            Some("passed") => {
+                counts.executed += 1;
+                counts.passed += 1;
+            }
+            Some("failed" | "error") => {
+                counts.executed += 1;
+                counts.failed += 1;
+            }
+            Some("warnings") => {
+                counts.executed += 1;
+                counts.warned += 1;
+            }
+            Some("skipped") => {
+                counts.skipped += 1;
+            }
+            _ => {}
+        }
+    }
+    counts.total = counts.executed + counts.skipped;
+    counts
+}
+
+/// Evaluate quality gate status honestly from executed/skipped counts, new
+/// quality failures, and check-level policy confidence.
+///
+/// - Any new/mixed/unclassified failure -> `Failed` (`quality_pass = false`)
+/// - Zero executed checks when check-level confidence is `Degraded` or
+///   `Incomplete` (i.e. non-trivial skipped/not-run/unavailable checks) ->
+///   `NotEvaluated` (`quality_pass = false`)
+/// - Some executed checks while check-level confidence is `Incomplete`
+///   (required check skipped/unavailable, system error, or missing project
+///   execution consent) -> `Incomplete` (`quality_pass = false`)
+/// - Otherwise -> `Passed` (`quality_pass = true`)
+pub(crate) fn evaluate_quality_status(
+    quality_failures: &QualityFailureSummary,
+    counts: &CheckCounts,
+    check_confidence: crate::policy::engine::AnalysisStatus,
+) -> QualityEvaluationStatus {
+    if quality_failures.has_new_failures() {
+        QualityEvaluationStatus::Failed
+    } else if counts.executed == 0
+        && check_confidence != crate::policy::engine::AnalysisStatus::Complete
+    {
+        QualityEvaluationStatus::NotEvaluated
+    } else if check_confidence == crate::policy::engine::AnalysisStatus::Incomplete {
+        QualityEvaluationStatus::Incomplete
+    } else {
+        QualityEvaluationStatus::Passed
+    }
+}
+
 /// Advisory presentation only. Permission is copied from canonical allow_merge;
 /// no field here participates in policy, scores, or the verdict.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -894,15 +1102,24 @@ pub(crate) fn build_merge_decision_view(
     };
 
     let reason = match state {
-        MergeDecisionState::Allow => "Change quality gate passed".to_string(),
+        MergeDecisionState::Allow => {
+            if quality_pass {
+                "Change quality gate passed".to_string()
+            } else {
+                "Quality checks not evaluated".to_string()
+            }
+        }
         MergeDecisionState::AllowWithReview => format!(
             "{}{} review signal{} need attention",
             quality_failure_reason_text(quality_failures, quality_failure_details)
                 .map(|reason| format!("{reason}; "))
                 .unwrap_or_else(|| {
                     // "Passed" would claim an evaluation that did not happen:
-                    // an incomplete analysis has checks that never ran.
-                    if analysis_status == crate::policy::engine::AnalysisStatus::Incomplete {
+                    // an incomplete analysis or unevaluated quality gate has
+                    // checks that never ran.
+                    if analysis_status == crate::policy::engine::AnalysisStatus::Incomplete
+                        || !quality_pass
+                    {
                         "Analysis incomplete; ".to_string()
                     } else {
                         "Change quality gate passed, but ".to_string()
