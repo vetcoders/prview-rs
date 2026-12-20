@@ -33,6 +33,10 @@ pub struct RegressionContext {
     /// Previous-run ratio as recorded; comparability is decided in `tests::analyze`.
     pub base_coverage_ratio: Option<f64>,
     pub untested_critical_files: Vec<String>,
+    /// Rust files already recovered by hunk-aware inline-test analysis in the
+    /// canonical coverage signal (`Some(...)` prevents `regression::tests::analyze`
+    /// from running a second, divergent inline-test recovery pass).
+    pub precomputed_rust_inline_test_files: Option<Vec<String>>,
     pub base_untested_critical_count: Option<usize>,
     /// Definition fingerprint recorded by the previous run, if any
     /// (`regression.tests.metric_fingerprint`). `None` means the previous run

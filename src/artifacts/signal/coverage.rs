@@ -154,14 +154,27 @@ pub struct CoverageSignal {
     pub ghost_tests: Vec<(String, String)>,
 }
 
-/// Compute coverage signal from diffs — single canonical function.
-///
-/// All consumers (coverage-delta.txt, PR_REVIEW, MERGE_GATE, dashboard, report.json)
-/// must use this same function to avoid inconsistent numbers.
+/// Compute coverage signal from diffs — convenience wrapper for tests that do
+/// not pass pre-generated patch slices (resolves per-file patches via libgit2).
+#[cfg(test)]
 pub fn compute_coverage_signal(
     diffs: &[Diff],
     repo_root: Option<&Path>,
     repo: Option<&Repository>,
+) -> CoverageSignal {
+    compute_coverage_signal_with_patches(diffs, repo_root, repo, &[])
+}
+
+/// Compute coverage signal using pre-generated unified diff patch texts when available.
+///
+/// Passing `patch_texts` avoids re-diffing each `.rs` file through libgit2 during
+/// pack generation while still inspecting exact added hunks for Rust inline tests
+/// and touched symbols for Rust module/integration test pairing.
+pub fn compute_coverage_signal_with_patches(
+    diffs: &[Diff],
+    repo_root: Option<&Path>,
+    repo: Option<&Repository>,
+    patch_texts: &[String],
 ) -> CoverageSignal {
     let mut seen_paths = HashSet::new();
     let all_files: Vec<&FileChange> = diffs
@@ -204,28 +217,70 @@ pub fn compute_coverage_signal(
         }
     }
 
-    // Strategy 5 (import recovery): import-based matching for still-uncovered files
+    let target_commit = diffs.first().map(|d| d.target_commit_id.as_str());
+    let base_commit = diffs.first().map(|d| d.base_commit_id.as_str());
+    let read_file = |path: &str| -> Option<String> {
+        if let (Some(r), Some(commit)) = (repo, target_commit) {
+            r.file_at_commit(commit, path).ok()
+        } else if let Some(root) = repo_root {
+            std::fs::read_to_string(root.join(path)).ok()
+        } else {
+            None
+        }
+    };
+
+    let patch_slices: Vec<&str> = patch_texts.iter().map(String::as_str).collect();
+    let mut cached_file_patches: HashMap<String, String> = HashMap::new();
+    let mut cached_src_contents: HashMap<String, String> = HashMap::new();
+
+    // Strategy 5 (import & Rust module/integration recovery):
+    // content-backed matching for still-uncovered files.
     let mut used_import_recovery = false;
+    let mut used_rust_integration_recovery = false;
     if repo_root.is_some() || repo.is_some() {
-        let target_commit = diffs.first().map(|d| d.target_commit_id.as_str());
         let mut test_contents: HashMap<String, String> = HashMap::new();
         for test in &test_files {
-            let content = if let (Some(r), Some(commit)) = (repo, target_commit) {
-                r.file_at_commit(commit, &test.path).ok()
-            } else if let Some(root) = repo_root {
-                std::fs::read_to_string(root.join(&test.path)).ok()
-            } else {
-                None
-            };
-            if let Some(c) = content {
+            if let Some(c) = read_file(&test.path) {
                 test_contents.insert(test.path.clone(), c);
             }
         }
 
+        let mut cargo_crate_names: HashMap<String, Option<String>> = HashMap::new();
         let mut import_recovered: Vec<(&FileChange, &FileChange, CoverageMatchTier)> = Vec::new();
         for src in &uncovered {
             if let Some((test, tier)) = find_test_by_import(src, &test_files, &test_contents) {
                 import_recovered.push((*src, test, tier));
+                continue;
+            }
+            if src.path.ends_with(".rs") {
+                if !cached_src_contents.contains_key(&src.path)
+                    && let Some(content) = read_file(&src.path)
+                {
+                    cached_src_contents.insert(src.path.clone(), content);
+                }
+                let file_patch = resolve_rust_file_patch(
+                    &src.path,
+                    &patch_slices,
+                    repo,
+                    base_commit,
+                    target_commit,
+                    &mut cached_file_patches,
+                );
+                let src_content = cached_src_contents.get(&src.path).map(String::as_str);
+                if let Some((test, tier, is_integration)) = find_rust_module_or_integration_test(
+                    src,
+                    &test_files,
+                    &test_contents,
+                    src_content,
+                    file_patch.as_deref(),
+                    &read_file,
+                    &mut cargo_crate_names,
+                ) {
+                    if is_integration {
+                        used_rust_integration_recovery = true;
+                    }
+                    import_recovered.push((*src, test, tier));
+                }
             }
         }
         if !import_recovered.is_empty() {
@@ -241,39 +296,82 @@ pub fn compute_coverage_signal(
         }
     }
 
-    // Strategy 6 (inline-test recovery): a changed `.rs` source file that
-    // carries an inline `#[cfg(test)]` module is self-tested. The filename
-    // heuristic cannot see it, which otherwise deflates the ratio and emits a
-    // misleading "may contain inline tests" caveat (TOOLING-11). Only runs when
-    // source content is available.
+    // Strategy 6 (hunk-aware inline-test recovery): a changed `.rs` source file
+    // is counted as inline-tested ONLY when the diff actually adds substantive
+    // code inside an inline `#[cfg(test)]` test module (containing real `#[test]`
+    // functions) or a standalone `#[test]` function. Untouched pre-existing
+    // `#[cfg(test)]` modules MUST NOT inflate coverage when only production code
+    // changed.
     let mut inline_tested_paths: Vec<String> = Vec::new();
     let mut inline_tests_checked = false;
-    if repo_root.is_some() || repo.is_some() {
-        inline_tests_checked = true;
-        let target_commit = diffs.first().map(|d| d.target_commit_id.as_str());
+    let has_patch_source = !patch_slices.is_empty()
+        || (repo.is_some() && base_commit.is_some() && target_commit.is_some());
+    if repo_root.is_some() || repo.is_some() || !patch_slices.is_empty() {
         let mut inline_set: HashSet<&str> = HashSet::new();
         for src in &uncovered {
             if !src.path.ends_with(".rs") {
                 continue;
             }
-            let content = if let (Some(r), Some(commit)) = (repo, target_commit) {
-                r.file_at_commit(commit, &src.path).ok()
-            } else if let Some(root) = repo_root {
-                std::fs::read_to_string(root.join(&src.path)).ok()
+            if !cached_src_contents.contains_key(&src.path)
+                && let Some(content) = read_file(&src.path)
+            {
+                cached_src_contents.insert(src.path.clone(), content);
+            }
+            let head_content = cached_src_contents.get(&src.path).map(String::as_str);
+
+            let recovered = if has_patch_source {
+                let file_patch = resolve_rust_file_patch(
+                    &src.path,
+                    &patch_slices,
+                    repo,
+                    base_commit,
+                    target_commit,
+                    &mut cached_file_patches,
+                );
+                if let Some(patch_ref) = file_patch.as_deref() {
+                    inline_tests_checked = true;
+                    rust_inline_test_hunk_changed(&src.path, &[patch_ref], head_content)
+                } else if src.status == crate::git::FileStatus::Added {
+                    if let Some(content) = head_content {
+                        inline_tests_checked = true;
+                        has_inline_rust_tests(content)
+                    } else {
+                        false
+                    }
+                } else if !patch_slices.is_empty() {
+                    inline_tests_checked = true;
+                    rust_inline_test_hunk_changed(&src.path, &patch_slices, head_content)
+                } else {
+                    false
+                }
+            } else if src.status == crate::git::FileStatus::Added {
+                if let Some(content) = head_content {
+                    inline_tests_checked = true;
+                    has_inline_rust_tests(content)
+                } else {
+                    false
+                }
             } else {
-                None
+                // Without patch hunks we cannot tell whether an existing inline
+                // test module was touched — fail closed instead of inflating.
+                false
             };
-            // Require an actual test, not merely a `#[cfg(test)]` attribute: a
-            // file with only a `#[cfg(test)] use ...;` import or a cfg(test)
-            // helper (and no `#[test]`) is NOT self-covered. Counting it would
-            // inflate coverage_pct with a false PASS.
-            if content.as_deref().is_some_and(has_inline_rust_tests) {
+
+            if recovered {
                 inline_set.insert(src.path.as_str());
                 inline_tested_paths.push(src.path.clone());
             }
         }
         if !inline_set.is_empty() {
             uncovered.retain(|s| !inline_set.contains(s.path.as_str()));
+        }
+        // When there were no remaining uncovered `.rs` files to check, we still
+        // checked inline tests if we had content + patch capability.
+        if uncovered.iter().all(|s| !s.path.ends_with(".rs"))
+            && (repo_root.is_some() || repo.is_some())
+            && has_patch_source
+        {
+            inline_tests_checked = true;
         }
     }
     let inline_tested_count = inline_tested_paths.len();
@@ -325,6 +423,11 @@ pub fn compute_coverage_signal(
     if used_import_recovery {
         limitations.push(
             "Import-based recovery uses word-boundary matching (may miss complex re-exports)",
+        );
+    }
+    if used_rust_integration_recovery {
+        limitations.push(
+            "Rust integration test pairing links crate/symbol references heuristically and does not prove full execution coverage",
         );
     }
     if has_low {
@@ -384,25 +487,802 @@ pub fn compute_coverage_signal(
 }
 
 fn has_inline_rust_tests(content: &str) -> bool {
-    // Require BOTH a `mod tests` declaration and an actual `#[test]` attribute.
-    // A bare `#[cfg(test)]` import/helper or an empty `mod tests {}` is NOT local
-    // test coverage, and counting it would inflate the headline percentage with a
-    // false PASS.
-    let mut has_test_mod = false;
-    let mut has_test_attr = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("mod tests") || trimmed.starts_with("pub mod tests") {
-            has_test_mod = true;
+    !find_rust_inline_test_regions(content).0.is_empty()
+}
+
+/// Resolve unified diff text for a single Rust file from pre-collected patches
+/// or directly via libgit2 when commit IDs are available.
+fn resolve_rust_file_patch(
+    file_path: &str,
+    patch_slices: &[&str],
+    repo: Option<&Repository>,
+    base_commit: Option<&str>,
+    target_commit: Option<&str>,
+    cache: &mut HashMap<String, String>,
+) -> Option<String> {
+    if let Some(cached) = cache.get(file_path) {
+        return Some(cached.clone());
+    }
+    if !patch_slices.is_empty() {
+        let extracted = extract_file_patch(file_path, patch_slices);
+        if !extracted.is_empty() {
+            cache.insert(file_path.to_string(), extracted.clone());
+            return Some(extracted);
         }
-        if trimmed.starts_with("#[test]") || trimmed.starts_with("#[tokio::test]") {
-            has_test_attr = true;
+        return None;
+    }
+    if let (Some(r), Some(base), Some(target)) = (repo, base_commit, target_commit)
+        && !base.is_empty()
+        && !target.is_empty()
+        && let Ok(diff_text) = r.file_diff(base, target, file_path)
+        && !diff_text.is_empty()
+    {
+        cache.insert(file_path.to_string(), diff_text.clone());
+        return Some(diff_text);
+    }
+    None
+}
+
+fn extract_file_patch(file_path: &str, patch_slices: &[&str]) -> String {
+    let mut out = String::new();
+    for patch in patch_slices {
+        let mut in_file = false;
+        for line in patch.lines() {
+            if line.starts_with("diff --git ") {
+                in_file = false;
+                continue;
+            }
+            if line.starts_with("+++ ") {
+                in_file = patch_header_matches_path(line, file_path);
+                if in_file {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                continue;
+            }
+            if in_file {
+                out.push_str(line);
+                out.push('\n');
+            }
         }
-        if has_test_mod && has_test_attr {
+    }
+    out
+}
+
+/// Match a unified diff `+++ ` target header against a repo-relative `file_path`.
+/// Supports standard `b/` prefixes, `diff.mnemonicPrefix = true` (`c/`, `i/`, `w/`, `o/`),
+/// `diff.noprefix = true`, quoted paths, and optional tab-separated timestamps.
+fn patch_header_matches_path(line: &str, file_path: &str) -> bool {
+    let Some(raw) = line.strip_prefix("+++ ") else {
+        return false;
+    };
+    let rest = raw.split('\t').next().unwrap_or(raw).trim_end_matches('\r');
+    if rest == "/dev/null" {
+        return false;
+    }
+    let unquoted = rest
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(rest);
+    if unquoted == file_path {
+        return true;
+    }
+    matches!(
+        unquoted.get(..2),
+        Some("b/" | "c/" | "i/" | "w/" | "o/" | "a/")
+    ) && &unquoted[2..] == file_path
+}
+
+fn is_diff_metadata_header(line: &str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+        || line.starts_with("index ")
+        || line.starts_with("Binary files ")
+        || line.starts_with("GIT binary patch")
+        || line.starts_with("rename from ")
+        || line.starts_with("rename to ")
+        || line.starts_with("copy from ")
+        || line.starts_with("copy to ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("new file mode ")
+        || line.starts_with("similarity index ")
+        || line.starts_with("dissimilarity index ")
+}
+
+fn parse_hunk_new_start(line: &str) -> Option<usize> {
+    let after_at = line.strip_prefix("@@ ")?;
+    let plus_part = after_at
+        .split_whitespace()
+        .find(|tok| tok.starts_with('+'))?;
+    let start_str = plus_part.trim_start_matches('+').split(',').next()?;
+    start_str.parse::<usize>().ok()
+}
+
+/// Extract `(new_file_line_number, line_without_leading_plus)` for every added
+/// line belonging to `file_path` across the supplied unified diffs.
+/// Context lines (`' '`) and removed lines (`'-'`) are never returned.
+fn added_lines_for_file<'a>(file_path: &str, patch_texts: &[&'a str]) -> Vec<(usize, &'a str)> {
+    let mut added = Vec::new();
+    for patch in patch_texts {
+        let mut in_file = false;
+        let mut current_new_line: Option<usize> = None;
+        for line in patch.lines() {
+            if line.starts_with("diff --git ") {
+                in_file = false;
+                current_new_line = None;
+                continue;
+            }
+            if line.starts_with("+++ ") {
+                in_file = patch_header_matches_path(line, file_path);
+                current_new_line = None;
+                continue;
+            }
+            if is_diff_metadata_header(line) {
+                current_new_line = None;
+                continue;
+            }
+            if !in_file {
+                continue;
+            }
+            if line.starts_with("@@ ") {
+                current_new_line = parse_hunk_new_start(line);
+                continue;
+            }
+            if let Some(ln) = current_new_line {
+                if let Some(content) = line.strip_prefix('+') {
+                    added.push((ln, content));
+                    current_new_line = Some(ln + 1);
+                } else if line.starts_with('-') || line.starts_with('\\') {
+                    // Deletions and "\ No newline at end of file" do not advance new-file line numbers.
+                } else {
+                    // Context line (`' '`, blank context `""`, or context whose leading space was trimmed).
+                    current_new_line = Some(ln + 1);
+                }
+            }
+        }
+    }
+    added
+}
+
+/// Check if a Rust code line (with comments/strings stripped) carries a `#[cfg(test)]`
+/// or `#[cfg(all(test, ...))]` / `#[cfg(any(test, ...))]` attribute.
+fn is_cfg_test_attribute(code_line: &str) -> bool {
+    let compact: String = code_line.chars().filter(|c| !c.is_whitespace()).collect();
+    if !compact.contains("#[cfg(") {
+        return false;
+    }
+    if compact.contains("#[cfg(test)]") {
+        return true;
+    }
+    if let Some(start) = compact.find("#[cfg(") {
+        let rest = &compact[start + 6..];
+        if let Some(end) = rest.find(")]") {
+            let expr = &rest[..end];
+            return contains_token_match(expr, "test");
+        }
+    }
+    false
+}
+
+/// Check if a Rust code line carries an actual test attribute such as `#[test]`,
+/// `#[tokio::test]`, `#[async_std::test]`, `#[rstest]`, `#[test_case(...)]`,
+/// `#[proptest]`, or `#[wasm_bindgen_test]`. Never matches `#[cfg(test)]`.
+pub(crate) fn is_rust_test_attribute(code_line: &str) -> bool {
+    let mut rest = code_line;
+    while let Some(idx) = rest.find("#[") {
+        let after = &rest[idx + 2..];
+        let trimmed = after.trim_start();
+        let attr_path: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+            .collect();
+        let lower = attr_path.as_str();
+        let is_test = lower == "test"
+            || lower.ends_with("::test")
+            || lower == "rstest"
+            || lower.ends_with("::rstest")
+            || lower == "test_case"
+            || lower.ends_with("::test_case")
+            || lower == "proptest"
+            || lower.ends_with("::proptest")
+            || lower == "wasm_bindgen_test"
+            || lower.ends_with("::wasm_bindgen_test");
+        if is_test {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn is_substantive_rust_code_line(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("//")
+}
+
+/// Strip Rust comments and string/char literals from one source line while
+/// preserving multi-line block-comment and raw-string lexer state.
+fn strip_rust_comments_and_strings(
+    line: &str,
+    block_comment_depth: &mut usize,
+    in_string: &mut bool,
+    raw_string_hashes: &mut Option<usize>,
+) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if *block_comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                *block_comment_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Some(hashes) = *raw_string_hashes {
+            if bytes[i] == b'"' {
+                let mut count = 0;
+                while i + 1 + count < bytes.len() && count < hashes && bytes[i + 1 + count] == b'#'
+                {
+                    count += 1;
+                }
+                if count == hashes {
+                    *raw_string_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if *in_string {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if bytes[i] == b'"' {
+                *in_string = false;
+                i += 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        // Block comment start
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *block_comment_depth += 1;
+            i += 2;
+            continue;
+        }
+        // Raw string start: r"...", r#"..."#, br#"..."#, cr#"..."#
+        let is_raw_prefix = (bytes[i] == b'r'
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                || (i >= 1
+                    && (bytes[i - 1] == b'b' || bytes[i - 1] == b'c')
+                    && (i == 1
+                        || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_')))))
+            && i + 1 < bytes.len();
+        if is_raw_prefix {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                *raw_string_hashes = Some(j - (i + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        // Regular string literal
+        if bytes[i] == b'"' {
+            *in_string = true;
+            i += 1;
+            continue;
+        }
+        // Char literal (avoid lifetimes like `'a` or `'static`)
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                i += 4;
+                continue;
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn line_declares_inline_mod(code_trimmed: &str, tests_only: bool) -> bool {
+    let tokens: Vec<&str> = code_trimmed
+        .split(|c: char| c.is_whitespace() || c == '{' || c == ';')
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if *tok == "mod" {
+            let Some(name) = tokens.get(idx + 1) else {
+                continue;
+            };
+            if tests_only && !(*name == "tests" || name.ends_with("_tests") || *name == "test") {
+                continue;
+            }
+            // External module declaration `mod tests;` is not an inline block.
+            if code_trimmed.contains(';') && !code_trimmed.contains('{') {
+                return false;
+            }
             return true;
         }
     }
     false
+}
+
+/// Find 1-indexed inclusive line ranges of verified inline Rust test blocks in `content`,
+/// along with the set of 1-indexed lines that carry non-comment Rust tokens:
+/// - `#[cfg(test)] mod ... { ... }` blocks that contain at least one real `#[test]`
+///   attribute (bare `#[cfg(test)] use ...;` or helper-only modules without tests are excluded).
+/// - Bare `mod tests { ... }` blocks that contain at least one real `#[test]`.
+/// - Standalone `#[test]` / `#[tokio::test]` functions outside a test module.
+fn find_rust_inline_test_regions(
+    content: &str,
+) -> (Vec<std::ops::RangeInclusive<usize>>, HashSet<usize>) {
+    struct ModFrame {
+        start_line: usize,
+        open_depth: usize,
+        has_test_attr: bool,
+        awaiting_open_brace: bool,
+    }
+    struct FnFrame {
+        start_line: usize,
+        open_depth: usize,
+        awaiting_open_brace: bool,
+    }
+
+    let mut regions = Vec::new();
+    let mut substantive_lines = HashSet::new();
+    let mut mod_frames: Vec<ModFrame> = Vec::new();
+    let mut fn_frames: Vec<FnFrame> = Vec::new();
+    let mut pending_cfg_test: Option<usize> = None;
+    let mut pending_test_fn: Option<usize> = None;
+
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut raw_string_hashes: Option<usize> = None;
+    let mut brace_depth = 0usize;
+    let mut attr_bracket_depth = 0usize;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = strip_rust_comments_and_strings(
+            raw_line,
+            &mut block_comment_depth,
+            &mut in_string,
+            &mut raw_string_hashes,
+        );
+        let trimmed = code.trim();
+        if !trimmed.is_empty() {
+            substantive_lines.insert(line_no);
+        }
+        let depth_before = brace_depth;
+        let in_multiline_attr = attr_bracket_depth > 0;
+
+        let line_has_cfg_test = is_cfg_test_attribute(trimmed);
+        let line_has_test_attr = is_rust_test_attribute(trimmed);
+
+        if line_has_cfg_test && pending_cfg_test.is_none() {
+            pending_cfg_test = Some(line_no);
+        }
+
+        if line_has_test_attr {
+            for frame in &mut mod_frames {
+                frame.has_test_attr = true;
+            }
+            if mod_frames.is_empty() && pending_test_fn.is_none() {
+                pending_test_fn = Some(pending_cfg_test.unwrap_or(line_no));
+            }
+        }
+
+        if !trimmed.is_empty() {
+            if let Some(cfg_start) = pending_cfg_test {
+                if line_declares_inline_mod(trimmed, false) {
+                    mod_frames.push(ModFrame {
+                        start_line: cfg_start,
+                        open_depth: depth_before,
+                        has_test_attr: line_has_test_attr,
+                        awaiting_open_brace: !trimmed.contains('{'),
+                    });
+                    pending_cfg_test = None;
+                } else if !in_multiline_attr
+                    && !trimmed.starts_with("#[")
+                    && !line_has_test_attr
+                    && (trimmed.contains(';') || !trimmed.starts_with("pub"))
+                {
+                    pending_cfg_test = None;
+                }
+            } else if mod_frames.is_empty() && line_declares_inline_mod(trimmed, true) {
+                mod_frames.push(ModFrame {
+                    start_line: line_no,
+                    open_depth: depth_before,
+                    has_test_attr: line_has_test_attr,
+                    awaiting_open_brace: !trimmed.contains('{'),
+                });
+            }
+
+            if let Some(fn_start) = pending_test_fn
+                && contains_token_match(trimmed, "fn")
+            {
+                fn_frames.push(FnFrame {
+                    start_line: fn_start,
+                    open_depth: depth_before,
+                    awaiting_open_brace: !trimmed.contains('{'),
+                });
+                pending_test_fn = None;
+                pending_cfg_test = None;
+            }
+        }
+
+        let mut chars = trimmed.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '#' if chars.peek() == Some(&'[') => {
+                    chars.next();
+                    attr_bracket_depth += 1;
+                }
+                '[' if attr_bracket_depth > 0 => {
+                    attr_bracket_depth += 1;
+                }
+                ']' if attr_bracket_depth > 0 => {
+                    attr_bracket_depth -= 1;
+                }
+                '{' => {
+                    for frame in &mut mod_frames {
+                        if frame.awaiting_open_brace && brace_depth == frame.open_depth {
+                            frame.awaiting_open_brace = false;
+                        }
+                    }
+                    for frame in &mut fn_frames {
+                        if frame.awaiting_open_brace && brace_depth == frame.open_depth {
+                            frame.awaiting_open_brace = false;
+                        }
+                    }
+                    brace_depth += 1;
+                }
+                '}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    while let Some(top) = fn_frames.last() {
+                        if !top.awaiting_open_brace && brace_depth == top.open_depth {
+                            let closed = fn_frames.pop().unwrap();
+                            regions.push(closed.start_line..=line_no);
+                        } else {
+                            break;
+                        }
+                    }
+                    while let Some(top) = mod_frames.last() {
+                        if !top.awaiting_open_brace && brace_depth == top.open_depth {
+                            let closed = mod_frames.pop().unwrap();
+                            if closed.has_test_attr {
+                                regions.push(closed.start_line..=line_no);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (regions, substantive_lines)
+}
+
+/// Returns `true` iff `patch_texts` actually adds substantive Rust code inside
+/// an inline test block of `file_path`.
+///
+/// - When `head_content` is available, added line numbers from `@@ ... +start @@`
+///   hunks are intersected with verified inline test line spans (a `#[cfg(test)]`
+///   or `mod tests` block containing a real `#[test]`, or a standalone `#[test]` fn).
+///   Untouched pre-existing inline tests and context/removed lines never match.
+/// - When `head_content` is `None` (patch-only fallback), requires an added (`+`)
+///   line carrying a real test attribute (`#[test]`, `#[tokio::test]`, etc.);
+///   context lines (` `) and removed lines (`-`) are ignored.
+pub(crate) fn rust_inline_test_hunk_changed(
+    file_path: &str,
+    patch_texts: &[&str],
+    head_content: Option<&str>,
+) -> bool {
+    if !file_path.ends_with(".rs") {
+        return false;
+    }
+    let added = added_lines_for_file(file_path, patch_texts);
+    if added.is_empty() {
+        return false;
+    }
+
+    if let Some(content) = head_content {
+        let (regions, substantive_lines) = find_rust_inline_test_regions(content);
+        if regions.is_empty() {
+            return false;
+        }
+        return added.iter().any(|(line_no, text)| {
+            is_substantive_rust_code_line(text)
+                && substantive_lines.contains(line_no)
+                && regions.iter().any(|range| range.contains(line_no))
+        });
+    }
+
+    added
+        .iter()
+        .any(|(_, text)| is_substantive_rust_code_line(text) && is_rust_test_attribute(text.trim()))
+}
+
+/// Extract non-generic Rust item identifiers declared in `source` (functions,
+/// structs, enums, traits, type aliases, consts, statics, modules).
+fn extract_rust_declared_symbols(source: &str) -> Vec<String> {
+    const GENERIC_SYMBOLS: &[&str] = &[
+        "main", "tests", "test", "new", "default", "from", "into", "clone", "error", "result",
+        "config", "state", "value", "data", "item", "info", "meta", "name", "path", "read",
+        "write", "build", "parse", "check", "format", "render", "handle", "process", "create",
+        "update", "delete", "run", "init", "load", "save", "open", "close", "start", "stop",
+        "send", "recv", "push", "pop", "len", "get", "set",
+    ];
+    let mut symbols = Vec::new();
+    let mut seen = HashSet::new();
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut raw_string_hashes: Option<usize> = None;
+
+    for raw in source.lines() {
+        let code = strip_rust_comments_and_strings(
+            raw,
+            &mut block_comment_depth,
+            &mut in_string,
+            &mut raw_string_hashes,
+        );
+        let tokens: Vec<&str> = code
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        for window in tokens.windows(2) {
+            if matches!(
+                window[0],
+                "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod"
+            ) {
+                let ident = window[1];
+                if ident.len() >= 4
+                    && !GENERIC_SYMBOLS.contains(&ident.to_lowercase().as_str())
+                    && seen.insert(ident.to_string())
+                {
+                    symbols.push(ident.to_string());
+                }
+            }
+        }
+    }
+    symbols
+}
+
+fn rust_crate_root_for_src(path: &str) -> Option<&str> {
+    if path.starts_with("src/") {
+        Some("")
+    } else if let Some((prefix, _)) = path.split_once("/src/") {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn rust_crate_root_for_integration_test(path: &str) -> Option<&str> {
+    if path.starts_with("tests/") {
+        Some("")
+    } else if let Some((prefix, _)) = path.split_once("/tests/")
+        && !prefix.ends_with("/src")
+        && prefix != "src"
+    {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn parse_cargo_crate_ident(cargo_toml: &str) -> Option<String> {
+    let mut section = "";
+    let mut package_name: Option<String> = None;
+    let mut lib_name: Option<String> = None;
+
+    for raw in cargo_toml.lines() {
+        let trimmed = raw.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed;
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=')
+            && key.trim() == "name"
+        {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                let ident = cleaned.replace('-', "_");
+                if section == "[lib]" {
+                    lib_name = Some(ident);
+                } else if section == "[package]" && package_name.is_none() {
+                    package_name = Some(ident);
+                }
+            }
+        }
+    }
+    lib_name.or(package_name)
+}
+
+fn rust_source_declares_tests_mod(src_content: &str) -> bool {
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut raw_string_hashes: Option<usize> = None;
+    for raw in src_content.lines() {
+        let code = strip_rust_comments_and_strings(
+            raw,
+            &mut block_comment_depth,
+            &mut in_string,
+            &mut raw_string_hashes,
+        );
+        let trimmed = code.trim();
+        if trimmed.contains("mod tests;")
+            || trimmed.contains("mod tests ")
+            || trimmed.contains("mod tests{")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strategy 5b for Rust:
+/// 1. Internal Rust module tests (`<dir>/tests/*.rs` or `<dir>/tests.rs`) when
+///    the owning root module (`<dir>/lib.rs`, `<dir>/main.rs`, `<dir>/mod.rs`)
+///    changed and the test actually imports from `crate::` / `super::` with
+///    module or symbol evidence (`CoverageMatchTier::Medium`).
+/// 2. Same-crate Rust integration tests (`<crate>/tests/*.rs`) that both import
+///    the crate from `Cargo.toml` AND reference a specific symbol declared in
+///    the changed source file (`CoverageMatchTier::Low` — heuristic only, never
+///    claiming full execution coverage).
+fn find_rust_module_or_integration_test<'a>(
+    source: &FileChange,
+    test_files: &[&'a FileChange],
+    test_contents: &HashMap<String, String>,
+    src_content: Option<&str>,
+    src_patch: Option<&str>,
+    read_file: &dyn Fn(&str) -> Option<String>,
+    cargo_crate_names: &mut HashMap<String, Option<String>>,
+) -> Option<(&'a FileChange, CoverageMatchTier, bool)> {
+    let src_path = Path::new(&source.path);
+    let src_basename = src_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let src_parent = src_path.parent().and_then(|p| p.to_str()).unwrap_or("");
+
+    // Collect symbols touched in this file's added hunks plus declared symbols in HEAD
+    // (deduplicated) so edits to internal helpers still link through the file's public items.
+    let mut src_symbols = Vec::new();
+    let mut seen_symbols = HashSet::new();
+    if let Some(patch) = src_patch {
+        let added_text: String = added_lines_for_file(&source.path, &[patch])
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for sym in extract_rust_declared_symbols(&added_text) {
+            if seen_symbols.insert(sym.clone()) {
+                src_symbols.push(sym);
+            }
+        }
+    }
+    if let Some(content) = src_content {
+        for sym in extract_rust_declared_symbols(content) {
+            if seen_symbols.insert(sym.clone()) {
+                src_symbols.push(sym);
+            }
+        }
+    }
+
+    // 1. Internal Rust module test tree: <dir>/lib.rs | main.rs | mod.rs <-> <dir>/tests/*.rs | <dir>/tests.rs
+    let is_module_root = matches!(src_basename, "lib.rs" | "main.rs" | "mod.rs");
+    if is_module_root {
+        let internal_tests_prefix = if src_parent.is_empty() {
+            "tests/".to_string()
+        } else {
+            format!("{src_parent}/tests/")
+        };
+        let internal_tests_file = if src_parent.is_empty() {
+            "tests.rs".to_string()
+        } else {
+            format!("{src_parent}/tests.rs")
+        };
+        let declares_tests_mod = src_content.is_some_and(rust_source_declares_tests_mod);
+
+        for test in test_files {
+            if !test.path.ends_with(".rs") {
+                continue;
+            }
+            let is_owned_test_module =
+                test.path.starts_with(&internal_tests_prefix) || test.path == internal_tests_file;
+            if !is_owned_test_module {
+                continue;
+            }
+            let Some(test_body) = test_contents.get(&test.path) else {
+                continue;
+            };
+            let imports_owning_module =
+                test_body.contains("crate::") || test_body.contains("super::");
+            if !imports_owning_module {
+                continue;
+            }
+            let mentions_src_symbol = src_symbols
+                .iter()
+                .any(|sym| contains_token_match(test_body, sym));
+            if mentions_src_symbol || declares_tests_mod {
+                return Some((test, CoverageMatchTier::Medium, false));
+            }
+        }
+    }
+
+    // 2. Same-crate Rust integration tests: <crate>/src/**/*.rs <-> <crate>/tests/**/*.rs
+    let crate_root = rust_crate_root_for_src(&source.path)?;
+    if src_symbols.is_empty() {
+        return None;
+    }
+    let cargo_path = if crate_root.is_empty() {
+        "Cargo.toml".to_string()
+    } else {
+        format!("{crate_root}/Cargo.toml")
+    };
+    let crate_ident = cargo_crate_names
+        .entry(cargo_path.clone())
+        .or_insert_with(|| read_file(&cargo_path).and_then(|raw| parse_cargo_crate_ident(&raw)))
+        .clone()?;
+
+    let crate_use_prefix = format!("{crate_ident}::");
+    let extern_crate = format!("extern crate {crate_ident}");
+    for test in test_files {
+        if !test.path.ends_with(".rs") {
+            continue;
+        }
+        if rust_crate_root_for_integration_test(&test.path) != Some(crate_root) {
+            continue;
+        }
+        let Some(test_body) = test_contents.get(&test.path) else {
+            continue;
+        };
+        if !test_body.contains(&crate_use_prefix) && !test_body.contains(&extern_crate) {
+            continue;
+        }
+        if src_symbols
+            .iter()
+            .any(|sym| contains_token_match(test_body, sym))
+        {
+            return Some((test, CoverageMatchTier::Low, true));
+        }
+    }
+
+    None
 }
 
 /// Render coverage-delta.txt from a pre-computed CoverageSignal.
@@ -485,7 +1365,7 @@ pub fn generate_coverage_delta(dir: &Path, signal: &CoverageSignal) -> Result<()
     if signal.inline_tested_count > 0 {
         let _ = writeln!(
             output,
-            "Recovered {} .rs file(s) as covered via inline #[cfg(test)] modules.",
+            "Recovered {} .rs file(s) as covered via changed inline #[cfg(test)] test hunks.",
             signal.inline_tested_count
         );
     }
@@ -1510,5 +2390,371 @@ mod tests {
         let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
         // 'a' i 'b' osierocone, 'c' w ogóle nie miał testów.
         assert_eq!(signal.ghost_tests.len(), 2);
+    }
+
+    #[test]
+    fn coverage_untouched_preexisting_inline_tests_do_not_inflate_ratio() {
+        // 15 changed `.rs` files where 6 have real matching test changes, 6 carry
+        // pre-existing untouched `#[cfg(test)]` modules (including edits 2 lines
+        // above `#[cfg(test)]` so it appears as diff context, and a test deletion
+        // without additions), and 3 have no tests.
+        // Coverage MUST stay 6/15 (40%), NOT inflate to 12/15 (80%).
+        let preexisting_test_mod = "\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn preexisting_test() {\n        assert_eq!(1 + 1, 2);\n    }\n}\n";
+        let mut repo_files: Vec<(String, String, String)> = Vec::new();
+        let mut diff_changes: Vec<FileChange> = Vec::new();
+
+        // 6 files with real changed external test files
+        for i in 1..=6 {
+            let src = format!("src/mod_{i}.rs");
+            let test = format!("tests/mod_{i}_test.rs");
+            repo_files.push((
+                src.clone(),
+                format!("pub fn f_{i}() -> u32 {{ {i} }}\n"),
+                format!("pub fn f_{i}() -> u32 {{ {} }}\n", i + 10),
+            ));
+            repo_files.push((
+                test.clone(),
+                format!("#[test]\nfn test_f_{i}() {{}}\n"),
+                format!("#[test]\nfn test_f_{i}() {{ assert_eq!({i}, {i}); }}\n"),
+            ));
+            diff_changes.push(mock_file_change(&src, FileStatus::Modified, 1, 1));
+            diff_changes.push(mock_file_change(&test, FileStatus::Modified, 1, 1));
+        }
+
+        // router.rs: edited 2 lines above `#[cfg(test)]` so `#[cfg(test)]` is a context `' '` line
+        repo_files.push((
+            "src/router.rs".to_string(),
+            format!(
+                "pub fn dispatch_route() -> &'static str {{\n    \"v1\"\n}}{preexisting_test_mod}"
+            ),
+            format!(
+                "pub fn dispatch_route() -> &'static str {{\n    \"v2\"\n}}{preexisting_test_mod}"
+            ),
+        ));
+        diff_changes.push(mock_file_change(
+            "src/router.rs",
+            FileStatus::Modified,
+            1,
+            1,
+        ));
+
+        // worker.rs: deletes an existing inline test (`-` lines only, zero added test code)
+        repo_files.push((
+            "src/worker.rs".to_string(),
+            "pub fn run_worker() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old_test() { assert_eq!(1, 1); }\n    #[test]\n    fn kept_test() { assert_eq!(2, 2); }\n}\n".to_string(),
+            "pub fn run_worker() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept_test() { assert_eq!(2, 2); }\n}\n".to_string(),
+        ));
+        diff_changes.push(mock_file_change(
+            "src/worker.rs",
+            FileStatus::Modified,
+            1,
+            3,
+        ));
+
+        // 4 more files with untouched pre-existing inline tests far below production change
+        let filler: String = (0..15)
+            .map(|n| format!("pub fn pad_{n}() {{}}\n"))
+            .collect();
+        for name in ["src/u3.rs", "src/u4.rs", "src/u5.rs", "src/u6.rs"] {
+            repo_files.push((
+                name.to_string(),
+                format!("pub fn run() -> u32 {{ 1 }}\n{filler}{preexisting_test_mod}"),
+                format!("pub fn run() -> u32 {{ 2 }}\n{filler}{preexisting_test_mod}"),
+            ));
+            diff_changes.push(mock_file_change(name, FileStatus::Modified, 1, 1));
+        }
+
+        // 3 files with no tests at all
+        for name in ["src/raw1.rs", "src/raw2.rs", "src/raw3.rs"] {
+            repo_files.push((
+                name.to_string(),
+                "pub fn raw() -> u32 { 1 }\n".to_string(),
+                "pub fn raw() -> u32 { 2 }\n".to_string(),
+            ));
+            diff_changes.push(mock_file_change(name, FileStatus::Modified, 1, 1));
+        }
+
+        let file_refs: Vec<(&str, &str, &str)> = repo_files
+            .iter()
+            .map(|(p, o, n)| (p.as_str(), o.as_str(), n.as_str()))
+            .collect();
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&file_refs);
+        let diff = make_diff_with_ids(base_id, target_id, diff_changes);
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert_eq!(signal.total_source_files, 15);
+        assert_eq!(signal.covered_count, 6);
+        assert_eq!(signal.inline_tested_count, 0);
+        assert_eq!(signal.coverage_pct, Some(40));
+        assert!(
+            signal
+                .uncovered_files
+                .contains(&"src/router.rs".to_string())
+        );
+        assert!(
+            signal
+                .uncovered_files
+                .contains(&"src/worker.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn coverage_modified_inside_existing_inline_test_module_counts_as_covered() {
+        let base_mod: String = (0..12)
+            .map(|n| format!("    #[test]\n    fn existing_{n}() {{ assert_eq!({n}, {n}); }}\n"))
+            .collect();
+        let old_src = format!(
+            "pub fn compute(x: i32) -> i32 {{ x + 1 }}\n\n#[cfg(test)]\nmod tests {{\n{base_mod}}}\n"
+        );
+        let new_src = format!(
+            "pub fn compute(x: i32) -> i32 {{ x + 2 }}\n\n#[cfg(test)]\nmod tests {{\n{base_mod}    #[test]\n    fn new_case() {{ assert_eq!(super::compute(2), 4); }}\n}}\n"
+        );
+        let (_tmp, repo, base_id, target_id) =
+            make_test_repo(&[("src/engine.rs", &old_src, &new_src)]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change(
+                "src/engine.rs",
+                FileStatus::Modified,
+                3,
+                1,
+            )],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert_eq!(signal.inline_tested_count, 1);
+        assert_eq!(signal.covered_count, 1);
+        assert_eq!(signal.coverage_pct, Some(100));
+        assert!(signal.uncovered_files.is_empty());
+    }
+
+    #[test]
+    fn coverage_comment_only_edit_inside_inline_test_module_does_not_count() {
+        let old_src = "pub fn compute(x: i32) -> i32 { x + 1 }\n\n\
+                       #[cfg(test)]\n\
+                       mod tests {\n\
+                           #[test]\n\
+                           fn existing() { assert_eq!(super::compute(1), 2); }\n\
+                       }\n";
+        let new_src = "pub fn compute(x: i32) -> i32 { x + 2 }\n\n\
+                       #[cfg(test)]\n\
+                       mod tests {\n\
+                           // comment-only edit inside test module\n\
+                           /* multi-line\n\
+                              comment only */\n\
+                           #[test]\n\
+                           fn existing() { assert_eq!(super::compute(1), 2); }\n\
+                       }\n";
+        let (_tmp, repo, base_id, target_id) =
+            make_test_repo(&[("src/engine.rs", old_src, new_src)]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change(
+                "src/engine.rs",
+                FileStatus::Modified,
+                4,
+                1,
+            )],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert_eq!(signal.inline_tested_count, 0);
+        assert_eq!(signal.uncovered_files, vec!["src/engine.rs"]);
+    }
+
+    #[test]
+    fn coverage_mnemonic_prefix_and_noprefix_diffs_detect_inline_hunks() {
+        let head = "pub fn f() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::f(), 2); }\n}\n";
+        for header in [
+            "+++ b/src/foo.rs",
+            "+++ c/src/foo.rs",
+            "+++ w/src/foo.rs",
+            "+++ src/foo.rs",
+        ] {
+            let added_patch = format!(
+                "diff --git a/src/foo.rs b/src/foo.rs\n--- a/src/foo.rs\n{header}\n@@ -1,6 +1,7 @@\n pub fn f() -> u32 {{ 2 }}\n \n #[cfg(test)]\n mod tests {{\n+    #[test]\n+    fn t() {{ assert_eq!(super::f(), 2); }}\n }}\n"
+            );
+            assert!(
+                rust_inline_test_hunk_changed("src/foo.rs", &[&added_patch], Some(head)),
+                "header `{header}` must match added inline test hunk"
+            );
+            let context_only_patch = format!(
+                "diff --git a/src/foo.rs b/src/foo.rs\n--- a/src/foo.rs\n{header}\n@@ -1,6 +1,6 @@\n-pub fn f() -> u32 {{ 1 }}\n+pub fn f() -> u32 {{ 2 }}\n \n #[cfg(test)]\n mod tests {{\n     #[test]\n     fn t() {{ assert_eq!(super::f(), 2); }}\n }}\n"
+            );
+            assert!(
+                !rust_inline_test_hunk_changed("src/foo.rs", &[&context_only_patch], Some(head)),
+                "header `{header}` must NOT match untouched context lines"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_rust_module_root_pairs_with_internal_tests_module_both_directions() {
+        // `src/lib.rs` (and workspace `crates/.../src/mod.rs`) modified alongside
+        // internal `src/tests/drafting.rs` MUST pair (`Medium`), while an unrelated
+        // non-root source file or a test without `crate::`/`super::` stays uncovered.
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/lib.rs",
+                "pub mod other;\n#[cfg(test)]\nmod tests;\npub fn draft_note() -> u32 { 1 }\n",
+                "pub mod other;\n#[cfg(test)]\nmod tests;\npub fn draft_note() -> u32 { 2 }\n",
+            ),
+            (
+                "src/other.rs",
+                "pub fn unrelated_calc() -> u32 { 1 }\n",
+                "pub fn unrelated_calc() -> u32 { 2 }\n",
+            ),
+            (
+                "src/tests/drafting.rs",
+                "use crate::draft_note;\n#[test]\nfn draft_works() { assert_eq!(draft_note(), 1); }\n",
+                "use crate::draft_note;\n#[test]\nfn draft_works() { assert_eq!(draft_note(), 2); }\n",
+            ),
+            (
+                "crates/notes/src/mod.rs",
+                "pub fn format_note() -> u32 { 1 }\n#[cfg(test)]\nmod tests;\n",
+                "pub fn format_note() -> u32 { 2 }\n#[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "crates/notes/src/tests/drafting.rs",
+                "use super::format_note;\n#[test]\nfn format_works() { assert_eq!(format_note(), 1); }\n",
+                "use super::format_note;\n#[test]\nfn format_works() { assert_eq!(format_note(), 2); }\n",
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("src/lib.rs", FileStatus::Modified, 1, 1),
+                mock_file_change("src/other.rs", FileStatus::Modified, 1, 1),
+                mock_file_change("src/tests/drafting.rs", FileStatus::Modified, 1, 1),
+                mock_file_change("crates/notes/src/mod.rs", FileStatus::Modified, 1, 1),
+                mock_file_change(
+                    "crates/notes/src/tests/drafting.rs",
+                    FileStatus::Modified,
+                    1,
+                    1,
+                ),
+            ],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert!(signal.covered_files.contains(&(
+            "src/lib.rs".to_string(),
+            "src/tests/drafting.rs".to_string(),
+            CoverageMatchTier::Medium,
+        )));
+        assert!(signal.covered_files.contains(&(
+            "crates/notes/src/mod.rs".to_string(),
+            "crates/notes/src/tests/drafting.rs".to_string(),
+            CoverageMatchTier::Medium,
+        )));
+        assert_eq!(signal.uncovered_files, vec!["src/other.rs"]);
+
+        // Negative direction: `src/lib.rs` with NO `mod tests;` and a test file with NO `crate::`/`super::`
+        let (_tmp2, repo2, base2, target2) = make_test_repo(&[
+            (
+                "src/lib.rs",
+                "pub fn isolated_api() -> u32 { 1 }\n",
+                "pub fn isolated_api() -> u32 { 2 }\n",
+            ),
+            (
+                "src/tests/standalone.rs",
+                "#[test]\nfn math() { assert_eq!(2 + 2, 4); }\n",
+                "#[test]\nfn math() { assert_eq!(2 + 3, 5); }\n",
+            ),
+        ]);
+        let diff2 = make_diff_with_ids(
+            base2,
+            target2,
+            vec![
+                mock_file_change("src/lib.rs", FileStatus::Modified, 1, 1),
+                mock_file_change("src/tests/standalone.rs", FileStatus::Modified, 1, 1),
+            ],
+        );
+        let signal2 = compute_coverage_signal(&[diff2], None, Some(&repo2));
+        assert_eq!(signal2.covered_count, 0);
+        assert_eq!(signal2.uncovered_files, vec!["src/lib.rs"]);
+    }
+
+    #[test]
+    fn coverage_same_crate_rust_integration_test_links_only_via_crate_and_symbol() {
+        // Same-crate `tests/*.rs` links via Cargo.toml crate ident + symbol match
+        // at `CoverageMatchTier::Low` with an explicit heuristic limitation note;
+        // unrelated files in the same crate and files in another crate stay uncovered.
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "crates/service/Cargo.toml",
+                "[package]\nname = \"acme-service\"\nversion = \"0.1.0\"\n",
+                "[package]\nname = \"acme-service\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/service/src/auth.rs",
+                "pub fn verify_member(id: &str) -> bool { !id.is_empty() }\n",
+                "pub fn verify_member(id: &str) -> bool { id.len() > 2 }\n",
+            ),
+            (
+                "crates/service/src/billing.rs",
+                "pub fn compute_invoice(cents: u64) -> u64 { cents }\n",
+                "pub fn compute_invoice(cents: u64) -> u64 { cents + 1 }\n",
+            ),
+            (
+                "crates/service/tests/member_flow.rs",
+                "use acme_service::verify_member;\n#[test]\nfn accepts_member() { assert!(verify_member(\"u1\")); }\n",
+                "use acme_service::verify_member;\n#[test]\nfn accepts_member() { assert!(verify_member(\"u12\")); }\n",
+            ),
+            (
+                "crates/other/Cargo.toml",
+                "[package]\nname = \"acme-other\"\nversion = \"0.1.0\"\n",
+                "[package]\nname = \"acme-other\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/other/src/auth.rs",
+                "pub fn verify_member(id: &str) -> bool { !id.is_empty() }\n",
+                "pub fn verify_member(id: &str) -> bool { id.len() > 3 }\n",
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("crates/service/src/auth.rs", FileStatus::Modified, 1, 1),
+                mock_file_change("crates/service/src/billing.rs", FileStatus::Modified, 1, 1),
+                mock_file_change(
+                    "crates/service/tests/member_flow.rs",
+                    FileStatus::Modified,
+                    1,
+                    1,
+                ),
+                mock_file_change("crates/other/src/auth.rs", FileStatus::Modified, 1, 1),
+            ],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert_eq!(signal.covered_count, 1);
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                "crates/service/src/auth.rs".to_string(),
+                "crates/service/tests/member_flow.rs".to_string(),
+                CoverageMatchTier::Low,
+            )]
+        );
+        assert_eq!(
+            signal.uncovered_files,
+            vec![
+                "crates/other/src/auth.rs".to_string(),
+                "crates/service/src/billing.rs".to_string(),
+            ]
+        );
+        assert!(
+            signal
+                .limitations
+                .iter()
+                .any(|lim| lim.contains("does not prove full execution coverage")),
+            "integration recovery must state it does not prove full execution coverage: {:?}",
+            signal.limitations
+        );
     }
 }

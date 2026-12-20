@@ -1210,6 +1210,18 @@ fn build_report_for_range(
                 0,
                 "report.json",
             );
+            let in_memory_coverage_report = crate::artifacts::signal::DiskCoverageReport {
+                matched: ctx.coverage.covered_count,
+                total: ctx.coverage.total_source,
+                pct: ctx.coverage.pct,
+                untested_code_count: input.regression.map(|r| r.tests.untested_code_count),
+            };
+            consistency.merge_coverage_consistency(
+                disk.coverage_delta_disk.as_ref(),
+                Some(&in_memory_coverage_report),
+                disk.pr_review_coverage.as_ref(),
+                disk.review_summary_coverage.as_ref(),
+            );
 
             ConsistencySection {
                 consistent: consistency.consistent,

@@ -771,11 +771,17 @@ pub(crate) fn generate_pr_review(
 
     // Warnings
     let mut warnings: Vec<String> = Vec::new();
-    // Low test ratio: many code changes, very few test changes
-    if code_files > 10 && test_files < 2 {
+    let inline_tested_count = coverage
+        .covered
+        .iter()
+        .filter(|pair| pair.test_path == crate::artifacts::signal::INLINE_TEST_MARKER)
+        .count();
+    let effective_test_changes = test_files + inline_tested_count;
+    // Low test ratio: many code changes, very few test changes (count changed inline Rust test hunks too).
+    if code_files > 10 && effective_test_changes < 2 {
         warnings.push(format!(
             "Low test ratio: {} code files changed but only {} test file(s). Consider adding tests for new/modified code.",
-            code_files, test_files
+            code_files, effective_test_changes
         ));
     }
     if let Some(pct) = coverage.pct
@@ -785,7 +791,7 @@ pub(crate) fn generate_pr_review(
             "Test-change matching: {}% ({}/{} changed code files; heuristic, not execution coverage)",
             pct, coverage.covered_count, coverage.total_source
         ));
-    } else if code_files > 0 && test_files == 0 {
+    } else if coverage.pct.is_none() && code_files > 0 && effective_test_changes == 0 {
         warnings.push(format!(
             "Coverage alert: {} code files changed without test changes",
             code_files

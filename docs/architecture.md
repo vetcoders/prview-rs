@@ -4460,12 +4460,15 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/xctest-v5` definition classifies Swift source extensions
-case-insensitively and strips the CamelCase `Tests` suffix only for Swift
-matching, so `FooTests.SWIFT` can pair with `Foo.SwIfT`.
+`source_test_change_match/rust-hunk-v6` definition requires changed Rust inline
+test hunks for inline `#[cfg(test)]` recovery (untouched pre-existing inline
+test modules no longer inflate coverage), pairs Rust module roots (`lib.rs`,
+`main.rs`, `mod.rs`) with internal `tests/*.rs` modules and same-crate
+integration tests via crate/symbol evidence, and retains the case-insensitive
+Swift source / XCTest matching from v5.
 It preserves the existing confidence rules: a stem match across different
-modules remains low confidence. Previous v2/v3/v4 metrics retain their provenance
-but are not compared to v5. Otherwise
+modules remains low confidence. Previous v2/v3/v4/v5 metrics retain their provenance
+but are not compared to v6. Otherwise
 `comparison_status` is `not_comparable` (fingerprint missing or different, the
 previous run recorded another or no `meta.repo.full_name`, or either side has
 no measured ratio: a count-only previous record or a current run without

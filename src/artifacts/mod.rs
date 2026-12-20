@@ -985,9 +985,14 @@ fn generate_guarded(
         &breaking_findings,
     )?;
     // Compute coverage signal ONCE — all consumers (text, gate, dashboard, report)
-    // use this same result to guarantee consistency.
-    let coverage_signal =
-        signal::compute_coverage_signal(diffs, Some(&config.repo_root), Some(&repo));
+    // use this same result to guarantee consistency. Pass pre-built patch_texts so
+    // Rust inline-test recovery only counts added inline test hunks.
+    let coverage_signal = signal::compute_coverage_signal_with_patches(
+        diffs,
+        Some(&config.repo_root),
+        Some(&repo),
+        &patch_texts,
+    );
     let coverage_delta = signal::CoverageDelta::from_signal(&coverage_signal);
     signal::generate_coverage_delta(&quality_dir, &coverage_signal)?;
     stage_timings.push(finish_timing(emit_human_stdout, "20_quality", t));
@@ -1257,6 +1262,14 @@ fn generate_guarded(
                 .iter()
                 .map(|f| f.path.clone())
                 .collect(),
+            precomputed_rust_inline_test_files: Some(
+                coverage_signal
+                    .covered_files
+                    .iter()
+                    .filter(|(_, test, _)| test == signal::INLINE_TEST_MARKER)
+                    .map(|(src, _, _)| src.clone())
+                    .collect(),
+            ),
             base_untested_critical_count: prev_coverage.untested_count,
             base_metric_fingerprint: prev_coverage.metric_fingerprint.clone(),
             repo_identity: config.gh_repo.clone(),
@@ -1323,8 +1336,12 @@ fn generate_guarded(
         scope,
     });
 
-    // Root-level report.json (generated first so dashboard can embed it)
+    // Render REVIEW_SUMMARY.md before report.json and CONSISTENCY_CHECK.json so
+    // both consistency surfaces can independently audit narrative coverage claims
+    // in both PR_REVIEW.md and REVIEW_SUMMARY.md during the live pack run.
     let t = Instant::now();
+    generate_review_summary(&out_dir, &context_command_timings)?;
+    // Root-level report.json (generated first so dashboard can embed it)
     report::generate_for_range(
         &report::ReportInput {
             dir: &out_dir,
@@ -1350,7 +1367,6 @@ fn generate_guarded(
     // One browser entry: dashboard by default, static review only when the
     // dashboard is explicitly disabled. Both consume the same review evidence.
     let t = Instant::now();
-    generate_review_summary(&out_dir, &context_command_timings)?;
     generate_ai_index(&out_dir, config, diffs, &all_checks, &coverage_delta)?;
     if !config.create_dashboard {
         generate_standard_review_html(&out_dir)?;
@@ -1877,6 +1893,14 @@ fn generate_consistency_check(
         disk.check_outcomes_report.as_deref(),
         disk.check_entries_unreadable,
         "report.json",
+    );
+    // Coverage consistency across coverage-delta.txt, report.json, PR_REVIEW.md,
+    // and REVIEW_SUMMARY.md (when present on disk).
+    report.merge_coverage_consistency(
+        disk.coverage_delta_disk.as_ref(),
+        disk.coverage_report_disk.as_ref(),
+        disk.pr_review_coverage.as_ref(),
+        disk.review_summary_coverage.as_ref(),
     );
 
     fs::write(

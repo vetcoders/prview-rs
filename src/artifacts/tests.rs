@@ -10384,3 +10384,206 @@ fn reporting_prv08_unlocated_cargo_test_failure_remains_general_log_evidence() {
         }
     }
 }
+
+/// End-to-end coverage consistency proof:
+/// A Rust PR whose changed file adds an inline `#[test]` inside `#[cfg(test)] mod tests`
+/// with zero separate test files MUST report 1/1 (100%), 0 untested files across
+/// `coverage-delta.txt`, `report.json`, `PR_REVIEW.md`, and `REVIEW_SUMMARY.md` with NO
+/// `"Coverage alert: ... without test changes"` warning — and planting any contradiction
+/// across those files MUST flip `00_summary/CONSISTENCY_CHECK.json` to `consistent: false`.
+#[test]
+fn inline_tested_rust_pack_is_consistent_and_checker_catches_coverage_contradictions() {
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"inline_pack_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/lib.rs",
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    );
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "feature"]);
+    let target = write_commit_fixture(
+        repo_dir.path(),
+        "src/lib.rs",
+        "pub fn greet() -> &'static str { \"hello\" }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn greet_returns_hello() {\n\
+                 assert_eq!(super::greet(), \"hello\");\n\
+             }\n\
+         }\n",
+    );
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("inline-rust-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("inline rust fixture pack");
+
+    let delta_txt = fs::read_to_string(pack.join("20_quality/coverage-delta.txt")).expect("delta");
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).expect("report.json"))
+            .expect("parse report.json");
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json"))
+            .expect("CONSISTENCY_CHECK.json"),
+    )
+    .expect("parse CONSISTENCY_CHECK.json");
+
+    // 1. All artifacts agree on 1/1 (100%) and 0 untested files, with zero false alert.
+    assert!(
+        delta_txt.contains("Summary: 1/1 changed code files have matching test changes (100%)"),
+        "{delta_txt}"
+    );
+    assert!(
+        delta_txt.contains("via changed inline #[cfg(test)] test hunks"),
+        "{delta_txt}"
+    );
+    assert_eq!(report["quality"]["coverage"]["matched"], 1, "{report}");
+    assert_eq!(report["quality"]["coverage"]["total"], 1, "{report}");
+    assert_eq!(
+        report["regression"]["tests"]["untested_code_count"], 0,
+        "{report}"
+    );
+    assert_eq!(
+        report["regression"]["tests"]["rust_inline_test_files"],
+        serde_json::json!(["src/lib.rs"]),
+        "{report}"
+    );
+    assert!(
+        !pr_review.contains("Coverage alert:") && !pr_review.contains("without test changes"),
+        "PR_REVIEW.md must not emit zero-test alert when inline tests cover src/lib.rs:\n{pr_review}"
+    );
+    assert!(
+        !review_summary.contains("Coverage alert:")
+            && !review_summary.contains("without test changes"),
+        "REVIEW_SUMMARY.md must not emit zero-test alert when inline tests cover src/lib.rs:\n{review_summary}"
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+
+    // 2. Needle A: inject a zero-test-change alert into PR_REVIEW.md -> caught!
+    let contradicting_pr =
+        format!("{pr_review}\n- Coverage alert: 1 code files changed without test changes\n");
+    fs::write(pack.join("PR_REVIEW.md"), &contradicting_pr).expect("plant PR_REVIEW needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for PR_REVIEW needle");
+    let check_a: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_a"),
+    )
+    .expect("parse check_a");
+    assert_eq!(check_a["consistent"], false, "{check_a}");
+    assert!(
+        check_a["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_narrative"),
+        "{check_a}"
+    );
+
+    // 3. Needle B: restore PR_REVIEW.md, plant mismatch in REVIEW_SUMMARY.md -> caught!
+    fs::write(pack.join("PR_REVIEW.md"), &pr_review).expect("restore PR_REVIEW");
+    let contradicting_summary =
+        format!("{review_summary}\n- Coverage alert: 1 code files changed without test changes\n");
+    fs::write(pack.join("REVIEW_SUMMARY.md"), &contradicting_summary)
+        .expect("plant REVIEW_SUMMARY needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for REVIEW_SUMMARY needle");
+    let check_b: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_b"),
+    )
+    .expect("parse check_b");
+    assert_eq!(check_b["consistent"], false, "{check_b}");
+    assert!(
+        check_b["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_narrative"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("REVIEW_SUMMARY.md"))),
+        "{check_b}"
+    );
+
+    // 4. Needle C: restore REVIEW_SUMMARY.md, tamper coverage-delta.txt ratio -> caught!
+    fs::write(pack.join("REVIEW_SUMMARY.md"), &review_summary).expect("restore REVIEW_SUMMARY");
+    let tampered_delta = delta_txt.replace(
+        "Summary: 1/1 changed code files have matching test changes (100%)",
+        "Summary: 0/1 changed code files have matching test changes (0%)",
+    );
+    fs::write(pack.join("20_quality/coverage-delta.txt"), &tampered_delta)
+        .expect("plant delta needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for delta needle");
+    let check_c: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_c"),
+    )
+    .expect("parse check_c");
+    assert_eq!(check_c["consistent"], false, "{check_c}");
+    assert!(
+        check_c["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_matched"),
+        "{check_c}"
+    );
+}

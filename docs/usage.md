@@ -1618,11 +1618,14 @@ ratio over changed source files and the previous run carries the same
 compared, and no coverage regression is reported. Low matching in the current
 change is a separate signal, `low_test_match_detected`, not a regression.
 Swift source classification and XCTest matching accept Swift extensions
-case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Other language
-classification remains unchanged. Unrelated test names do not cover a source file
-merely by sharing the test directory. This definition uses fingerprint
-`source_test_change_match/xctest-v5`; previous v2/v3/v4 metrics retain provenance
-and are not compared to v5.
+case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Rust inline
+`#[cfg(test)]` recovery requires added substantive lines inside an inline test
+block rather than pre-existing untouched test modules, and Rust module roots /
+same-crate integration tests pair only with crate and symbol evidence. Other
+language classification remains unchanged. Unrelated test names do not cover a
+source file merely by sharing the test directory. This definition uses
+fingerprint `source_test_change_match/rust-hunk-v6`; previous v2/v3/v4/v5
+metrics retain provenance and are not compared to v6.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

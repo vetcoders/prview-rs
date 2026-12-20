@@ -41,6 +41,108 @@ pub struct DiskArtifactCounters {
     /// `report.json` always serializes all four, so a
     /// nonzero count is a damaged artifact, never a quiet subset.
     pub check_entries_unreadable: usize,
+    /// Coverage counters parsed independently from `20_quality/coverage-delta.txt`.
+    pub coverage_delta_disk: Option<DiskCoverageDelta>,
+    /// Coverage counters parsed independently from `report.json` (`/quality/coverage` + `/regression/tests`).
+    pub coverage_report_disk: Option<DiskCoverageReport>,
+    /// Coverage narrative claims parsed from `PR_REVIEW.md` (and `REVIEW_SUMMARY.md` when present).
+    pub pr_review_coverage: Option<NarrativeCoverageClaims>,
+    pub review_summary_coverage: Option<NarrativeCoverageClaims>,
+}
+
+/// Independent coverage counters recovered from `20_quality/coverage-delta.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCoverageDelta {
+    pub matched: usize,
+    pub total: usize,
+    pub pct: Option<u32>,
+    pub uncovered_count: usize,
+}
+
+/// Independent coverage counters recovered from `report.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCoverageReport {
+    pub matched: usize,
+    pub total: usize,
+    pub pct: Option<u32>,
+    pub untested_code_count: Option<usize>,
+}
+
+/// Coverage warnings parsed from rendered narrative markdown (`PR_REVIEW.md` / `REVIEW_SUMMARY.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NarrativeCoverageClaims {
+    /// `(pct, matched, total)` from `Test-change matching: P% (M/T changed code files...)`.
+    pub matching_line: Option<(u32, usize, usize)>,
+    /// Count N from `Coverage alert: N code files changed without test changes`.
+    pub zero_test_alert_count: Option<usize>,
+}
+
+fn parse_coverage_delta_txt(text: &str) -> Option<DiskCoverageDelta> {
+    let mut in_uncovered = false;
+    let mut uncovered_count = 0usize;
+    let mut summary: Option<(usize, usize, Option<u32>)> = None;
+
+    for line in text.lines() {
+        if line.starts_with("MODIFIED_NO_TEST_CHANGE") {
+            in_uncovered = true;
+            continue;
+        }
+        if in_uncovered {
+            if line.trim().is_empty() || line.starts_with("Note:") || !line.starts_with("  ") {
+                in_uncovered = false;
+            } else {
+                uncovered_count += 1;
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("Summary: ")
+            && let Some((ratio_part, tail)) = rest.split_once(' ')
+            && let Some((m_str, t_str)) = ratio_part.split_once('/')
+            && let (Ok(matched), Ok(total)) = (m_str.parse::<usize>(), t_str.parse::<usize>())
+        {
+            let pct = tail
+                .rsplit_once('(')
+                .and_then(|(_, paren)| paren.strip_suffix(')'))
+                .and_then(|inner| inner.strip_suffix('%'))
+                .and_then(|digits| digits.parse::<u32>().ok());
+            summary = Some((matched, total, pct));
+        }
+    }
+
+    let (matched, total, pct) = summary?;
+    Some(DiskCoverageDelta {
+        matched,
+        total,
+        pct,
+        uncovered_count,
+    })
+}
+
+fn parse_narrative_coverage_claims(markdown: &str) -> NarrativeCoverageClaims {
+    let mut claims = NarrativeCoverageClaims::default();
+    for line in markdown.lines() {
+        let trimmed = line.trim().trim_start_matches("- ").trim();
+        if let Some(rest) = trimmed.strip_prefix("Test-change matching: ")
+            && let Some((pct_str, after_pct)) = rest.split_once("% (")
+            && let Some((ratio, _)) = after_pct.split_once(' ')
+            && let Some((m_str, t_str)) = ratio.split_once('/')
+            && let (Ok(pct), Ok(matched), Ok(total)) = (
+                pct_str.parse::<u32>(),
+                m_str.parse::<usize>(),
+                t_str.parse::<usize>(),
+            )
+        {
+            claims.matching_line = Some((pct, matched, total));
+        }
+        if let Some(rest) = trimmed.strip_prefix("Coverage alert: ")
+            && let Some((count_str, after)) = rest.split_once(' ')
+            && after.contains("without test changes")
+            && let Ok(count) = count_str.parse::<usize>()
+        {
+            claims.zero_test_alert_count = Some(count);
+        }
+    }
+    claims
 }
 
 /// Read the serialized cross-artifact counters under `pack_root` (the pack
@@ -138,6 +240,19 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
         out.files_changed_report = usize_at(&report, "/diff/stats/files_changed");
         out.findings_count_report = usize_at(&report, "/quality/sarif/findings_count");
         out.commit_count_report = usize_at(&report, "/diff/stats/commits");
+        if let (Some(matched), Some(total)) = (
+            usize_at(&report, "/quality/coverage/matched"),
+            usize_at(&report, "/quality/coverage/total"),
+        ) {
+            let pct = (total > 0).then(|| (matched as f64 / total as f64 * 100.0) as u32);
+            let untested_code_count = usize_at(&report, "/regression/tests/untested_code_count");
+            out.coverage_report_disk = Some(DiskCoverageReport {
+                matched,
+                total,
+                pct,
+                untested_code_count,
+            });
+        }
         let mut outcomes = Vec::new();
         match report.pointer("/checks").and_then(|c| c.as_array()) {
             Some(checks) => {
@@ -208,9 +323,18 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
         out.check_outcomes_report = Some(Vec::new());
     }
 
+    if let Ok(delta_text) =
+        std::fs::read_to_string(pack_root.join("20_quality").join("coverage-delta.txt"))
+    {
+        out.coverage_delta_disk = parse_coverage_delta_txt(&delta_text);
+    }
+
     let checklist_path = pack_root.join("PR_REVIEW.md");
     match std::fs::read_to_string(&checklist_path) {
-        Ok(text) => out.pr_checklist = Some(crate::artifacts::parse_pr_checklist(&text)),
+        Ok(text) => {
+            out.pr_checklist = Some(crate::artifacts::parse_pr_checklist(&text));
+            out.pr_review_coverage = Some(parse_narrative_coverage_claims(&text));
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A broken symlink has an entry even though following it yields ENOENT.
             out.pr_checklist_unreadable = !matches!(
@@ -219,6 +343,10 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
             );
         }
         Err(_) => out.pr_checklist_unreadable = true,
+    }
+
+    if let Ok(summary_text) = std::fs::read_to_string(pack_root.join("REVIEW_SUMMARY.md")) {
+        out.review_summary_coverage = Some(parse_narrative_coverage_claims(&summary_text));
     }
 
     out
@@ -383,6 +511,176 @@ impl ConsistencyReport {
                 message,
             });
         }
+        self.consistent = self.warnings.is_empty();
+    }
+
+    /// Fold cross-artifact coverage consistency into this report.
+    ///
+    /// Verifies that `20_quality/coverage-delta.txt`, `report.json`
+    /// (`/quality/coverage` and `/regression/tests/untested_code_count`),
+    /// `PR_REVIEW.md`, and `REVIEW_SUMMARY.md` agree after inline-test recovery
+    /// — catching divergences such as text warnings claiming "without test changes"
+    /// while JSON reports 0 untested files.
+    pub fn merge_coverage_consistency(
+        &mut self,
+        delta: Option<&DiskCoverageDelta>,
+        report: Option<&DiskCoverageReport>,
+        pr_review: Option<&NarrativeCoverageClaims>,
+        review_summary: Option<&NarrativeCoverageClaims>,
+    ) {
+        if let (Some(delta), Some(report)) = (delta, report) {
+            self.checked_fields += check_pair(
+                &mut self.warnings,
+                "coverage_matched",
+                Some(delta.matched),
+                "coverage-delta.txt",
+                Some(report.matched),
+                "report.json",
+            );
+            self.checked_fields += check_pair(
+                &mut self.warnings,
+                "coverage_total",
+                Some(delta.total),
+                "coverage-delta.txt",
+                Some(report.total),
+                "report.json",
+            );
+            if delta.pct.is_some() || report.pct.is_some() {
+                let fmt_pct = |p: Option<u32>| {
+                    p.map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "not measured".to_string())
+                };
+                self.checked_fields += check_pair(
+                    &mut self.warnings,
+                    "coverage_pct",
+                    Some(fmt_pct(delta.pct)),
+                    "coverage-delta.txt",
+                    Some(fmt_pct(report.pct)),
+                    "report.json",
+                );
+            }
+            self.checked_fields += check_pair(
+                &mut self.warnings,
+                "coverage_uncovered",
+                Some(delta.uncovered_count),
+                "coverage-delta.txt",
+                Some(report.total.saturating_sub(report.matched)),
+                "report.json (/quality/coverage)",
+            );
+            if let Some(untested_reg) = report.untested_code_count {
+                self.checked_fields += check_pair(
+                    &mut self.warnings,
+                    "coverage_untested_regression",
+                    Some(delta.uncovered_count),
+                    "coverage-delta.txt",
+                    Some(untested_reg),
+                    "report.json (/regression/tests)",
+                );
+            }
+        } else if let Some(report) = report
+            && let Some(untested_reg) = report.untested_code_count
+        {
+            self.checked_fields += check_pair(
+                &mut self.warnings,
+                "coverage_untested_regression",
+                Some(report.total.saturating_sub(report.matched)),
+                "report.json (/quality/coverage)",
+                Some(untested_reg),
+                "report.json (/regression/tests)",
+            );
+        }
+
+        let reference = report
+            .map(|r| {
+                (
+                    r.matched,
+                    r.total,
+                    r.pct,
+                    r.untested_code_count,
+                    "report.json",
+                )
+            })
+            .or_else(|| {
+                delta.map(|d| {
+                    (
+                        d.matched,
+                        d.total,
+                        d.pct,
+                        Some(d.uncovered_count),
+                        "coverage-delta.txt",
+                    )
+                })
+            });
+
+        if let Some((ref_matched, ref_total, ref_pct, ref_untested, ref_source)) = reference {
+            for (artifact_name, claims) in [
+                ("PR_REVIEW.md", pr_review),
+                ("REVIEW_SUMMARY.md", review_summary),
+            ] {
+                let Some(claims) = claims else {
+                    continue;
+                };
+                if let Some((pct, matched, total)) = claims.matching_line {
+                    self.checked_fields += 1;
+                    let expected = (ref_pct, ref_matched, ref_total);
+                    if (Some(pct), matched, total) != expected {
+                        self.warnings.push(ConsistencyWarning {
+                            field: "coverage_narrative".to_string(),
+                            sources: vec![
+                                ConsistencySource {
+                                    artifact: artifact_name.to_string(),
+                                    value: format!("{pct}% ({matched}/{total})"),
+                                },
+                                ConsistencySource {
+                                    artifact: ref_source.to_string(),
+                                    value: format!(
+                                        "{} ({ref_matched}/{ref_total})",
+                                        ref_pct
+                                            .map(|v| format!("{v}%"))
+                                            .unwrap_or_else(|| "not measured".to_string())
+                                    ),
+                                },
+                            ],
+                            message: format!(
+                                "Coverage narrative mismatch: {artifact_name} reports {pct}% ({matched}/{total}), while {ref_source} reports {ref_matched}/{ref_total}"
+                            ),
+                        });
+                    }
+                }
+                if let Some(alert_count) = claims.zero_test_alert_count {
+                    self.checked_fields += 1;
+                    if ref_matched > 0 || ref_untested == Some(0) {
+                        self.warnings.push(ConsistencyWarning {
+                            field: "coverage_narrative".to_string(),
+                            sources: vec![
+                                ConsistencySource {
+                                    artifact: artifact_name.to_string(),
+                                    value: format!(
+                                        "Coverage alert: {alert_count} code files changed without test changes"
+                                    ),
+                                },
+                                ConsistencySource {
+                                    artifact: ref_source.to_string(),
+                                    value: format!(
+                                        "matched={ref_matched}/{ref_total}, untested={}",
+                                        ref_untested
+                                            .map(|u| u.to_string())
+                                            .unwrap_or_else(|| "n/a".to_string())
+                                    ),
+                                },
+                            ],
+                            message: format!(
+                                "Coverage narrative contradiction: {artifact_name} warns '{alert_count} code files changed without test changes', while {ref_source} reports {ref_matched}/{ref_total} matched (untested={})",
+                                ref_untested
+                                    .map(|u| u.to_string())
+                                    .unwrap_or_else(|| "n/a".to_string())
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         self.consistent = self.warnings.is_empty();
     }
 }
@@ -1900,5 +2198,89 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             .expect("the contradiction must surface as a consistency warning");
         assert!(warning.message.starts_with(PROVENANCE_CONTRADICTION_CODE));
         assert_eq!(warning.sources.len(), 2);
+    }
+
+    #[test]
+    fn coverage_consistency_detects_text_json_and_narrative_contradictions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("20_quality")).expect("quality dir");
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "# Coverage Delta (heuristic)\n# Confidence: high\n\n\
+             MODIFIED_HAS_TEST_CHANGE (1 files):\n  src/lib.rs -> (inline #[cfg(test)]) [high]\n\n\
+             Summary: 1/1 source files have matching test changes (100%)\n",
+        )
+        .expect("coverage delta");
+        std::fs::write(
+            dir.path().join("report.json"),
+            r#"{"quality":{"coverage":{"matched":1,"total":1}},"regression":{"tests":{"untested_code_count":0}}}"#,
+        )
+        .expect("report json");
+        // Narrative contradiction: PR_REVIEW.md warns "without test changes"
+        // while coverage-delta.txt and report.json report 1/1 (100%) and 0 untested.
+        std::fs::write(
+            dir.path().join("PR_REVIEW.md"),
+            "# PR Review\n\n## Warnings\n\n- Coverage alert: 1 code files changed without test changes\n",
+        )
+        .expect("pr review");
+
+        let disk = read_disk_artifact_counters(dir.path());
+        let mut report = ArtifactCounters::default().check_consistency();
+        report.merge_coverage_consistency(
+            disk.coverage_delta_disk.as_ref(),
+            disk.coverage_report_disk.as_ref(),
+            disk.pr_review_coverage.as_ref(),
+            disk.review_summary_coverage.as_ref(),
+        );
+        assert!(
+            !report.consistent,
+            "narrative contradiction must fail consistency"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.field == "coverage_narrative"
+                    && w.sources.iter().any(|s| s.artifact == "PR_REVIEW.md")),
+            "expected coverage_narrative warning, got {:?}",
+            report.warnings
+        );
+
+        // Second contradiction: coverage-delta.txt says 6/15 (40%) while report.json says 12/15 (80%)
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "MODIFIED_NO_TEST_CHANGE (actionable):\n  a.rs\n  b.rs\n  c.rs\n  d.rs\n  e.rs\n  f.rs\n  g.rs\n  h.rs\n  i.rs\n\n\
+             Summary: 6/15 source files have matching test changes (40%)\n",
+        )
+        .expect("delta mismatch");
+        std::fs::write(
+            dir.path().join("report.json"),
+            r#"{"quality":{"coverage":{"matched":12,"total":15}},"regression":{"tests":{"untested_code_count":3}}}"#,
+        )
+        .expect("report mismatch");
+        std::fs::write(dir.path().join("PR_REVIEW.md"), "# PR Review\n").expect("clean pr review");
+
+        let disk2 = read_disk_artifact_counters(dir.path());
+        let mut report2 = ArtifactCounters::default().check_consistency();
+        report2.merge_coverage_consistency(
+            disk2.coverage_delta_disk.as_ref(),
+            disk2.coverage_report_disk.as_ref(),
+            disk2.pr_review_coverage.as_ref(),
+            disk2.review_summary_coverage.as_ref(),
+        );
+        assert!(!report2.consistent);
+        assert!(
+            report2
+                .warnings
+                .iter()
+                .any(|w| w.field == "coverage_matched"),
+            "expected coverage_matched warning, got {:?}",
+            report2.warnings
+        );
+        assert!(
+            report2.warnings.iter().any(|w| w.field == "coverage_pct"),
+            "expected coverage_pct warning, got {:?}",
+            report2.warnings
+        );
     }
 }
