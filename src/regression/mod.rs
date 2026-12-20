@@ -37,6 +37,11 @@ pub struct RegressionContext {
     /// canonical coverage signal (`Some(...)` prevents `regression::tests::analyze`
     /// from running a second, divergent inline-test recovery pass).
     pub precomputed_rust_inline_test_files: Option<Vec<String>>,
+    /// Whether the canonical coverage signal had patch/content evidence to verify
+    /// remaining uncovered `.rs` files for inline `#[cfg(test)]` hunks. When
+    /// `Some(false)`, `regression::tests::analyze` keeps the inline-test caveat
+    /// count without falling back to the patch-only heuristic.
+    pub precomputed_rust_inline_tests_checked: Option<bool>,
     pub base_untested_critical_count: Option<usize>,
     /// Definition fingerprint recorded by the previous run, if any
     /// (`regression.tests.metric_fingerprint`). `None` means the previous run

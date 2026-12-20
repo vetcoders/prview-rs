@@ -348,6 +348,102 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
     ))
 }
 
+/// Parse the new-side repo-relative path from a `diff --git` header.
+///
+/// Supports standard `a/`/`b/` prefixes, `diff.mnemonicPrefix` (`c/`/`i/`/`w/`/`o/`),
+/// `diff.noprefix`, C-quoted paths, and repo paths that literally begin with `b/`.
+pub(super) fn parse_diff_git_target_path(line: &str) -> Option<String> {
+    let mut rest = line.strip_prefix("diff --git ")?.trim_end();
+    if !rest.starts_with('"') {
+        for (old_pref, sep, new_pref) in [
+            ("a/", " b/", "b/"),
+            ("i/", " w/", "w/"),
+            ("c/", " w/", "w/"),
+            ("c/", " i/", "i/"),
+            ("o/", " w/", "w/"),
+        ] {
+            if rest.starts_with(old_pref)
+                && let Some(index) = rest.rfind(sep)
+            {
+                let new = &rest[index + 1..];
+                return new.strip_prefix(new_pref).map(str::to_owned);
+            }
+        }
+    }
+    let old = parse_git_path_token(&mut rest)?;
+    let new = parse_git_path_token(&mut rest)?;
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    let prefix_of = |p: &str| -> Option<u8> {
+        let bytes = p.as_bytes();
+        if bytes.len() > 2
+            && bytes[1] == b'/'
+            && matches!(bytes[0], b'a' | b'b' | b'c' | b'i' | b'w' | b'o')
+        {
+            Some(bytes[0])
+        } else {
+            None
+        }
+    };
+    // Prefixed diffs always pair two distinct side prefixes (`a/`/`b/`, `i/`/`w/`,
+    // `c/`/`w/`, `c/`/`i/`, `o/`/`w/`). When `diff.noprefix = true` on a file
+    // literally inside `b/`, both sides start with `b/` and must not be stripped.
+    if let (Some(old_p), Some(new_p)) = (prefix_of(&old), prefix_of(&new))
+        && old_p != new_p
+    {
+        return Some(new[2..].to_owned());
+    }
+    Some(new)
+}
+
+/// Parse the target repo-relative path from a `+++ ` unified diff header.
+///
+/// Uses `diff_git_target` (when established by a preceding `diff --git` line)
+/// to disambiguate `diff.noprefix = true` and paths literally starting with `b/`.
+/// Returns `None` for `/dev/null` or headers that contradict `diff_git_target`.
+pub(super) fn parse_plus_header_path(line: &str, diff_git_target: Option<&str>) -> Option<String> {
+    let raw = line.strip_prefix("+++ ")?.trim_end_matches('\r');
+    if raw.split('\t').next().unwrap_or(raw) == "/dev/null" {
+        return None;
+    }
+    let decoded = if raw.starts_with('"') {
+        let mut rest = raw;
+        let path = parse_git_path_token(&mut rest)?;
+        if !rest.is_empty() && !rest.starts_with('\t') {
+            return None;
+        }
+        path
+    } else {
+        raw.split('\t').next()?.to_owned()
+    };
+    if decoded.is_empty() {
+        return None;
+    }
+    if let Some(expected) = diff_git_target {
+        if decoded == expected {
+            return Some(decoded);
+        }
+        if matches!(
+            decoded.get(..2),
+            Some("b/" | "c/" | "i/" | "w/" | "o/" | "a/")
+        ) && &decoded[2..] == expected
+        {
+            return Some(expected.to_owned());
+        }
+        return None;
+    }
+    if decoded.len() > 2
+        && matches!(
+            decoded.get(..2),
+            Some("b/" | "c/" | "i/" | "w/" | "o/" | "a/")
+        )
+    {
+        return Some(decoded[2..].to_owned());
+    }
+    Some(decoded)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PatchMarker {
     Path(String),

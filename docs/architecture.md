@@ -4490,7 +4490,8 @@ matching, not an execution-based line or branch coverage measurement:
 - `CoverageDelta` struct — legacy wrapper with `from_signal()` conversion
 - `CoverageFile` struct — a single changed source file with its matched test files and matching state
 - `CoveragePair` struct — a matched (source file, test file) pair with the match strategy used
-- `compute_coverage_signal(diffs, repo_root, repo)` — the canonical computation function
+- `compute_coverage_signal_with_patches(diffs, repo_root, repo, patch_texts)` — the canonical computation function used during pack generation with pre-indexed unified diffs
+- `compute_coverage_signal(diffs, repo_root, repo)` — thin public wrapper delegating with empty `patch_texts` (resolves per-file diffs via libgit2)
 - `generate_coverage_delta(dir, signal)` — renders `coverage-delta.txt` from a pre-computed signal
 - `format_coverage_pct(Option<u32>)` — the one renderer for the percentage; `None` becomes `not measured`
 
@@ -4543,13 +4544,21 @@ Unrelated languages such as JavaScript and Rust cannot match each other:
 
 - High confidence: normalized source/test names in the corresponding module or
   mirrored test path. Test suffixes include `_test`, `_tests`, `.test`, `.spec`
-  and the `test_` prefix. A real inline Rust test at the target revision is also
-  high-confidence evidence; a test-only helper or import alone is insufficient.
+  and the `test_` prefix. For Rust inline `#[cfg(test)]` modules and standalone
+  `#[test]` functions, high-confidence recovery requires added substantive lines
+  in the diff inside a verified inline test block (untouched pre-existing
+  `#[cfg(test)]` modules and test-only helpers or imports without a real
+  `#[test]` attribute are excluded).
 - Medium confidence: an explicit import of the source module in a test file
-  read from the target revision.
-- Low confidence: matching stems outside the corresponding module, or keyword
+  read from the target revision, or internal Rust module tests
+  (`<dir>/tests.rs` / `<dir>/tests/*.rs`) paired with a changed module root
+  (`lib.rs`, `main.rs`, `mod.rs`) that imports via `crate::`/`super::` with
+  symbol or external `mod tests;` evidence.
+- Low confidence: matching stems outside the corresponding module, keyword
   recovery requiring the source stem and at least two source path segments in
-  the test name.
+  the test name, or same-crate Rust integration tests (`<crate>/tests/**/*.rs`)
+  referencing the crate's `Cargo.toml` identifier and a symbol declared in the
+  changed source file (heuristic only; does not prove execution coverage).
 
 A nearby `tests.rs` or tests directory does not by itself match every source
 in that directory. Test files are excluded from the evaluated source count.

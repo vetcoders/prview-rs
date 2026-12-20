@@ -10587,3 +10587,114 @@ fn inline_tested_rust_pack_is_consistent_and_checker_catches_coverage_contradict
         "{check_c}"
     );
 }
+
+#[test]
+fn deletion_only_code_pr_stays_consistent_without_false_coverage_alert() {
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    let publication_home = tempfile::tempdir().expect("publication home");
+
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"delete_only_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/legacy.rs",
+        "pub fn obsolete() -> u32 { 42 }\n",
+    );
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "remove-legacy"]);
+    run_git_fixture(repo_dir.path(), &["rm", "-q", "src/legacy.rs"]);
+    run_git_fixture(
+        repo_dir.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "chore: remove legacy module",
+        ],
+    );
+    let target = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .expect("utf8 head")
+    .trim()
+    .to_string();
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "remove-legacy".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("delete-only-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("deletion-only fixture pack");
+
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).expect("report.json"))
+            .expect("parse report.json");
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json"))
+            .expect("CONSISTENCY_CHECK.json"),
+    )
+    .expect("parse CONSISTENCY_CHECK.json");
+
+    assert!(
+        !pr_review.contains("Coverage alert:") && !pr_review.contains("without test changes"),
+        "deletion-only PR must not emit zero-test alert in PR_REVIEW.md:\n{pr_review}"
+    );
+    assert!(
+        !review_summary.contains("Coverage alert:")
+            && !review_summary.contains("without test changes"),
+        "deletion-only PR must not emit zero-test alert in REVIEW_SUMMARY.md:\n{review_summary}"
+    );
+    assert_eq!(report["quality"]["coverage"]["total"], 0, "{report}");
+    assert_eq!(report["quality"]["coverage"]["matched"], 0, "{report}");
+    assert_eq!(report["quality"]["coverage"]["measured"], false, "{report}");
+    assert!(
+        report["quality"]["coverage"]["heuristic_ratio"].is_null(),
+        "{report}"
+    );
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+}

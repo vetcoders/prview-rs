@@ -6,7 +6,10 @@ mod dashboard;
 pub mod parsers;
 pub(crate) mod report;
 pub(crate) mod signal;
-pub use signal::{api_delta, api_surface, revision_source};
+pub use signal::{
+    CoverageMatchTier, CoverageSignal, api_delta, api_surface, compute_coverage_signal,
+    revision_source,
+};
 
 mod context_artifacts;
 mod evidence_scope;
@@ -1270,6 +1273,7 @@ fn generate_guarded(
                     .map(|(src, _, _)| src.clone())
                     .collect(),
             ),
+            precomputed_rust_inline_tests_checked: Some(coverage_signal.inline_tests_checked),
             base_untested_critical_count: prev_coverage.untested_count,
             base_metric_fingerprint: prev_coverage.metric_fingerprint.clone(),
             repo_identity: config.gh_repo.clone(),
@@ -1875,8 +1879,6 @@ fn generate_consistency_check(
         skipped_checks_report: None,
         commit_count_diff: Some(commit_count),
         commit_count_report: disk.commit_count_report,
-        coverage_pct_signal: None,
-        coverage_pct_report: None,
         verdict_gate: disk.verdict_gate,
         verdict_report: disk.verdict_report,
     };
@@ -1898,6 +1900,7 @@ fn generate_consistency_check(
     // and REVIEW_SUMMARY.md (when present on disk).
     report.merge_coverage_consistency(
         disk.coverage_delta_disk.as_ref(),
+        disk.coverage_delta_unreadable,
         disk.coverage_report_disk.as_ref(),
         disk.pr_review_coverage.as_ref(),
         disk.review_summary_coverage.as_ref(),

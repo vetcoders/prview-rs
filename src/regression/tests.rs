@@ -396,12 +396,14 @@ pub fn analyze(ctx: &RegressionContext) -> TestRegression {
     }
 
     let mut rust_inline_test_files = Vec::new();
-    let mut inline_recovery_already_applied = false;
+    let mut inline_tests_verified = false;
     if let Some(precomputed) = ctx.precomputed_rust_inline_test_files.as_ref() {
-        // Canonical coverage signal already ran hunk-aware inline recovery, so
+        // Canonical coverage signal already owns Rust inline-test recovery, so
         // `untested_code` already excludes those files and matches coverage-delta 1:1.
+        // Only suppress the inline-test caveat when canonical coverage actually had
+        // patch/content evidence to verify remaining `.rs` files.
         rust_inline_test_files = precomputed.clone();
-        inline_recovery_already_applied = true;
+        inline_tests_verified = ctx.precomputed_rust_inline_tests_checked.unwrap_or(true);
     } else if let Some(patch_text) = ctx.patch_text.as_deref() {
         let mut remaining = Vec::with_capacity(untested_code.len());
         for file in untested_code {
@@ -414,7 +416,7 @@ pub fn analyze(ctx: &RegressionContext) -> TestRegression {
         untested_code = remaining;
     }
 
-    let rust_inline_test_caveat_count = if inline_recovery_already_applied {
+    let rust_inline_test_caveat_count = if inline_tests_verified {
         0
     } else {
         untested_code
@@ -1675,31 +1677,72 @@ diff --git a/src/worker.rs b/src/worker.rs\n\
 
     #[test]
     fn test_analyze_uses_precomputed_rust_inline_test_files_without_divergence() {
-        let ctx = RegressionContext {
+        // Patch contains a real `#[test]` addition in `src/untested.rs` so the
+        // `None` vs `Some(...)` precedence difference is genuinely exercised.
+        let patch_with_test = "diff --git a/src/untested.rs b/src/untested.rs\n\
+--- a/src/untested.rs\n\
++++ b/src/untested.rs\n\
+@@ -1,2 +1,4 @@\n\
+-pub fn x() -> u8 { 1 }\n\
++pub fn x() -> u8 { 2 }\n\
++#[test]\n\
++fn t() {}\n";
+
+        // 1. When `precomputed_rust_inline_test_files` is `None`, patch fallback recovers `src/untested.rs`.
+        let fallback_ctx = RegressionContext {
+            untested_critical_files: vec!["src/untested.rs".into()],
+            file_stats: vec![
+                ("src/inline.rs".into(), 'M', 8, 1),
+                ("src/untested.rs".into(), 'M', 4, 1),
+            ],
+            precomputed_rust_inline_test_files: None,
+            patch_text: Some(patch_with_test.into()),
+            ..Default::default()
+        };
+        let fallback_result = analyze(&fallback_ctx);
+        assert_eq!(fallback_result.untested_code_count, 0);
+        assert!(fallback_result.untested_code_files.is_empty());
+        assert_eq!(
+            fallback_result.rust_inline_test_files,
+            vec!["src/untested.rs"]
+        );
+
+        // 2. When `precomputed_rust_inline_test_files` is `Some(...)` and checked,
+        // canonical signal wins without running patch fallback, and caveat count is 0.
+        let checked_ctx = RegressionContext {
             untested_critical_files: vec!["src/untested.rs".into()],
             file_stats: vec![
                 ("src/inline.rs".into(), 'M', 8, 1),
                 ("src/untested.rs".into(), 'M', 4, 1),
             ],
             precomputed_rust_inline_test_files: Some(vec!["src/inline.rs".into()]),
-            patch_text: Some(
-                // Even if patch_text has a line that looks like #[test] in another file,
-                // precomputed_rust_inline_test_files is the single canonical truth from CoverageSignal.
-                "diff --git a/src/untested.rs b/src/untested.rs\n\
---- a/src/untested.rs\n\
-+++ b/src/untested.rs\n\
-@@ -1,2 +1,2 @@\n\
--pub fn x() -> u8 { 1 }\n\
-+pub fn x() -> u8 { 2 }\n"
-                    .into(),
-            ),
+            precomputed_rust_inline_tests_checked: Some(true),
+            patch_text: Some(patch_with_test.into()),
             ..Default::default()
         };
+        let checked_result = analyze(&checked_ctx);
+        assert_eq!(checked_result.untested_code_count, 1);
+        assert_eq!(checked_result.untested_code_files, vec!["src/untested.rs"]);
+        assert_eq!(checked_result.rust_inline_test_files, vec!["src/inline.rs"]);
+        assert_eq!(checked_result.rust_inline_test_caveat_count, 0);
 
-        let result = analyze(&ctx);
-        assert_eq!(result.untested_code_count, 1);
-        assert_eq!(result.untested_code_files, vec!["src/untested.rs"]);
-        assert_eq!(result.rust_inline_test_files, vec!["src/inline.rs"]);
-        assert_eq!(result.rust_inline_test_caveat_count, 0);
+        // 3. When `precomputed_rust_inline_tests_checked` is `Some(false)`,
+        // canonical signal STILL prevents divergent patch fallback, while keeping
+        // the unverified `.rs` caveat count.
+        let unchecked_ctx = RegressionContext {
+            precomputed_rust_inline_tests_checked: Some(false),
+            ..checked_ctx
+        };
+        let unchecked_result = analyze(&unchecked_ctx);
+        assert_eq!(unchecked_result.untested_code_count, 1);
+        assert_eq!(
+            unchecked_result.untested_code_files,
+            vec!["src/untested.rs"]
+        );
+        assert_eq!(
+            unchecked_result.rust_inline_test_files,
+            vec!["src/inline.rs"]
+        );
+        assert_eq!(unchecked_result.rust_inline_test_caveat_count, 1);
     }
 }

@@ -1177,8 +1177,6 @@ fn build_report_for_range(
                 skipped_checks_report: None,
                 commit_count_diff: None,
                 commit_count_report: None,
-                coverage_pct_signal: None,
-                coverage_pct_report: None,
                 verdict_gate: disk.verdict_gate,
                 verdict_report: Some(ctx.verdict.to_string()),
             }
@@ -1210,14 +1208,21 @@ fn build_report_for_range(
                 0,
                 "report.json",
             );
-            let in_memory_coverage_report = crate::artifacts::signal::DiskCoverageReport {
-                matched: ctx.coverage.covered_count,
-                total: ctx.coverage.total_source,
-                pct: ctx.coverage.pct,
-                untested_code_count: input.regression.map(|r| r.tests.untested_code_count),
-            };
+            let in_memory_coverage_report =
+                crate::artifacts::signal::DiskCoverageReport {
+                    matched: ctx.coverage.covered_count,
+                    total: ctx.coverage.total_source,
+                    measured: Some(ctx.coverage.total_source > 0),
+                    heuristic_ratio: Some((ctx.coverage.total_source > 0).then(|| {
+                        ctx.coverage.covered_count as f64 / ctx.coverage.total_source as f64
+                    })),
+                    ratio_or_measured_malformed: false,
+                    pct: ctx.coverage.pct,
+                    untested_code_count: input.regression.map(|r| r.tests.untested_code_count),
+                };
             consistency.merge_coverage_consistency(
                 disk.coverage_delta_disk.as_ref(),
+                disk.coverage_delta_unreadable,
                 Some(&in_memory_coverage_report),
                 disk.pr_review_coverage.as_ref(),
                 disk.review_summary_coverage.as_ref(),

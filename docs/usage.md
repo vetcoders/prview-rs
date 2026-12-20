@@ -1619,9 +1619,12 @@ compared, and no coverage regression is reported. Low matching in the current
 change is a separate signal, `low_test_match_detected`, not a regression.
 Swift source classification and XCTest matching accept Swift extensions
 case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Rust inline
-`#[cfg(test)]` recovery requires added substantive lines inside an inline test
-block rather than pre-existing untouched test modules, and Rust module roots /
-same-crate integration tests pair only with crate and symbol evidence. Other
+`#[cfg(test)]` recovery requires added substantive lines inside a verified
+inline test block rather than pre-existing untouched test modules; Rust module
+roots pair with internal `tests.rs` / `tests/*.rs` modules only via `crate::`
+or `super::` imports plus symbol or external `mod tests;` evidence (medium
+confidence), and same-crate integration tests pair only with both `Cargo.toml`
+crate identifier and declared symbol evidence (low confidence). Other
 language classification remains unchanged. Unrelated test names do not cover a
 source file merely by sharing the test directory. This definition uses
 fingerprint `source_test_change_match/rust-hunk-v6`; previous v2/v3/v4/v5

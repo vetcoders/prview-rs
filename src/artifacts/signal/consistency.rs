@@ -43,6 +43,10 @@ pub struct DiskArtifactCounters {
     pub check_entries_unreadable: usize,
     /// Coverage counters parsed independently from `20_quality/coverage-delta.txt`.
     pub coverage_delta_disk: Option<DiskCoverageDelta>,
+    /// `20_quality/coverage-delta.txt` exists on disk (including a broken symlink)
+    /// but cannot be read as UTF-8, lacks a valid `Summary:` line, or carries
+    /// conflicting duplicate sections/summaries.
+    pub coverage_delta_unreadable: bool,
     /// Coverage counters parsed independently from `report.json` (`/quality/coverage` + `/regression/tests`).
     pub coverage_report_disk: Option<DiskCoverageReport>,
     /// Coverage narrative claims parsed from `PR_REVIEW.md` (and `REVIEW_SUMMARY.md` when present).
@@ -60,10 +64,18 @@ pub struct DiskCoverageDelta {
 }
 
 /// Independent coverage counters recovered from `report.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiskCoverageReport {
     pub matched: usize,
     pub total: usize,
+    /// Published `/quality/coverage/measured`, when present.
+    pub measured: Option<bool>,
+    /// Published `/quality/coverage/heuristic_ratio`:
+    /// `Some(Some(r))` = finite number, `Some(None)` = explicit JSON `null`, `None` = absent.
+    pub heuristic_ratio: Option<Option<f64>>,
+    /// True when `/quality/coverage/measured` or `/quality/coverage/heuristic_ratio`
+    /// is present with a non-matching JSON type or non-finite number.
+    pub ratio_or_measured_malformed: bool,
     pub pct: Option<u32>,
     pub untested_code_count: Option<usize>,
 }
@@ -71,19 +83,26 @@ pub struct DiskCoverageReport {
 /// Coverage warnings parsed from rendered narrative markdown (`PR_REVIEW.md` / `REVIEW_SUMMARY.md`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NarrativeCoverageClaims {
-    /// `(pct, matched, total)` from `Test-change matching: P% (M/T changed code files...)`.
-    pub matching_line: Option<(u32, usize, usize)>,
-    /// Count N from `Coverage alert: N code files changed without test changes`.
-    pub zero_test_alert_count: Option<usize>,
+    /// Distinct `(pct, matched, total)` entries parsed from
+    /// `Test-change matching: P% (M/T changed code files...)`.
+    pub matching_lines: Vec<(u32, usize, usize)>,
+    /// Distinct counts N parsed from
+    /// `Coverage alert: N code files changed without test changes`.
+    pub zero_test_alert_counts: Vec<usize>,
 }
 
 fn parse_coverage_delta_txt(text: &str) -> Option<DiskCoverageDelta> {
+    let mut seen_uncovered_section = false;
     let mut in_uncovered = false;
     let mut uncovered_count = 0usize;
     let mut summary: Option<(usize, usize, Option<u32>)> = None;
 
     for line in text.lines() {
         if line.starts_with("MODIFIED_NO_TEST_CHANGE") {
+            if seen_uncovered_section {
+                return None;
+            }
+            seen_uncovered_section = true;
             in_uncovered = true;
             continue;
         }
@@ -95,16 +114,23 @@ fn parse_coverage_delta_txt(text: &str) -> Option<DiskCoverageDelta> {
                 continue;
             }
         }
-        if let Some(rest) = line.strip_prefix("Summary: ")
-            && let Some((ratio_part, tail)) = rest.split_once(' ')
-            && let Some((m_str, t_str)) = ratio_part.split_once('/')
-            && let (Ok(matched), Ok(total)) = (m_str.parse::<usize>(), t_str.parse::<usize>())
-        {
-            let pct = tail
-                .rsplit_once('(')
-                .and_then(|(_, paren)| paren.strip_suffix(')'))
-                .and_then(|inner| inner.strip_suffix('%'))
-                .and_then(|digits| digits.parse::<u32>().ok());
+        if let Some(rest) = line.strip_prefix("Summary: ") {
+            let (ratio_part, tail) = rest.split_once(' ')?;
+            let (m_str, t_str) = ratio_part.split_once('/')?;
+            let matched = m_str.parse::<usize>().ok()?;
+            let total = t_str.parse::<usize>().ok()?;
+            let (_, paren) = tail.rsplit_once('(')?;
+            let inner = paren.strip_suffix(')')?;
+            let pct = if inner == crate::artifacts::signal::COVERAGE_NOT_MEASURED {
+                None
+            } else {
+                let digits = inner.strip_suffix('%')?;
+                Some(digits.parse::<u32>().ok()?)
+            };
+            // Duplicate `Summary:` lines (especially conflicting ones) fail closed.
+            if summary.is_some() {
+                return None;
+            }
             summary = Some((matched, total, pct));
         }
     }
@@ -132,14 +158,18 @@ fn parse_narrative_coverage_claims(markdown: &str) -> NarrativeCoverageClaims {
                 t_str.parse::<usize>(),
             )
         {
-            claims.matching_line = Some((pct, matched, total));
+            let entry = (pct, matched, total);
+            if !claims.matching_lines.contains(&entry) {
+                claims.matching_lines.push(entry);
+            }
         }
         if let Some(rest) = trimmed.strip_prefix("Coverage alert: ")
             && let Some((count_str, after)) = rest.split_once(' ')
             && after.contains("without test changes")
             && let Ok(count) = count_str.parse::<usize>()
+            && !claims.zero_test_alert_counts.contains(&count)
         {
-            claims.zero_test_alert_count = Some(count);
+            claims.zero_test_alert_counts.push(count);
         }
     }
     claims
@@ -244,11 +274,42 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
             usize_at(&report, "/quality/coverage/matched"),
             usize_at(&report, "/quality/coverage/total"),
         ) {
-            let pct = (total > 0).then(|| (matched as f64 / total as f64 * 100.0) as u32);
+            let mut ratio_or_measured_malformed = false;
+            let measured = match report.pointer("/quality/coverage/measured") {
+                Some(v) => match v.as_bool() {
+                    Some(b) => Some(b),
+                    None => {
+                        ratio_or_measured_malformed = true;
+                        None
+                    }
+                },
+                None => None,
+            };
+            let heuristic_ratio = match report.pointer("/quality/coverage/heuristic_ratio") {
+                Some(serde_json::Value::Null) => Some(None),
+                Some(v) => match v.as_f64().filter(|r| r.is_finite()) {
+                    Some(r) => Some(Some(r)),
+                    None => {
+                        ratio_or_measured_malformed = true;
+                        None
+                    }
+                },
+                None => None,
+            };
+            let pct = if measured == Some(false) {
+                None
+            } else if let Some(published_ratio) = heuristic_ratio {
+                published_ratio.map(|r| (r * 100.0) as u32)
+            } else {
+                (total > 0).then(|| (matched as f64 / total as f64 * 100.0) as u32)
+            };
             let untested_code_count = usize_at(&report, "/regression/tests/untested_code_count");
             out.coverage_report_disk = Some(DiskCoverageReport {
                 matched,
                 total,
+                measured,
+                heuristic_ratio,
+                ratio_or_measured_malformed,
                 pct,
                 untested_code_count,
             });
@@ -323,10 +384,20 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
         out.check_outcomes_report = Some(Vec::new());
     }
 
-    if let Ok(delta_text) =
-        std::fs::read_to_string(pack_root.join("20_quality").join("coverage-delta.txt"))
-    {
-        out.coverage_delta_disk = parse_coverage_delta_txt(&delta_text);
+    let delta_path = pack_root.join("20_quality").join("coverage-delta.txt");
+    match std::fs::read_to_string(&delta_path) {
+        Ok(delta_text) => match parse_coverage_delta_txt(&delta_text) {
+            Some(parsed) => out.coverage_delta_disk = Some(parsed),
+            None => out.coverage_delta_unreadable = true,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A broken symlink is present even though following it yields ENOENT.
+            out.coverage_delta_unreadable = !matches!(
+                std::fs::symlink_metadata(&delta_path),
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound
+            );
+        }
+        Err(_) => out.coverage_delta_unreadable = true,
     }
 
     let checklist_path = pack_root.join("PR_REVIEW.md");
@@ -524,10 +595,90 @@ impl ConsistencyReport {
     pub fn merge_coverage_consistency(
         &mut self,
         delta: Option<&DiskCoverageDelta>,
+        delta_unreadable: bool,
         report: Option<&DiskCoverageReport>,
         pr_review: Option<&NarrativeCoverageClaims>,
         review_summary: Option<&NarrativeCoverageClaims>,
     ) {
+        if delta_unreadable {
+            self.checked_fields += 1;
+            self.warnings.push(ConsistencyWarning {
+                field: "coverage_delta".to_string(),
+                sources: vec![ConsistencySource {
+                    artifact: "20_quality/coverage-delta.txt".to_string(),
+                    value: "unreadable or invalid Summary".to_string(),
+                }],
+                message: "Coverage delta not verifiable: 20_quality/coverage-delta.txt exists but cannot be parsed or has duplicate Summary/section entries".to_string(),
+            });
+        }
+
+        if let Some(report) = report {
+            if report.ratio_or_measured_malformed {
+                self.checked_fields += 1;
+                self.warnings.push(ConsistencyWarning {
+                    field: "coverage_ratio".to_string(),
+                    sources: vec![ConsistencySource {
+                        artifact: "report.json (/quality/coverage)".to_string(),
+                        value: "malformed measured/heuristic_ratio".to_string(),
+                    }],
+                    message: "Coverage metadata malformed: report.json /quality/coverage/measured or heuristic_ratio has an invalid type or non-finite value".to_string(),
+                });
+            }
+            if let Some(measured) = report.measured {
+                let expected_measured = report.total > 0;
+                self.checked_fields += check_pair(
+                    &mut self.warnings,
+                    "coverage_measured",
+                    Some(measured),
+                    "report.json (/quality/coverage/measured)",
+                    Some(expected_measured),
+                    "report.json (total > 0)",
+                );
+            }
+            if let Some(published_ratio) = report.heuristic_ratio {
+                self.checked_fields += 1;
+                let expected_ratio =
+                    (report.total > 0).then(|| report.matched as f64 / report.total as f64);
+                let ratio_matches = match (published_ratio, expected_ratio) {
+                    (Some(published), Some(expected)) => (published - expected).abs() <= 1e-6,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !ratio_matches {
+                    let fmt_ratio = |r: Option<f64>| {
+                        r.map(|v| format!("{v:.6}"))
+                            .unwrap_or_else(|| "null".to_string())
+                    };
+                    self.warnings.push(ConsistencyWarning {
+                        field: "coverage_ratio".to_string(),
+                        sources: vec![
+                            ConsistencySource {
+                                artifact: "report.json (/quality/coverage/heuristic_ratio)"
+                                    .to_string(),
+                                value: fmt_ratio(published_ratio),
+                            },
+                            ConsistencySource {
+                                artifact: "report.json (matched/total)".to_string(),
+                                value: format!(
+                                    "{} ({}/{})",
+                                    fmt_ratio(expected_ratio),
+                                    report.matched,
+                                    report.total
+                                ),
+                            },
+                        ],
+                        message: format!(
+                            "Coverage ratio mismatch: report.json publishes heuristic_ratio={}, while matched/total is {}/{} ({})",
+                            fmt_ratio(published_ratio),
+                            report.matched,
+                            report.total,
+                            fmt_ratio(expected_ratio)
+                        ),
+                    });
+                }
+            }
+        }
+
         if let (Some(delta), Some(report)) = (delta, report) {
             self.checked_fields += check_pair(
                 &mut self.warnings,
@@ -590,6 +741,53 @@ impl ConsistencyReport {
             );
         }
 
+        for (artifact_name, claims) in [
+            ("PR_REVIEW.md", pr_review),
+            ("REVIEW_SUMMARY.md", review_summary),
+        ] {
+            let Some(claims) = claims else {
+                continue;
+            };
+            if claims.matching_lines.len() > 1 {
+                self.checked_fields += 1;
+                let values: Vec<String> = claims
+                    .matching_lines
+                    .iter()
+                    .map(|(pct, m, t)| format!("{pct}% ({m}/{t})"))
+                    .collect();
+                self.warnings.push(ConsistencyWarning {
+                    field: "coverage_narrative".to_string(),
+                    sources: vec![ConsistencySource {
+                        artifact: artifact_name.to_string(),
+                        value: values.join(" vs "),
+                    }],
+                    message: format!(
+                        "Conflicting coverage narrative claims in {artifact_name}: {}",
+                        values.join(" vs ")
+                    ),
+                });
+            }
+            if claims.zero_test_alert_counts.len() > 1 {
+                self.checked_fields += 1;
+                let values: Vec<String> = claims
+                    .zero_test_alert_counts
+                    .iter()
+                    .map(|n| format!("{n} code files"))
+                    .collect();
+                self.warnings.push(ConsistencyWarning {
+                    field: "coverage_narrative".to_string(),
+                    sources: vec![ConsistencySource {
+                        artifact: artifact_name.to_string(),
+                        value: values.join(" vs "),
+                    }],
+                    message: format!(
+                        "Conflicting coverage alert claims in {artifact_name}: {}",
+                        values.join(" vs ")
+                    ),
+                });
+            }
+        }
+
         let reference = report
             .map(|r| {
                 (
@@ -620,7 +818,7 @@ impl ConsistencyReport {
                 let Some(claims) = claims else {
                     continue;
                 };
-                if let Some((pct, matched, total)) = claims.matching_line {
+                for &(pct, matched, total) in &claims.matching_lines {
                     self.checked_fields += 1;
                     let expected = (ref_pct, ref_matched, ref_total);
                     if (Some(pct), matched, total) != expected {
@@ -647,7 +845,7 @@ impl ConsistencyReport {
                         });
                     }
                 }
-                if let Some(alert_count) = claims.zero_test_alert_count {
+                for &alert_count in &claims.zero_test_alert_counts {
                     self.checked_fields += 1;
                     if ref_matched > 0 || ref_untested == Some(0) {
                         self.warnings.push(ConsistencyWarning {
@@ -699,8 +897,6 @@ pub struct ArtifactCounters {
     pub skipped_checks_report: Option<usize>,
     pub commit_count_diff: Option<usize>,
     pub commit_count_report: Option<usize>,
-    pub coverage_pct_signal: Option<u32>,
-    pub coverage_pct_report: Option<u32>,
     pub verdict_gate: Option<String>,
     pub verdict_report: Option<String>,
 }
@@ -771,15 +967,6 @@ impl ArtifactCounters {
             self.commit_count_diff,
             "diff",
             self.commit_count_report,
-            "report.json",
-        );
-
-        checked += check_pair(
-            &mut warnings,
-            "coverage_pct",
-            self.coverage_pct_signal,
-            "signal",
-            self.coverage_pct_report,
             "report.json",
         );
 
@@ -2228,6 +2415,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
         let mut report = ArtifactCounters::default().check_consistency();
         report.merge_coverage_consistency(
             disk.coverage_delta_disk.as_ref(),
+            disk.coverage_delta_unreadable,
             disk.coverage_report_disk.as_ref(),
             disk.pr_review_coverage.as_ref(),
             disk.review_summary_coverage.as_ref(),
@@ -2264,6 +2452,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
         let mut report2 = ArtifactCounters::default().check_consistency();
         report2.merge_coverage_consistency(
             disk2.coverage_delta_disk.as_ref(),
+            disk2.coverage_delta_unreadable,
             disk2.coverage_report_disk.as_ref(),
             disk2.pr_review_coverage.as_ref(),
             disk2.review_summary_coverage.as_ref(),
@@ -2281,6 +2470,173 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             report2.warnings.iter().any(|w| w.field == "coverage_pct"),
             "expected coverage_pct warning, got {:?}",
             report2.warnings
+        );
+    }
+
+    #[test]
+    fn coverage_consistency_catches_tampered_heuristic_ratio_and_measured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("20_quality")).expect("quality dir");
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "Summary: 1/1 changed code files have matching test changes (100%)\n",
+        )
+        .expect("delta");
+        // Tampered `heuristic_ratio: 0.25` despite `matched: 1, total: 1`.
+        std::fs::write(
+            dir.path().join("report.json"),
+            r#"{"quality":{"coverage":{"matched":1,"total":1,"measured":true,"heuristic_ratio":0.25}},"regression":{"tests":{"untested_code_count":0}}}"#,
+        )
+        .expect("report json");
+
+        let disk = read_disk_artifact_counters(dir.path());
+        let mut report = ArtifactCounters::default().check_consistency();
+        report.merge_coverage_consistency(
+            disk.coverage_delta_disk.as_ref(),
+            disk.coverage_delta_unreadable,
+            disk.coverage_report_disk.as_ref(),
+            disk.pr_review_coverage.as_ref(),
+            disk.review_summary_coverage.as_ref(),
+        );
+        assert!(!report.consistent, "tampered heuristic_ratio must fail");
+        assert!(
+            report.warnings.iter().any(|w| w.field == "coverage_ratio"),
+            "expected coverage_ratio warning, got {:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.field == "coverage_pct"),
+            "expected coverage_pct warning from published heuristic_ratio, got {:?}",
+            report.warnings
+        );
+
+        // Tampered `measured: false` despite `total: 1`.
+        std::fs::write(
+            dir.path().join("report.json"),
+            r#"{"quality":{"coverage":{"matched":1,"total":1,"measured":false,"heuristic_ratio":null}},"regression":{"tests":{"untested_code_count":0}}}"#,
+        )
+        .expect("report json measured false");
+        let disk2 = read_disk_artifact_counters(dir.path());
+        let mut report2 = ArtifactCounters::default().check_consistency();
+        report2.merge_coverage_consistency(
+            disk2.coverage_delta_disk.as_ref(),
+            disk2.coverage_delta_unreadable,
+            disk2.coverage_report_disk.as_ref(),
+            disk2.pr_review_coverage.as_ref(),
+            disk2.review_summary_coverage.as_ref(),
+        );
+        assert!(!report2.consistent);
+        assert!(
+            report2
+                .warnings
+                .iter()
+                .any(|w| w.field == "coverage_measured"),
+            "expected coverage_measured warning, got {:?}",
+            report2.warnings
+        );
+    }
+
+    #[test]
+    fn coverage_consistency_detects_conflicting_duplicates_and_unreadable_delta() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("20_quality")).expect("quality dir");
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "MODIFIED_NO_TEST_CHANGE:\n  a.rs\n\nSummary: 1/2 changed code files have matching test changes (50%)\n",
+        )
+        .expect("delta");
+        std::fs::write(
+            dir.path().join("report.json"),
+            r#"{"quality":{"coverage":{"matched":1,"total":2,"measured":true,"heuristic_ratio":0.5}},"regression":{"tests":{"untested_code_count":1}}}"#,
+        )
+        .expect("report json");
+        // Conflicting duplicate lines in PR_REVIEW.md where the LAST line matches report.json
+        // (would have silently passed under last-wins parsing).
+        std::fs::write(
+            dir.path().join("PR_REVIEW.md"),
+            "# PR Review\n\n\
+             - Test-change matching: 100% (2/2 changed code files; heuristic)\n\
+             - Test-change matching: 50% (1/2 changed code files; heuristic)\n",
+        )
+        .expect("pr review");
+
+        let disk = read_disk_artifact_counters(dir.path());
+        let mut report = ArtifactCounters::default().check_consistency();
+        report.merge_coverage_consistency(
+            disk.coverage_delta_disk.as_ref(),
+            disk.coverage_delta_unreadable,
+            disk.coverage_report_disk.as_ref(),
+            disk.pr_review_coverage.as_ref(),
+            disk.review_summary_coverage.as_ref(),
+        );
+        assert!(
+            !report.consistent,
+            "conflicting duplicate narrative lines must fail consistency instead of last-wins"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.field == "coverage_narrative"
+                    && w.message.contains("Conflicting coverage narrative")),
+            "expected conflicting narrative warning, got {:?}",
+            report.warnings
+        );
+
+        // Duplicate conflicting Summary lines in `coverage-delta.txt` -> fail closed as unreadable.
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "Summary: 0/2 changed code files have matching test changes (0%)\n\
+             Summary: 1/2 changed code files have matching test changes (50%)\n",
+        )
+        .expect("dup summary delta");
+        std::fs::write(dir.path().join("PR_REVIEW.md"), "# PR Review\n").expect("clean pr");
+
+        let disk_dup = read_disk_artifact_counters(dir.path());
+        assert!(disk_dup.coverage_delta_unreadable);
+        assert!(disk_dup.coverage_delta_disk.is_none());
+        let mut report_dup = ArtifactCounters::default().check_consistency();
+        report_dup.merge_coverage_consistency(
+            disk_dup.coverage_delta_disk.as_ref(),
+            disk_dup.coverage_delta_unreadable,
+            disk_dup.coverage_report_disk.as_ref(),
+            disk_dup.pr_review_coverage.as_ref(),
+            disk_dup.review_summary_coverage.as_ref(),
+        );
+        assert!(!report_dup.consistent);
+        assert!(
+            report_dup
+                .warnings
+                .iter()
+                .any(|w| w.field == "coverage_delta"),
+            "expected coverage_delta unreadable warning, got {:?}",
+            report_dup.warnings
+        );
+
+        // Corrupt / missing-Summary `coverage-delta.txt` -> fail closed as unreadable.
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "# Coverage Delta (heuristic)\nGARBAGE WITHOUT SUMMARY\n",
+        )
+        .expect("corrupt delta");
+        let disk_corrupt = read_disk_artifact_counters(dir.path());
+        assert!(disk_corrupt.coverage_delta_unreadable);
+        let mut report_corrupt = ArtifactCounters::default().check_consistency();
+        report_corrupt.merge_coverage_consistency(
+            disk_corrupt.coverage_delta_disk.as_ref(),
+            disk_corrupt.coverage_delta_unreadable,
+            disk_corrupt.coverage_report_disk.as_ref(),
+            disk_corrupt.pr_review_coverage.as_ref(),
+            disk_corrupt.review_summary_coverage.as_ref(),
+        );
+        assert!(!report_corrupt.consistent);
+        assert!(
+            report_corrupt
+                .warnings
+                .iter()
+                .any(|w| w.field == "coverage_delta"),
+            "expected coverage_delta unreadable warning for corrupt file, got {:?}",
+            report_corrupt.warnings
         );
     }
 }
