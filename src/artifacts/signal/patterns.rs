@@ -120,7 +120,6 @@ fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
 /// was catching for real is named here instead.
 const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unwrap", &[".unwrap()"]),
-    ("panic", &["panic!("]),
     (
         "println",
         &["println!(", "print!(", "eprintln!(", "eprint!("],
@@ -142,12 +141,48 @@ const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("type-cast", &["as unknown as", "as any"]),
 ];
 
-/// Build a set of 1-indexed line numbers that fall inside `#[cfg(test)]` blocks.
+/// Find the 1-indexed line of the macro name, even if `!` or the delimiter
+/// appears later. Work on the whole target so lexical state survives hunk gaps.
+fn rust_panic_lines(content: &str) -> HashSet<usize> {
+    let mut scanner = SourceScanner::default();
+    let mut code = String::with_capacity(content.len());
+    for line in content.lines() {
+        code.push_str(&scanner.code_for_tokens(line));
+        code.push('\n');
+    }
+
+    let mut hits = HashSet::new();
+    let mut line = 1;
+    let mut previous_hit = 0;
+    for (start, name) in code.match_indices("panic") {
+        if code[..start].chars().next_back().is_some_and(is_word_char) {
+            continue;
+        }
+        let Some(after_bang) = code[start + name.len()..].trim_start().strip_prefix('!') else {
+            continue;
+        };
+        if matches!(
+            after_bang.trim_start().as_bytes().first(),
+            Some(b'(' | b'[' | b'{')
+        ) {
+            line += code.as_bytes()[previous_hit..start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            hits.insert(line);
+            previous_hit = start;
+        }
+    }
+    hits
+}
+
+/// Build a set of 1-indexed line numbers that fall inside Rust test items.
 ///
 /// Used by `generate_pattern_scan` to correctly classify additions inside
 /// pre-existing test modules, even when the `#[cfg(test)]` annotation is
 /// outside the patch hunk.
 fn build_test_line_set(content: &str) -> HashSet<usize> {
+    let mut scanner = SourceScanner::default();
     let mut test_lines = HashSet::new();
     let mut in_test_block = false;
     let mut in_test_fn = false;
@@ -158,43 +193,25 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
     let mut test_fn_start: i32 = 0;
 
     for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
+        let code = scanner.code_for_tokens(line);
+        let trimmed = code.trim();
+        let mut is_test_line = in_test_block || in_test_fn;
 
-        // Detect #[cfg(test)] module blocks
-        if trimmed.contains("#[cfg(test)]") {
-            if trimmed.contains("mod ") && trimmed.ends_with(';') {
-                // Single-line test module declaration — body is in another file
-            } else {
-                pending_cfg_test = true;
-            }
+        if !is_test_line && trimmed.contains("#[cfg(test)]") {
+            pending_cfg_test = true;
         }
 
-        // Detect standalone #[test] / #[tokio::test] / #[rstest] / etc.
-        if !in_test_block
-            && (trimmed == "#[test]"
-                || trimmed.starts_with("#[test]")
+        if !is_test_line
+            && (trimmed.starts_with("#[test]")
                 || trimmed.contains("::test]")
-                || trimmed == "#[should_panic]"
-                || trimmed.starts_with("#[should_panic"))
+                || trimmed.starts_with("#[should_panic]")
+                || trimmed.starts_with("#[should_panic(")
+                || trimmed.starts_with("#[should_panic ="))
         {
             pending_test_fn = true;
         }
 
-        // Count braces with basic string/comment awareness to avoid
-        // mistracking depth from braces inside literals.
-        let mut in_string = false;
-        let mut prev_ch = '\0';
         for ch in trimmed.chars() {
-            if ch == '/' && prev_ch == '/' && !in_string {
-                break; // rest of line is comment
-            }
-            if ch == '"' && prev_ch != '\\' {
-                in_string = !in_string;
-            }
-            if in_string {
-                prev_ch = ch;
-                continue;
-            }
             match ch {
                 '{' => {
                     brace_depth += 1;
@@ -208,6 +225,7 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
                         test_fn_start = brace_depth;
                         pending_test_fn = false;
                     }
+                    is_test_line |= in_test_block || in_test_fn;
                 }
                 '}' => {
                     brace_depth -= 1;
@@ -220,10 +238,13 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
                 }
                 _ => {}
             }
-            prev_ch = ch;
         }
 
-        if in_test_block || in_test_fn {
+        // A bodyless module declaration must not mark the next item as a test.
+        if pending_cfg_test && trimmed.ends_with(';') && trimmed.contains("mod ") {
+            pending_cfg_test = false;
+        }
+        if is_test_line {
             test_lines.insert(idx + 1); // 1-indexed to match hunk header line numbers
         }
     }
@@ -278,18 +299,9 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 .filter(|_| !file_is_test)
                 .map(build_test_line_set)
                 .unwrap_or_default();
-            // `panic!` is a Rust macro call, not a string or comment mention.
-            // Reuse the repository-wide scanner so block comments and raw
-            // strings carry correctly across target-file lines.
-            let rust_code_lines = rust_content
+            let panic_lines = rust_content
                 .as_deref()
-                .map(|content| {
-                    let mut scanner = SourceScanner::default();
-                    content
-                        .lines()
-                        .map(|line| scanner.code_only(line).into_owned())
-                        .collect::<Vec<_>>()
-                })
+                .map(rust_panic_lines)
                 .unwrap_or_default();
             let mut target_line: Option<usize> = None;
 
@@ -328,33 +340,29 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let line_no = target_line.unwrap_or(0);
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
 
-                for &(pattern_name, needles) in SCAN_PATTERNS {
-                    let scanned_content = if pattern_name == "panic" {
-                        rust_code_lines
-                            .get(line_no.saturating_sub(1))
-                            .map(String::as_str)
-                            .unwrap_or_default()
-                    } else {
-                        content
-                    };
-                    let matched = needles
+                let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
+                    needles
                         .iter()
-                        .any(|needle| contains_word_bounded(scanned_content, needle));
-                    if matched {
-                        // `println`/`print` hits in a CLI entry point are
-                        // intended output, not a debug leftover (P2-05).
-                        let cli_intended =
-                            pattern_name == "println" && file_is_entry_point && !is_test_code;
-                        hits.push(PatternHit {
-                            file: file.path.clone(),
-                            line: line_no,
-                            pattern: pattern_name,
-                            context: content.trim().chars().take(120).collect(),
-                            test_code: is_test_code,
-                            cli_intended,
-                        });
-                        break; // one hit per line
-                    }
+                        .any(|needle| contains_word_bounded(content, needle))
+                        .then_some(name)
+                });
+                // Preserve one hit per line, with unwrap first and panic second.
+                let pattern = match raw_pattern {
+                    Some("unwrap") => raw_pattern,
+                    _ if panic_lines.contains(&line_no) => Some("panic"),
+                    _ => raw_pattern,
+                };
+                if let Some(pattern) = pattern {
+                    // Output macros in CLI entry points are user-facing (P2-05).
+                    let cli_intended = pattern == "println" && file_is_entry_point && !is_test_code;
+                    hits.push(PatternHit {
+                        file: file.path.clone(),
+                        line: line_no,
+                        pattern,
+                        context: content.trim().chars().take(120).collect(),
+                        test_code: is_test_code,
+                        cli_intended,
+                    });
                 }
             }
         }
@@ -551,54 +559,96 @@ mod tests {
     }
 
     #[test]
-    fn pattern_scan_detects_panic_calls_without_counting_non_code_mentions() {
-        let old = "pub fn stable() {}\n";
-        let new = r##"
-pub fn production_panic() {
-    panic!("production_marker");
+    fn pattern_scan_detects_rust_panic_token_forms_and_context() {
+        let old = "pub fn stable() { panic!(\"unchanged\"); }\n";
+        let new = r##"pub fn stable() { panic!("unchanged"); }
+pub fn canonical() { panic!("production_marker"); }
+pub fn spaced() { std::panic ! ("spaced"); }
+pub fn braced() { panic!{"braced"}; }
+pub fn bracketed() { panic!["bracketed"]; }
+pub fn across_lines() {
+    panic!
+        ("across");
 }
-
-pub fn production_unwrap() {
-    let value: Option<()> = None;
-    value.unwrap();
+pub fn across_comments() {
+    panic /* separator */
+        ! // separator
+        ("across comments");
 }
 
 // panic!("comment_marker");
+/// panic!("doc_marker");
 pub const PANIC_EXAMPLE: &str = "panic!(\"string_marker\")";
+pub const RAW_EXAMPLE: &str = r#"
+panic !
+    ["raw_marker"]
+"#;
+
+pub fn token_boundaries() {
+    let _ = stringify!(pa/**/nic!());
+    let _ = stringify!(panic "literal in between" !());
+    let _ = stringify!(different_panic ! {});
+}
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    #[should_panic]
-    fn test_panic() {
-        panic!("test_marker");
-    }
+    fn module_helper() { panic!("module_marker"); }
+}
+
+#[cfg(test)]
+fn standalone_helper() { panic!["standalone_marker"]; }
+
+#[test]
+#[should_panic(expected = "test_marker")]
+fn test_panic() { panic!{"test_marker"}; }
+
+pub fn production_unwrap(value: Option<()>) {
+    value.unwrap(); panic!("unwrap takes priority on this line");
 }
 "##;
-        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            ("src/lib.rs", old, new),
+            (
+                "tests/example.rs",
+                "",
+                "#[test]\n#[should_panic]\nfn integration() { panic ! [\"integration\"]; }\n",
+            ),
+        ]);
         let out = TempDir::new().unwrap();
         let diff = make_diff_with_ids(
             base_id,
             target_id,
-            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+            vec![
+                mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0),
+                mock_file_change("tests/example.rs", FileStatus::Added, 3, 0),
+            ],
         );
 
         generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
 
         let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
-        assert_eq!(parsed["prod_hits"].as_u64(), Some(2));
-        assert_eq!(parsed["test_hits"].as_u64(), Some(1));
-        assert_eq!(parsed["total_hits"].as_u64(), Some(3));
-        let panic_entry = parsed["by_pattern"]
-            .as_array()
-            .unwrap()
+        assert_eq!(parsed["prod_hits"], 7, "{parsed}");
+        assert_eq!(parsed["test_hits"], 4, "{parsed}");
+        assert_eq!(parsed["total_hits"], 11, "{parsed}");
+        let patterns = parsed["by_pattern"].as_array().unwrap();
+        let panic_entry = patterns
             .iter()
             .find(|entry| entry["pattern"] == "panic")
             .expect("panic entry");
-        assert_eq!(panic_entry["count"].as_u64(), Some(2));
-        assert_eq!(panic_entry["prod_count"].as_u64(), Some(1));
-        assert_eq!(panic_entry["test_count"].as_u64(), Some(1));
+        assert_eq!(panic_entry["count"], 10);
+        assert_eq!(panic_entry["prod_count"], 6);
+        assert_eq!(panic_entry["test_count"], 4);
+        assert_eq!(
+            panic_entry["files"],
+            serde_json::json!(["src/lib.rs", "tests/example.rs"])
+        );
+        assert_eq!(panic_entry["samples"][4]["context"], "panic!");
+        let unwrap_entry = patterns
+            .iter()
+            .find(|entry| entry["pattern"] == "unwrap")
+            .expect("unwrap entry");
+        assert_eq!(unwrap_entry["prod_count"], 1);
     }
 
     #[test]
