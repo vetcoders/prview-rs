@@ -70,9 +70,13 @@ Legacy ratio and decision fields remain compatible. A sample coverage object is:
 ```
 
 `security_scope` lists requested mode and recorded execution separately.
-`loctree_evidence` labels whole-repository warnings and net count comparisons;
-`finding_identities_compared:false` prevents equal counts being mistaken for
-proof of pre-existing findings. The previous-run metric behind legacy
+`loctree_evidence` labels whole-repository scope and measured net count
+comparisons (`comparison_kind: "net_count_delta"` only when
+`base_scanned_files > 0`, otherwise `"not_available"`);
+`finding_identities_compared:false` documents that net count deltas (which pass
+`heuristics_loctree` when `regression_detected: false`, including zero deltas
+and net improvements) never claim individual finding identities were compared.
+The previous-run metric behind legacy
 `base_coverage_ratio` is identified by
 `regression.tests.coverage_comparison.source`; missing source revisions stay
 unknown. These metadata fields explain evidence and never override the gate.

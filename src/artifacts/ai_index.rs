@@ -46,9 +46,7 @@ pub(crate) fn generate_ai_index(
     writeln!(
         md,
         "- PR: {}",
-        config
-            .pr_number
-            .map_or("n/a".to_string(), |n| n.to_string())
+        pr_display(config.pr_number, config.pr_url.as_deref())
     )?;
     writeln!(md, "- Base: {}", base_ref_display(base, base_sha))?;
     writeln!(md, "- Head: `{}`", target)?;
@@ -170,27 +168,42 @@ pub(crate) fn generate_ai_index(
         if let Ok(raw) = read_to_string_within(dir, Path::new("30_context/INLINE_FINDINGS.sarif"))
             && let Ok(sarif) = serde_json::from_str::<serde_json::Value>(&raw)
         {
-            // Count emitted rows, preserving unknown/legacy classes explicitly.
-            // Origin (`classification`) is a separate axis and never a kind.
-            let mut counts = [0usize; 4];
+            // Count emitted rows along both independent axes (`properties.finding_class`
+            // for observation kind, `properties.classification` for diff origin),
+            // preserving absent/unrecognized values explicitly as `unknown`.
+            let mut class_counts = [0usize; 4];
+            let mut origin_counts = [0usize; 4];
             for row in sarif["runs"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .flat_map(|run| run["results"].as_array().into_iter().flatten())
             {
-                let index = match row["properties"]["finding_class"].as_str() {
+                let class_index = match row["properties"]["finding_class"].as_str() {
                     Some("source") => 0,
                     Some("dependency") => 1,
                     Some("general") => 2,
                     _ => 3,
                 };
-                counts[index] += 1;
+                class_counts[class_index] += 1;
+
+                let origin_index = match row["properties"]["classification"].as_str() {
+                    Some("introduced") => 0,
+                    Some("preexisting") => 1,
+                    Some("unclassified") => 2,
+                    _ => 3,
+                };
+                origin_counts[origin_index] += 1;
             }
             writeln!(
                 md,
-                "   Observation classes: {} source, {} dependency, {} general, {} unknown. Origin is reported separately by each row's `classification`.",
-                counts[0], counts[1], counts[2], counts[3]
+                "   Observation classes (`properties.finding_class`): {} source, {} dependency, {} general, {} unknown.",
+                class_counts[0], class_counts[1], class_counts[2], class_counts[3]
+            )?;
+            writeln!(
+                md,
+                "   Origin is reported separately by `properties.classification` (`properties.in_diff`): {} introduced, {} preexisting, {} unclassified, {} unknown.",
+                origin_counts[0], origin_counts[1], origin_counts[2], origin_counts[3]
             )?;
         }
     }
@@ -266,6 +279,42 @@ pub(crate) fn generate_ai_index(
 
     fs::write(dir.join("AI_INDEX.md"), md)?;
     Ok(())
+}
+
+/// Normalize and validate a PR URL for single-line text and Markdown outputs.
+///
+/// Trims leading and trailing whitespace (including trailing `\r`/`\n`) and
+/// rejects values that are empty or contain embedded control characters
+/// (`char::is_control`) or Unicode line/paragraph separators (`\u{2028}`,
+/// `\u{2029}`). This prevents line or heading injection into `AI_INDEX.md`,
+/// `pr-metadata.txt`, and `git_meta.txt`, and keeps whitespace-only values
+/// consistently normalized to `None`.
+pub(crate) fn sanitize_pr_url(pr_url: Option<&str>) -> Option<&str> {
+    let trimmed = pr_url?.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Format the `- PR:` header line from `pr_number` and `pr_url`.
+///
+/// Reviewing a local SHA with `--pr-url` populates `pr_url` without a
+/// `pr_number`, so showing `pr_url` prevents `AI_INDEX.md` from falling back
+/// to `PR: n/a` while keeping the displayed URL aligned with `pr-metadata.txt`.
+pub(crate) fn pr_display(pr_number: Option<u64>, pr_url: Option<&str>) -> String {
+    let pr_url = sanitize_pr_url(pr_url);
+    match (pr_number, pr_url) {
+        (Some(num), Some(url)) => format!("{num} ({url})"),
+        (Some(num), None) => num.to_string(),
+        (None, Some(url)) => url.to_string(),
+        (None, None) => "n/a".to_string(),
+    }
 }
 
 pub(crate) fn short_or_empty(sha: &str) -> &str {

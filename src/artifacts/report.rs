@@ -419,6 +419,21 @@ fn pytest_finding_stats_from_output(output: &str) -> Option<FindingStats> {
     })
 }
 
+/// Count structured Cargo audit vulnerability findings rather than scanning
+/// stderr URLs or JSON fields with the generic `path:line` heuristic.
+fn cargo_audit_finding_stats_from_output(output: &str) -> Option<FindingStats> {
+    let findings = super::parse_cargo_audit_findings(output);
+    if findings.is_empty() {
+        return None;
+    }
+    Some(FindingStats {
+        total_findings: findings.len(),
+        real_findings: findings.len(),
+        generated_path_findings: 0,
+        generated_paths_matched: Vec::new(),
+    })
+}
+
 /// Compute finding stats for the semgrep check directly from its JSON output.
 ///
 /// The generic line-based [`finding_stats_from_output`] heuristic mis-counts
@@ -903,6 +918,8 @@ fn build_report_for_range(
                     semgrep_finding_stats_from_output(&c.output)
                 } else if id == "pytest" {
                     pytest_finding_stats_from_output(&c.output)
+                } else if id == "cargo_audit" {
+                    cargo_audit_finding_stats_from_output(&c.output)
                 } else {
                     finding_stats_from_output(&c.output)
                 },
