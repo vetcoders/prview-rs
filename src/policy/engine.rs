@@ -589,7 +589,7 @@ fn is_no_tests_related_skip(reason: &str) -> bool {
 ///    leaving no record of having decided anything gets no exception, and a
 ///    check that ran the FULL suite and then reported it contradicts itself.
 ///    Either way the contradiction is resolved against the claim.
-fn proved_empty_test_scope(result: &CheckResult, reason: &str) -> bool {
+pub(crate) fn proved_empty_test_scope(result: &CheckResult, reason: &str) -> bool {
     use crate::checks::scope::{Ecosystem, ExecutedScope};
 
     if Ecosystem::owning_check(&result.name).is_none() || !is_no_tests_related_skip(reason) {

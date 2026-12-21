@@ -144,6 +144,16 @@ impl QualityEvaluationStatus {
         }
     }
 
+    pub(crate) fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw {
+            "passed" => Some(Self::Passed),
+            "failed" => Some(Self::Failed),
+            "not_evaluated" => Some(Self::NotEvaluated),
+            "incomplete" => Some(Self::Incomplete),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn is_pass(self) -> bool {
         matches!(self, Self::Passed)
     }
@@ -231,14 +241,11 @@ pub(crate) fn summarize_checks(
             crate::checks::CheckStatus::Skipped => {
                 if seen_ids.insert(id.clone()) {
                     let reason = skip_reason_from_check(check);
-                    let empty_scope = check.provenance.as_ref().is_some_and(|p| {
-                        matches!(
-                            p.executed_scope,
-                            Some(crate::checks::scope::ExecutedScope::NothingSelected)
-                        )
-                    });
+                    let reason_lower = reason.to_lowercase();
+                    let empty_scope =
+                        crate::policy::engine::proved_empty_test_scope(check, &reason_lower);
                     let execution_state = crate::policy::engine::classify_skip_execution_state(
-                        &reason.to_lowercase(),
+                        &reason_lower,
                         empty_scope,
                     )
                     .as_str();
@@ -6209,5 +6216,70 @@ mod decision_readout_tests {
         );
         assert_eq!(normalized.len(), 1);
         assert_eq!(normalized[0].id, "cargo_test");
+    }
+
+    #[test]
+    fn summarize_checks_reuses_policy_empty_test_scope_proof_for_change_scoped_and_guards() {
+        use crate::checks::CheckProvenance;
+        use crate::checks::scope::{ExecutedScope, NO_TESTS_RELATED_TO_THE_CHANGE};
+
+        let prov = |executed_scope| {
+            Some(CheckProvenance {
+                command: "cargo test -p core".to_string(),
+                tool_version: None,
+                cwd: ".".to_string(),
+                target_sha: None,
+                tree_state: None,
+                exit_code: Some(0),
+                executed_scope: Some(executed_scope),
+                started_at: "2026-12-20T00:00:00Z".to_string(),
+                finished_at: "2026-12-20T00:00:01Z".to_string(),
+                hard_fail_signatures: vec![],
+                cache_key: None,
+            })
+        };
+
+        let checks = vec![
+            // Owning test check with ChangeScoped that collected zero tests -> "skipped".
+            CheckResult {
+                name: "Cargo test".to_string(),
+                status: CheckStatus::Skipped,
+                duration: std::time::Duration::ZERO,
+                output: format!("{NO_TESTS_RELATED_TO_THE_CHANGE} (0 matched)"),
+                cached: false,
+                provenance: prov(ExecutedScope::ChangeScoped {
+                    selected: 0,
+                    selector: "-p core".to_string(),
+                }),
+            },
+            // Non-owning lint check claiming the same text + NothingSelected -> "unknown".
+            CheckResult {
+                name: "Clippy".to_string(),
+                status: CheckStatus::Skipped,
+                duration: std::time::Duration::ZERO,
+                output: NO_TESTS_RELATED_TO_THE_CHANGE.to_string(),
+                cached: false,
+                provenance: prov(ExecutedScope::NothingSelected),
+            },
+            // Owning check with unrelated skip reason + NothingSelected -> "unknown".
+            CheckResult {
+                name: "Pytest".to_string(),
+                status: CheckStatus::Skipped,
+                duration: std::time::Duration::ZERO,
+                output: "custom runner bailout".to_string(),
+                cached: false,
+                provenance: prov(ExecutedScope::NothingSelected),
+            },
+        ];
+
+        let (counts, normalized) = summarize_checks(&checks, &[]);
+        assert_eq!(counts.executed, 0);
+        assert_eq!(counts.skipped, 3);
+        assert_eq!(normalized[0].id, "cargo_test");
+        assert_eq!(normalized[0].execution_state, "skipped");
+        assert_eq!(normalized[1].id, "clippy");
+        assert_eq!(normalized[1].execution_state, "unknown");
+        assert_eq!(normalized[2].id, "pytest");
+        assert_eq!(normalized[2].execution_state, "unknown");
     }
 }

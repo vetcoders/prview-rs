@@ -10,6 +10,20 @@ pub(crate) struct PreviousRunDelta {
     /// A count is comparable only when the previous API analysis was complete.
     pub breaking_before: Option<usize>,
     pub quality_pass_before: bool,
+    pub quality_status_before: Option<QualityEvaluationStatus>,
+}
+
+impl PreviousRunDelta {
+    /// Typed previous quality status, falling back to the legacy boolean
+    /// `quality_pass_before` for older reports that predate `quality_status`.
+    pub(crate) fn effective_quality_status_before(&self) -> QualityEvaluationStatus {
+        self.quality_status_before
+            .unwrap_or(if self.quality_pass_before {
+                QualityEvaluationStatus::Passed
+            } else {
+                QualityEvaluationStatus::Failed
+            })
+    }
 }
 
 /// A single historical run extracted from a previous report.json.
@@ -19,7 +33,20 @@ pub(crate) struct HistoricalRun {
     pub checks_failed: usize,
     pub checks_warned: usize,
     pub quality_pass: bool,
+    pub quality_status: Option<QualityEvaluationStatus>,
     pub findings_count: usize,
+}
+
+impl HistoricalRun {
+    /// Typed historical quality status, falling back to the legacy boolean
+    /// `quality_pass` for older reports that predate `quality_status`.
+    pub(crate) fn effective_quality_status(&self) -> QualityEvaluationStatus {
+        self.quality_status.unwrap_or(if self.quality_pass {
+            QualityEvaluationStatus::Passed
+        } else {
+            QualityEvaluationStatus::Failed
+        })
+    }
 }
 
 /// PRV-204: Flaky score for a single check across historical runs.
@@ -365,6 +392,7 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
                 .filter(|c| c.status == crate::checks::CheckStatus::Warnings)
                 .count(),
             quality_pass,
+            quality_status: Some(quality_status),
             // Same list, same predicate as `quality.sarif.findings_count` in
             // report.json — which is what `load_run_history` reads back for
             // every earlier run.

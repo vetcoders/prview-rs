@@ -1238,7 +1238,7 @@ an unfinished change.
 | `merge_recommendation` | 1 / 2 / 3 | `approve` \| `review_required` \| `block`, via `gate::rank_from_merge_rec` |
 | `allow_merge` | 1 / 2 | `false` rules out `PASS`; `true` ranks 1 and so never raises |
 | `quality_pass` | 2 | Only `false` ranks — `PASS` requires quality to pass |
-| `quality_status` | — | Typed projection behind `quality_pass` (`passed` ⇔ `quality_pass: true`; `failed`, `not_evaluated`, `incomplete` all accompany `quality_pass: false` and rank through `quality_pass`) |
+| `quality_status` | 2 | Only `failed` / `not_evaluated` / `incomplete` rank independently via `gate::rank_from_quality_status` — `PASS` requires `passed` (`passed` stays silent; unknown values also normalize to rank 2) |
 | `analysis_status` | 2 | Only `degraded` / `incomplete` rank — `PASS` requires `complete` |
 | `blocking_issues` | 3 | Non-empty ranks — see below |
 | `policy_allow_merge` | 3 | Only `false` ranks — the same fact as a non-empty `blocking_issues` |

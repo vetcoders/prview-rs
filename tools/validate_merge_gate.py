@@ -222,10 +222,8 @@ def check_quality_pass_agrees_with_details(
         any(
             isinstance(check, dict)
             and check.get("status") == "skipped"
-            and (
-                check.get("confidence_impact") in {"degraded", "incomplete"}
-                or check.get("execution_state") in {"unavailable", "unknown"}
-            )
+            and isinstance(check.get("confidence_impact"), str)
+            and check.get("confidence_impact") in {"degraded", "incomplete"}
             for check in checks
         )
         if isinstance(checks, list)
@@ -235,7 +233,10 @@ def check_quality_pass_agrees_with_details(
 
     if schema_at_least(schema_version, (3, 0)) and "quality_status" in decision:
         quality_status = decision.get("quality_status")
-        if quality_status not in VALID_QUALITY_STATUSES:
+        if (
+            not isinstance(quality_status, str)
+            or quality_status not in VALID_QUALITY_STATUSES
+        ):
             return [
                 "decision.quality_status must be one of "
                 f"{sorted(VALID_QUALITY_STATUSES)}"

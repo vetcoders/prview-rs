@@ -904,14 +904,10 @@ fn build_report_for_range(
 
             let (execution_state, skip_reason) = if c.status == CheckStatus::Skipped {
                 let reason = super::skip_reason_from_check(c);
-                let empty_scope = c.provenance.as_ref().is_some_and(|p| {
-                    matches!(
-                        p.executed_scope,
-                        Some(crate::checks::scope::ExecutedScope::NothingSelected)
-                    )
-                });
+                let reason_lower = reason.to_lowercase();
+                let empty_scope = crate::policy::engine::proved_empty_test_scope(c, &reason_lower);
                 let state = crate::policy::engine::classify_skip_execution_state(
-                    &reason.to_lowercase(),
+                    &reason_lower,
                     empty_scope,
                 )
                 .as_str();
@@ -3199,5 +3195,104 @@ test result: FAILED. 0 passed; 1 failed
         assert_eq!(api["status"], "NOT_RUN");
         assert_eq!(api["removed_public_symbols_count"], 1);
         assert_eq!(api["has_breaking"], true);
+    }
+
+    #[test]
+    fn report_change_scoped_empty_test_scope_emits_skipped_and_preserves_guards() {
+        use crate::checks::CheckProvenance;
+        use crate::checks::scope::{ExecutedScope, NO_TESTS_RELATED_TO_THE_CHANGE};
+        use crate::config::test_config;
+        use crate::git::ResolvedRef;
+        use std::time::Duration;
+
+        let prov = |executed_scope| {
+            Some(CheckProvenance {
+                command: "cargo test -p core".to_string(),
+                tool_version: None,
+                cwd: ".".to_string(),
+                target_sha: None,
+                tree_state: None,
+                exit_code: Some(0),
+                executed_scope: Some(executed_scope),
+                started_at: "2026-12-20T00:00:00Z".to_string(),
+                finished_at: "2026-12-20T00:00:01Z".to_string(),
+                hard_fail_signatures: vec![],
+                cache_key: None,
+            })
+        };
+
+        let checks = vec![
+            CheckResult {
+                name: "Cargo test".to_string(),
+                status: CheckStatus::Skipped,
+                duration: Duration::ZERO,
+                output: format!("{NO_TESTS_RELATED_TO_THE_CHANGE} (0 matched)"),
+                cached: false,
+                provenance: prov(ExecutedScope::ChangeScoped {
+                    selected: 0,
+                    selector: "-p core".to_string(),
+                }),
+            },
+            CheckResult {
+                name: "Clippy".to_string(),
+                status: CheckStatus::Skipped,
+                duration: Duration::ZERO,
+                output: NO_TESTS_RELATED_TO_THE_CHANGE.to_string(),
+                cached: false,
+                provenance: prov(ExecutedScope::NothingSelected),
+            },
+        ];
+
+        let config = test_config();
+        let ctx = skip_as_zero_ctx(coverage_delta(0, 0, None));
+        let target = ResolvedRef {
+            name: "feature/scope".to_string(),
+            commit_id: "deadbeef".to_string(),
+            is_remote: false,
+        };
+        let bases = vec![ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "cafebabe".to_string(),
+            is_remote: false,
+        }];
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        generate(&ReportInput {
+            dir: tmp.path(),
+            config: &config,
+            diffs: &[],
+            checks: &checks,
+            resolved_target: &target,
+            resolved_bases: &bases,
+            ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
+            run_started_at: "2026-12-20T00:00:00Z",
+            heuristics: None,
+            regression: None,
+            coverage_history: None,
+            provenance: &ProvenanceConsistency::default(),
+            scope: None,
+        })
+        .expect("generate report.json");
+
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("report.json")).expect("read report.json"),
+        )
+        .expect("parse report.json");
+
+        let check_rows = report["checks"].as_array().expect("checks array");
+        assert_eq!(check_rows[0]["id"], "cargo_test");
+        assert_eq!(check_rows[0]["execution_state"], "skipped");
+        assert_eq!(check_rows[1]["id"], "clippy");
+        assert_eq!(check_rows[1]["execution_state"], "unknown");
+
+        let skipped_rows = report["checks_skipped"]
+            .as_array()
+            .expect("checks_skipped array");
+        assert_eq!(skipped_rows[0]["id"], "cargo_test");
+        assert_eq!(skipped_rows[0]["execution_state"], "skipped");
+        assert_eq!(skipped_rows[1]["id"], "clippy");
+        assert_eq!(skipped_rows[1]["execution_state"], "unknown");
     }
 }

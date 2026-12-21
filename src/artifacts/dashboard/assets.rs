@@ -1560,6 +1560,7 @@ body.author-mode .section-noise  { display: none; }
 }
 .trends-pass { color: var(--pass); font-weight: 700; }
 .trends-fail { color: var(--block); font-weight: 700; }
+.trends-warn { color: var(--warn); font-weight: 700; }
 .trends-indicator {
     font-size: 12px;
     font-weight: 600;

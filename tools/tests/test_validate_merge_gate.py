@@ -716,6 +716,107 @@ class QualityStatusAndChecksSummaryContractTests(unittest.TestCase):
             issues,
         )
 
+    def test_unhashable_quality_status_returns_validation_error_instead_of_type_error(
+        self,
+    ) -> None:
+        for bad_value in ([], {}):
+            with self.subTest(quality_status=bad_value):
+                gate = self.zero_executed_gate()
+                gate["decision"]["quality_status"] = bad_value
+                issues = self.issues(gate)
+                self.assertTrue(
+                    any("decision.quality_status must be one of" in issue for issue in issues),
+                    issues,
+                )
+
+    def test_ignored_unavailable_skip_does_not_block_passed_quality_status(self) -> None:
+        for exec_state, outcome, reason in (
+            ("unavailable", "unavailable", "semgrep not installed"),
+            ("unknown", "unknown", "custom ignored skip"),
+        ):
+            with self.subTest(execution_state=exec_state):
+                gate = self.zero_executed_gate()
+                gate["checks"] = [
+                    {
+                        "id": "semgrep_scan",
+                        "name": "Semgrep scan",
+                        "status": "skipped",
+                        "execution_state": exec_state,
+                        "outcome": outcome,
+                        "class": "SKIP",
+                        "severity": "ignore",
+                        "policy_conclusion": "satisfied",
+                        "confidence_impact": "complete",
+                        "merge_impact": "approve",
+                        "blocking": False,
+                        "duration_secs": 0.0,
+                        "cached": None,
+                        "reason": reason,
+                        "evidence": reason,
+                        "log": None,
+                    },
+                ]
+                gate["checks_summary"] = {
+                    "executed": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "warned": 0,
+                    "skipped": 1,
+                    "total": 1,
+                }
+                gate["decision"].update(
+                    {
+                        "verdict": "PASS",
+                        "allow_merge": True,
+                        "analysis_status": "complete",
+                        "merge_recommendation": "approve",
+                        "policy_allow_merge": True,
+                        "enforcement_disposition": "clean",
+                        "quality_status": "passed",
+                        "quality_pass": True,
+                    }
+                )
+                self.assertEqual(self.issues(gate), [])
+
+                # Adding a degraded/incomplete skip still rejects quality_status=passed.
+                degraded = copy.deepcopy(gate)
+                degraded["checks"].append(
+                    {
+                        "id": "cargo",
+                        "name": "Cargo check",
+                        "status": "skipped",
+                        "execution_state": "skipped",
+                        "outcome": "skipped",
+                        "class": "SKIP",
+                        "severity": "warn",
+                        "policy_conclusion": "advisory",
+                        "confidence_impact": "degraded",
+                        "merge_impact": "review_required",
+                        "blocking": False,
+                        "duration_secs": 0.0,
+                        "cached": None,
+                        "reason": "fast remote-only preset",
+                        "evidence": "fast remote-only preset",
+                        "log": None,
+                    }
+                )
+                degraded["checks_summary"]["skipped"] = 2
+                degraded["checks_summary"]["total"] = 2
+                degraded["decision"].update(
+                    {
+                        "verdict": "CONDITIONAL",
+                        "allow_merge": False,
+                        "analysis_status": "degraded",
+                        "merge_recommendation": "review_required",
+                        "enforcement_disposition": "review_required",
+                    }
+                )
+                issues = self.issues(degraded)
+                self.assertTrue(
+                    any("zero checks executed" in issue for issue in issues),
+                    issues,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

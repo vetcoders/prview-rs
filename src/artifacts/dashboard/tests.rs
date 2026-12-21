@@ -1068,6 +1068,7 @@ fn test_delta_section_shows_improvement() {
         findings_before: 3,
         breaking_before: Some(0),
         quality_pass_before: false,
+        quality_status_before: None,
     });
     let checks = mock_checks(); // 1 passed, 0 failed
     let html = build_delta_section(&ctx, &checks);
@@ -1092,6 +1093,7 @@ fn test_delta_section_shows_regression() {
         findings_before: 0,
         breaking_before: Some(0),
         quality_pass_before: true,
+        quality_status_before: None,
     });
     let checks = vec![CheckResult {
         name: "cargo check".into(),
@@ -1220,6 +1222,7 @@ fn review80_round2_api_observation_delta_is_neutral_for_legacy_relocations() {
             findings_before: 0,
             breaking_before: Some(before),
             quality_pass_before: true,
+            quality_status_before: None,
         });
         if relocated {
             ctx.breaking.push(BreakingFinding {
@@ -2423,5 +2426,55 @@ fn quality_status_badges_render_not_evaluated_and_incomplete_honestly() {
         }
         assert!(header.contains("badge-warning"), "{header}");
         assert!(card.contains("mdb-hold"), "{card}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn delta_section_preserves_previous_not_evaluated_and_incomplete_and_legacy_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let previous = temp.path().join("20261220-100000");
+    let current = temp.path().join("20261220-110000");
+    fs::create_dir(&previous).unwrap();
+    fs::create_dir(&current).unwrap();
+    std::os::unix::fs::symlink("20261220-100000", temp.path().join("latest")).unwrap();
+
+    for (gate_json, expected_before, forbidden_before) in [
+        (
+            json!({"quality_pass": false, "quality_status": "not_evaluated"}),
+            r#"<span style="color:var(--warn)">NOT EVALUATED</span>&#x2192;<span class="green">PASS</span>"#,
+            r#"<span class="red">FAIL</span>"#,
+        ),
+        (
+            json!({"quality_pass": false, "quality_status": "incomplete"}),
+            r#"<span style="color:var(--warn)">INCOMPLETE</span>&#x2192;<span class="green">PASS</span>"#,
+            r#"<span class="red">FAIL</span>"#,
+        ),
+        (
+            json!({"quality_pass": false}),
+            r#"<span class="red">FAIL</span>&#x2192;<span class="green">PASS</span>"#,
+            "NOT EVALUATED",
+        ),
+    ] {
+        fs::write(
+            previous.join("report.json"),
+            json!({"gate": gate_json, "checks": []}).to_string(),
+        )
+        .unwrap();
+
+        let mut ctx = mock_ctx();
+        ctx.quality_status = crate::artifacts::QualityEvaluationStatus::Passed;
+        ctx.quality_pass = true;
+        ctx.previous_run = super::super::load_previous_run_delta(&current);
+
+        let html = build_delta_section(&ctx, &[]);
+        assert!(
+            html.contains(expected_before),
+            "expected `{expected_before}` in:\n{html}"
+        );
+        assert!(
+            !html.contains(forbidden_before),
+            "did not expect `{forbidden_before}` in:\n{html}"
+        );
     }
 }

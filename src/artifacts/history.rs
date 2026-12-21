@@ -223,6 +223,10 @@ pub(crate) fn load_previous_run_delta(out_dir: &Path) -> Option<PreviousRunDelta
     // Extract fields defensively
     let gate = json.get("gate")?;
     let quality_pass_before = gate.get("quality_pass")?.as_bool()?;
+    let quality_status_before = gate
+        .get("quality_status")
+        .and_then(|v| v.as_str())
+        .and_then(QualityEvaluationStatus::from_str_opt);
 
     let checks_arr = json.get("checks")?.as_array()?;
     let checks_passed_before = checks_arr
@@ -271,6 +275,7 @@ pub(crate) fn load_previous_run_delta(out_dir: &Path) -> Option<PreviousRunDelta
         findings_before,
         breaking_before,
         quality_pass_before,
+        quality_status_before,
     })
 }
 
@@ -323,6 +328,10 @@ pub(crate) fn load_run_history(out_dir: &Path, max_runs: usize) -> Vec<Historica
 
             let gate = json.get("gate")?;
             let quality_pass = gate.get("quality_pass")?.as_bool()?;
+            let quality_status = gate
+                .get("quality_status")
+                .and_then(|v| v.as_str())
+                .and_then(QualityEvaluationStatus::from_str_opt);
 
             let checks_arr = json.get("checks")?.as_array()?;
             let checks_passed = checks_arr
@@ -354,6 +363,7 @@ pub(crate) fn load_run_history(out_dir: &Path, max_runs: usize) -> Vec<Historica
                 checks_failed,
                 checks_warned,
                 quality_pass,
+                quality_status,
                 findings_count,
             })
         })
@@ -838,6 +848,75 @@ mod dogfood_tests {
             tests
                 .coverage_delta
                 .is_some_and(|delta| (delta + 0.8).abs() < 1e-9)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn historical_loaders_preserve_quality_status_with_legacy_bool_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        previous_run_dir(
+            temp.path(),
+            "20261220-090000",
+            json!({
+                "gate": {"quality_pass": false},
+                "checks": []
+            }),
+        );
+        previous_run_dir(
+            temp.path(),
+            "20261220-100000",
+            json!({
+                "gate": {"quality_pass": false, "quality_status": "not_evaluated"},
+                "checks": []
+            }),
+        );
+        previous_run_dir(
+            temp.path(),
+            "20261220-110000",
+            json!({
+                "gate": {"quality_pass": false, "quality_status": "incomplete"},
+                "checks": []
+            }),
+        );
+        let current = temp.path().join("20261220-120000");
+        fs::create_dir_all(&current).unwrap();
+        std::os::unix::fs::symlink("20261220-110000", temp.path().join("latest")).unwrap();
+
+        let delta = load_previous_run_delta(&current).expect("delta");
+        assert!(!delta.quality_pass_before);
+        assert_eq!(
+            delta.quality_status_before,
+            Some(QualityEvaluationStatus::Incomplete)
+        );
+        assert_eq!(
+            delta.effective_quality_status_before(),
+            QualityEvaluationStatus::Incomplete
+        );
+
+        let history = load_run_history(&current, 10);
+        assert_eq!(history.len(), 3);
+        // Newest first: incomplete, not_evaluated, legacy false (no quality_status).
+        assert_eq!(
+            history[0].quality_status,
+            Some(QualityEvaluationStatus::Incomplete)
+        );
+        assert_eq!(
+            history[0].effective_quality_status(),
+            QualityEvaluationStatus::Incomplete
+        );
+        assert_eq!(
+            history[1].quality_status,
+            Some(QualityEvaluationStatus::NotEvaluated)
+        );
+        assert_eq!(
+            history[1].effective_quality_status(),
+            QualityEvaluationStatus::NotEvaluated
+        );
+        assert_eq!(history[2].quality_status, None);
+        assert_eq!(
+            history[2].effective_quality_status(),
+            QualityEvaluationStatus::Failed
         );
     }
 }

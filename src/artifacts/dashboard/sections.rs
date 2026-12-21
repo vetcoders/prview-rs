@@ -602,18 +602,14 @@ pub(super) fn build_delta_section(ctx: &DashboardContext, checks: &[CheckResult]
 
     // Quality pass status change
     {
+        let before_status = prev.effective_quality_status_before();
         let current_status = ctx.effective_quality_status();
-        let class = match (prev.quality_pass_before, ctx.quality_pass) {
+        let class = match (before_status.is_pass(), current_status.is_pass()) {
             (false, true) => "delta-better",
             (true, false) => "delta-worse",
             _ => "delta-same",
         };
-        let before = if prev.quality_pass_before {
-            r#"<span class="green">PASS</span>"#
-        } else {
-            r#"<span class="red">FAIL</span>"#
-        };
-        let after = match current_status {
+        let format_status_span = |status: crate::artifacts::QualityEvaluationStatus| match status {
             crate::artifacts::QualityEvaluationStatus::Passed => {
                 r#"<span class="green">PASS</span>"#
             }
@@ -625,6 +621,8 @@ pub(super) fn build_delta_section(ctx: &DashboardContext, checks: &[CheckResult]
                 r#"<span style="color:var(--warn)">INCOMPLETE</span>"#
             }
         };
+        let before = format_status_span(before_status);
+        let after = format_status_span(current_status);
         let _ = write!(
             badges,
             r#"<span class="delta-badge {cls}"><span class="delta-label" data-i18n="label.quality">Quality</span> {before}&#x2192;{after}</span>"#,
@@ -723,15 +721,19 @@ pub(super) fn build_trends_section(ctx: &DashboardContext) -> String {
         } else {
             "trends-row"
         };
-        let quality_icon = if run.quality_pass {
-            "&#x2713;"
-        } else {
-            "&#x2717;"
-        };
-        let quality_class = if run.quality_pass {
-            "trends-pass"
-        } else {
-            "trends-fail"
+        let (quality_class, quality_icon, quality_title) = match run.effective_quality_status() {
+            crate::artifacts::QualityEvaluationStatus::Passed => {
+                ("trends-pass", "&#x2713;", "PASS")
+            }
+            crate::artifacts::QualityEvaluationStatus::Failed => {
+                ("trends-fail", "&#x2717;", "FAIL")
+            }
+            crate::artifacts::QualityEvaluationStatus::NotEvaluated => {
+                ("trends-warn", "NOT EVALUATED", "NOT EVALUATED")
+            }
+            crate::artifacts::QualityEvaluationStatus::Incomplete => {
+                ("trends-warn", "INCOMPLETE", "INCOMPLETE")
+            }
         };
 
         // Format timestamp: "20260302-143022" -> "03-02 14:30"
@@ -754,7 +756,7 @@ pub(super) fn build_trends_section(ctx: &DashboardContext) -> String {
 <td><span class="trends-bar trends-bar-pass" style="width:{passed_pct}%"></span> <span class="trends-val">{passed}</span></td>
 <td><span class="trends-bar trends-bar-fail" style="width:{failed_pct}%"></span> <span class="trends-val">{failed}</span></td>
 <td><span class="trends-bar trends-bar-warn" style="width:{warned_pct}%"></span> <span class="trends-val">{warned}</span></td>
-<td class="{quality_class}">{quality_icon}</td>
+<td class="{quality_class}" title="{quality_title}">{quality_icon}</td>
 <td><span class="trends-val">{findings}</span></td>
 </tr>"#,
             row_class = row_class,
@@ -767,6 +769,7 @@ pub(super) fn build_trends_section(ctx: &DashboardContext) -> String {
             warned_pct = warned_pct,
             warned = run.checks_warned,
             quality_class = quality_class,
+            quality_title = quality_title,
             quality_icon = quality_icon,
             findings = run.findings_count,
         );
