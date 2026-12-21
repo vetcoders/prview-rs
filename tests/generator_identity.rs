@@ -46,6 +46,58 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+fn read_zip_entry(archive: &mut zip::ZipArchive<fs::File>, relative: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    archive
+        .by_name(relative)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+fn assert_manifest_matches_bytes(
+    manifest: &Value,
+    source: &str,
+    mut read: impl FnMut(&str) -> Vec<u8>,
+) {
+    for entry in manifest["files"].as_array().unwrap() {
+        let relative = entry["path"].as_str().unwrap().replace('\\', "/");
+        let bytes = read(&relative);
+        assert_eq!(
+            entry["sha256"],
+            format!("{:x}", Sha256::digest(&bytes)),
+            "{source} manifest hash for {relative}"
+        );
+        assert_eq!(
+            entry["size"],
+            bytes.len(),
+            "{source} manifest size for {relative}"
+        );
+    }
+}
+
+fn assert_portable_cwds(value: &Value) -> usize {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .map(|(key, value)| {
+                if key == "cwd" {
+                    assert_eq!(
+                        value, "reviewed-repository (local; not included)",
+                        "ZIP must redact an absolute check cwd"
+                    );
+                    1
+                } else {
+                    assert_portable_cwds(value)
+                }
+            })
+            .sum(),
+        Value::Array(values) => values.iter().map(assert_portable_cwds).sum(),
+        _ => 0,
+    }
+}
+
 fn generate_pack(repo: &Path, pack: &Path, spoof: bool) -> Value {
     let environment = support::ContractEnvironment::new();
     let mut command = environment.command();
@@ -143,30 +195,44 @@ fn generator_identity_survives_runtime_spoof_reviewed_checkout_and_zip_export() 
     let copied_zip = exports.path().join("copied-artifacts.zip");
     fs::copy(first_pack.join("artifacts.zip"), &copied_zip).unwrap();
     let mut archive = zip::ZipArchive::new(fs::File::open(copied_zip).unwrap()).unwrap();
-    let manifest = read_json(&first_pack.join("00_summary/MANIFEST.json"));
-    for relative in [
-        "report.json",
-        "00_summary/RUN.json",
-        "00_summary/system_meta.txt",
-    ] {
-        let mut bytes = Vec::new();
-        archive
-            .by_name(relative)
-            .unwrap()
-            .read_to_end(&mut bytes)
-            .unwrap();
+    let local_manifest = read_json(&first_pack.join("00_summary/MANIFEST.json"));
+    assert_manifest_matches_bytes(&local_manifest, "local", |relative| {
+        fs::read(first_pack.join(relative)).unwrap()
+    });
+
+    let zip_report: Value =
+        serde_json::from_slice(&read_zip_entry(&mut archive, "report.json")).unwrap();
+    let zip_runner: Value =
+        serde_json::from_slice(&read_zip_entry(&mut archive, "00_summary/RUN.json")).unwrap();
+    let zip_manifest: Value =
+        serde_json::from_slice(&read_zip_entry(&mut archive, "00_summary/MANIFEST.json")).unwrap();
+
+    for field in IDENTITY_FIELDS {
         assert_eq!(
-            bytes,
-            fs::read(first_pack.join(relative)).unwrap(),
-            "ZIP {relative}"
+            tool[field], zip_report["meta"]["tool"][field],
+            "ZIP report generator {field}"
         );
-        let entry = manifest["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["path"].as_str().unwrap().replace('\\', "/") == relative)
-            .unwrap();
-        assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&bytes)));
-        assert_eq!(entry["size"], bytes.len());
+        assert_eq!(
+            tool[field], zip_runner["runner"][field],
+            "ZIP RUN generator {field}"
+        );
     }
+    assert_eq!(
+        zip_runner["repo"]["root"],
+        "reviewed-repository (local; not included)"
+    );
+    assert_eq!(zip_runner["artifacts_root"], ".");
+    assert!(
+        assert_portable_cwds(&zip_report) > 0,
+        "ZIP report should contain at least one redacted check cwd"
+    );
+
+    assert_eq!(
+        read_zip_entry(&mut archive, "00_summary/system_meta.txt"),
+        fs::read(first_pack.join("00_summary/system_meta.txt")).unwrap(),
+        "ZIP preserves unaffected system metadata byte-for-byte"
+    );
+    assert_manifest_matches_bytes(&zip_manifest, "ZIP", |relative| {
+        read_zip_entry(&mut archive, relative)
+    });
 }
