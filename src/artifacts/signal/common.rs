@@ -502,7 +502,7 @@ pub(crate) fn parse_git_path_token(input: &mut &str) -> Option<String> {
     None
 }
 
-fn is_js_ts_path(path: &str) -> bool {
+pub(super) fn is_js_ts_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
         .iter()
