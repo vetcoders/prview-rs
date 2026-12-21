@@ -176,6 +176,33 @@ fn rust_panic_lines(content: &str) -> HashSet<usize> {
     hits
 }
 
+/// Whether `code` begins a `#[cfg(test)]` item whose boundary is `;`, rather
+/// than a body-opening `{`. Braces in grouped imports and const expressions
+/// are syntax inside that item, not the start of a test block.
+fn is_cfg_test_semicolon_item(code: &str) -> bool {
+    let mut item = code.trim_start();
+    if let Some(after_pub) = item.strip_prefix("pub")
+        && after_pub
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || ch == '(')
+    {
+        item = after_pub.trim_start();
+        if let Some(after_visibility) = item.strip_prefix('(').and_then(|rest| rest.split_once(')'))
+        {
+            item = after_visibility.1.trim_start();
+        }
+    }
+
+    ["use", "const", "static", "type", "extern"]
+        .iter()
+        .any(|keyword| {
+            item.strip_prefix(keyword)
+                .and_then(|after| after.chars().next())
+                .is_some_and(|ch| ch.is_whitespace())
+        })
+}
+
 /// Build a set of 1-indexed line numbers that fall inside Rust test items.
 ///
 /// Used by `generate_pattern_scan` to correctly classify additions inside
@@ -187,6 +214,7 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
     let mut in_test_block = false;
     let mut in_test_fn = false;
     let mut pending_cfg_test = false;
+    let mut pending_cfg_test_semicolon_item = false;
     let mut pending_test_fn = false;
     let mut brace_depth: i32 = 0;
     let mut test_block_start: i32 = 0;
@@ -211,32 +239,47 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
             pending_test_fn = true;
         }
 
-        for ch in trimmed.chars() {
-            match ch {
-                '{' => {
-                    brace_depth += 1;
-                    if pending_cfg_test {
-                        in_test_block = true;
-                        test_block_start = brace_depth;
-                        pending_cfg_test = false;
+        if pending_cfg_test && is_cfg_test_semicolon_item(trimmed) {
+            // `#[cfg(test)] use std::{...};` and `const X: _ = {...};` can
+            // contain braces before their semicolon. They are test-only items,
+            // but they must not turn the next production body into a test block.
+            pending_cfg_test_semicolon_item = true;
+        }
+
+        if pending_cfg_test_semicolon_item {
+            is_test_line = true;
+            if trimmed.ends_with(';') {
+                pending_cfg_test = false;
+                pending_cfg_test_semicolon_item = false;
+            }
+        } else {
+            for ch in trimmed.chars() {
+                match ch {
+                    '{' => {
+                        brace_depth += 1;
+                        if pending_cfg_test {
+                            in_test_block = true;
+                            test_block_start = brace_depth;
+                            pending_cfg_test = false;
+                        }
+                        if pending_test_fn {
+                            in_test_fn = true;
+                            test_fn_start = brace_depth;
+                            pending_test_fn = false;
+                        }
+                        is_test_line |= in_test_block || in_test_fn;
                     }
-                    if pending_test_fn {
-                        in_test_fn = true;
-                        test_fn_start = brace_depth;
-                        pending_test_fn = false;
+                    '}' => {
+                        brace_depth -= 1;
+                        if in_test_block && brace_depth < test_block_start {
+                            in_test_block = false;
+                        }
+                        if in_test_fn && brace_depth < test_fn_start {
+                            in_test_fn = false;
+                        }
                     }
-                    is_test_line |= in_test_block || in_test_fn;
+                    _ => {}
                 }
-                '}' => {
-                    brace_depth -= 1;
-                    if in_test_block && brace_depth < test_block_start {
-                        in_test_block = false;
-                    }
-                    if in_test_fn && brace_depth < test_fn_start {
-                        in_test_fn = false;
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -761,6 +804,44 @@ fn after() { x.unwrap(); }
         let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
         // unwrap() after `mod tests;` is production code
         assert!(parsed["prod_hits"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_semicolon_items_end_before_production_code() {
+        // A guarded semicolon item can contain braces, but its boundary is the
+        // semicolon. Its cfg marker must not leak into the later production fn.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+pub(crate) use std::{sync::atomic::AtomicUsize, sync::Arc};
+#[cfg(test)]
+const TEST_VALUE: () = { panic!("cfg_item_marker") };
+#[cfg(test)]
+type TestAlias = [u8; { 4 }];
+#[cfg(test)]
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+pub fn production() { panic!("production_marker"); }
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1);
+        assert_eq!(panic_entry["test_count"], 1);
+        assert_eq!(parsed["prod_hits"], 1);
+        assert_eq!(parsed["test_hits"], 1);
     }
 
     #[test]
