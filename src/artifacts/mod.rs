@@ -349,6 +349,36 @@ fn heuristics_provenance(
     })
 }
 
+/// Derive the canonical check status for `heuristics_loctree` from measured
+/// counts and any baseline net-count delta.
+///
+/// Net-count comparisons do not compare individual finding identities
+/// (`finding_identities_compared: false`); that scope limit is recorded
+/// explicitly in `loctree_evidence` and `diagnostic_note`, never escalated to
+/// `warnings` when a baseline comparison shows improvement or no regression.
+fn heuristics_gate_status(
+    total_files: usize,
+    dead_exports: usize,
+    circular_imports: usize,
+    regression: Option<&crate::heuristics::HeuristicsRegression>,
+) -> crate::checks::CheckStatus {
+    use crate::checks::CheckStatus;
+
+    if total_files == 0 {
+        CheckStatus::Skipped
+    } else if let Some(reg) = regression.filter(|reg| has_measured_baseline(reg)) {
+        if reg.regression_detected {
+            CheckStatus::Warnings
+        } else {
+            CheckStatus::Passed
+        }
+    } else if dead_exports > 0 || circular_imports > 0 {
+        CheckStatus::Warnings
+    } else {
+        CheckStatus::Passed
+    }
+}
+
 /// Build a synthetic CheckResult for heuristics_loctree so it appears in
 /// report.json checks[] and dashboard checks table alongside real checks.
 pub(super) fn build_heuristics_check(
@@ -368,17 +398,33 @@ pub(super) fn build_heuristics_check(
             let cycles = loctree.cycles.len();
             let parrots = loctree.twins.dead_parrots.len();
             let twins = loctree.twins.exact_twins.len();
-            let status = if heuristics.summary.total_files == 0 {
-                CheckStatus::Skipped
-            } else if dead > 0 || cycles > 0 {
-                CheckStatus::Warnings
-            } else {
-                CheckStatus::Passed
-            };
+            let status = heuristics_gate_status(
+                heuristics.summary.total_files,
+                dead,
+                cycles,
+                heuristics.regression.as_ref(),
+            );
             let output = if status == CheckStatus::Skipped {
                 format!(
                     "no files scanned; dead_exports={}, cycles={}, unused_symbols={}, exact_twins={}, total_files=0, total_loc={}",
                     dead, cycles, parrots, twins, loctree.stats.total_loc
+                )
+            } else if let Some(reg) = heuristics
+                .regression
+                .as_ref()
+                .filter(|reg| has_measured_baseline(reg))
+            {
+                format!(
+                    "dead_exports={}, cycles={}, unused_symbols={}, exact_twins={}, total_files={}, total_loc={}, net_deltas=(dead_exports={:+}, cycles={:+}, unused_symbols={:+}), finding_identities_compared=false",
+                    dead,
+                    cycles,
+                    parrots,
+                    twins,
+                    loctree.stats.total_files,
+                    loctree.stats.total_loc,
+                    reg.dead_exports_delta,
+                    reg.cycles_delta,
+                    reg.unused_symbols_delta(),
                 )
             } else {
                 format!(
@@ -1951,7 +1997,7 @@ fn generate_metadata(
 
     content.push_str(&format!(
         "PR_URL: {}\n\n",
-        config.pr_url.as_deref().unwrap_or("n/a")
+        sanitize_pr_url(config.pr_url.as_deref()).unwrap_or("n/a")
     ));
 
     // Identity exists even when generate_diffs omitted every comparison.
@@ -2126,14 +2172,10 @@ fn generate_heuristics_gate_result(
         let dead = h.summary.dead_exports;
         let cycles = h.summary.circular_imports;
         let unused_symbols = h.summary.dead_parrots;
-        if h.summary.total_files == 0 {
-            // Consistent with MERGE_GATE and dashboard: zero-file scan = SKIP
-            ("skipped", "SKIP", dead, cycles, unused_symbols)
-        } else if dead > 0 || cycles > 0 {
-            ("warnings", "INFO", dead, cycles, unused_symbols)
-        } else {
-            ("passed", "PASS", dead, cycles, unused_symbols)
-        }
+        let check_status =
+            heuristics_gate_status(h.summary.total_files, dead, cycles, h.regression.as_ref());
+        let class = gate_class_to_str(gate_class_for_check(check_status));
+        (check_status.as_str(), class, dead, cycles, unused_symbols)
     } else {
         ("skipped", "SKIP", 0, 0, 0)
     };
@@ -2149,6 +2191,7 @@ fn generate_heuristics_gate_result(
         "unused_symbols": unused_symbols,
         "cached": false,
         "evidence_scope": loctree_evidence(heuristics),
+        "diagnostic_note": loctree_comparison_note(heuristics),
     });
 
     if let Some(h) = heuristics {
@@ -2177,7 +2220,7 @@ fn generate_heuristics_gate_result(
         }
         if let Some(ref reg) = h.regression {
             text.push_str(&format!(
-                "\nRegression (base {} → target {}):\n  Dead exports delta: {:+}\n  Cycles delta: {:+}\n  Unused symbols delta: {:+}\n  Regression: {} | Improvement: {}\n",
+                "\nRegression (base {} → target {}):\n  Dead exports delta: {:+}\n  Cycles delta: {:+}\n  Unused symbols delta: {:+}\n  Regression: {} | Improvement: {}\n  Finding identities compared: no (net count comparison only)\n",
                 &reg.base_sha[..7.min(reg.base_sha.len())],
                 &reg.target_sha[..7.min(reg.target_sha.len())],
                 reg.dead_exports_delta,
@@ -2186,6 +2229,11 @@ fn generate_heuristics_gate_result(
                 if reg.regression_detected { "YES" } else { "no" },
                 if reg.improvement_detected { "YES" } else { "no" },
             ));
+            if !has_measured_baseline(reg) {
+                text.push_str("  Baseline comparison: unavailable (baseline scan unmeasured)\n");
+            }
+        } else {
+            text.push_str("Finding identities compared: no (baseline comparison unavailable)\n");
         }
         text
     } else {
@@ -2517,7 +2565,7 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         },
         "repo": {
             "root": config.repo_root.display().to_string(),
-            "pr_url": config.pr_url.as_deref().unwrap_or(""),
+            "pr_url": sanitize_pr_url(config.pr_url.as_deref()).unwrap_or(""),
             "pr_number": config.pr_number,
             "gh_repo": config.gh_repo.as_deref().unwrap_or(""),
         },
@@ -2733,7 +2781,7 @@ fn generate_git_meta(
 
     content.push_str(&format!("head_commit: {}\n", resolved_target.commit_id));
 
-    if let Some(ref pr_url) = config.pr_url {
+    if let Some(pr_url) = sanitize_pr_url(config.pr_url.as_deref()) {
         content.push_str(&format!("pr_url: {}\n", pr_url));
     }
     if let Some(ref gh_repo) = config.gh_repo {

@@ -287,16 +287,32 @@ pub(crate) fn extract_cargo_audit_root_cause(output: &str) -> Option<RootCause> 
         });
     }
 
-    let vuln_line = output
-        .lines()
-        .find(|l| l.contains("vulnerabilit") || l.contains("RUSTSEC"));
+    if let Some(infra) = classify_cargo_audit_infra_failure(output) {
+        let evidence = cargo_audit_diagnostic_line(output);
+        return Some(match infra {
+            CargoAuditInfraKind::AdvisoryDatabaseUnavailable => RootCause {
+                cause: "Cargo audit scanner unavailable: failed to fetch or load the RustSec advisory database (audit result unknown)".into(),
+                evidence,
+                hint: "Verify network connectivity or local RustSec advisory-db availability and inspect `20_quality/cargo_audit.log`; retry once the scanner database is reachable.".into(),
+            },
+            CargoAuditInfraKind::UnreadableReport => RootCause {
+                cause: "Cargo audit did not produce a readable advisory report (audit result unknown)".into(),
+                evidence,
+                hint: "Inspect `20_quality/cargo_audit.log` and verify cargo-audit, `Cargo.lock`, and advisory database availability.".into(),
+            },
+        });
+    }
+
+    let vuln_line = cargo_audit_plain_text_vulnerability_line(output);
     let advisory = output.lines().find(|l| l.contains("RUSTSEC-"));
 
     Some(RootCause {
         cause: vuln_line
+            .or(advisory)
             .unwrap_or("Security vulnerabilities found")
+            .trim()
             .to_string(),
-        evidence: advisory.unwrap_or("").to_string(),
+        evidence: advisory.unwrap_or("").trim().to_string(),
         hint: "Run cargo audit fix or update affected dependencies".into(),
     })
 }
@@ -646,5 +662,95 @@ mod tests {
         assert!(summary.contains("AssertionError: unexpected message"));
         assert!(!summary.contains("PASSED"));
         assert!(!summary.contains("test session starts"));
+    }
+
+    #[test]
+    fn cargo_audit_db_fetch_failure_reports_scanner_unavailability_without_vuln_copy() {
+        let output = "\nerror: couldn't fetch advisory database: git operation failed: An IO error occurred when talking to the server\n\
+Caused by:\n  -> An IO error occurred when talking to the server\n  -> error sending request for url (https://127.0.0.1:1/nonexistent.git/info/refs?service=git-upload-pack)\n";
+        let check = CheckResult {
+            name: "Cargo audit".to_string(),
+            status: CheckStatus::Failed,
+            duration: std::time::Duration::from_secs(1),
+            output: output.to_string(),
+            cached: false,
+            provenance: None,
+        };
+
+        let rc = extract_root_cause(&check).expect("root cause for cargo audit infra failure");
+        assert!(
+            rc.cause.contains("unavailable") && rc.cause.contains("unknown"),
+            "expected unavailable/unknown cause, got: {}",
+            rc.cause
+        );
+        assert!(
+            rc.evidence.contains("couldn't fetch advisory database"),
+            "expected DB fetch error evidence, got: {}",
+            rc.evidence
+        );
+        assert!(!rc.cause.contains("Security vulnerabilities found"));
+        assert!(!rc.hint.contains("cargo audit fix"));
+        assert!(!rc.hint.contains("update affected dependencies"));
+    }
+
+    #[test]
+    fn cargo_audit_json_error_and_unreadable_output_never_claim_vulnerabilities() {
+        for output in [
+            r#"{"error":"database unavailable"}"#,
+            "error: error loading advisory database: I/O operation failed: No such file or directory",
+            r#"{"vulnerabilities":{"found":false,"count":0,"list":[]}}"#,
+            "cargo audit failed before producing JSON",
+            "",
+        ] {
+            let check = CheckResult {
+                name: "Cargo audit".to_string(),
+                status: CheckStatus::Failed,
+                duration: std::time::Duration::from_secs(1),
+                output: output.to_string(),
+                cached: false,
+                provenance: None,
+            };
+            let rc = extract_root_cause(&check).expect("root cause");
+            assert!(
+                rc.cause.contains("unknown") || rc.cause.contains("unavailable"),
+                "expected unknown/unavailable cause for {output:?}, got: {}",
+                rc.cause
+            );
+            assert!(!rc.cause.contains("Security vulnerabilities found"));
+            assert!(!rc.hint.contains("cargo audit fix"));
+        }
+    }
+
+    #[test]
+    fn cargo_audit_real_vulnerabilities_still_report_advisories_and_remediation() {
+        let output = r#"{
+  "vulnerabilities": {
+    "found": true,
+    "count": 1,
+    "list": [
+      {
+        "advisory": {
+          "id": "RUSTSEC-2024-0001",
+          "title": "Unsound transmute in example crate",
+          "cvss": { "score": 9.8 }
+        },
+        "package": { "name": "example-crate", "version": "0.3.1" },
+        "versions": { "patched": [">=0.3.2"] }
+      }
+    ]
+  }
+}"#;
+        let check = CheckResult {
+            name: "Cargo audit".to_string(),
+            status: CheckStatus::Failed,
+            duration: std::time::Duration::from_secs(1),
+            output: output.to_string(),
+            cached: false,
+            provenance: None,
+        };
+        let rc = extract_root_cause(&check).expect("root cause");
+        assert!(rc.cause.contains("1 security advisory"));
+        assert!(rc.evidence.contains("RUSTSEC-2024-0001"));
+        assert!(rc.hint.contains("cargo update"));
     }
 }
