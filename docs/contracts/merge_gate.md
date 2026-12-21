@@ -1428,9 +1428,18 @@ compatibility caveat.
   already included in the legacy matched total; it does not reweight the ratio.
 - `loctree_evidence.scope` is `whole_repository`. `comparison_kind` is
   `net_count_delta` or `not_available`; `net_counts_unchanged` is nullable.
-  `finding_identities_compared` is false. The same-count result must never be
-  interpreted as proof that every finding pre-existed. The raw warning and
-  gate impact are retained even when all net count deltas are zero.
+  `finding_identities_compared` is false: net count deltas never claim that
+  individual finding identities were compared. When a measured baseline
+  comparison (`net_count_delta` with `base_scanned_files > 0`) records
+  `regression_detected: false` (net improvement or zero net count delta),
+  `heuristics_loctree` emits `status: "passed"` / `class: "PASS"` in
+  `20_quality/heuristics_loctree.result.json` and `MERGE_GATE.json` (with
+  `diagnostic_note` and `loctree_evidence.finding_identities_compared: false`
+  preserving the uncompared-identities diagnostic without raising a warning or
+  review signal). When `regression_detected: true` or when baseline comparison
+  is `not_available` with `dead_exports > 0` or `circular_imports > 0`,
+  `heuristics_loctree` emits `status: "warnings"` / `class: "INFO"` and retains
+  its warning caveat.
 
 `report.json` 3.2 publishes the same `security_scope`/`loctree_evidence` and
 flattens coverage metadata into `quality.coverage`. Legacy `measured`,

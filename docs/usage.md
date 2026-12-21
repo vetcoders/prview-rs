@@ -1609,8 +1609,14 @@ For example, 25/41 (60%, truncated) includes any declared weak matches. It is
 not measured line/branch coverage or proof of tested behavior. The report names
 the method and weak count while keeping legacy JSON fields compatible.
 
-Loctree warnings describe the whole analyzed repository. Zero net count deltas
-do not establish identical finding sets and do not automatically produce PASS.
+Loctree counts describe the whole analyzed repository, and
+`finding_identities_compared: false` records that net count deltas do not
+compare individual finding identities. When a measured baseline comparison shows
+no metric regression (`regression_detected: false`, including net improvements),
+`heuristics_loctree` reports `passed`/`PASS` without raising a warning caveat
+while keeping the uncompared-identities diagnostic explicit; true metric
+regressions (`regression_detected: true`) and runs without a baseline that find
+dead exports or circular imports still emit `warnings`.
 Coverage trends use a previous run, which can have a different pair of revisions;
 `regression.tests.coverage_comparison` identifies that source explicitly and
 never labels it as a measurement of the current PR base. A trend is only derived
