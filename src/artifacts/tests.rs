@@ -12753,6 +12753,7 @@ fn inline_tested_rust_pack_is_consistent_and_checker_catches_coverage_contradict
 fn deletion_only_code_pr_stays_consistent_without_false_coverage_alert() {
     let repo_dir = tempfile::tempdir().expect("repo dir");
     let publication_home = tempfile::tempdir().expect("publication home");
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
 
     run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
     write_commit_fixture(
@@ -12782,7 +12783,7 @@ fn deletion_only_code_pr_stays_consistent_without_false_coverage_alert() {
         ],
     );
     let target = String::from_utf8(
-        std::process::Command::new("git")
+        git_cmd()
             .args(["rev-parse", "HEAD"])
             .current_dir(repo_dir.path())
             .output()

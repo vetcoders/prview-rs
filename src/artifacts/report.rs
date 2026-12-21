@@ -1241,6 +1241,7 @@ fn build_report_for_range(
                 disk.coverage_delta_disk.as_ref(),
                 disk.coverage_delta_unreadable,
                 Some(&in_memory_coverage_report),
+                false,
                 disk.pr_review_coverage.as_ref(),
                 disk.review_summary_coverage.as_ref(),
             );

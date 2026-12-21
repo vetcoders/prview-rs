@@ -49,6 +49,11 @@ pub struct DiskArtifactCounters {
     pub coverage_delta_unreadable: bool,
     /// Coverage counters parsed independently from `report.json` (`/quality/coverage` + `/regression/tests`).
     pub coverage_report_disk: Option<DiskCoverageReport>,
+    /// `report.json` exists with a `/quality/coverage` section whose required
+    /// `matched`/`total` counters are missing or have an invalid JSON type
+    /// (or `/regression/tests/untested_code_count` is present with an invalid
+    /// non-integer, non-null type).
+    pub coverage_report_malformed: bool,
     /// Coverage narrative claims parsed from `PR_REVIEW.md` (and `REVIEW_SUMMARY.md` when present).
     pub pr_review_coverage: Option<NarrativeCoverageClaims>,
     pub review_summary_coverage: Option<NarrativeCoverageClaims>,
@@ -270,49 +275,68 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
         out.files_changed_report = usize_at(&report, "/diff/stats/files_changed");
         out.findings_count_report = usize_at(&report, "/quality/sarif/findings_count");
         out.commit_count_report = usize_at(&report, "/diff/stats/commits");
-        if let (Some(matched), Some(total)) = (
-            usize_at(&report, "/quality/coverage/matched"),
-            usize_at(&report, "/quality/coverage/total"),
-        ) {
-            let mut ratio_or_measured_malformed = false;
-            let measured = match report.pointer("/quality/coverage/measured") {
-                Some(v) => match v.as_bool() {
-                    Some(b) => Some(b),
-                    None => {
-                        ratio_or_measured_malformed = true;
-                        None
-                    }
-                },
-                None => None,
-            };
-            let heuristic_ratio = match report.pointer("/quality/coverage/heuristic_ratio") {
-                Some(serde_json::Value::Null) => Some(None),
-                Some(v) => match v.as_f64().filter(|r| r.is_finite()) {
-                    Some(r) => Some(Some(r)),
-                    None => {
-                        ratio_or_measured_malformed = true;
-                        None
-                    }
-                },
-                None => None,
-            };
-            let pct = if measured == Some(false) {
-                None
-            } else if let Some(published_ratio) = heuristic_ratio {
-                published_ratio.map(|r| (r * 100.0) as u32)
+        if let Some(coverage_section) = report.pointer("/quality/coverage") {
+            let parsed_matched = coverage_section
+                .get("matched")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as usize);
+            let parsed_total = coverage_section
+                .get("total")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as usize);
+            if let (Some(matched), Some(total)) = (parsed_matched, parsed_total) {
+                let mut ratio_or_measured_malformed = false;
+                let measured = match coverage_section.get("measured") {
+                    Some(v) => match v.as_bool() {
+                        Some(b) => Some(b),
+                        None => {
+                            ratio_or_measured_malformed = true;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let heuristic_ratio = match coverage_section.get("heuristic_ratio") {
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(v) => match v.as_f64().filter(|r| r.is_finite()) {
+                        Some(r) => Some(Some(r)),
+                        None => {
+                            ratio_or_measured_malformed = true;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let pct = if measured == Some(false) {
+                    None
+                } else if let Some(published_ratio) = heuristic_ratio {
+                    published_ratio.map(|r| (r * 100.0) as u32)
+                } else {
+                    (total > 0).then(|| (matched as f64 / total as f64 * 100.0) as u32)
+                };
+                let untested_code_count =
+                    match report.pointer("/regression/tests/untested_code_count") {
+                        Some(serde_json::Value::Null) | None => None,
+                        Some(v) => match v.as_u64() {
+                            Some(n) => Some(n as usize),
+                            None => {
+                                out.coverage_report_malformed = true;
+                                None
+                            }
+                        },
+                    };
+                out.coverage_report_disk = Some(DiskCoverageReport {
+                    matched,
+                    total,
+                    measured,
+                    heuristic_ratio,
+                    ratio_or_measured_malformed,
+                    pct,
+                    untested_code_count,
+                });
             } else {
-                (total > 0).then(|| (matched as f64 / total as f64 * 100.0) as u32)
-            };
-            let untested_code_count = usize_at(&report, "/regression/tests/untested_code_count");
-            out.coverage_report_disk = Some(DiskCoverageReport {
-                matched,
-                total,
-                measured,
-                heuristic_ratio,
-                ratio_or_measured_malformed,
-                pct,
-                untested_code_count,
-            });
+                out.coverage_report_malformed = true;
+            }
         }
         let mut outcomes = Vec::new();
         match report.pointer("/checks").and_then(|c| c.as_array()) {
@@ -597,6 +621,7 @@ impl ConsistencyReport {
         delta: Option<&DiskCoverageDelta>,
         delta_unreadable: bool,
         report: Option<&DiskCoverageReport>,
+        report_malformed: bool,
         pr_review: Option<&NarrativeCoverageClaims>,
         review_summary: Option<&NarrativeCoverageClaims>,
     ) {
@@ -609,6 +634,18 @@ impl ConsistencyReport {
                     value: "unreadable or invalid Summary".to_string(),
                 }],
                 message: "Coverage delta not verifiable: 20_quality/coverage-delta.txt exists but cannot be parsed or has duplicate Summary/section entries".to_string(),
+            });
+        }
+
+        if report_malformed {
+            self.checked_fields += 1;
+            self.warnings.push(ConsistencyWarning {
+                field: "coverage_report".to_string(),
+                sources: vec![ConsistencySource {
+                    artifact: "report.json (/quality/coverage)".to_string(),
+                    value: "malformed or missing matched/total counters".to_string(),
+                }],
+                message: "Coverage report malformed: report.json /quality/coverage is present but matched, total, or untested_code_count is missing or has an invalid type".to_string(),
             });
         }
 
@@ -847,7 +884,10 @@ impl ConsistencyReport {
                 }
                 for &alert_count in &claims.zero_test_alert_counts {
                     self.checked_fields += 1;
-                    if ref_matched > 0 || ref_untested == Some(0) {
+                    let contradicts_reference = ref_matched > 0
+                        || ref_untested.is_some_and(|u| u == 0 || alert_count != u)
+                        || (ref_untested.is_none() && (ref_total == 0 || alert_count != ref_total));
+                    if contradicts_reference {
                         self.warnings.push(ConsistencyWarning {
                             field: "coverage_narrative".to_string(),
                             sources: vec![
@@ -2417,6 +2457,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             disk.coverage_delta_disk.as_ref(),
             disk.coverage_delta_unreadable,
             disk.coverage_report_disk.as_ref(),
+            disk.coverage_report_malformed,
             disk.pr_review_coverage.as_ref(),
             disk.review_summary_coverage.as_ref(),
         );
@@ -2454,6 +2495,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             disk2.coverage_delta_disk.as_ref(),
             disk2.coverage_delta_unreadable,
             disk2.coverage_report_disk.as_ref(),
+            disk2.coverage_report_malformed,
             disk2.pr_review_coverage.as_ref(),
             disk2.review_summary_coverage.as_ref(),
         );
@@ -2495,6 +2537,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             disk.coverage_delta_disk.as_ref(),
             disk.coverage_delta_unreadable,
             disk.coverage_report_disk.as_ref(),
+            disk.coverage_report_malformed,
             disk.pr_review_coverage.as_ref(),
             disk.review_summary_coverage.as_ref(),
         );
@@ -2522,6 +2565,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             disk2.coverage_delta_disk.as_ref(),
             disk2.coverage_delta_unreadable,
             disk2.coverage_report_disk.as_ref(),
+            disk2.coverage_report_malformed,
             disk2.pr_review_coverage.as_ref(),
             disk2.review_summary_coverage.as_ref(),
         );
@@ -2566,6 +2610,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             disk.coverage_delta_disk.as_ref(),
             disk.coverage_delta_unreadable,
             disk.coverage_report_disk.as_ref(),
+            disk.coverage_report_malformed,
             disk.pr_review_coverage.as_ref(),
             disk.review_summary_coverage.as_ref(),
         );
@@ -2600,6 +2645,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             disk_dup.coverage_delta_disk.as_ref(),
             disk_dup.coverage_delta_unreadable,
             disk_dup.coverage_report_disk.as_ref(),
+            disk_dup.coverage_report_malformed,
             disk_dup.pr_review_coverage.as_ref(),
             disk_dup.review_summary_coverage.as_ref(),
         );
@@ -2626,6 +2672,7 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             disk_corrupt.coverage_delta_disk.as_ref(),
             disk_corrupt.coverage_delta_unreadable,
             disk_corrupt.coverage_report_disk.as_ref(),
+            disk_corrupt.coverage_report_malformed,
             disk_corrupt.pr_review_coverage.as_ref(),
             disk_corrupt.review_summary_coverage.as_ref(),
         );
@@ -2637,6 +2684,142 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
                 .any(|w| w.field == "coverage_delta"),
             "expected coverage_delta unreadable warning for corrupt file, got {:?}",
             report_corrupt.warnings
+        );
+    }
+
+    #[test]
+    fn coverage_consistency_rejects_malformed_report_coverage_but_allows_absent_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("20_quality")).expect("quality dir");
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "Summary: 1/1 changed code files have matching test changes (100%)\n",
+        )
+        .expect("delta");
+
+        // 1. Legal absence of `report.json` during pack generation must stay clean.
+        let disk_absent = read_disk_artifact_counters(dir.path());
+        assert!(!disk_absent.coverage_report_malformed);
+        assert!(disk_absent.coverage_report_disk.is_none());
+        let mut report_absent = ArtifactCounters::default().check_consistency();
+        report_absent.merge_coverage_consistency(
+            disk_absent.coverage_delta_disk.as_ref(),
+            disk_absent.coverage_delta_unreadable,
+            disk_absent.coverage_report_disk.as_ref(),
+            disk_absent.coverage_report_malformed,
+            disk_absent.pr_review_coverage.as_ref(),
+            disk_absent.review_summary_coverage.as_ref(),
+        );
+        assert!(
+            report_absent.consistent,
+            "absent report.json during generation must not trigger malformed error: {:?}",
+            report_absent.warnings
+        );
+
+        // 2. Malformed `/quality/coverage` variants must fail closed instead of dropping silently.
+        for payload in [
+            r#"{"quality":{"coverage":{"matched":"1","total":1}}}"#,
+            r#"{"quality":{"coverage":{"matched":1}}}"#,
+            r#"{"quality":{"coverage":"corrupt"}}"#,
+            r#"{"quality":{"coverage":{"matched":1,"total":1}},"regression":{"tests":{"untested_code_count":"0"}}}"#,
+        ] {
+            std::fs::write(dir.path().join("report.json"), payload).expect("write malformed");
+            let disk = read_disk_artifact_counters(dir.path());
+            assert!(
+                disk.coverage_report_malformed,
+                "expected coverage_report_malformed for payload {payload}"
+            );
+            let mut consistency = ArtifactCounters::default().check_consistency();
+            consistency.merge_coverage_consistency(
+                disk.coverage_delta_disk.as_ref(),
+                disk.coverage_delta_unreadable,
+                disk.coverage_report_disk.as_ref(),
+                disk.coverage_report_malformed,
+                disk.pr_review_coverage.as_ref(),
+                disk.review_summary_coverage.as_ref(),
+            );
+            assert!(
+                !consistency.consistent,
+                "malformed payload {payload} must flip consistent=false"
+            );
+            assert!(
+                consistency
+                    .warnings
+                    .iter()
+                    .any(|w| w.field == "coverage_report"),
+                "expected coverage_report warning for {payload}, got {:?}",
+                consistency.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_consistency_catches_zero_test_alert_count_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("20_quality")).expect("quality dir");
+        std::fs::write(
+            dir.path().join("20_quality/coverage-delta.txt"),
+            "MODIFIED_NO_TEST_CHANGE:\n  src/a.rs\n  src/b.rs\n  src/c.rs\n\n\
+             Summary: 0/3 changed code files have matching test changes (0%)\n",
+        )
+        .expect("delta");
+        std::fs::write(
+            dir.path().join("report.json"),
+            r#"{"quality":{"coverage":{"matched":0,"total":3,"measured":true,"heuristic_ratio":0.0}},"regression":{"tests":{"untested_code_count":3}}}"#,
+        )
+        .expect("report json");
+
+        // Narrative claims 7 files without test changes while reference reports 3 untested -> mismatch!
+        std::fs::write(
+            dir.path().join("PR_REVIEW.md"),
+            "# PR Review\n\n## Warnings\n\n- Coverage alert: 7 code files changed without test changes\n",
+        )
+        .expect("mismatched pr review");
+        let disk_bad = read_disk_artifact_counters(dir.path());
+        let mut report_bad = ArtifactCounters::default().check_consistency();
+        report_bad.merge_coverage_consistency(
+            disk_bad.coverage_delta_disk.as_ref(),
+            disk_bad.coverage_delta_unreadable,
+            disk_bad.coverage_report_disk.as_ref(),
+            disk_bad.coverage_report_malformed,
+            disk_bad.pr_review_coverage.as_ref(),
+            disk_bad.review_summary_coverage.as_ref(),
+        );
+        assert!(
+            !report_bad.consistent,
+            "alert_count=7 vs ref_untested=3 must fail consistency"
+        );
+        assert!(
+            report_bad
+                .warnings
+                .iter()
+                .any(|w| w.field == "coverage_narrative"
+                    && w.message
+                        .contains("7 code files changed without test changes")),
+            "expected coverage_narrative warning, got {:?}",
+            report_bad.warnings
+        );
+
+        // Narrative matching `alert_count == 3` with `matched == 0` stays consistent.
+        std::fs::write(
+            dir.path().join("PR_REVIEW.md"),
+            "# PR Review\n\n## Warnings\n\n- Coverage alert: 3 code files changed without test changes\n",
+        )
+        .expect("matching pr review");
+        let disk_ok = read_disk_artifact_counters(dir.path());
+        let mut report_ok = ArtifactCounters::default().check_consistency();
+        report_ok.merge_coverage_consistency(
+            disk_ok.coverage_delta_disk.as_ref(),
+            disk_ok.coverage_delta_unreadable,
+            disk_ok.coverage_report_disk.as_ref(),
+            disk_ok.coverage_report_malformed,
+            disk_ok.pr_review_coverage.as_ref(),
+            disk_ok.review_summary_coverage.as_ref(),
+        );
+        assert!(
+            report_ok.consistent,
+            "matching alert_count=3 with ref_untested=3 must stay consistent: {:?}",
+            report_ok.warnings
         );
     }
 }

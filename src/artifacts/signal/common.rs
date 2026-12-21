@@ -354,7 +354,7 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
 /// `diff.noprefix`, C-quoted paths, and repo paths that literally begin with `b/`.
 pub(super) fn parse_diff_git_target_path(line: &str) -> Option<String> {
     let mut rest = line.strip_prefix("diff --git ")?.trim_end();
-    if !rest.starts_with('"') {
+    if !rest.contains('"') {
         for (old_pref, sep, new_pref) in [
             ("a/", " b/", "b/"),
             ("i/", " w/", "w/"),
@@ -362,11 +362,40 @@ pub(super) fn parse_diff_git_target_path(line: &str) -> Option<String> {
             ("c/", " i/", "i/"),
             ("o/", " w/", "w/"),
         ] {
-            if rest.starts_with(old_pref)
-                && let Some(index) = rest.rfind(sep)
-            {
-                let new = &rest[index + 1..];
-                return new.strip_prefix(new_pref).map(str::to_owned);
+            if !rest.starts_with(old_pref) {
+                continue;
+            }
+            let mut single_match: Option<&str> = None;
+            let mut match_count = 0usize;
+            for (index, _) in rest.match_indices(sep) {
+                let old_path = rest[..index].strip_prefix(old_pref);
+                let new_path = rest[index + 1..].strip_prefix(new_pref);
+                if let (Some(old_path), Some(new_path)) = (old_path, new_path)
+                    && !old_path.is_empty()
+                    && !new_path.is_empty()
+                {
+                    if old_path == new_path {
+                        return Some(new_path.to_owned());
+                    }
+                    match_count += 1;
+                    single_match = Some(new_path);
+                }
+            }
+            if match_count == 1 {
+                return single_match.map(str::to_owned);
+            }
+            if match_count > 1 {
+                // Ambiguous unquoted rename whose path contains the side separator
+                // (e.g. ` b/`): let the subsequent `+++ ` header establish the target path.
+                return None;
+            }
+        }
+        // `diff.noprefix = true` same-path header (including paths with spaces or
+        // literal `b/` prefixes such as `diff --git src/a b/widget.rs src/a b/widget.rs`).
+        if rest.len() >= 3 && rest.len() % 2 == 1 {
+            let mid = rest.len() / 2;
+            if rest.as_bytes()[mid] == b' ' && rest[..mid] == rest[mid + 1..] {
+                return Some(rest[mid + 1..].to_owned());
             }
         }
     }
@@ -3205,5 +3234,57 @@ mod tests {
             sides.read(line);
         }
         assert!(!sides.copy, "{filtered}");
+    }
+
+    #[test]
+    fn parse_diff_git_target_path_handles_internal_side_separator_and_noprefix() {
+        // Path containing literal ` b/` must not be truncated by `rfind(" b/")`.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/a b/widget.rs b/src/a b/widget.rs")
+                .as_deref(),
+            Some("src/a b/widget.rs")
+        );
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/a b/x b/y.rs b/src/a b/x b/y.rs")
+                .as_deref(),
+            Some("src/a b/x b/y.rs")
+        );
+        // Mnemonic prefix with internal separator.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git c/src/a i/widget.rs i/src/a i/widget.rs")
+                .as_deref(),
+            Some("src/a i/widget.rs")
+        );
+        // Unambiguous rename with spaces.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/old name.rs b/src/new name.rs").as_deref(),
+            Some("src/new name.rs")
+        );
+        // Ambiguous unquoted rename with internal ` b/` returns None so `+++ ` resolves cleanly.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/old.rs b/src/a b/new.rs"),
+            None
+        );
+        assert_eq!(
+            parse_plus_header_path("+++ b/src/a b/new.rs", None).as_deref(),
+            Some("src/a b/new.rs")
+        );
+        // `diff.noprefix = true` with spaces and literal `b/` directory.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git src/a b/widget.rs src/a b/widget.rs").as_deref(),
+            Some("src/a b/widget.rs")
+        );
+        assert_eq!(
+            parse_diff_git_target_path("diff --git b/src/lib.rs b/src/lib.rs").as_deref(),
+            Some("b/src/lib.rs")
+        );
+        // C-quoted path containing literal ` b/`.
+        assert_eq!(
+            parse_diff_git_target_path(
+                "diff --git \"a/src/a b/widget.rs\" \"b/src/a b/widget.rs\""
+            )
+            .as_deref(),
+            Some("src/a b/widget.rs")
+        );
     }
 }

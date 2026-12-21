@@ -1952,6 +1952,7 @@ fn generate_consistency_check(
         disk.coverage_delta_disk.as_ref(),
         disk.coverage_delta_unreadable,
         disk.coverage_report_disk.as_ref(),
+        disk.coverage_report_malformed,
         disk.pr_review_coverage.as_ref(),
         disk.review_summary_coverage.as_ref(),
     );
