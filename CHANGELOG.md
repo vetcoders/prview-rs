@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
 ### Added
 
 - Explicit per-invocation project execution consent: CLI
@@ -3412,7 +3414,8 @@ v0.1.2, consolidated from 183 commits on the development branch.
 - Cargo-geiger PascalCase output format for v0.13.0
 - Watch mode change detection using full git status hash
 
-[Unreleased]: https://github.com/vetcoders/prview-rs/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/vetcoders/prview-rs/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/vetcoders/prview-rs/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/vetcoders/prview-rs/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/vetcoders/prview-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/vetcoders/prview-rs/compare/v0.5.0...v0.6.0
