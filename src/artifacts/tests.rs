@@ -2278,7 +2278,377 @@ fn infer_batch_theme_prefers_search_keywords() {
         },
     ];
 
-    assert_eq!(infer_batch_theme(&batch), "search infrastructure");
+    assert_eq!(infer_batch_theme(&batch, &[]), "search infrastructure");
+}
+
+#[test]
+fn prv3_identical_hooks_prefixes_derive_topics_from_changed_files() {
+    let hooks_batch = vec![
+        CommitInfo {
+            id: "1".into(),
+            short_id: "1111111".into(),
+            author: "Test Author".into(),
+            email: "m@example.com".into(),
+            date: "2026-12-18".into(),
+            message: "[claude/implement] fix(hooks): stabilize capture state".into(),
+        },
+        CommitInfo {
+            id: "2".into(),
+            short_id: "2222222".into(),
+            author: "Test Author".into(),
+            email: "m@example.com".into(),
+            date: "2026-12-18".into(),
+            message: "feat(hooks): add retry timer".into(),
+        },
+    ];
+
+    // Production source files under src/hooks/ must NOT be mislabeled as "docs and tooling".
+    let code_stats = vec![
+        ("src/hooks/useAuth.ts".to_string(), 42, 8),
+        ("src/hooks/useSession.ts".to_string(), 30, 5),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &code_stats),
+        "core and application code"
+    );
+
+    // Domain-specific code gets its domain topic regardless of the (hooks) prefix.
+    let search_stats = vec![
+        ("src/search/bm25.rs".to_string(), 60, 12),
+        ("src/search/query.rs".to_string(), 25, 4),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &search_stats),
+        "search infrastructure"
+    );
+
+    // Test files get "tests and validation".
+    let test_stats = vec![
+        ("tests/hooks_test.rs".to_string(), 55, 0),
+        ("tests/session.test.ts".to_string(), 40, 10),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &test_stats),
+        "tests and validation"
+    );
+
+    // Genuine docs / CI / git-hooks files get "docs and tooling".
+    let docs_stats = vec![
+        ("docs/hooks.md".to_string(), 45, 5),
+        (".github/workflows/ci.yml".to_string(), 20, 2),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &docs_stats),
+        "docs and tooling"
+    );
+
+    // Spanning production code, tests, and docs signals a mixed topic.
+    let mixed_stats = vec![
+        ("src/hooks/useAuth.ts".to_string(), 40, 10),
+        ("tests/hooks_test.rs".to_string(), 45, 5),
+        ("docs/hooks.md".to_string(), 35, 5),
+    ];
+    assert_eq!(
+        infer_batch_theme(&hooks_batch, &mixed_stats),
+        "mixed changes"
+    );
+
+    // Even with no file stats, "(hooks)" in the prefix must not vote for "docs and tooling".
+    assert_eq!(infer_batch_theme(&hooks_batch, &[]), "mixed changes");
+}
+
+#[test]
+fn infer_batch_theme_does_not_let_single_commit_keyword_hijack_multi_commit_batch() {
+    let batch_with_one_accidental_keyword: Vec<CommitInfo> = [
+        "fix(core): stabilize retry backoff",
+        "refactor(core): tighten state transitions",
+        "fix(core): guard shutdown cleanup",
+        "refactor(core): normalize default options",
+        "fix(core): rename internal panel view helper",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(idx, msg)| CommitInfo {
+        id: format!("{idx}"),
+        short_id: format!("100000{idx}"),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: (*msg).into(),
+    })
+    .collect();
+
+    let generic_code_stats = vec![
+        ("src/core/engine.rs".to_string(), 40, 10),
+        ("src/core/state.rs".to_string(), 30, 5),
+    ];
+
+    // 1 of 5 commits mentioning "panel"/"view" must not override a CoreAndApplicationCode batch.
+    assert_eq!(
+        infer_batch_theme(&batch_with_one_accidental_keyword, &generic_code_stats),
+        "core and application code"
+    );
+    // Nor should 1 of 5 commits hijack an empty-diff fallback batch.
+    assert_eq!(
+        infer_batch_theme(&batch_with_one_accidental_keyword, &[]),
+        "mixed changes"
+    );
+
+    // 2 of 5 commits (40% < 60%) with the same topic still must not hijack the whole batch.
+    let mut two_of_five = batch_with_one_accidental_keyword;
+    two_of_five[3].message = "fix(core): adjust layout margin".into();
+    assert_eq!(
+        infer_batch_theme(&two_of_five, &generic_code_stats),
+        "core and application code"
+    );
+    assert_eq!(infer_batch_theme(&two_of_five, &[]), "mixed changes");
+}
+
+#[test]
+fn infer_batch_theme_refines_consistent_batch_and_single_commit_descriptions() {
+    let cohesive_batch: Vec<CommitInfo> = [
+        "feat(core): add sqlite persistence layer",
+        "fix(core): harden database transaction retry",
+        "refactor(core): simplify cache invalidation",
+        "chore(core): clean up helper naming",
+        "fix(core): tighten error propagation",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(idx, msg)| CommitInfo {
+        id: format!("{idx}"),
+        short_id: format!("200000{idx}"),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: (*msg).into(),
+    })
+    .collect();
+
+    let generic_code_stats = vec![
+        ("src/core/engine.rs".to_string(), 45, 12),
+        ("src/core/state.rs".to_string(), 20, 4),
+    ];
+
+    // 3 of 5 commits (60%, >= 2 commits) consistently describe storage/persistence.
+    assert_eq!(
+        infer_batch_theme(&cohesive_batch, &generic_code_stats),
+        "storage and persistence"
+    );
+    assert_eq!(
+        infer_batch_theme(&cohesive_batch, &[]),
+        "storage and persistence"
+    );
+
+    // A single-commit batch with a clear domain description still refines cleanly.
+    let single_commit = vec![cohesive_batch[0].clone()];
+    assert_eq!(
+        infer_batch_theme(&single_commit, &generic_code_stats),
+        "storage and persistence"
+    );
+    assert_eq!(
+        infer_batch_theme(&single_commit, &[]),
+        "storage and persistence"
+    );
+
+    // A single-commit batch with competing tied domain keywords does not pick an arbitrary winner.
+    let tied_single = vec![CommitInfo {
+        id: "9".into(),
+        short_id: "9999999".into(),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: "feat(core): wire search panel".into(),
+    }];
+    assert_eq!(
+        infer_batch_theme(&tied_single, &generic_code_stats),
+        "core and application code"
+    );
+    assert_eq!(infer_batch_theme(&tied_single, &[]), "mixed changes");
+}
+
+#[test]
+fn infer_batch_theme_caps_lockfile_weight_so_code_topic_wins() {
+    let neutral_batch = vec![CommitInfo {
+        id: "1".into(),
+        short_id: "3000001".into(),
+        author: "Test Author".into(),
+        email: "m@example.com".into(),
+        date: "2026-12-19".into(),
+        message: "chore: refresh dependencies alongside change".into(),
+    }];
+
+    // Real code file churn = 40 -> weight = 2; Cargo.lock churn = 3500 -> capped to weight = 1.
+    // 2 / (2 + 1) = 66.7% >= 60% -> search infrastructure wins (would fail if lockfile weight >= 2).
+    let cargo_lock_stats = vec![
+        ("Cargo.lock".to_string(), 2000, 1500),
+        ("src/search/bm25.rs".to_string(), 30, 10),
+    ];
+    assert_eq!(
+        infer_batch_theme(&neutral_batch, &cargo_lock_stats),
+        "search infrastructure"
+    );
+
+    // Same cap holds for package-lock.json against UI source changes.
+    let npm_lock_stats = vec![
+        ("package-lock.json".to_string(), 5000, 3000),
+        ("src/ui/dashboard.tsx".to_string(), 30, 10),
+    ];
+    assert_eq!(
+        infer_batch_theme(&neutral_batch, &npm_lock_stats),
+        "ui and tui polish"
+    );
+
+    // A lockfile-only batch still classifies as dependencies and security (weight = 1, not 0).
+    let lock_only_stats = vec![("Cargo.lock".to_string(), 500, 400)];
+    assert_eq!(
+        infer_batch_theme(&neutral_batch, &lock_only_stats),
+        "dependencies and security"
+    );
+}
+
+#[test]
+fn prv3_batched_commits_derive_content_topics_and_preserve_order_and_patches_on_rerun() {
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    let raw = git2::Repository::init(repo_dir.path()).expect("init local fixture");
+    let sig = git2::Signature::now("Fixture", "fixture@example.test").expect("signature");
+    let mut parent_id = None;
+    let mut commits = Vec::new();
+
+    // Create 15 commits (3 batches of 5), all sharing "(hooks)" in their commit prefix.
+    for i in 0..15 {
+        let (path, body, title) = match i {
+            // Batch 1 (0..5): production code
+            0..=4 => (
+                format!("src/hooks/module_{i}.rs"),
+                format!("pub fn hook_step_{i}() -> usize {{ {i} }}\n"),
+                format!("fix(hooks): refine production module {i}"),
+            ),
+            // Batch 2 (5..10): tests only
+            5..=9 => (
+                format!("tests/hooks_case_{i}_test.rs"),
+                format!("#[test]\nfn test_hook_{i}() {{ assert_eq!({i}, {i}); }}\n"),
+                format!("feat(hooks): add regression case {i}"),
+            ),
+            // Batch 3 (10..15): mixed code, tests, docs, and dependency manifest
+            10..=11 => (
+                format!("src/hooks/handler_{i}.rs"),
+                format!("pub fn handle_{i}() {{}}\n"),
+                format!("feat(hooks): wire handler {i}"),
+            ),
+            12..=13 => (
+                format!("tests/handler_{i}_test.rs"),
+                format!("#[test]\nfn verify_{i}() {{}}\n"),
+                format!("fix(hooks): cover handler {i}"),
+            ),
+            _ => (
+                "docs/hooks-architecture.md".to_string(),
+                format!("# Hooks Architecture\n\nUpdated in commit {i}.\n"),
+                format!("feat(hooks): document architecture {i}"),
+            ),
+        };
+
+        let full_path = repo_dir.path().join(&path);
+        if let Some(parent_dir) = full_path.parent() {
+            std::fs::create_dir_all(parent_dir).expect("mkdir");
+        }
+        std::fs::write(&full_path, body.as_bytes()).expect("write fixture file");
+        let mut index = raw.index().expect("index");
+        index
+            .add_path(std::path::Path::new(&path))
+            .expect("add path");
+        index.write().expect("write index");
+        let tree_oid = index.write_tree().expect("write tree");
+        let tree = raw.find_tree(tree_oid).expect("tree");
+
+        let parent = parent_id.map(|id| raw.find_commit(id).expect("parent"));
+        let parents: Vec<_> = parent.iter().collect();
+        let oid = raw
+            .commit(None, &sig, &sig, &title, &tree, &parents)
+            .expect("commit");
+        parent_id = Some(oid);
+
+        let mut commit = reporting_commit(&title);
+        commit.id = oid.to_string();
+        commit.short_id = commit.id[..7].to_string();
+        commits.push(commit);
+    }
+
+    let repo = Repository::open(repo_dir.path()).expect("fixture repository");
+    let mut diff = reporting_diff(commits.clone());
+    diff.base_commit_id = commits[0].id.clone();
+    diff.target_commit_id = commits[commits.len() - 1].id.clone();
+    let diffs = [diff];
+
+    let out1 = tempfile::tempdir().expect("output 1");
+    let per_commit_1 = out1.path().join("10_diff/per-commit-diffs");
+    std::fs::create_dir_all(&per_commit_1).expect("per-commit 1");
+    generate_per_commit_diffs(&repo, &per_commit_1, &diffs, false).expect("first batch run");
+
+    let summary_1 = std::fs::read_to_string(per_commit_1.join("00-SUMMARY.md")).expect("summary 1");
+    assert!(
+        summary_1
+            .contains("### Batch 01 (`batch-01.patch`): core and application code — commits 1-5"),
+        "batch 1 should be labeled from production code files: {summary_1}"
+    );
+    assert!(
+        summary_1.contains("### Batch 02 (`batch-02.patch`): tests and validation — commits 6-10"),
+        "batch 2 should be labeled from test files: {summary_1}"
+    );
+    assert!(
+        summary_1.contains("### Batch 03 (`batch-03.patch`): mixed changes — commits 11-15"),
+        "batch 3 should be labeled mixed changes: {summary_1}"
+    );
+    assert!(
+        !summary_1.contains("docs and tooling"),
+        "no batch should be labeled docs and tooling purely from (hooks): {summary_1}"
+    );
+
+    // Verify commit order and SHAs in batch patches and summary.
+    let batch1_1 = std::fs::read_to_string(per_commit_1.join("batch-01.patch")).expect("b1");
+    let batch2_1 = std::fs::read_to_string(per_commit_1.join("batch-02.patch")).expect("b2");
+    let batch3_1 = std::fs::read_to_string(per_commit_1.join("batch-03.patch")).expect("b3");
+
+    for (batch_idx, (patch_text, chunk)) in
+        [batch1_1.as_str(), batch2_1.as_str(), batch3_1.as_str()]
+            .iter()
+            .zip(commits.chunks(5))
+            .enumerate()
+    {
+        let mut last_pos = 0usize;
+        for commit in chunk {
+            let marker = format!("## Commit: {} -- {}", commit.short_id, commit.message);
+            let pos = patch_text[last_pos..]
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing {marker} in batch {}", batch_idx + 1));
+            last_pos += pos + marker.len();
+        }
+    }
+
+    // Re-run batching into a second dir and verify exact commit order, SHAs, and patch contents.
+    let out2 = tempfile::tempdir().expect("output 2");
+    let per_commit_2 = out2.path().join("10_diff/per-commit-diffs");
+    std::fs::create_dir_all(&per_commit_2).expect("per-commit 2");
+    generate_per_commit_diffs(&repo, &per_commit_2, &diffs, false).expect("second batch run");
+
+    for name in ["batch-01.patch", "batch-02.patch", "batch-03.patch"] {
+        let first = std::fs::read_to_string(per_commit_1.join(name)).expect("read first");
+        let second = std::fs::read_to_string(per_commit_2.join(name)).expect("read second");
+        assert_eq!(first, second, "{name} must be identical on rerun");
+    }
+
+    let summary_2 = std::fs::read_to_string(per_commit_2.join("00-SUMMARY.md")).expect("summary 2");
+    let commit_lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.starts_with("- ") || line.starts_with("### Batch "))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        commit_lines(&summary_1),
+        commit_lines(&summary_2),
+        "summary batches, commit order, and SHAs must match across reruns"
+    );
 }
 
 #[test]
@@ -5436,6 +5806,12 @@ fn is_test_file_detects_common_patterns() {
     // Python
     assert!(is_test_file("tests/test_main.py"));
     assert!(is_test_file("src/test_utils.py"));
+    assert!(is_test_file("hooks/pre_commit-selftest.py"));
+    assert!(is_test_file("hooks/pre_commit_selftest.py"));
+
+    // Shell
+    assert!(is_test_file("scripts/installer-selftest.sh"));
+    assert!(is_test_file("scripts/installer_selftest.sh"));
 
     // JS/TS
     assert!(is_test_file("src/App.test.tsx"));
@@ -5445,6 +5821,7 @@ fn is_test_file_detects_common_patterns() {
     // Non-test files
     assert!(!is_test_file("src/main.rs"));
     assert!(!is_test_file("src/lib.rs"));
+    assert!(!is_test_file("scripts/installer.sh"));
     assert!(!is_test_file("package.json"));
 }
 
@@ -5476,6 +5853,113 @@ diff --git a/src/lib.rs b/src/lib.rs
     assert_eq!(stats[1].0, "src/lib.rs");
     assert_eq!(stats[1].1, 1);
     assert_eq!(stats[1].2, 0);
+}
+
+#[test]
+fn compute_diff_stat_handles_mnemonic_prefixes() {
+    let patch = "\
+diff --git c/src/hooks/audio.rs c/src/hooks/audio.rs
+new file mode 100644
+--- /dev/null
++++ c/src/hooks/audio.rs
+@@ -0,0 +1,2 @@
++pub fn a() {}
++pub fn b() {}
+diff --git i/src/old.rs w/src/new.rs
+similarity index 80%
+rename from src/old.rs
+rename to src/new.rs
+--- i/src/old.rs
++++ w/src/new.rs
+@@ -1 +1 @@
+-old();
++new();
+";
+    let stats = compute_diff_stat(patch);
+    assert_eq!(
+        stats,
+        vec![
+            ("src/hooks/audio.rs".to_string(), 2, 0),
+            ("src/new.rs".to_string(), 1, 1),
+        ]
+    );
+}
+
+#[test]
+fn compute_diff_stat_handles_quoted_utf8_mixed_rename_and_no_prefix() {
+    let patch = "\
+diff --git \"a/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\" \"b/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\"
+--- \"a/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\"
++++ \"b/src/za\\305\\274\\303\\263\\305\\202\\304\\207.rs\"
+@@ -1 +1,2 @@
+ pub fn a() {}
++pub fn b() {}
+diff --git a/old file.rs \"b/new\\tfile.rs\"
+similarity index 90%
+rename from old file.rs
+rename to new\\tfile.rs
+--- a/old file.rs
++++ \"b/new\\tfile.rs\"
+@@ -1 +1 @@
+-old();
++new();
+diff --git \"a/old\\tdir/file.rs\" b/new dir/file.rs
+similarity index 90%
+--- \"a/old\\tdir/file.rs\"
++++ b/new dir/file.rs
+@@ -1 +1,2 @@
+ keep();
++added();
+diff --git a/old file.rs \"b/trailing \"
+--- a/old file.rs
++++ \"b/trailing \"
+@@ -0,0 +1 @@
++pub fn trailing() {}
+diff --git src/app.rs src/app.rs
+--- src/app.rs
++++ src/app.rs
+@@ -1 +1,2 @@
+ fn main() {}
++fn extra() {}
+diff --git src/my file.rs src/my file.rs
+--- src/my file.rs
++++ src/my file.rs
+@@ -1 +1 @@
+-a();
++b();
+diff --git src/old_mod.rs src/new_mod.rs
+--- src/old_mod.rs
++++ src/new_mod.rs
+@@ -1 +1 @@
+-old_mod();
++new_mod();
+diff --git \"src/za\\305\\274.rs\" \"src/za\\305\\274.rs\"
+--- \"src/za\\305\\274.rs\"
++++ \"src/za\\305\\274.rs\"
+@@ -0,0 +1 @@
++pub fn pl() {}
+diff --git src/old file.rs \"src/new\\tfile.rs\"
+--- src/old file.rs
++++ \"src/new\\tfile.rs\"
+@@ -1 +1 @@
+-x();
++y();
+";
+    let stats = compute_diff_stat(patch);
+    assert_eq!(
+        stats,
+        vec![
+            ("src/zażółć.rs".to_string(), 1, 0),
+            ("new\tfile.rs".to_string(), 1, 1),
+            ("new dir/file.rs".to_string(), 1, 0),
+            ("trailing ".to_string(), 1, 0),
+            ("src/app.rs".to_string(), 1, 0),
+            ("src/my file.rs".to_string(), 1, 1),
+            ("src/new_mod.rs".to_string(), 1, 1),
+            ("src/zaż.rs".to_string(), 1, 0),
+            ("src/new\tfile.rs".to_string(), 1, 1),
+        ]
+    );
 }
 
 #[test]
@@ -5673,6 +6157,233 @@ fn generate_ai_index_writes_reading_order_and_verdict() {
 }
 
 #[test]
+fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range() {
+    use crate::git::DiffStats;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "deadbeef1234567890abcdef".to_string(),
+        base_commit_id: "11112222333344445555".to_string(),
+        target_commit_id: "deadbeef1234567890abcdef".to_string(),
+        files: vec![],
+        stats: DiffStats {
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            copied: 0,
+        },
+        commits: vec![],
+    }];
+    let coverage = CoverageDelta {
+        total_source: 0,
+        covered_count: 0,
+        pct: None,
+        uncovered: vec![],
+        covered: vec![],
+        non_code_count: 0,
+        ghost_tests: vec![],
+    };
+
+    let url = "https://github.com/vetcoders/prview-rs/pull/86";
+    let cases = [
+        (None, Some(url), format!("- PR: {url}")),
+        (Some(86), None, "- PR: 86".to_string()),
+        (Some(86), Some(url), format!("- PR: 86 ({url})")),
+        (None, None, "- PR: n/a".to_string()),
+        (None, Some("   "), "- PR: n/a".to_string()),
+        (Some(86), Some(""), "- PR: 86".to_string()),
+    ];
+
+    for (pr_number, pr_url, expected_pr_line) in cases {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.pr_number = pr_number;
+        config.pr_url = pr_url.map(str::to_string);
+
+        generate_ai_index(out, &config, &diffs, &[], &coverage).expect("ai index");
+        let index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md");
+
+        let pr_line = index
+            .lines()
+            .find(|line| line.starts_with("- PR:"))
+            .expect("AI_INDEX.md must include a - PR: line");
+        assert_eq!(pr_line, expected_pr_line);
+        if pr_url.is_some_and(|raw| !raw.trim().is_empty()) {
+            assert_ne!(pr_line, "- PR: n/a");
+        }
+        assert!(index.contains("- Base: `main` (`111122223333`)"));
+        assert!(index.contains("- Head: `deadbeef1234567890abcdef`"));
+        assert!(index.contains("- Reviewed range: `111122223333`...`deadbeef1234`"));
+    }
+}
+
+#[test]
+fn ai_index_sanitize_pr_url_handles_valid_whitespace_and_control_chars() {
+    let clean = "https://github.com/vetcoders/prview-rs/pull/94";
+
+    // Positive cases: clean URL and surrounding whitespace / trailing newline.
+    assert_eq!(sanitize_pr_url(Some(clean)), Some(clean));
+    assert_eq!(
+        sanitize_pr_url(Some(&format!("  {clean}\r\n"))),
+        Some(clean)
+    );
+    assert_eq!(pr_display(None, Some(&format!(" {clean}\n"))), clean);
+    assert_eq!(
+        pr_display(Some(94), Some(&format!("  {clean}  "))),
+        format!("94 ({clean})")
+    );
+
+    // Negative cases: empty, whitespace-only, embedded CR/LF, NUL, ESC, tab,
+    // DEL, C1 controls, and Unicode line/paragraph separators.
+    let rejected = [
+        "",
+        "   ",
+        "\t\r\n  ",
+        "https://github.com/vetcoders/prview-rs/pull/94\n## Injected",
+        "https://github.com/vetcoders/prview-rs/pull/94\rHEAD: fake (0000)",
+        "https://github.com/vetcoders/prview-rs/pull/94\r\nBASE: fake",
+        "https://github.com/vetcoders/prview-rs/pull/94\x00",
+        "\x1b[31mhttps://github.com/vetcoders/prview-rs/pull/94",
+        "https://github.com/vetcoders/prview-rs/pull/94\tmore",
+        "https://github.com/vetcoders/prview-rs/pull/94\x7f",
+        "https://github.com/vetcoders/prview-rs/pull/94\u{0085}next",
+        "https://github.com/vetcoders/prview-rs/pull/94\u{2028}injected",
+        "https://github.com/vetcoders/prview-rs/pull/94\u{2029}injected",
+    ];
+
+    assert_eq!(sanitize_pr_url(None), None);
+    for raw in rejected {
+        assert_eq!(
+            sanitize_pr_url(Some(raw)),
+            None,
+            "expected pr_url {raw:?} to be rejected"
+        );
+        assert_eq!(
+            pr_display(None, Some(raw)),
+            "n/a",
+            "expected pr_display without number to fall back to n/a for {raw:?}"
+        );
+        assert_eq!(
+            pr_display(Some(94), Some(raw)),
+            "94",
+            "expected pr_display with number to drop tainted url {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn ai_index_and_pr_metadata_sanitize_pr_url_consistently() {
+    use crate::git::DiffStats;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "deadbeef1234567890abcdef".to_string(),
+        base_commit_id: "11112222333344445555".to_string(),
+        target_commit_id: "deadbeef1234567890abcdef".to_string(),
+        files: vec![],
+        stats: DiffStats {
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            copied: 0,
+        },
+        commits: vec![],
+    }];
+    let coverage = CoverageDelta {
+        total_source: 0,
+        covered_count: 0,
+        pct: None,
+        uncovered: vec![],
+        covered: vec![],
+        non_code_count: 0,
+        ghost_tests: vec![],
+    };
+    let resolved_target = ResolvedRef {
+        name: "deadbeef1234567890abcdef".to_string(),
+        commit_id: "deadbeef1234567890abcdef".to_string(),
+        is_remote: false,
+    };
+    let resolved_bases = vec![ResolvedRef {
+        name: "main".to_string(),
+        commit_id: "11112222333344445555".to_string(),
+        is_remote: false,
+    }];
+
+    let clean = "https://github.com/vetcoders/prview-rs/pull/94";
+    let cases: &[(&str, Option<&str>)] = &[
+        (
+            "  https://github.com/vetcoders/prview-rs/pull/94\r\n",
+            Some(clean),
+        ),
+        ("   ", None),
+        ("\t\n\r", None),
+        (
+            "https://github.com/vetcoders/prview-rs/pull/94\n## Injected\nHEAD: fake (0000)",
+            None,
+        ),
+        (
+            "https://github.com/vetcoders/prview-rs/pull/94\rBASE: fake",
+            None,
+        ),
+        (
+            "https://github.com/vetcoders/prview-rs/pull/94\x00evil",
+            None,
+        ),
+    ];
+
+    for (raw_url, expected) in cases {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.pr_number = None;
+        config.pr_url = Some((*raw_url).to_string());
+
+        generate_ai_index(out, &config, &diffs, &[], &coverage).expect("ai index");
+        generate_metadata(out, &config, &diffs, &[], &resolved_target).expect("pr-metadata");
+        generate_git_meta(out, &config, &resolved_target, &resolved_bases).expect("git_meta");
+
+        let index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md");
+        let metadata =
+            std::fs::read_to_string(out.join("pr-metadata.txt")).expect("pr-metadata.txt");
+        let git_meta = std::fs::read_to_string(out.join("git_meta.txt")).expect("git_meta.txt");
+
+        let pr_line = index
+            .lines()
+            .find(|line| line.starts_with("- PR:"))
+            .expect("AI_INDEX.md must contain - PR:");
+        let metadata_pr_line = metadata
+            .lines()
+            .find(|line| line.starts_with("PR_URL:"))
+            .expect("pr-metadata.txt must contain PR_URL:");
+
+        match expected {
+            Some(expected_url) => {
+                assert_eq!(pr_line, format!("- PR: {expected_url}"));
+                assert_eq!(metadata_pr_line, format!("PR_URL: {expected_url}"));
+                assert!(
+                    git_meta
+                        .lines()
+                        .any(|line| line == format!("pr_url: {expected_url}"))
+                );
+            }
+            None => {
+                assert_eq!(pr_line, "- PR: n/a");
+                assert_eq!(metadata_pr_line, "PR_URL: n/a");
+                assert!(!git_meta.lines().any(|line| line.starts_with("pr_url:")));
+            }
+        }
+
+        for content in [&index, &metadata, &git_meta] {
+            assert!(!content.contains("## Injected"));
+            assert!(!content.contains("HEAD: fake"));
+            assert!(!content.contains("BASE: fake"));
+            assert!(!content.contains('\x00'));
+        }
+    }
+}
+
+#[test]
 fn standard_review_html_is_generated_from_pack_markdown() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path();
@@ -5816,6 +6527,100 @@ fn changed_tests_filters_correctly() {
     assert!(content.contains("tests/integration.rs"));
     assert!(content.contains("src/App.test.tsx"));
     assert!(!content.contains("src/lib.rs"));
+}
+
+#[test]
+fn selftest_and_shell_scripts_flow_through_changed_tests_coverage_and_pr_review() {
+    use crate::git::{DiffStats, FileChange, FileStatus};
+
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "feat/hooks".to_string(),
+        base_commit_id: "aaa".to_string(),
+        target_commit_id: "bbb".to_string(),
+        files: vec![
+            FileChange {
+                path: "hooks/a.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 10,
+                deletions: 2,
+            },
+            FileChange {
+                path: "hooks/a-selftest.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 12,
+                deletions: 1,
+            },
+            FileChange {
+                path: "hooks/b.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 8,
+                deletions: 1,
+            },
+            FileChange {
+                path: "hooks/b-selftest.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 9,
+                deletions: 0,
+            },
+            FileChange {
+                path: "hooks/c.py".to_string(),
+                status: FileStatus::Added,
+                additions: 20,
+                deletions: 0,
+            },
+            FileChange {
+                path: "hooks/c_selftest.py".to_string(),
+                status: FileStatus::Added,
+                additions: 15,
+                deletions: 0,
+            },
+            FileChange {
+                path: "scripts/installer.sh".to_string(),
+                status: FileStatus::Modified,
+                additions: 14,
+                deletions: 3,
+            },
+            FileChange {
+                path: "scripts/installer-selftest.sh".to_string(),
+                status: FileStatus::Modified,
+                additions: 18,
+                deletions: 2,
+            },
+        ],
+        stats: DiffStats {
+            files_changed: 8,
+            additions: 106,
+            deletions: 9,
+            copied: 0,
+        },
+        commits: vec![],
+    }];
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_changed_tests(&diffs, tmp.path()).expect("changed tests");
+    let changed_tests =
+        std::fs::read_to_string(tmp.path().join("changed-tests.txt")).expect("read");
+    assert!(changed_tests.contains("# Changed test files: 4"));
+    assert!(changed_tests.contains("hooks/a-selftest.py"));
+    assert!(changed_tests.contains("hooks/b-selftest.py"));
+    assert!(changed_tests.contains("hooks/c_selftest.py"));
+    assert!(changed_tests.contains("scripts/installer-selftest.sh"));
+    assert!(!changed_tests.contains("scripts/installer.sh\n"));
+
+    let signal = signal::compute_coverage_signal(&diffs, None, None);
+    assert_eq!(signal.total_source_files, 4);
+    assert_eq!(signal.covered_count, 4);
+    assert_eq!(signal.non_code_count, 0);
+    assert_eq!(signal.coverage_pct, Some(100));
+
+    let delta = signal::CoverageDelta::from_signal(&signal);
+    let config = create_test_config(PolicyConfig::default());
+    generate_pr_review(tmp.path(), &config, &diffs, &[], &[], &delta, None).expect("pr review");
+    let pr_review = std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read");
+    assert!(pr_review.contains("**Code (excluding tests):** 4"));
+    assert!(pr_review.contains("**Tests:** 4"));
+    assert!(pr_review.contains("**Non-code:** 0"));
 }
 
 #[test]
@@ -6997,6 +7802,874 @@ fn test_generate_heuristics_gate_result_with_regression() {
         "log regression should use 'Unused symbols delta' label"
     );
     assert!(log.contains("aaaaaaa"), "log should reference base SHA");
+}
+
+fn make_loctree_analysis_fixture(
+    total_files: usize,
+    dead_exports_count: usize,
+    cycles_count: usize,
+    unused_symbols_count: usize,
+) -> crate::heuristics::LoctreeAnalysis {
+    use crate::heuristics::{CycleInfo, DeadExport, DeadParrot, LoctreeAnalysis, TwinsAnalysis};
+
+    let mut analysis = LoctreeAnalysis {
+        dead_exports: (0..dead_exports_count)
+            .map(|idx| DeadExport {
+                file: format!("src/mod_{idx}.rs"),
+                symbol: format!("dead_{idx}"),
+                line: Some(idx + 1),
+                confidence: "high".to_string(),
+            })
+            .collect(),
+        cycles: (0..cycles_count)
+            .map(|idx| CycleInfo {
+                files: vec![format!("src/a_{idx}.rs"), format!("src/b_{idx}.rs")],
+                length: 2,
+            })
+            .collect(),
+        twins: TwinsAnalysis {
+            dead_parrots: (0..unused_symbols_count)
+                .map(|idx| DeadParrot {
+                    file: format!("src/u_{idx}.rs"),
+                    symbol: format!("unused_{idx}"),
+                    kind: "function".to_string(),
+                    line: idx + 1,
+                })
+                .collect(),
+            exact_twins: vec![],
+            total_symbols: unused_symbols_count + 10,
+        },
+        available: true,
+        ..Default::default()
+    };
+    analysis.stats.total_files = total_files;
+    analysis.stats.total_loc = total_files * 50;
+    analysis
+}
+
+#[test]
+fn loctree_net_improvement_with_uncompared_identities_passes_without_warning() {
+    use crate::heuristics::{HeuristicsRegression, HeuristicsResult, HeuristicsSummary};
+
+    let mut config = create_test_config(PolicyConfig::default());
+    config.run_heuristics = true;
+
+    let regression = HeuristicsRegression {
+        base_scanned_files: Some(100),
+        base_sha: "1111111111111111111111111111111111111111".to_string(),
+        target_sha: "2222222222222222222222222222222222222222".to_string(),
+        dead_exports_delta: -2,
+        cycles_delta: 0,
+        dead_parrots_delta: -1,
+        base_dead_exports: 252,
+        target_dead_exports: 250,
+        base_circular_imports: 15,
+        target_circular_imports: 15,
+        base_dead_parrots: 1220,
+        target_dead_parrots: 1219,
+        regression_detected: false,
+        improvement_detected: true,
+    };
+
+    let heuristics = HeuristicsResult {
+        loctree: Some(make_loctree_analysis_fixture(100, 250, 15, 1219)),
+        summary: HeuristicsSummary {
+            total_files: 100,
+            total_loc: 5000,
+            dead_exports: 250,
+            circular_imports: 15,
+            dead_parrots: 1219,
+            exact_twins: 0,
+        },
+        analysis_root: Some("/tmp/prview/repo/2222222-1".to_string()),
+        analysis_sha: Some("2222222222222222222222222222222222222222".to_string()),
+        regression: Some(regression),
+        ..Default::default()
+    };
+
+    let check = build_heuristics_check(Some(&heuristics), &config);
+    assert_eq!(check.status, CheckStatus::Passed);
+    assert!(check.output.contains("finding_identities_compared=false"));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_heuristics_gate_result(tmp.path(), Some(&heuristics))
+        .expect("generate_heuristics_gate_result");
+
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("heuristics_loctree.result.json"))
+            .expect("read result"),
+    )
+    .expect("parse result");
+    assert_eq!(result["status"].as_str(), Some("passed"));
+    assert_eq!(result["class"].as_str(), Some("PASS"));
+    assert_eq!(
+        result["evidence_scope"]["finding_identities_compared"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        result["evidence_scope"]["comparison_kind"].as_str(),
+        Some("net_count_delta")
+    );
+    assert_eq!(
+        result["regression"]["improvement_detected"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        result["regression"]["regression_detected"].as_bool(),
+        Some(false)
+    );
+    let note = result["diagnostic_note"]
+        .as_str()
+        .expect("diagnostic_note string");
+    assert!(note.contains("improvement"), "note: {note}");
+    assert!(
+        note.contains("finding identities were not compared"),
+        "note: {note}"
+    );
+    let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+        .expect("read heuristics_loctree.log");
+    assert!(
+        log.contains("Finding identities compared: no"),
+        "log should document uncompared identities:\n{log}"
+    );
+
+    let inline = InlineFindingsSummary {
+        cargo_audit: None,
+        status: "passed".to_string(),
+        findings_count: 0,
+        dashboard_findings: vec![],
+    };
+    let coverage = CoverageDelta {
+        total_source: 0,
+        covered_count: 0,
+        pct: None,
+        uncovered: vec![],
+        covered: vec![],
+        non_code_count: 0,
+        ghost_tests: vec![],
+    };
+    let resolved_target = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: "2222222222222222222222222222222222222222".to_string(),
+        is_remote: false,
+    };
+    let resolved_bases = vec![ResolvedRef {
+        name: "main".to_string(),
+        commit_id: "1111111111111111111111111111111111111111".to_string(),
+        is_remote: false,
+    }];
+    let all_checks = [check];
+    let diffs = [source_only_diff(
+        &resolved_bases[0].commit_id,
+        &resolved_target.commit_id,
+    )];
+    let ledger = crate::ledger::TaskLedger::new();
+    generate_merge_gate(MergeGateInput {
+        dir: tmp.path(),
+        config: &config,
+        ledger: &ledger,
+        scope: None,
+        checks: &all_checks,
+        heuristics: Some(&heuristics),
+        inline: &inline,
+        breaking: &[],
+        rust_api_delta: None,
+        coverage: &coverage,
+        diffs: &diffs,
+        skipped_checks: &[],
+        resolved_target: &resolved_target,
+        resolved_bases: &resolved_bases,
+        clean_comparison: CleanComparison::for_test(false, true),
+        snapshot_integrity: None,
+    })
+    .expect("merge gate");
+
+    let gate: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("MERGE_GATE.json")).expect("read gate"),
+    )
+    .expect("parse gate");
+    let gate_row = gate["checks"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == "heuristics_loctree"))
+        .expect("heuristics_loctree check");
+    assert_eq!(gate_row["status"].as_str(), Some("passed"));
+    assert_eq!(gate_row["class"].as_str(), Some("PASS"));
+    assert_eq!(gate_row["merge_impact"].as_str(), Some("approve"));
+    assert_eq!(gate_row["blocking"].as_bool(), Some(false));
+    assert_eq!(gate["decision"]["verdict"].as_str(), Some("PASS"));
+    assert_eq!(
+        gate["decision"]["review_caveats"].as_array().map(Vec::len),
+        Some(0),
+        "net loctree improvement must not add a review signal: {:?}",
+        gate["decision"]["review_caveats"]
+    );
+    assert_eq!(
+        gate["loctree_evidence"]["finding_identities_compared"].as_bool(),
+        Some(false)
+    );
+
+    generate_pr_review(
+        tmp.path(),
+        &config,
+        &[],
+        &all_checks,
+        &[],
+        &coverage,
+        Some(&heuristics),
+    )
+    .expect("generate_pr_review");
+    let pr_review =
+        std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read PR_REVIEW.md");
+    assert!(
+        !pr_review.contains("heuristics_loctree produced warnings"),
+        "PR_REVIEW.md must not warn on net improvement:\n{pr_review}"
+    );
+    assert!(
+        !pr_review.contains("## Warnings"),
+        "PR_REVIEW.md should have no Warnings section:\n{pr_review}"
+    );
+    assert!(
+        pr_review.contains("net improvement, no regression")
+            && pr_review.contains("finding identities not compared"),
+        "PR_REVIEW.md should record non-regression delta & uncompared identities:\n{pr_review}"
+    );
+}
+
+#[test]
+fn loctree_zero_delta_no_regression_passes_while_recording_uncompared_identities() {
+    use crate::heuristics::{HeuristicsRegression, HeuristicsResult, HeuristicsSummary};
+
+    let mut config = create_test_config(PolicyConfig::default());
+    config.run_heuristics = true;
+
+    let regression = HeuristicsRegression {
+        base_scanned_files: Some(100),
+        base_sha: "1111111111111111111111111111111111111111".to_string(),
+        target_sha: "2222222222222222222222222222222222222222".to_string(),
+        dead_exports_delta: 0,
+        cycles_delta: 0,
+        dead_parrots_delta: 0,
+        base_dead_exports: 250,
+        target_dead_exports: 250,
+        base_circular_imports: 15,
+        target_circular_imports: 15,
+        base_dead_parrots: 1219,
+        target_dead_parrots: 1219,
+        regression_detected: false,
+        improvement_detected: false,
+    };
+
+    let heuristics = HeuristicsResult {
+        loctree: Some(make_loctree_analysis_fixture(100, 250, 15, 1219)),
+        summary: HeuristicsSummary {
+            total_files: 100,
+            total_loc: 5000,
+            dead_exports: 250,
+            circular_imports: 15,
+            dead_parrots: 1219,
+            exact_twins: 0,
+        },
+        analysis_root: Some("/tmp/prview/repo/2222222-1".to_string()),
+        analysis_sha: Some("2222222222222222222222222222222222222222".to_string()),
+        regression: Some(regression),
+        ..Default::default()
+    };
+
+    let check = build_heuristics_check(Some(&heuristics), &config);
+    assert_eq!(check.status, CheckStatus::Passed);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_heuristics_gate_result(tmp.path(), Some(&heuristics))
+        .expect("generate_heuristics_gate_result");
+
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("heuristics_loctree.result.json"))
+            .expect("read result"),
+    )
+    .expect("parse result");
+    assert_eq!(result["status"].as_str(), Some("passed"));
+    assert_eq!(result["class"].as_str(), Some("PASS"));
+    assert_eq!(
+        result["evidence_scope"]["finding_identities_compared"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        result["evidence_scope"]["net_counts_unchanged"].as_bool(),
+        Some(true)
+    );
+    assert!(
+        result["diagnostic_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("finding identities were not compared"))
+    );
+    let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+        .expect("read heuristics_loctree.log");
+    assert!(
+        log.contains("Finding identities compared: no"),
+        "log should document uncompared identities:\n{log}"
+    );
+}
+
+#[test]
+fn loctree_metric_regression_still_emits_warnings_and_review_signal() {
+    use crate::heuristics::{HeuristicsRegression, HeuristicsResult, HeuristicsSummary};
+
+    for (label, dead_delta, cycles_delta, parrots_delta) in [
+        ("dead_exports_increased", 1, 0, -1),
+        ("cycles_increased", 0, 1, 0),
+        ("unused_symbols_increased", -1, 0, 2),
+    ] {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.run_heuristics = true;
+
+        let target_dead = (10_i64 + dead_delta) as usize;
+        let target_cycles = (2_i64 + cycles_delta) as usize;
+        let target_parrots = (20_i64 + parrots_delta) as usize;
+
+        let regression = HeuristicsRegression {
+            base_scanned_files: Some(50),
+            base_sha: "1111111111111111111111111111111111111111".to_string(),
+            target_sha: "2222222222222222222222222222222222222222".to_string(),
+            dead_exports_delta: dead_delta,
+            cycles_delta,
+            dead_parrots_delta: parrots_delta,
+            base_dead_exports: 10,
+            target_dead_exports: target_dead,
+            base_circular_imports: 2,
+            target_circular_imports: target_cycles,
+            base_dead_parrots: 20,
+            target_dead_parrots: target_parrots,
+            regression_detected: true,
+            improvement_detected: dead_delta < 0 || cycles_delta < 0 || parrots_delta < 0,
+        };
+
+        let heuristics = HeuristicsResult {
+            loctree: Some(make_loctree_analysis_fixture(
+                50,
+                target_dead,
+                target_cycles,
+                target_parrots,
+            )),
+            summary: HeuristicsSummary {
+                total_files: 50,
+                total_loc: 2500,
+                dead_exports: target_dead,
+                circular_imports: target_cycles,
+                dead_parrots: target_parrots,
+                exact_twins: 0,
+            },
+            analysis_root: Some("/tmp/prview/repo/2222222-1".to_string()),
+            analysis_sha: Some("2222222222222222222222222222222222222222".to_string()),
+            regression: Some(regression),
+            ..Default::default()
+        };
+
+        let check = build_heuristics_check(Some(&heuristics), &config);
+        assert_eq!(check.status, CheckStatus::Warnings, "{label}");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        generate_heuristics_gate_result(tmp.path(), Some(&heuristics))
+            .expect("generate_heuristics_gate_result");
+        let result: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("heuristics_loctree.result.json"))
+                .expect("read result"),
+        )
+        .expect("parse result");
+        assert_eq!(result["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(result["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            result["regression"]["regression_detected"].as_bool(),
+            Some(true),
+            "{label}"
+        );
+
+        let inline = InlineFindingsSummary {
+            cargo_audit: None,
+            status: "passed".to_string(),
+            findings_count: 0,
+            dashboard_findings: vec![],
+        };
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        let resolved_target = ResolvedRef {
+            name: "feature".to_string(),
+            commit_id: "2222222222222222222222222222222222222222".to_string(),
+            is_remote: false,
+        };
+        let resolved_bases = vec![ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "1111111111111111111111111111111111111111".to_string(),
+            is_remote: false,
+        }];
+        let all_checks = [check];
+        let diffs = [source_only_diff(
+            &resolved_bases[0].commit_id,
+            &resolved_target.commit_id,
+        )];
+        let ledger = crate::ledger::TaskLedger::new();
+        generate_merge_gate(MergeGateInput {
+            dir: tmp.path(),
+            config: &config,
+            ledger: &ledger,
+            scope: None,
+            checks: &all_checks,
+            heuristics: Some(&heuristics),
+            inline: &inline,
+            breaking: &[],
+            rust_api_delta: None,
+            coverage: &coverage,
+            diffs: &diffs,
+            skipped_checks: &[],
+            resolved_target: &resolved_target,
+            resolved_bases: &resolved_bases,
+            clean_comparison: CleanComparison::for_test(false, true),
+            snapshot_integrity: None,
+        })
+        .expect("merge gate");
+
+        let gate: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("MERGE_GATE.json")).expect("read gate"),
+        )
+        .expect("parse gate");
+        let gate_row = gate["checks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == "heuristics_loctree"))
+            .expect("heuristics_loctree check");
+        assert_eq!(gate_row["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(gate_row["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            gate["decision"]["verdict"].as_str(),
+            Some("CONDITIONAL"),
+            "{label}"
+        );
+        assert!(
+            gate["decision"]["review_caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| {
+                    c.as_str()
+                        .is_some_and(|s| s.starts_with("heuristics_loctree returned warnings"))
+                })),
+            "{label}: {:?}",
+            gate["decision"]["review_caveats"]
+        );
+
+        generate_pr_review(
+            tmp.path(),
+            &config,
+            &[],
+            &all_checks,
+            &[],
+            &coverage,
+            Some(&heuristics),
+        )
+        .expect("generate_pr_review");
+        let pr_review =
+            std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read PR_REVIEW.md");
+        assert!(
+            pr_review.contains("heuristics_loctree produced warnings"),
+            "{label}:\n{pr_review}"
+        );
+    }
+}
+
+#[test]
+fn loctree_without_regression_baseline_warns_and_marks_comparison_not_available() {
+    use crate::heuristics::{HeuristicsResult, HeuristicsSummary};
+
+    for (label, dead, cycles) in [("dead_exports_only", 4, 0), ("cycles_only", 0, 2)] {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.run_heuristics = true;
+
+        let heuristics = HeuristicsResult {
+            loctree: Some(make_loctree_analysis_fixture(40, dead, cycles, 3)),
+            summary: HeuristicsSummary {
+                total_files: 40,
+                total_loc: 2000,
+                dead_exports: dead,
+                circular_imports: cycles,
+                dead_parrots: 3,
+                exact_twins: 0,
+            },
+            analysis_root: Some("/tmp/prview/repo/2222222-1".to_string()),
+            analysis_sha: Some("2222222222222222222222222222222222222222".to_string()),
+            regression: None,
+            ..Default::default()
+        };
+
+        let check = build_heuristics_check(Some(&heuristics), &config);
+        assert_eq!(check.status, CheckStatus::Warnings, "{label}");
+        assert!(!check.output.contains("net_deltas="), "{label}");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        generate_heuristics_gate_result(tmp.path(), Some(&heuristics))
+            .expect("generate_heuristics_gate_result");
+        let result: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("heuristics_loctree.result.json"))
+                .expect("read result"),
+        )
+        .expect("parse result");
+        assert_eq!(result["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(result["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            result["evidence_scope"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                result["evidence_scope"][field].is_null(),
+                "{label}: evidence_scope.{field} must be null"
+            );
+        }
+        assert!(
+            result["diagnostic_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Baseline count comparison unavailable")),
+            "{label}: {:?}",
+            result["diagnostic_note"]
+        );
+
+        let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+            .expect("read heuristics_loctree.log");
+        assert!(
+            log.contains("Finding identities compared: no"),
+            "{label}:\n{log}"
+        );
+
+        let inline = InlineFindingsSummary {
+            cargo_audit: None,
+            status: "passed".to_string(),
+            findings_count: 0,
+            dashboard_findings: vec![],
+        };
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        let resolved_target = ResolvedRef {
+            name: "feature".to_string(),
+            commit_id: "2222222222222222222222222222222222222222".to_string(),
+            is_remote: false,
+        };
+        let resolved_bases = vec![ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "1111111111111111111111111111111111111111".to_string(),
+            is_remote: false,
+        }];
+        let all_checks = [check];
+        let diffs = [source_only_diff(
+            &resolved_bases[0].commit_id,
+            &resolved_target.commit_id,
+        )];
+        let ledger = crate::ledger::TaskLedger::new();
+        generate_merge_gate(MergeGateInput {
+            dir: tmp.path(),
+            config: &config,
+            ledger: &ledger,
+            scope: None,
+            checks: &all_checks,
+            heuristics: Some(&heuristics),
+            inline: &inline,
+            breaking: &[],
+            rust_api_delta: None,
+            coverage: &coverage,
+            diffs: &diffs,
+            skipped_checks: &[],
+            resolved_target: &resolved_target,
+            resolved_bases: &resolved_bases,
+            clean_comparison: CleanComparison::for_test(false, true),
+            snapshot_integrity: None,
+        })
+        .expect("merge gate");
+
+        let gate: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("MERGE_GATE.json")).expect("read gate"),
+        )
+        .expect("parse gate");
+        assert_eq!(
+            gate["decision"]["verdict"].as_str(),
+            Some("CONDITIONAL"),
+            "{label}"
+        );
+        assert_eq!(
+            gate["loctree_evidence"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                gate["loctree_evidence"][field].is_null(),
+                "{label}: loctree_evidence.{field} must be null"
+            );
+        }
+        assert!(
+            gate["decision"]["review_caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| {
+                    c.as_str().is_some_and(|s| {
+                        s.starts_with("heuristics_loctree returned warnings")
+                            && s.contains("baseline count comparison unavailable")
+                            && !s.contains("net count deltas")
+                    })
+                })),
+            "{label}: {:?}",
+            gate["decision"]["review_caveats"]
+        );
+
+        generate_pr_review(
+            tmp.path(),
+            &config,
+            &[],
+            &all_checks,
+            &[],
+            &coverage,
+            Some(&heuristics),
+        )
+        .expect("generate_pr_review");
+        let pr_review =
+            std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read PR_REVIEW.md");
+        assert!(
+            pr_review.contains("heuristics_loctree produced warnings")
+                && pr_review.contains("baseline count comparison unavailable")
+                && !pr_review.contains("net count deltas")
+                && !pr_review.contains("Loctree structural delta"),
+            "{label}:\n{pr_review}"
+        );
+    }
+}
+
+#[test]
+fn loctree_unmeasured_baseline_zero_or_none_warns_without_contradictions() {
+    use crate::heuristics::{HeuristicsRegression, HeuristicsResult, HeuristicsSummary};
+
+    for (label, base_scanned_files) in [
+        ("zero_scanned_files", Some(0)),
+        ("unknown_scanned_files", None),
+    ] {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.run_heuristics = true;
+
+        let regression = HeuristicsRegression {
+            base_scanned_files,
+            base_sha: "1111111111111111111111111111111111111111".to_string(),
+            target_sha: "2222222222222222222222222222222222222222".to_string(),
+            dead_exports_delta: -2,
+            cycles_delta: 0,
+            dead_parrots_delta: -1,
+            base_dead_exports: 12,
+            target_dead_exports: 10,
+            base_circular_imports: 2,
+            target_circular_imports: 2,
+            base_dead_parrots: 5,
+            target_dead_parrots: 4,
+            regression_detected: false,
+            improvement_detected: true,
+        };
+
+        let heuristics = HeuristicsResult {
+            loctree: Some(make_loctree_analysis_fixture(40, 10, 2, 4)),
+            summary: HeuristicsSummary {
+                total_files: 40,
+                total_loc: 2000,
+                dead_exports: 10,
+                circular_imports: 2,
+                dead_parrots: 4,
+                exact_twins: 0,
+            },
+            analysis_root: Some("/tmp/prview/repo/2222222-1".to_string()),
+            analysis_sha: Some("2222222222222222222222222222222222222222".to_string()),
+            regression: Some(regression),
+            ..Default::default()
+        };
+
+        let check = build_heuristics_check(Some(&heuristics), &config);
+        assert_eq!(check.status, CheckStatus::Warnings, "{label}");
+        assert!(!check.output.contains("net_deltas="), "{label}");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        generate_heuristics_gate_result(tmp.path(), Some(&heuristics))
+            .expect("generate_heuristics_gate_result");
+
+        let result: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("heuristics_loctree.result.json"))
+                .expect("read result"),
+        )
+        .expect("parse result");
+        assert_eq!(result["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(result["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            result["evidence_scope"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                result["evidence_scope"][field].is_null(),
+                "{label}: evidence_scope.{field} must be null"
+            );
+        }
+        assert!(
+            result["diagnostic_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Baseline count comparison unavailable")),
+            "{label}: {:?}",
+            result["diagnostic_note"]
+        );
+
+        let log = std::fs::read_to_string(tmp.path().join("heuristics_loctree.log"))
+            .expect("read heuristics_loctree.log");
+        assert!(
+            log.contains("Finding identities compared: no"),
+            "{label}:\n{log}"
+        );
+        assert!(
+            log.contains("Baseline comparison: unavailable"),
+            "{label}:\n{log}"
+        );
+
+        let inline = InlineFindingsSummary {
+            cargo_audit: None,
+            status: "passed".to_string(),
+            findings_count: 0,
+            dashboard_findings: vec![],
+        };
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        let resolved_target = ResolvedRef {
+            name: "feature".to_string(),
+            commit_id: "2222222222222222222222222222222222222222".to_string(),
+            is_remote: false,
+        };
+        let resolved_bases = vec![ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "1111111111111111111111111111111111111111".to_string(),
+            is_remote: false,
+        }];
+        let all_checks = [check];
+        let diffs = [source_only_diff(
+            &resolved_bases[0].commit_id,
+            &resolved_target.commit_id,
+        )];
+        let ledger = crate::ledger::TaskLedger::new();
+        generate_merge_gate(MergeGateInput {
+            dir: tmp.path(),
+            config: &config,
+            ledger: &ledger,
+            scope: None,
+            checks: &all_checks,
+            heuristics: Some(&heuristics),
+            inline: &inline,
+            breaking: &[],
+            rust_api_delta: None,
+            coverage: &coverage,
+            diffs: &diffs,
+            skipped_checks: &[],
+            resolved_target: &resolved_target,
+            resolved_bases: &resolved_bases,
+            clean_comparison: CleanComparison::for_test(false, true),
+            snapshot_integrity: None,
+        })
+        .expect("merge gate");
+
+        let gate: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("MERGE_GATE.json")).expect("read gate"),
+        )
+        .expect("parse gate");
+        let gate_row = gate["checks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == "heuristics_loctree"))
+            .expect("heuristics_loctree check");
+        assert_eq!(gate_row["status"].as_str(), Some("warnings"), "{label}");
+        assert_eq!(gate_row["class"].as_str(), Some("INFO"), "{label}");
+        assert_eq!(
+            gate["decision"]["verdict"].as_str(),
+            Some("CONDITIONAL"),
+            "{label}"
+        );
+        assert_eq!(
+            gate["loctree_evidence"]["comparison_kind"].as_str(),
+            Some("not_available"),
+            "{label}"
+        );
+        for field in [
+            "net_counts_unchanged",
+            "count_deltas",
+            "base_sha",
+            "target_sha",
+        ] {
+            assert!(
+                gate["loctree_evidence"][field].is_null(),
+                "{label}: loctree_evidence.{field} must be null"
+            );
+        }
+        assert!(
+            gate["decision"]["review_caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| {
+                    c.as_str().is_some_and(|s| {
+                        s.starts_with("heuristics_loctree returned warnings")
+                            && s.contains("baseline count comparison unavailable")
+                            && !s.contains("net count deltas")
+                    })
+                })),
+            "{label}: {:?}",
+            gate["decision"]["review_caveats"]
+        );
+
+        generate_pr_review(
+            tmp.path(),
+            &config,
+            &[],
+            &all_checks,
+            &[],
+            &coverage,
+            Some(&heuristics),
+        )
+        .expect("generate_pr_review");
+        let pr_review =
+            std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read PR_REVIEW.md");
+        assert!(
+            pr_review.contains("heuristics_loctree produced warnings")
+                && pr_review.contains("baseline count comparison unavailable")
+                && !pr_review.contains("net count deltas")
+                && !pr_review.contains("Loctree structural delta"),
+            "{label}:\n{pr_review}"
+        );
+    }
 }
 
 // ---- Pre-existing vs introduced quality failure gate tests ----
@@ -8673,6 +10346,11 @@ fn informational_notes_keep_current_and_historical_counts_comparable() {
         resolved_target: &resolved_target,
         resolved_bases: &resolved_bases,
         ctx: &previous_ctx,
+        inline_status: &inline.status,
+        inline_effective_class: gate_class_to_str(effective_inline_gate_class(
+            &inline,
+            &CleanComparison::for_test(true, true),
+        )),
         run_started_at: "2026-01-01T00:00:00Z",
         heuristics: None,
         regression: None,
@@ -10104,7 +11782,8 @@ fn reporting_prv08_index_preserves_unknown_class_for_legacy_rows() {
     let config = create_test_config(PolicyConfig::default());
     generate_ai_index(tmp.path(), &config, &[], &[], &reporting_empty_coverage()).expect("index");
     let index = std::fs::read_to_string(tmp.path().join("AI_INDEX.md")).expect("index");
-    assert!(index.contains("0 source, 0 dependency, 0 general, 2 unknown"));
+    assert!(index.contains("Observation classes (`properties.finding_class`): 0 source, 0 dependency, 0 general, 2 unknown."));
+    assert!(index.contains("Origin is reported separately by `properties.classification` (`properties.in_diff`): 1 introduced, 0 preexisting, 0 unclassified, 1 unknown."));
 }
 
 #[test]
@@ -10383,6 +12062,7 @@ fn reporting_prv08_unlocated_cargo_test_failure_remains_general_log_evidence() {
             .expect("index");
             let index = std::fs::read_to_string(tmp.path().join("AI_INDEX.md")).expect("index");
             assert!(index.contains("0 source, 0 dependency, 1 general, 0 unknown"));
+            assert!(index.contains("0 introduced, 0 preexisting, 1 unclassified, 0 unknown"));
         }
     }
 }
@@ -11311,4 +12991,1170 @@ fn duplicate_skipped_check_in_checks_and_skipped_checks_stays_consistent_across_
         "sanity must fail closed when PROVENANCE.json omits a skipped check: {:?}",
         missing_prov_sanity.failures
     );
+}
+
+#[test]
+fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_ai_index() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let summary_dir = out.join("00_summary");
+    let diff_dir = out.join("10_diff");
+    let context_dir = out.join("30_context");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+    std::fs::create_dir_all(&diff_dir).expect("diff dir");
+    std::fs::create_dir_all(&context_dir).expect("context dir");
+
+    let config = create_test_config(PolicyConfig::default());
+    let checks = vec![
+        CheckResult {
+            name: "Semgrep scan".to_string(),
+            status: CheckStatus::Skipped,
+            duration: Duration::ZERO,
+            output: "security disabled".to_string(),
+            cached: false,
+            provenance: None,
+        },
+        CheckResult {
+            name: "Cargo audit".to_string(),
+            status: CheckStatus::Skipped,
+            duration: Duration::ZERO,
+            output: "project execution not authorized".to_string(),
+            cached: false,
+            provenance: None,
+        },
+        build_heuristics_check(None, &config),
+    ];
+    let diffs = vec![reporting_diff(vec![])];
+    let inline = generate_inline_findings(&context_dir, &checks, &diffs, None, None)
+        .expect("inline findings");
+    assert_eq!(inline.status, "not_run");
+    assert_eq!(inline.findings_count, 0);
+    assert!(!context_dir.join("INLINE_FINDINGS.sarif").exists());
+
+    let resolved_target = ResolvedRef {
+        name: "feature/no-sarif".to_string(),
+        commit_id: "1111111111111111111111111111111111111111".to_string(),
+        is_remote: false,
+    };
+    let resolved_bases = vec![ResolvedRef {
+        name: "main".to_string(),
+        commit_id: "0000000000000000000000000000000000000000".to_string(),
+        is_remote: false,
+    }];
+    let coverage = reporting_empty_coverage();
+
+    generate_merge_gate_test!(
+        &summary_dir,
+        &config,
+        &checks,
+        None,
+        &inline,
+        &[],
+        &coverage,
+        &[],
+        &resolved_target,
+        &resolved_bases,
+    )
+    .expect("merge gate");
+
+    let gate: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(summary_dir.join("MERGE_GATE.json")).expect("read gate"),
+    )
+    .expect("parse gate");
+    assert_eq!(gate["inline_findings"]["status"], "not_run");
+    assert_eq!(gate["inline_findings"]["effective_class"], "SKIP");
+    assert_eq!(gate["inline_findings"]["file_exists"], false);
+    assert!(gate["inline_findings"]["file"].is_null());
+    assert!(gate["files"]["inline_findings"].is_null());
+    assert_eq!(gate["inline_findings"]["enforcement_disposition"], "clean");
+
+    let mut reader_caveats = Vec::new();
+    let tally = crate::gate::read_pack_warning_tally(
+        gate.get("checks"),
+        gate.get("inline_findings"),
+        gate.get("policy"),
+        gate["decision"].get("quality_failure_details"),
+        true,
+        true,
+        &mut reader_caveats,
+    );
+    assert!(
+        !tally.has_unreadable_signal,
+        "gate reader must accept not_run/SKIP cleanly, caveats: {reader_caveats:?}"
+    );
+    assert!(
+        !reader_caveats.iter().any(|c| c.contains("inline")),
+        "gate reader must emit no inline inconsistency caveats: {reader_caveats:?}"
+    );
+
+    let clean_comparison = CleanComparison::for_test(true, true);
+    let inline_effective_class =
+        gate_class_to_str(effective_inline_gate_class(&inline, &clean_comparison));
+    assert_eq!(inline_effective_class, "SKIP");
+    let ctx = build_dashboard_context(DashboardContextInput {
+        review_range: &ReviewRange::default(),
+        config: &config,
+        checks: &checks,
+        heuristics: None,
+        inline: &inline,
+        breaking: vec![],
+        rust_api_delta: None,
+        coverage: coverage.clone(),
+        diff_dir: &diff_dir,
+        skipped_checks: vec![],
+        out_dir: out,
+        diffs: &diffs,
+        ownership_map: vec![],
+        clean_comparison,
+        snapshot_integrity: None,
+        provenance: &ProvenanceConsistency::default(),
+        scope: None,
+    });
+
+    report::generate(&report::ReportInput {
+        dir: out,
+        config: &config,
+        diffs: &diffs,
+        checks: &checks,
+        resolved_target: &resolved_target,
+        resolved_bases: &resolved_bases,
+        ctx: &ctx,
+        inline_status: &inline.status,
+        inline_effective_class,
+        run_started_at: "2026-01-01T00:00:00Z",
+        heuristics: None,
+        regression: None,
+        coverage_history: None,
+        provenance: &ProvenanceConsistency::default(),
+        scope: None,
+    })
+    .expect("report.json");
+    let report_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out.join("report.json")).expect("read report"),
+    )
+    .expect("parse report");
+    assert_eq!(report_json["quality"]["sarif"]["status"], "not_run");
+    assert_eq!(report_json["quality"]["sarif"]["effective_class"], "SKIP");
+    assert_eq!(report_json["quality"]["sarif"]["findings_count"], 0);
+    assert!(report_json["quality"]["sarif"].get("sarif_path").is_none());
+    assert_eq!(report_json["quality"]["consistency"]["consistent"], true);
+
+    generate_ai_index(out, &config, &diffs, &checks, &coverage).expect("ai index");
+    let ai_index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("read ai index");
+    assert!(
+        ai_index.contains("Inline findings: `not_run` (`SKIP`"),
+        "AI_INDEX.md must surface inline_findings not_run/SKIP, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("contextual scanners and SARIF"),
+        "AI_INDEX.md must not advertise SARIF when absent, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("20_quality/full-checks.log"),
+        "AI_INDEX.md must not advertise non-existent full-checks.log, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("10_diff/full.patch"),
+        "AI_INDEX.md must not advertise non-existent full.patch, got:\n{ai_index}"
+    );
+}
+
+#[test]
+fn reporting_sarif_and_ai_index_keep_class_and_origin_counts_aligned() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let context = tmp.path().join("30_context");
+    std::fs::create_dir_all(&context).expect("context dir");
+
+    let semgrep_output = "\
+┌──────────────────┐
+│ 2 Code Findings  │
+└──────────────────┘
+
+    src/changed.rs
+    ❯❱ rust.lang.security.audit.example.changed
+          Finding in changed file.
+          Details: https://sg.run/aaaa
+
+          10┆ let x = touched();
+
+    src/untouched.rs
+    ❯❱ rust.lang.security.audit.example.untouched
+          Finding in untouched file.
+          Details: https://sg.run/bbbb
+
+          20┆ let y = inherited();
+";
+    let audit = serde_json::json!({
+        "vulnerabilities": {
+            "found": true,
+            "count": 1,
+            "list": [{
+                "advisory": {
+                    "id": "RUSTSEC-2026-0001",
+                    "title": "Preexisting dependency advisory",
+                    "cvss": {"score": 7.5}
+                },
+                "package": {"name": "fixture-dep", "version": "1.0.0"},
+                "versions": {"patched": [">=1.0.1"]}
+            }]
+        },
+        "warnings": {}
+    });
+    let mut audit_check = reporting_check("Cargo audit", &audit.to_string());
+    let mut provenance = snapshot_provenance("target");
+    provenance.command = "cargo audit --json".into();
+    provenance.cwd = "/external/checked-project".into();
+    provenance.exit_code = Some(1);
+    audit_check.provenance = Some(provenance);
+
+    let checks = [
+        reporting_check("Semgrep scan", semgrep_output),
+        audit_check,
+        reporting_check(
+            "Pytest",
+            "================ FAILURES ================\n___ test_case ___\nE AssertionError: controlled\ntests/test_fixture.py:7: AssertionError\n",
+        ),
+        reporting_check("API compatibility", "API comparison unavailable"),
+    ];
+    let diffs = [reporting_diff(vec![])];
+
+    let summary =
+        generate_inline_findings(&context, &checks, &diffs, None, None).expect("inline findings");
+    assert_eq!(summary.findings_count, 5);
+
+    let sarif = reporting_sarif(tmp.path());
+    let rows = sarif["runs"][0]["results"].as_array().expect("results");
+    assert_eq!(rows.len(), 5);
+
+    let mut class_counts = [0usize; 4];
+    let mut origin_counts = [0usize; 4];
+    for row in rows {
+        let props = &row["properties"];
+        let in_diff = props["in_diff"].as_bool();
+        assert_eq!(
+            props["classification"].as_str(),
+            Some(crate::artifacts::findings::origin_classification(in_diff)),
+            "classification must always match in_diff tri-state: {props}"
+        );
+        match props["finding_class"].as_str() {
+            Some("source") => class_counts[0] += 1,
+            Some("dependency") => class_counts[1] += 1,
+            Some("general") => {
+                class_counts[2] += 1;
+                assert!(props["in_diff"].is_null());
+                assert_eq!(props["classification"], "unclassified");
+            }
+            _ => class_counts[3] += 1,
+        }
+        match props["classification"].as_str() {
+            Some("introduced") => origin_counts[0] += 1,
+            Some("preexisting") => origin_counts[1] += 1,
+            Some("unclassified") => origin_counts[2] += 1,
+            _ => origin_counts[3] += 1,
+        }
+    }
+    assert_eq!(class_counts, [3, 1, 1, 0]);
+    assert_eq!(origin_counts, [1, 2, 2, 0]);
+
+    let config = create_test_config(PolicyConfig::default());
+    generate_ai_index(
+        tmp.path(),
+        &config,
+        &diffs,
+        &checks,
+        &reporting_empty_coverage(),
+    )
+    .expect("AI index");
+    let index = std::fs::read_to_string(tmp.path().join("AI_INDEX.md")).expect("index");
+    assert!(index.contains(
+        "Observation classes (`properties.finding_class`): 3 source, 1 dependency, 1 general, 0 unknown."
+    ));
+    assert!(index.contains(
+        "Origin is reported separately by `properties.classification` (`properties.in_diff`): 1 introduced, 2 preexisting, 2 unclassified, 0 unknown."
+    ));
+}
+
+#[test]
+fn prv_31_cargo_audit_infra_failure_pack_distinguishes_scanner_unavailability_from_vulnerabilities()
+{
+    let db_error_output = "\nerror: couldn't fetch advisory database: git operation failed: An IO error occurred when talking to the server\n\
+Caused by:\n  -> An IO error occurred when talking to the server\n  -> error sending request for url (https://127.0.0.1:1/nonexistent.git/info/refs?service=git-upload-pack)\n";
+
+    let audit = CheckResult {
+        name: "Cargo audit".to_string(),
+        status: CheckStatus::Failed,
+        duration: Duration::from_secs(2),
+        output: db_error_output.to_string(),
+        cached: false,
+        provenance: Some(CheckProvenance {
+            command: "cargo audit --json".to_string(),
+            tool_version: None,
+            cwd: ".".to_string(),
+            target_sha: None,
+            tree_state: None,
+            exit_code: Some(1),
+            started_at: String::new(),
+            finished_at: String::new(),
+            hard_fail_signatures: vec![],
+            cache_key: None,
+            executed_scope: None,
+        }),
+    };
+
+    let (_home, gate, report, dashboard, pack) =
+        cargo_audit_pack_inner(&[], "prv-31-infra", true, audit);
+
+    // Fail-closed blocking semantics remain intact in MERGE_GATE.json and report.json.
+    assert_eq!(gate["decision"]["verdict"].as_str(), Some("BLOCK"));
+    assert_eq!(gate["decision"]["allow_merge"].as_bool(), Some(false));
+    assert_eq!(
+        gate["decision"]["policy_allow_merge"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(report["gate"]["verdict"].as_str(), Some("BLOCK"));
+    assert_eq!(report["gate"]["allow_merge"].as_bool(), Some(false));
+    assert_dashboard_verdict(&dashboard, "BLOCK");
+
+    let blocking = gate["decision"]["blocking_issues"]
+        .as_array()
+        .expect("blocking_issues");
+    assert!(
+        blocking.iter().any(|item| {
+            item.as_str().is_some_and(|s| {
+                s.contains("current-unavailable") && s.contains("no readable advisory report")
+            })
+        }),
+        "expected current-unavailable blocking issue, got: {blocking:?}"
+    );
+    let caveats = gate["decision"]["review_caveats"]
+        .as_array()
+        .expect("review_caveats");
+    assert!(
+        caveats.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|s| s.contains("Cargo audit baseline: status=current-unavailable"))
+        }),
+        "expected current-unavailable baseline caveat, got: {caveats:?}"
+    );
+
+    // report.json must not miscount error URLs as findings.
+    let report_audit = report["checks"]
+        .as_array()
+        .expect("report checks")
+        .iter()
+        .find(|row| row["id"] == "cargo_audit")
+        .expect("cargo_audit report row");
+    assert_eq!(report_audit["status"].as_str(), Some("FAIL"));
+    assert!(
+        report_audit.get("finding_stats").is_none(),
+        "infra failure URL must not fabricate finding_stats: {report_audit}"
+    );
+    assert!(
+        report_audit["error_excerpt"]
+            .as_str()
+            .is_some_and(|s| s.contains("couldn't fetch advisory database")),
+        "expected infra error excerpt in report.json: {report_audit}"
+    );
+
+    // Check markdown summaries and dashboard surfaces.
+    let failures_summary =
+        fs::read_to_string(pack.join("00_summary/FAILURES_SUMMARY.md")).expect("FAILURES_SUMMARY");
+    assert!(
+        failures_summary.contains("scanner unavailable")
+            && failures_summary.contains("audit result unknown"),
+        "FAILURES_SUMMARY.md must describe scanner unavailability: {failures_summary}"
+    );
+    assert!(
+        failures_summary.contains("couldn't fetch advisory database"),
+        "FAILURES_SUMMARY.md must preserve DB fetch evidence: {failures_summary}"
+    );
+    assert!(!failures_summary.contains("### Advisories"));
+
+    let merge_gate_md =
+        fs::read_to_string(pack.join("00_summary/MERGE_GATE.md")).expect("MERGE_GATE.md");
+    assert!(merge_gate_md.contains("`BLOCK`"));
+    assert!(merge_gate_md.contains("current-unavailable"));
+
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    assert!(
+        pr_review.contains("scanner unavailable") && pr_review.contains("audit result unknown"),
+        "PR_REVIEW.md must describe scanner unavailability: {pr_review}"
+    );
+    assert!(!pr_review.contains("dependency security issue"));
+
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    assert!(review_summary.contains("`BLOCK`"));
+    assert!(review_summary.contains("scanner unavailable"));
+
+    let ai_index = fs::read_to_string(pack.join("AI_INDEX.md")).expect("AI_INDEX.md");
+    assert!(ai_index.contains("`BLOCK`"));
+    assert!(ai_index.contains("Allow merge: `false`"));
+    assert!(ai_index.contains("current-unavailable"));
+
+    assert!(
+        dashboard.contains("Scanner unavailable (advisory DB error)"),
+        "dashboard must show scanner unavailability on security card"
+    );
+
+    // Sweep EVERY published file in the pack: none may emit vulnerability-found or cargo-audit-fix copy.
+    for (path, content) in pack_text_files(&pack) {
+        assert!(
+            !content.contains("Security vulnerabilities found"),
+            "unexpected 'Security vulnerabilities found' in {}: {content}",
+            path.display()
+        );
+        assert!(
+            !content.contains("cargo audit fix"),
+            "unexpected 'cargo audit fix' in {}: {content}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn prv_31_cargo_audit_real_vulnerabilities_pack_reports_advisories_and_remediation() {
+    let audit = CheckResult {
+        name: "Cargo audit".to_string(),
+        status: CheckStatus::Failed,
+        duration: Duration::from_secs(2),
+        output: sample_cargo_audit_output(),
+        cached: false,
+        provenance: Some(CheckProvenance {
+            command: "cargo audit --json".to_string(),
+            tool_version: None,
+            cwd: ".".to_string(),
+            target_sha: None,
+            tree_state: None,
+            exit_code: Some(1),
+            started_at: String::new(),
+            finished_at: String::new(),
+            hard_fail_signatures: vec![],
+            cache_key: None,
+            executed_scope: None,
+        }),
+    };
+
+    // Dirty lockfile prevents pre-existing downgrade so the positive control
+    // exercises a blocking vulnerability pack end to end.
+    let (_home, gate, report, dashboard, pack) =
+        cargo_audit_pack_inner(&["Cargo.lock"], "prv-31-positive", true, audit);
+
+    assert_eq!(gate["decision"]["verdict"].as_str(), Some("BLOCK"));
+    assert_eq!(gate["decision"]["allow_merge"].as_bool(), Some(false));
+
+    let report_audit = report["checks"]
+        .as_array()
+        .expect("report checks")
+        .iter()
+        .find(|row| row["id"] == "cargo_audit")
+        .expect("cargo_audit report row");
+    assert_eq!(report_audit["finding_stats"]["total_findings"], 2);
+
+    let failures_summary =
+        fs::read_to_string(pack.join("00_summary/FAILURES_SUMMARY.md")).expect("FAILURES_SUMMARY");
+    assert!(failures_summary.contains("2 security advisories affecting 2 locked dependencies"));
+    assert!(failures_summary.contains("### Advisories"));
+    assert!(failures_summary.contains("RUSTSEC-2024-0001"));
+    assert!(failures_summary.contains("Fix: `>=0.3.2`"));
+
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    assert!(pr_review.contains("dependency security issue in `Cargo.lock`"));
+    assert!(pr_review.contains("RUSTSEC-2024-0001, RUSTSEC-2024-0002"));
+
+    assert!(dashboard.contains("2 vulnerabilities"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unrelated_tracked_symlink_does_not_bloat_pack_or_inflate_unknown_sarif_and_review_signals() {
+    use std::fmt::Write as _;
+
+    let repo = tempfile::tempdir().unwrap();
+    run_git_fixture(repo.path(), &["init"]);
+    run_git_fixture(repo.path(), &["config", "user.name", "Test"]);
+    run_git_fixture(repo.path(), &["config", "user.email", "test@example.com"]);
+
+    fs::create_dir_all(repo.path().join("app")).unwrap();
+    fs::create_dir_all(repo.path().join("core/src")).unwrap();
+    fs::create_dir_all(repo.path().join(".grok/skills")).unwrap();
+
+    fs::write(
+        repo.path().join("Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "members = [\".\", \"core\"]\n",
+            "resolver = \"2\"\n\n",
+            "[package]\n",
+            "name = \"codescribe\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2024\"\n\n",
+            "[lib]\n",
+            "path = \"app/lib.rs\"\n\n",
+            "[dependencies]\n",
+            "serde = { version = \"1\", features = [\"derive\"] }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("Cargo.lock"),
+        concat!(
+            "version = 4\n\n",
+            "[[package]]\n",
+            "name = \"serde\"\n",
+            "version = \"1.0.0\"\n",
+            "source = \"registry+https://index.crates.io/\"\n",
+            "checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("core/Cargo.toml"),
+        "[package]\nname = \"codescribe-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+
+    let mut app_base = String::new();
+    for i in 0..25 {
+        let _ = writeln!(
+            app_base,
+            "#[derive(serde::Serialize)]\npub struct AppItem{i} {{ pub id: usize }}\npub async fn app_fn_{i}() -> usize {{ {i} }}\n"
+        );
+    }
+    let core_base = "pub fn existing_core() {}\n".to_string();
+    fs::write(repo.path().join("core/src/lib.rs"), &core_base).unwrap();
+    fs::write(repo.path().join("app/lib.rs"), &app_base).unwrap();
+    std::os::unix::fs::symlink(
+        "../../skills/codescribe",
+        repo.path().join(".grok/skills/codescribe"),
+    )
+    .unwrap();
+
+    run_git_fixture(repo.path(), &["add", "."]);
+    run_git_fixture(repo.path(), &["commit", "-m", "base"]);
+    let base_oid = git_cmd()
+        .current_dir(repo.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let base = String::from_utf8(base_oid.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let mut core_target = core_base;
+    core_target.push_str(
+        "pub enum BindingReadStatus {\n    Bound,\n    Unbound,\n}\n\npub struct ChannelRosterSnapshot {\n    pub active_channels: usize,\n}\n",
+    );
+    fs::write(repo.path().join("core/src/lib.rs"), &core_target).unwrap();
+    run_git_fixture(repo.path(), &["add", "core/src/lib.rs"]);
+    run_git_fixture(repo.path(), &["commit", "-m", "add public types"]);
+    let target_oid = git_cmd()
+        .current_dir(repo.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let target = String::from_utf8(target_oid.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let git_repo = Repository::open(repo.path()).unwrap();
+    let target_ref = ResolvedRef {
+        name: "HEAD".into(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "base".into(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .unwrap();
+
+    let output = tempfile::tempdir().unwrap();
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo.path(),
+        &output.path().join("pack"),
+        &target,
+        &base,
+        &crate::governor::ResourceGovernor::new(),
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let report_bytes = fs::read(pack.join("report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
+    assert_eq!(report["quality"]["breaking_changes"]["unknown_count"], 0);
+    assert_eq!(
+        report["quality"]["breaking_changes"]["rust_api_delta"]["counts"]["added"],
+        2
+    );
+    assert_eq!(
+        report["quality"]["breaking_changes"]["rust_api_delta"]["counts"]["unknown"],
+        0
+    );
+    assert_eq!(
+        report["quality"]["breaking_changes"]["rust_api_delta"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(report["quality"]["sarif"]["findings_count"], 0);
+    assert!(!pack.join("30_context/INLINE_FINDINGS.sarif").exists());
+
+    let gate: serde_json::Value =
+        serde_json::from_slice(&fs::read(pack.join("00_summary/MERGE_GATE.json")).unwrap())
+            .unwrap();
+    let caveats = gate["decision"]["review_caveats"].as_array().unwrap();
+    assert!(
+        caveats
+            .iter()
+            .all(|c| !c.as_str().unwrap_or_default().contains("unknown finding")),
+        "unrelated symlink must not inflate review signals: {caveats:?}"
+    );
+    assert!(
+        caveats
+            .iter()
+            .all(|c| !c.as_str().unwrap_or_default().contains("public_api_diff")),
+        "public_api_diff must not warn on unrelated symlink: {caveats:?}"
+    );
+
+    let public_md = fs::read_to_string(pack.join("20_quality/PUBLIC_API_DIFF.md")).unwrap();
+    assert_eq!(public_md.matches(".grok/skills/codescribe").count(), 1);
+    assert!(public_md.contains("## Added (2 elements)"));
+    assert!(!public_md.contains("## Analysis incomplete"));
+    assert!(
+        public_md.len() < 4096,
+        "PUBLIC_API_DIFF.md must stay compact, got {} bytes",
+        public_md.len()
+    );
+    assert!(
+        report_bytes.len() < 32_768,
+        "report.json must stay compact, got {} bytes",
+        report_bytes.len()
+    );
+}
+
+/// End-to-end coverage consistency proof:
+/// A Rust PR whose changed file adds an inline `#[test]` inside `#[cfg(test)] mod tests`
+/// with zero separate test files MUST report 1/1 (100%), 0 untested files across
+/// `coverage-delta.txt`, `report.json`, `PR_REVIEW.md`, and `REVIEW_SUMMARY.md` with NO
+/// `"Coverage alert: ... without test changes"` warning — and planting any contradiction
+/// across those files MUST flip `00_summary/CONSISTENCY_CHECK.json` to `consistent: false`.
+#[test]
+fn inline_tested_rust_pack_is_consistent_and_checker_catches_coverage_contradictions() {
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"inline_pack_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/lib.rs",
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    );
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "feature"]);
+    let target = write_commit_fixture(
+        repo_dir.path(),
+        "src/lib.rs",
+        "pub fn greet() -> &'static str { \"hello\" }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn greet_returns_hello() {\n\
+                 assert_eq!(super::greet(), \"hello\");\n\
+             }\n\
+         }\n",
+    );
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("inline-rust-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("inline rust fixture pack");
+
+    let delta_txt = fs::read_to_string(pack.join("20_quality/coverage-delta.txt")).expect("delta");
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).expect("report.json"))
+            .expect("parse report.json");
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json"))
+            .expect("CONSISTENCY_CHECK.json"),
+    )
+    .expect("parse CONSISTENCY_CHECK.json");
+
+    // 1. All artifacts agree on 1/1 (100%) and 0 untested files, with zero false alert.
+    assert!(
+        delta_txt.contains("Summary: 1/1 changed code files have matching test changes (100%)"),
+        "{delta_txt}"
+    );
+    assert!(
+        delta_txt.contains("via changed inline #[cfg(test)] test hunks"),
+        "{delta_txt}"
+    );
+    assert_eq!(report["quality"]["coverage"]["matched"], 1, "{report}");
+    assert_eq!(report["quality"]["coverage"]["total"], 1, "{report}");
+    assert_eq!(
+        report["regression"]["tests"]["untested_code_count"], 0,
+        "{report}"
+    );
+    assert_eq!(
+        report["regression"]["tests"]["rust_inline_test_files"],
+        serde_json::json!(["src/lib.rs"]),
+        "{report}"
+    );
+    assert!(
+        !pr_review.contains("Coverage alert:") && !pr_review.contains("without test changes"),
+        "PR_REVIEW.md must not emit zero-test alert when inline tests cover src/lib.rs:\n{pr_review}"
+    );
+    assert!(
+        !review_summary.contains("Coverage alert:")
+            && !review_summary.contains("without test changes"),
+        "REVIEW_SUMMARY.md must not emit zero-test alert when inline tests cover src/lib.rs:\n{review_summary}"
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+
+    // 2. Needle A: inject a zero-test-change alert into PR_REVIEW.md -> caught!
+    let contradicting_pr =
+        format!("{pr_review}\n- Coverage alert: 1 code files changed without test changes\n");
+    fs::write(pack.join("PR_REVIEW.md"), &contradicting_pr).expect("plant PR_REVIEW needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for PR_REVIEW needle");
+    let check_a: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_a"),
+    )
+    .expect("parse check_a");
+    assert_eq!(check_a["consistent"], false, "{check_a}");
+    assert!(
+        check_a["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_narrative"),
+        "{check_a}"
+    );
+
+    // 3. Needle B: restore PR_REVIEW.md, plant mismatch in REVIEW_SUMMARY.md -> caught!
+    fs::write(pack.join("PR_REVIEW.md"), &pr_review).expect("restore PR_REVIEW");
+    let contradicting_summary =
+        format!("{review_summary}\n- Coverage alert: 1 code files changed without test changes\n");
+    fs::write(pack.join("REVIEW_SUMMARY.md"), &contradicting_summary)
+        .expect("plant REVIEW_SUMMARY needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for REVIEW_SUMMARY needle");
+    let check_b: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_b"),
+    )
+    .expect("parse check_b");
+    assert_eq!(check_b["consistent"], false, "{check_b}");
+    assert!(
+        check_b["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_narrative"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("REVIEW_SUMMARY.md"))),
+        "{check_b}"
+    );
+
+    // 4. Needle C: restore REVIEW_SUMMARY.md, tamper coverage-delta.txt ratio -> caught!
+    fs::write(pack.join("REVIEW_SUMMARY.md"), &review_summary).expect("restore REVIEW_SUMMARY");
+    let tampered_delta = delta_txt.replace(
+        "Summary: 1/1 changed code files have matching test changes (100%)",
+        "Summary: 0/1 changed code files have matching test changes (0%)",
+    );
+    fs::write(pack.join("20_quality/coverage-delta.txt"), &tampered_delta)
+        .expect("plant delta needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for delta needle");
+    let check_c: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_c"),
+    )
+    .expect("parse check_c");
+    assert_eq!(check_c["consistent"], false, "{check_c}");
+    assert!(
+        check_c["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_matched"),
+        "{check_c}"
+    );
+}
+
+#[test]
+fn deletion_only_code_pr_stays_consistent_without_false_coverage_alert() {
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    let publication_home = tempfile::tempdir().expect("publication home");
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"delete_only_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/legacy.rs",
+        "pub fn obsolete() -> u32 { 42 }\n",
+    );
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "remove-legacy"]);
+    run_git_fixture(repo_dir.path(), &["rm", "-q", "src/legacy.rs"]);
+    run_git_fixture(
+        repo_dir.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "chore: remove legacy module",
+        ],
+    );
+    let target = String::from_utf8(
+        git_cmd()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .expect("utf8 head")
+    .trim()
+    .to_string();
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "remove-legacy".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("delete-only-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("deletion-only fixture pack");
+
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).expect("report.json"))
+            .expect("parse report.json");
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json"))
+            .expect("CONSISTENCY_CHECK.json"),
+    )
+    .expect("parse CONSISTENCY_CHECK.json");
+
+    assert!(
+        !pr_review.contains("Coverage alert:") && !pr_review.contains("without test changes"),
+        "deletion-only PR must not emit zero-test alert in PR_REVIEW.md:\n{pr_review}"
+    );
+    assert!(
+        !review_summary.contains("Coverage alert:")
+            && !review_summary.contains("without test changes"),
+        "deletion-only PR must not emit zero-test alert in REVIEW_SUMMARY.md:\n{review_summary}"
+    );
+    assert_eq!(report["quality"]["coverage"]["total"], 0, "{report}");
+    assert_eq!(report["quality"]["coverage"]["matched"], 0, "{report}");
+    assert_eq!(report["quality"]["coverage"]["measured"], false, "{report}");
+    assert!(
+        report["quality"]["coverage"]["heuristic_ratio"].is_null(),
+        "{report}"
+    );
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+}
+
+#[test]
+fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_rust_hunk_v7() {
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(repo_dir.path().join("scripts")).expect("scripts dir");
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"combo_91_100\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "scripts/deploy.sh",
+        "#!/usr/bin/env sh\necho deploy-v1\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "scripts/deploy-selftest.sh",
+        "#!/usr/bin/env sh\n. ./deploy.sh\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "scripts/legacy.sh",
+        "#!/usr/bin/env sh\necho legacy\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "src/untouched_inline.rs",
+        "pub fn alpha() -> i32 { 1 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn alpha_is_one() {\n\
+                 assert_eq!(super::alpha(), 1);\n\
+             }\n\
+         }\n",
+    );
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/touched_inline.rs",
+        "pub fn beta() -> i32 { 1 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn beta_is_one() {\n\
+                 assert_eq!(super::beta(), 1);\n\
+             }\n\
+         }\n",
+    );
+
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "feature"]);
+    // 1. Shell script + matching -selftest.sh (#91)
+    std::fs::write(
+        repo_dir.path().join("scripts/deploy.sh"),
+        "#!/usr/bin/env sh\necho deploy-v2\n",
+    )
+    .expect("update deploy.sh");
+    std::fs::write(
+        repo_dir.path().join("scripts/deploy-selftest.sh"),
+        "#!/usr/bin/env sh\n. ./deploy.sh\necho ok\n",
+    )
+    .expect("update deploy-selftest.sh");
+    // 2. Rust file changing production code ONLY — untouched inline #[cfg(test)] must NOT count (#100)
+    std::fs::write(
+        repo_dir.path().join("src/untouched_inline.rs"),
+        "pub fn alpha() -> i32 { 2 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn alpha_is_one() {\n\
+                 assert_eq!(super::alpha(), 1);\n\
+             }\n\
+         }\n",
+    )
+    .expect("update untouched_inline.rs");
+    // 3. Rust file adding a new inline #[test] inside #[cfg(test)] (#100)
+    std::fs::write(
+        repo_dir.path().join("src/touched_inline.rs"),
+        "pub fn beta() -> i32 { 2 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn beta_is_one() {\n\
+                 assert_eq!(super::beta(), 1);\n\
+             }\n\
+             #[test]\n\
+             fn beta_is_two() {\n\
+                 assert_eq!(super::beta(), 2);\n\
+             }\n\
+         }\n",
+    )
+    .expect("update touched_inline.rs");
+    // 4. Deleted shell script — deletion must not inflate total_source (#91 + #100)
+    run_git_fixture(repo_dir.path(), &["rm", "-q", "scripts/legacy.sh"]);
+    run_git_fixture(repo_dir.path(), &["add", "-A"]);
+    run_git_fixture(
+        repo_dir.path(),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "combined selftest + rust inline hunk + deleted sh",
+        ],
+    );
+    let target = String::from_utf8(
+        git_cmd()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .expect("utf8 sha")
+    .trim()
+    .to_string();
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("combo-91-100-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("generate combined 91+100 pack");
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).unwrap()).unwrap();
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).unwrap(),
+    )
+    .unwrap();
+    let delta_txt = fs::read_to_string(pack.join("20_quality/coverage-delta.txt")).unwrap();
+
+    // Active changed source files: scripts/deploy.sh, src/untouched_inline.rs, src/touched_inline.rs (3 total; scripts/legacy.sh deleted)
+    // Covered: scripts/deploy.sh (-> deploy-selftest.sh) + src/touched_inline.rs (inline test hunk) = 2/3 (66%)
+    // Uncovered: src/untouched_inline.rs = 1
+    assert_eq!(report["quality"]["coverage"]["total"], 3, "{report}");
+    assert_eq!(report["quality"]["coverage"]["matched"], 2, "{report}");
+    assert_eq!(
+        report["regression"]["tests"]["untested_code_count"], 1,
+        "{report}"
+    );
+    assert_eq!(
+        report["regression"]["tests"]["metric_fingerprint"],
+        "source_test_change_match/rust-hunk-v7",
+        "{report}"
+    );
+    assert_eq!(
+        report["regression"]["tests"]["rust_inline_test_files"],
+        serde_json::json!(["src/touched_inline.rs"]),
+        "{report}"
+    );
+    assert!(
+        delta_txt.contains("Summary: 2/3 changed code files have matching test changes (66%)"),
+        "{delta_txt}"
+    );
+    assert!(
+        delta_txt.contains("scripts/deploy.sh  <->  scripts/deploy-selftest.sh"),
+        "{delta_txt}"
+    );
+    assert!(delta_txt.contains("src/untouched_inline.rs"), "{delta_txt}");
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
 }

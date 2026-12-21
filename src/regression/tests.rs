@@ -13,8 +13,8 @@ const NON_CODE_CAP: usize = 20;
 
 /// Source code extensions we consider "must be tested".
 const CODE_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "cts", "mts", "py", "swift", "go", "java", "kt",
-    "c", "cpp", "h", "hpp",
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "cts", "mts", "py", "sh", "swift", "go", "java",
+    "kt", "c", "cpp", "h", "hpp",
 ];
 
 /// Directory markers that indicate a test directory.
@@ -30,7 +30,16 @@ const TEST_DIR_MARKERS: &[&str] = &[
 ];
 
 /// Basename suffix markers (before the extension) that indicate a test file.
-const TEST_SUFFIX_MARKERS: &[&str] = &["_test", "_tests", ".test", "_spec", ".spec"];
+const TEST_SUFFIX_MARKERS: &[&str] = &[
+    "_test",
+    "_tests",
+    ".test",
+    "_spec",
+    ".spec",
+    "-selftest",
+    "_selftest",
+    ".selftest",
+];
 
 /// Definition fingerprint of the source/test-change matching metric: what counts
 /// as a test file, what counts as code, and how the ratio is formed. Bump it
@@ -39,9 +48,12 @@ const TEST_SUFFIX_MARKERS: &[&str] = &["_test", "_tests", ".test", "_spec", ".sp
 /// definition stay comparable, and a different review range alone does not
 /// break comparability either (the trend is previous-run, never PR-base).
 ///
-/// `xctest-v5`: Swift source classification and XCTest source/test matching
-/// accept case-insensitive Swift extensions. Other language classification is unchanged.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/xctest-v5";
+/// `rust-hunk-v7`: combines `.sh` source classification and `-selftest`/`_selftest`/`.selftest`
+/// test stem recognition with hunk-aware Rust inline-test recovery (added code inside an inline
+/// test hunk required; untouched `#[cfg(test)]` modules no longer count) and Rust internal
+/// `src/tests/*.rs` / same-crate integration test pairing via crate/symbol evidence. Earlier
+/// `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/rust-hunk-v7";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -140,7 +152,7 @@ pub fn is_test_file(path: &str) -> bool {
         None => basename,
     };
 
-    // 3. Suffix markers: stem must END with `_test`, `.test`, `_spec`, `.spec`
+    // 3. Suffix markers: stem must END with `_test`, `_tests`, `.test`, `_spec`, `.spec`, `-selftest`, `_selftest`, or `.selftest`
     for marker in TEST_SUFFIX_MARKERS {
         if stem.ends_with(marker) {
             return true;
@@ -199,24 +211,11 @@ fn is_xctest_file(path: &str) -> bool {
 // Rust inline test detection
 // ---------------------------------------------------------------------------
 
-/// Check if a `.rs` file has inline test evidence (`#[cfg(test)]` or `#[test]`)
-/// visible in the patch hunks (added, removed, or context lines).
+/// Check if a `.rs` file has inline test evidence actually added in its patch
+/// hunks (never context `' '` lines, never removed `'-'` lines, and never bare
+/// `#[cfg(test)]` imports without a real test attribute).
 fn has_inline_test_in_patch(file: &str, patch: &str) -> bool {
-    if !file.ends_with(".rs") {
-        return false;
-    }
-
-    let mut in_file = false;
-    for line in patch.lines() {
-        if line.starts_with("+++ b/") {
-            in_file = &line[6..] == file;
-            continue;
-        }
-        if in_file && (line.contains("#[cfg(test)]") || line.contains("#[test]")) {
-            return true;
-        }
-    }
-    false
+    crate::artifacts::signal::rust_inline_test_hunk_changed(file, &[patch], None)
 }
 
 // ---------------------------------------------------------------------------
@@ -407,7 +406,15 @@ pub fn analyze(ctx: &RegressionContext) -> TestRegression {
     }
 
     let mut rust_inline_test_files = Vec::new();
-    if let Some(patch_text) = ctx.patch_text.as_deref() {
+    let mut inline_tests_verified = false;
+    if let Some(precomputed) = ctx.precomputed_rust_inline_test_files.as_ref() {
+        // Canonical coverage signal already owns Rust inline-test recovery, so
+        // `untested_code` already excludes those files and matches coverage-delta 1:1.
+        // Only suppress the inline-test caveat when canonical coverage actually had
+        // patch/content evidence to verify remaining `.rs` files.
+        rust_inline_test_files = precomputed.clone();
+        inline_tests_verified = ctx.precomputed_rust_inline_tests_checked.unwrap_or(true);
+    } else if let Some(patch_text) = ctx.patch_text.as_deref() {
         let mut remaining = Vec::with_capacity(untested_code.len());
         for file in untested_code {
             if has_inline_test_in_patch(&file, patch_text) {
@@ -419,10 +426,14 @@ pub fn analyze(ctx: &RegressionContext) -> TestRegression {
         untested_code = remaining;
     }
 
-    let rust_inline_test_caveat_count = untested_code
-        .iter()
-        .filter(|file| file.ends_with(".rs"))
-        .count();
+    let rust_inline_test_caveat_count = if inline_tests_verified {
+        0
+    } else {
+        untested_code
+            .iter()
+            .filter(|file| file.ends_with(".rs"))
+            .count()
+    };
     let untested_code_count = untested_code.len();
     let untested_non_code_count = untested_non_code.len();
 
@@ -526,6 +537,8 @@ mod tests_unit {
     #[test]
     fn test_is_code_file_other_langs() {
         assert!(is_code_file("main.py"));
+        assert!(is_code_file("scripts/deploy.sh"));
+        assert!(is_code_file("installer.sh"));
         assert!(is_code_file("main.go"));
         assert!(is_code_file("Main.java"));
         assert!(is_code_file("Main.kt"));
@@ -545,7 +558,6 @@ mod tests_unit {
         assert!(!is_code_file("Cargo.toml"));
         assert!(!is_code_file("package.json"));
         assert!(!is_code_file("docs/guide.md"));
-        assert!(!is_code_file("scripts/deploy.sh"));
         assert!(!is_code_file(".env.production"));
         assert!(!is_code_file("Dockerfile"));
         assert!(!is_code_file("docker-compose.yml"));
@@ -565,6 +577,12 @@ mod tests_unit {
         assert!(is_test_file("src/foo.spec.ts"));
         assert!(is_test_file("src/regression/tests.rs"));
         assert!(is_test_file("test_utils.py"));
+        // Selftest suffixes across Python, shell, and other languages
+        assert!(is_test_file("hooks/pre-commit-selftest.py"));
+        assert!(is_test_file("hooks/pre_commit_selftest.py"));
+        assert!(is_test_file("installer-selftest.sh"));
+        assert!(is_test_file("scripts/installer_selftest.sh"));
+        assert!(is_test_file("scripts/runner.selftest.py"));
         // Mock, fixture, and spec dirs
         assert!(is_test_file("__mocks__/api.ts"));
         assert!(is_test_file("src/__mocks__/service.ts"));
@@ -580,6 +598,9 @@ mod tests_unit {
         assert!(!is_test_file("src/app.ts"));
         assert!(!is_test_file("src/testsupport.rs"));
         assert!(!is_test_file("src/evidence_tests_support.rs"));
+        assert!(!is_test_file("scripts/installer.sh"));
+        assert!(!is_test_file("scripts/selftest_helper.py"));
+        assert!(!is_test_file("scripts/selftest.py"));
     }
 
     /// XCTest: the `<Target>Tests` directory and the `SomethingTests.swift`
@@ -635,12 +656,13 @@ mod tests_unit {
             untested_critical_files: vec![
                 "src/main.rs".into(),
                 "src/lib.rs".into(),
+                "scripts/deploy.sh".into(),
                 ".env".into(),
                 "README.md".into(),
                 "Makefile".into(),
-                "scripts/deploy.sh".into(),
+                "Cargo.toml".into(),
             ],
-            // 2 untested out of 8 code files → 75% coverage → no regression
+            // 3 untested out of 8 code files → 62.5% coverage → no regression
             file_stats: (0..8)
                 .map(|i| (format!("src/mod_{}.rs", i), 'M', 10, 5))
                 .collect(),
@@ -649,15 +671,15 @@ mod tests_unit {
 
         let result = analyze(&ctx);
 
-        assert_eq!(result.untested_code_count, 2);
+        assert_eq!(result.untested_code_count, 3);
         assert_eq!(result.untested_non_code_count, 4);
-        assert_eq!(result.untested_critical_count, 2); // backward compat = code only
+        assert_eq!(result.untested_critical_count, 3); // backward compat = code only
         assert_eq!(
             result.untested_critical_files,
-            vec!["src/main.rs", "src/lib.rs"]
+            vec!["src/main.rs", "src/lib.rs", "scripts/deploy.sh"]
         );
         assert!(!result.coverage_regression_detected); // no previous run at all
-        assert!(!result.low_test_match_detected); // 2/8 = 75% matched
+        assert!(!result.low_test_match_detected); // 5/8 = 62.5% matched
         assert_eq!(
             result.comparison_status,
             CoverageComparisonStatus::Unavailable
@@ -671,6 +693,9 @@ mod tests_unit {
                 "src/main.rs".into(),
                 "tests/integration.rs".into(),
                 "__tests__/App.test.tsx".into(),
+                "hooks/check-selftest.py".into(),
+                "scripts/installer-selftest.sh".into(),
+                "hooks/lint_selftest.py".into(),
             ],
             ..Default::default()
         };
@@ -869,15 +894,44 @@ mod tests_unit {
     }
 
     #[test]
-    fn review80_round2_swift_source_classification_rejects_v4_history() {
+    fn rust_hunk_v7_rejects_v6_v5_and_v4_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/xctest-v5"
+            "source_test_change_match/rust-hunk-v7"
         );
+        for prior in [
+            "source_test_change_match/rust-hunk-v6",
+            "source_test_change_match/selftest-v6",
+            "source_test_change_match/xctest-v5",
+            "source_test_change_match/xctest-v4",
+        ] {
+            let ctx = RegressionContext {
+                coverage_ratio: Some(0.5),
+                base_coverage_ratio: Some(0.8),
+                base_metric_fingerprint: Some(prior.into()),
+                repo_identity: Some("acme/widgets".into()),
+                base_repo_identity: Some("acme/widgets".into()),
+                ..Default::default()
+            };
+            let result = analyze(&ctx);
+            assert_eq!(
+                result.comparison_status,
+                CoverageComparisonStatus::NotComparable,
+                "{prior}"
+            );
+            assert_eq!(result.base_coverage_ratio, Some(0.8), "{prior}");
+            assert_eq!(result.coverage_delta, None, "{prior}");
+            assert!(!result.coverage_regression_detected, "{prior}");
+            assert!(!result.coverage_improvement_detected, "{prior}");
+        }
+    }
+
+    #[test]
+    fn rust_hunk_v6_rejects_v5_history() {
         let ctx = RegressionContext {
-            coverage_ratio: Some(0.5),
+            coverage_ratio: Some(0.4),
             base_coverage_ratio: Some(0.8),
-            base_metric_fingerprint: Some("source_test_change_match/xctest-v4".into()),
+            base_metric_fingerprint: Some("source_test_change_match/xctest-v5".into()),
             repo_identity: Some("acme/widgets".into()),
             base_repo_identity: Some("acme/widgets".into()),
             ..Default::default()
@@ -890,7 +944,6 @@ mod tests_unit {
         assert_eq!(result.base_coverage_ratio, Some(0.8));
         assert_eq!(result.coverage_delta, None);
         assert!(!result.coverage_regression_detected);
-        assert!(!result.coverage_improvement_detected);
     }
 
     #[test]
@@ -1611,5 +1664,117 @@ mod tests_unit {
         );
         assert!(!result.coverage_regression_detected);
         assert!(result.coverage_improvement_detected);
+    }
+
+    #[test]
+    fn test_analyze_rust_context_and_removed_test_lines_do_not_remove_file_from_untested() {
+        let ctx = RegressionContext {
+            untested_critical_files: vec!["src/router.rs".into(), "src/worker.rs".into()],
+            file_stats: vec![
+                ("src/router.rs".into(), 'M', 2, 1),
+                ("src/worker.rs".into(), 'M', 1, 3),
+            ],
+            patch_text: Some(
+                "diff --git a/src/router.rs b/src/router.rs\n\
+--- a/src/router.rs\n\
++++ b/src/router.rs\n\
+@@ -1,6 +1,6 @@\n\
+-pub fn route() -> u8 { 1 }\n\
++pub fn route() -> u8 { 2 }\n\
+ #[cfg(test)]\n\
+ mod tests {\n\
+     #[test]\n\
+     fn old_test() {}\n\
+ }\n\
+diff --git a/src/worker.rs b/src/worker.rs\n\
+--- a/src/worker.rs\n\
++++ b/src/worker.rs\n\
+@@ -1,6 +1,4 @@\n\
+-pub fn run_worker() -> u8 { 1 }\n\
++pub fn run_worker() -> u8 { 2 }\n\
+ #[cfg(test)]\n\
+ mod tests {\n\
+-    #[test]\n\
+-    fn deleted_test() {}\n\
+ }\n"
+                .into(),
+            ),
+            ..Default::default()
+        };
+
+        let result = analyze(&ctx);
+        assert_eq!(result.untested_code_count, 2);
+        assert!(result.rust_inline_test_files.is_empty());
+    }
+
+    #[test]
+    fn test_analyze_uses_precomputed_rust_inline_test_files_without_divergence() {
+        // Patch contains a real `#[test]` addition in `src/untested.rs` so the
+        // `None` vs `Some(...)` precedence difference is genuinely exercised.
+        let patch_with_test = "diff --git a/src/untested.rs b/src/untested.rs\n\
+--- a/src/untested.rs\n\
++++ b/src/untested.rs\n\
+@@ -1,2 +1,4 @@\n\
+-pub fn x() -> u8 { 1 }\n\
++pub fn x() -> u8 { 2 }\n\
++#[test]\n\
++fn t() {}\n";
+
+        // 1. When `precomputed_rust_inline_test_files` is `None`, patch fallback recovers `src/untested.rs`.
+        let fallback_ctx = RegressionContext {
+            untested_critical_files: vec!["src/untested.rs".into()],
+            file_stats: vec![
+                ("src/inline.rs".into(), 'M', 8, 1),
+                ("src/untested.rs".into(), 'M', 4, 1),
+            ],
+            precomputed_rust_inline_test_files: None,
+            patch_text: Some(patch_with_test.into()),
+            ..Default::default()
+        };
+        let fallback_result = analyze(&fallback_ctx);
+        assert_eq!(fallback_result.untested_code_count, 0);
+        assert!(fallback_result.untested_code_files.is_empty());
+        assert_eq!(
+            fallback_result.rust_inline_test_files,
+            vec!["src/untested.rs"]
+        );
+
+        // 2. When `precomputed_rust_inline_test_files` is `Some(...)` and checked,
+        // canonical signal wins without running patch fallback, and caveat count is 0.
+        let checked_ctx = RegressionContext {
+            untested_critical_files: vec!["src/untested.rs".into()],
+            file_stats: vec![
+                ("src/inline.rs".into(), 'M', 8, 1),
+                ("src/untested.rs".into(), 'M', 4, 1),
+            ],
+            precomputed_rust_inline_test_files: Some(vec!["src/inline.rs".into()]),
+            precomputed_rust_inline_tests_checked: Some(true),
+            patch_text: Some(patch_with_test.into()),
+            ..Default::default()
+        };
+        let checked_result = analyze(&checked_ctx);
+        assert_eq!(checked_result.untested_code_count, 1);
+        assert_eq!(checked_result.untested_code_files, vec!["src/untested.rs"]);
+        assert_eq!(checked_result.rust_inline_test_files, vec!["src/inline.rs"]);
+        assert_eq!(checked_result.rust_inline_test_caveat_count, 0);
+
+        // 3. When `precomputed_rust_inline_tests_checked` is `Some(false)`,
+        // canonical signal STILL prevents divergent patch fallback, while keeping
+        // the unverified `.rs` caveat count.
+        let unchecked_ctx = RegressionContext {
+            precomputed_rust_inline_tests_checked: Some(false),
+            ..checked_ctx
+        };
+        let unchecked_result = analyze(&unchecked_ctx);
+        assert_eq!(unchecked_result.untested_code_count, 1);
+        assert_eq!(
+            unchecked_result.untested_code_files,
+            vec!["src/untested.rs"]
+        );
+        assert_eq!(
+            unchecked_result.rust_inline_test_files,
+            vec!["src/inline.rs"]
+        );
+        assert_eq!(unchecked_result.rust_inline_test_caveat_count, 1);
     }
 }

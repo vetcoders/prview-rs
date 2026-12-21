@@ -737,6 +737,8 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
         .map_err(|e| ToolError::new(error_class::STORAGE_CORRUPT, e.to_string()))?;
     let enforcement_required =
         crate::gate::schema_requires_enforcement_disposition(value.get("schema_version"));
+    let require_not_run_skip =
+        crate::gate::schema_requires_inline_not_run_skip(value.get("schema_version"));
 
     // A pack with no `schema_version` predates the field and its ROOT is the
     // decision — the same legacy tolerance the CLI reader and the contract keep.
@@ -837,6 +839,7 @@ pub fn read_decision(run_dir: &Path) -> Result<NormalizedDecision, ToolError> {
         value.get("policy"),
         decision.get("quality_failure_details"),
         enforcement_required,
+        require_not_run_skip,
         &mut check_caveats,
     );
 

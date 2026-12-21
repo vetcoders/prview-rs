@@ -52,6 +52,12 @@ pub struct ReportInput<'a> {
     pub resolved_target: &'a ResolvedRef,
     pub resolved_bases: &'a [ResolvedRef],
     pub ctx: &'a DashboardContext,
+    /// Inline scanner status (`passed` | `warnings` | `failed` | `not_run`)
+    /// derived from `InlineFindingsSummary` independently of `MERGE_GATE.json`.
+    pub inline_status: &'a str,
+    /// Emitter-side inline gate class (`PASS` | `SKIP` | `INFO` | `FAIL`)
+    /// derived from `InlineFindingsSummary` and `CleanComparison`.
+    pub inline_effective_class: &'static str,
     pub run_started_at: &'a str,
     pub heuristics: Option<&'a crate::heuristics::HeuristicsResult>,
     pub regression: Option<&'a crate::regression::RegressionReport>,
@@ -431,6 +437,21 @@ fn pytest_finding_stats_from_output(output: &str) -> Option<FindingStats> {
     })
 }
 
+/// Count structured Cargo audit vulnerability findings rather than scanning
+/// stderr URLs or JSON fields with the generic `path:line` heuristic.
+fn cargo_audit_finding_stats_from_output(output: &str) -> Option<FindingStats> {
+    let findings = super::parse_cargo_audit_findings(output);
+    if findings.is_empty() {
+        return None;
+    }
+    Some(FindingStats {
+        total_findings: findings.len(),
+        real_findings: findings.len(),
+        generated_path_findings: 0,
+        generated_paths_matched: Vec::new(),
+    })
+}
+
 /// Compute finding stats for the semgrep check directly from its JSON output.
 ///
 /// The generic line-based [`finding_stats_from_output`] heuristic mis-counts
@@ -631,6 +652,8 @@ struct RiskZoneEntry {
 
 #[derive(Serialize)]
 struct SarifSection {
+    status: String,
+    effective_class: &'static str,
     findings_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     sarif_path: Option<&'static str>,
@@ -950,6 +973,8 @@ fn build_report_for_range(
                     semgrep_finding_stats_from_output(&c.output)
                 } else if id == "pytest" {
                     pytest_finding_stats_from_output(&c.output)
+                } else if id == "cargo_audit" {
+                    cargo_audit_finding_stats_from_output(&c.output)
                 } else {
                     finding_stats_from_output(&c.output)
                 },
@@ -1152,6 +1177,8 @@ fn build_report_for_range(
             changed_tests_path: "30_context/changed-tests.txt",
         },
         sarif: SarifSection {
+            status: input.inline_status.to_string(),
+            effective_class: input.inline_effective_class,
             findings_count: sarif_findings_count,
             sarif_path: if sarif_findings_count == 0 {
                 None
@@ -1232,10 +1259,12 @@ fn build_report_for_range(
                 skipped_checks_report: Some(check_counts.skipped),
                 commit_count_diff: None,
                 commit_count_report: None,
-                coverage_pct_signal: None,
-                coverage_pct_report: None,
                 verdict_gate: disk.verdict_gate,
                 verdict_report: Some(ctx.verdict.to_string()),
+                inline_status_gate: disk.inline_status_gate,
+                inline_status_report: Some(input.inline_status.to_string()),
+                inline_effective_class_gate: disk.inline_effective_class_gate,
+                inline_effective_class_report: Some(input.inline_effective_class.to_string()),
                 quality_pass_gate: disk.quality_pass_gate,
                 quality_pass_report: Some(ctx.quality_pass),
                 quality_status_gate: disk.quality_status_gate,
@@ -1268,6 +1297,26 @@ fn build_report_for_range(
                 Some(&check_outcomes),
                 0,
                 "report.json",
+            );
+            let in_memory_coverage_report =
+                crate::artifacts::signal::DiskCoverageReport {
+                    matched: ctx.coverage.covered_count,
+                    total: ctx.coverage.total_source,
+                    measured: Some(ctx.coverage.total_source > 0),
+                    heuristic_ratio: Some((ctx.coverage.total_source > 0).then(|| {
+                        ctx.coverage.covered_count as f64 / ctx.coverage.total_source as f64
+                    })),
+                    ratio_or_measured_malformed: false,
+                    pct: ctx.coverage.pct,
+                    untested_code_count: input.regression.map(|r| r.tests.untested_code_count),
+                };
+            consistency.merge_coverage_consistency(
+                disk.coverage_delta_disk.as_ref(),
+                disk.coverage_delta_unreadable,
+                Some(&in_memory_coverage_report),
+                false,
+                disk.pr_review_coverage.as_ref(),
+                disk.review_summary_coverage.as_ref(),
             );
 
             ConsistencySection {
@@ -1631,6 +1680,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -1802,6 +1853,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-09-15T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -1930,6 +1983,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2052,6 +2107,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2182,6 +2239,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2327,6 +2386,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics: Some(&heuristics),
             regression: None,
@@ -2431,6 +2492,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics,
             regression: None,
@@ -2517,6 +2580,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &[],
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-09-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2861,6 +2926,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2955,6 +3022,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-09-11T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -3038,6 +3107,7 @@ test result: FAILED. 0 passed; 1 failed
                     unknown: 0,
                 },
                 findings: vec![],
+                diagnostics: vec![],
             });
             let report = skip_as_zero_report(&ctx, None, false);
             let api = &report["quality"]["breaking_changes"];
@@ -3079,6 +3149,7 @@ test result: FAILED. 0 passed; 1 failed
                     unknown,
                 },
                 findings: vec![],
+                diagnostics: vec![],
             });
             let report = skip_as_zero_report(&ctx, None, false);
             let evidence = &report["quality"]["breaking_changes"];

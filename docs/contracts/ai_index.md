@@ -25,7 +25,12 @@ metadata bullets near the top:
 - `Reviewed range`
 
 The header may also include compact structural context such as hotspot counts or
-loctree twin counts.
+loctree twin counts. When `00_summary/MERGE_GATE.json` is readable, the header
+also includes `Gate verdict`, `Allow merge` (when present), and `Inline findings`:
+
+- ``Inline findings: `not_run` (`SKIP`; no inline scanner executed, no SARIF artifact emitted)`` when no inline scanner executed (`inline_findings.status` is `not_run` or `effective_class` is `SKIP`)
+- ``Inline findings: `passed` (`PASS`; 0 findings, no SARIF artifact emitted)`` when an inline scanner ran cleanly with zero findings and no SARIF file was emitted
+- ``Inline findings: `<status>` (`<class>`)`` otherwise
 
 ## Required sections
 
@@ -72,12 +77,19 @@ manifest verification samples at most five files. Their success does not
 independently validate classifier or matching results, scan completeness, or
 the reviewed code.
 
-The deeper-context section must always include references to:
+The deeper-context section conditionally includes references only when the
+referenced artifacts exist on disk (never advertising missing files):
 
-- `20_quality/full-checks.log`
-- `10_diff/full.patch`
+- `20_quality/full-checks.log` when present on disk
+- `10_diff/full.patch` when present on disk
 - `10_diff/per-commit-diffs/00-SUMMARY.md` when emitted, otherwise a compact
-  note that no per-commit context was emitted, naming the directory and full patch
+  note that no per-commit context was emitted (pointing to `10_diff/full.patch`
+  only when `10_diff/full.patch` exists)
+
+In the `## Layout` section, `30_context/` mentions `INLINE_FINDINGS.sarif` as an
+emitted artifact only when `30_context/INLINE_FINDINGS.sarif` exists on disk;
+otherwise, when `30_context/` exists, it explicitly notes that no
+`INLINE_FINDINGS.sarif` was emitted for the run.
 
 At most 50 commits receive individual or batched patch files. Above that limit,
 the index describes the per-commit directory as **summary-only**, states the
@@ -102,12 +114,19 @@ given run:
 - `00_summary/file-status.txt`
 - `30_context/changed-tests.txt`
 
-When SARIF is readable, the index counts its emitted result rows by
-`properties.finding_class`: source, dependency, general, and unknown for absent
-or unrecognized values. It describes these as tool observations, keeping
-`properties.classification` (diff origin) separate. A dependency or general row
-must not be described as a diagnostic in changed source. Raw SARIF remains
-canonical for per-row location, severity and origin.
+When SARIF is readable, the index counts its emitted result rows along both
+orthogonal property axes and names each SARIF property explicitly:
+
+- Observation classes (`properties.finding_class`): `source`, `dependency`,
+  `general`, and `unknown` for absent or unrecognized values.
+- Diff origins (`properties.classification`, corresponding to
+  `properties.in_diff`): `introduced`, `preexisting`, `unclassified`, and
+  `unknown` for absent or unrecognized values.
+
+A dependency or general row must not be described as a diagnostic in changed
+source, and a `general` row with `in_diff: null` naturally carries
+`finding_class: "general"` alongside `classification: "unclassified"`. Raw SARIF
+remains canonical for per-row location, severity and origin.
 
 An optional `## Deferred diagnostics` section may appear when the run
 intentionally skips heavy context artifacts but wants to explain whether they

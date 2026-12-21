@@ -805,7 +805,8 @@ fn operator_policy_rank_invariants_validator_inline_count_truth_table() {
             return false;
         }
         match status {
-            "passed" | "not_run" => findings == 0 && class == "PASS",
+            "passed" => findings == 0 && class == "PASS",
+            "not_run" => findings == 0 && class == "SKIP",
             "warnings" if findings > 0 => match class {
                 "INFO" => true,
                 "PASS" => introduced == 0 && findings == preexisting,
@@ -841,7 +842,7 @@ fn operator_policy_rank_invariants_validator_inline_count_truth_table() {
 
     let mut vectors = Vec::new();
     for status in ["passed", "not_run", "warnings", "failed"] {
-        for class in ["PASS", "INFO", "FAIL"] {
+        for class in ["PASS", "SKIP", "INFO", "FAIL"] {
             for &(findings, introduced, preexisting) in &count_cases {
                 let expected = realizable(status, class, findings, introduced, preexisting);
                 let source_disposition = if class == "FAIL" {
@@ -913,7 +914,7 @@ fn operator_policy_rank_invariants_validator_inline_count_truth_table() {
             }
         }
     }
-    assert_eq!(vectors.len(), 264);
+    assert_eq!(vectors.len(), 352);
 
     let vectors_path = temp.path().join("inline-count-vectors.json");
     fs::write(
@@ -959,7 +960,7 @@ print(f"validator-inline-count-truth-table-ok vectors={len(vectors)}")
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "validator-inline-count-truth-table-ok vectors=264",
+            "validator-inline-count-truth-table-ok vectors=352",
         ));
 }
 
@@ -2022,6 +2023,19 @@ fn generated_merge_gate_nulls_inline_findings_path_when_sarif_is_absent() {
     let gate: serde_json::Value = serde_json::from_str(&raw).expect("parse merge gate");
 
     assert_eq!(gate["inline_findings"]["findings_count"].as_u64(), Some(0));
+    assert_eq!(
+        gate["inline_findings"]["status"].as_str(),
+        Some("passed"),
+        "when the contract scanner runs cleanly with 0 findings, inline_findings.status is passed"
+    );
+    assert_eq!(
+        gate["inline_findings"]["effective_class"].as_str(),
+        Some("PASS")
+    );
+    assert_eq!(
+        gate["inline_findings"]["file_exists"].as_bool(),
+        Some(false)
+    );
     assert!(
         gate["inline_findings"]["file"].is_null(),
         "inline_findings.file should be null when no SARIF file is written"
@@ -2030,6 +2044,188 @@ fn generated_merge_gate_nulls_inline_findings_path_when_sarif_is_absent() {
         gate["files"]["inline_findings"].is_null(),
         "files.inline_findings should be null when no SARIF file is written"
     );
+    assert!(
+        !output_dir.join("30_context/INLINE_FINDINGS.sarif").exists(),
+        "no SARIF file may exist when no scanner produced findings"
+    );
+
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("parse report.json");
+    assert_eq!(
+        report["quality"]["sarif"]["status"].as_str(),
+        Some("passed")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["effective_class"].as_str(),
+        Some("PASS")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["findings_count"].as_u64(),
+        Some(0)
+    );
+    assert!(report["quality"]["sarif"].get("sarif_path").is_none());
+
+    let ai_index = fs::read_to_string(output_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+    assert!(
+        ai_index
+            .contains("Inline findings: `passed` (`PASS`; 0 findings, no SARIF artifact emitted)"),
+        "AI_INDEX.md must report clean zero-finding status honestly, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("contextual scanners and SARIF"),
+        "AI_INDEX.md must never advertise SARIF when no SARIF file was emitted, got:\n{ai_index}"
+    );
+    assert!(
+        ai_index.contains("no `INLINE_FINDINGS.sarif` emitted for this run"),
+        "AI_INDEX.md layout must state that no SARIF file was emitted, got:\n{ai_index}"
+    );
+}
+
+#[test]
+fn generated_merge_gate_reports_not_run_and_skip_when_no_inline_scanner_runs() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let payload = run_json_quiet(repo, &["--skip-security", "feature/json-contract", "main"]);
+    let output_dir = Path::new(
+        payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+    let merge_gate = output_dir.join("00_summary/MERGE_GATE.json");
+    let gate: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&merge_gate).expect("read merge gate"))
+            .expect("parse merge gate");
+
+    assert_eq!(gate["inline_findings"]["findings_count"].as_u64(), Some(0));
+    assert_eq!(
+        gate["inline_findings"]["status"].as_str(),
+        Some("not_run"),
+        "when no inline scanner executed, inline_findings.status must be not_run, never passed"
+    );
+    assert_eq!(
+        gate["inline_findings"]["effective_class"].as_str(),
+        Some("SKIP"),
+        "when no inline scanner executed, inline_findings.effective_class must be SKIP, never PASS"
+    );
+    assert_eq!(
+        gate["inline_findings"]["file_exists"].as_bool(),
+        Some(false)
+    );
+    assert!(gate["inline_findings"]["file"].is_null());
+    assert!(gate["files"]["inline_findings"].is_null());
+    assert!(!output_dir.join("30_context/INLINE_FINDINGS.sarif").exists());
+
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/validate_merge_gate.py");
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&merge_gate)
+        .assert()
+        .success();
+
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("parse report.json");
+    assert_eq!(
+        report["quality"]["sarif"]["status"].as_str(),
+        Some("not_run")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["effective_class"].as_str(),
+        Some("SKIP")
+    );
+    assert_eq!(
+        report["quality"]["sarif"]["findings_count"].as_u64(),
+        Some(0)
+    );
+    assert!(report["quality"]["sarif"].get("sarif_path").is_none());
+
+    let ai_index = fs::read_to_string(output_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+    assert!(
+        ai_index.contains("Inline findings: `not_run` (`SKIP`"),
+        "AI_INDEX.md must surface inline_findings not_run/SKIP status, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("contextual scanners and SARIF"),
+        "AI_INDEX.md must never advertise SARIF when absent, got:\n{ai_index}"
+    );
+    assert!(
+        ai_index.contains("no `INLINE_FINDINGS.sarif` emitted for this run"),
+        "AI_INDEX.md layout must state that no SARIF file was emitted, got:\n{ai_index}"
+    );
+}
+
+#[test]
+fn merge_gate_validator_preserves_legacy_3_0_not_run_pass_and_enforces_3_2_skip() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let payload = run_json_quiet(repo, &["--skip-security", "feature/json-contract", "main"]);
+    let output_dir = Path::new(
+        payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+    let gate_path = output_dir.join("00_summary/MERGE_GATE.json");
+    let gate_3_2_skip: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&gate_path).expect("read merge gate"))
+            .expect("parse merge gate");
+    assert_eq!(gate_3_2_skip["schema_version"].as_str(), Some("3.2"));
+    assert_eq!(
+        gate_3_2_skip["inline_findings"]["status"].as_str(),
+        Some("not_run")
+    );
+    assert_eq!(
+        gate_3_2_skip["inline_findings"]["effective_class"].as_str(),
+        Some("SKIP")
+    );
+
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/validate_merge_gate.py");
+
+    // 3.2 with not_run + SKIP -> PASS.
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&gate_path)
+        .assert()
+        .success();
+
+    // 3.2 with not_run + PASS -> REJECT.
+    let mut gate_3_2_pass = gate_3_2_skip.clone();
+    gate_3_2_pass["inline_findings"]["effective_class"] = serde_json::json!("PASS");
+    let path_3_2_pass = temp.path().join("gate-3-2-pass.json");
+    fs::write(
+        &path_3_2_pass,
+        serde_json::to_vec(&gate_3_2_pass).expect("serialize 3.2 pass"),
+    )
+    .expect("write 3.2 pass");
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&path_3_2_pass)
+        .assert()
+        .failure();
+
+    // Legacy 3.0 with not_run + PASS -> PASS (backward compatibility for v0.8.0 packs).
+    let mut gate_3_0_pass = gate_3_2_pass;
+    gate_3_0_pass["schema_version"] = serde_json::json!("3.0");
+    if let Some(obj) = gate_3_0_pass.as_object_mut() {
+        obj.remove("security_scope");
+        obj.remove("coverage_evidence");
+        obj.remove("loctree_evidence");
+    }
+    let path_3_0_pass = temp.path().join("gate-3-0-pass.json");
+    fs::write(
+        &path_3_0_pass,
+        serde_json::to_vec(&gate_3_0_pass).expect("serialize 3.0 pass"),
+    )
+    .expect("write 3.0 pass");
+    Command::new("python3")
+        .arg(&validator)
+        .arg(&path_3_0_pass)
+        .assert()
+        .success();
 }
 
 #[test]
@@ -2108,6 +2304,158 @@ fn default_run_generates_one_human_html_entrypoint() {
         dashboard_pos < gate_pos,
         "human dashboard should be the first recommended reading surface"
     );
+}
+
+#[test]
+fn local_sha_with_pr_url_surfaces_url_in_ai_index_matching_pr_metadata() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let sha_output = git_cmd()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .expect("rev-parse HEAD");
+    assert!(sha_output.status.success(), "rev-parse HEAD failed");
+    let head_sha = String::from_utf8(sha_output.stdout)
+        .expect("utf8 sha")
+        .trim()
+        .to_string();
+
+    let pr_url = "https://github.com/vetcoders/prview-rs/pull/86";
+    let home_with_url = tempfile::tempdir().expect("home with url");
+    let with_url_payload = run_json_quiet_in_home(
+        repo,
+        &[&head_sha, "main", "--pr-url", pr_url],
+        home_with_url.path(),
+    );
+    let with_url_dir = Path::new(
+        with_url_payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+
+    let metadata = fs::read_to_string(with_url_dir.join("00_summary/pr-metadata.txt"))
+        .expect("read pr-metadata.txt");
+    let metadata_pr_url = metadata
+        .lines()
+        .find_map(|line| line.strip_prefix("PR_URL: "))
+        .expect("pr-metadata.txt must contain PR_URL:");
+    assert_eq!(metadata_pr_url, pr_url);
+
+    let index_with_url =
+        fs::read_to_string(with_url_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+    let pr_line_with_url = index_with_url
+        .lines()
+        .find(|line| line.starts_with("- PR:"))
+        .expect("AI_INDEX.md must contain - PR:");
+    assert_eq!(pr_line_with_url, format!("- PR: {metadata_pr_url}"));
+    assert_ne!(pr_line_with_url, "- PR: n/a");
+
+    let home_without_url = tempfile::tempdir().expect("home without url");
+    let without_url_payload =
+        run_json_quiet_in_home(repo, &[&head_sha, "main"], home_without_url.path());
+    let without_url_dir = Path::new(
+        without_url_payload["output_dir"]
+            .as_str()
+            .expect("output_dir should be a string"),
+    );
+    let index_without_url =
+        fs::read_to_string(without_url_dir.join("AI_INDEX.md")).expect("read baseline AI_INDEX.md");
+    let pr_line_without_url = index_without_url
+        .lines()
+        .find(|line| line.starts_with("- PR:"))
+        .expect("baseline AI_INDEX.md must contain - PR:");
+    assert_eq!(pr_line_without_url, "- PR: n/a");
+
+    for prefix in ["- Base:", "- Head:", "- Reviewed range:"] {
+        let with_line = index_with_url
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .expect("AI_INDEX.md with --pr-url missing range header");
+        let without_line = index_without_url
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .expect("baseline AI_INDEX.md missing range header");
+        assert_eq!(
+            with_line, without_line,
+            "--pr-url must not alter {prefix} in AI_INDEX.md"
+        );
+    }
+}
+
+#[test]
+fn local_sha_with_control_char_or_whitespace_pr_url_is_sanitized_consistently() {
+    let temp = create_fixture_repo();
+    let repo = temp.path();
+
+    let sha_output = git_cmd()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .expect("rev-parse HEAD");
+    assert!(sha_output.status.success(), "rev-parse HEAD failed");
+    let head_sha = String::from_utf8(sha_output.stdout)
+        .expect("utf8 sha")
+        .trim()
+        .to_string();
+
+    let cases = [
+        "   ",
+        "https://github.com/vetcoders/prview-rs/pull/94\n## Injected\nHEAD: fake (0000000000000000000000000000000000000000)",
+        "https://github.com/vetcoders/prview-rs/pull/94\rBASE: fake",
+    ];
+
+    for raw_pr_url in cases {
+        let home = tempfile::tempdir().expect("home");
+        let payload = run_json_quiet_in_home(
+            repo,
+            &[&head_sha, "main", "--pr-url", raw_pr_url],
+            home.path(),
+        );
+        let out_dir = Path::new(
+            payload["output_dir"]
+                .as_str()
+                .expect("output_dir should be a string"),
+        );
+
+        let index = fs::read_to_string(out_dir.join("AI_INDEX.md")).expect("read AI_INDEX.md");
+        let metadata = fs::read_to_string(out_dir.join("00_summary/pr-metadata.txt"))
+            .expect("read pr-metadata.txt");
+        let git_meta =
+            fs::read_to_string(out_dir.join("00_summary/git_meta.txt")).expect("read git_meta.txt");
+        let run_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out_dir.join("00_summary/RUN.json")).expect("read RUN.json"),
+        )
+        .expect("parse RUN.json");
+
+        let pr_line = index
+            .lines()
+            .find(|line| line.starts_with("- PR:"))
+            .expect("AI_INDEX.md must contain - PR:");
+        let metadata_pr_line = metadata
+            .lines()
+            .find(|line| line.starts_with("PR_URL:"))
+            .expect("pr-metadata.txt must contain PR_URL:");
+
+        assert_eq!(pr_line, "- PR: n/a", "raw_pr_url={raw_pr_url:?}");
+        assert_eq!(metadata_pr_line, "PR_URL: n/a", "raw_pr_url={raw_pr_url:?}");
+        assert!(
+            !git_meta.lines().any(|line| line.starts_with("pr_url:")),
+            "git_meta.txt must not emit pr_url for {raw_pr_url:?}"
+        );
+        assert_eq!(
+            run_json["repo"]["pr_url"].as_str(),
+            Some(""),
+            "RUN.json repo.pr_url must be empty for {raw_pr_url:?}"
+        );
+
+        for content in [&index, &metadata, &git_meta] {
+            assert!(!content.contains("## Injected"));
+            assert!(!content.contains("HEAD: fake"));
+            assert!(!content.contains("BASE: fake"));
+        }
+    }
 }
 
 #[test]

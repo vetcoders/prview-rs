@@ -47,6 +47,17 @@ pub(crate) fn schema_requires_enforcement_disposition(field: Option<&serde_json:
         .is_some_and(|(major, minor)| (major == 2 && minor >= 3) || major == 3)
 }
 
+/// Schema 3.2 is the first version that requires unexecuted inline scanners
+/// (`status: "not_run"`) to publish `effective_class: "SKIP"` instead of legacy
+/// `PASS`. Earlier released packs (`2.3`..`3.1`, including `v0.7.0`/`v0.8.0`)
+/// remain readable when carrying legacy `not_run` + `PASS`.
+pub(crate) fn schema_requires_inline_not_run_skip(field: Option<&serde_json::Value>) -> bool {
+    field
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_major_minor)
+        .is_some_and(|(major, minor)| (major == 3 && minor >= 2) || major > 3)
+}
+
 /// Read the additive 2.3 disposition without treating absence in an older pack
 /// as evidence. A required, mistyped, or unknown value becomes enforceable
 /// `review_required`; it can never unlock the warnings-only exception.
@@ -246,6 +257,7 @@ fn inline_class_counts_coherent(
     findings: u64,
     introduced: u64,
     preexisting: u64,
+    require_not_run_skip: bool,
 ) -> bool {
     if introduced
         .checked_add(preexisting)
@@ -255,7 +267,12 @@ fn inline_class_counts_coherent(
     }
 
     match status {
-        "passed" | "notrun" => findings == 0 && effective_class == "PASS",
+        "passed" => findings == 0 && effective_class == "PASS",
+        "notrun" => {
+            findings == 0
+                && (effective_class == "SKIP"
+                    || (!require_not_run_skip && effective_class == "PASS"))
+        }
         "warnings" if findings > 0 => match effective_class {
             "INFO" => true,
             "PASS" => introduced == 0 && findings == preexisting,
@@ -279,6 +296,7 @@ pub(crate) fn read_pack_warning_tally(
     policy: Option<&serde_json::Value>,
     quality_failure_details: Option<&serde_json::Value>,
     required: bool,
+    require_not_run_skip: bool,
     caveats: &mut Vec<String>,
 ) -> PackWarningTally {
     let policy_caveat_count = caveats.len();
@@ -793,7 +811,7 @@ pub(crate) fn read_pack_warning_tally(
                 let effective_class = read_required_inline_axis(
                     inline,
                     "effective_class",
-                    &["PASS", "INFO", "FAIL"],
+                    &["PASS", "SKIP", "INFO", "FAIL"],
                     caveats,
                 );
                 let inline_disposition = read_required_inline_axis(
@@ -858,12 +876,12 @@ pub(crate) fn read_pack_warning_tally(
                     (_, Some(true), _) => Some("block"),
                     (Some("FAIL"), Some(false), _) => Some("review_required"),
                     (Some("INFO"), Some(false), _) => Some("warnings_only"),
-                    (Some("PASS"), Some(false), Some("warnings")) => Some("warnings_only"),
-                    (Some("PASS"), Some(false), _) => Some("clean"),
+                    (Some("PASS" | "SKIP"), Some(false), Some("warnings")) => Some("warnings_only"),
+                    (Some("PASS" | "SKIP"), Some(false), _) => Some("clean"),
                     (Some("FAIL"), None, _) => Some("review_required"),
                     (Some("INFO"), None, _) => Some("warnings_only"),
-                    (Some("PASS"), None, Some("warnings")) => Some("warnings_only"),
-                    (Some("PASS"), None, _) => Some("clean"),
+                    (Some("PASS" | "SKIP"), None, Some("warnings")) => Some("warnings_only"),
+                    (Some("PASS" | "SKIP"), None, _) => Some("clean"),
                     _ => None,
                 };
                 if expected_disposition.is_some() && inline_disposition != expected_disposition {
@@ -899,6 +917,7 @@ pub(crate) fn read_pack_warning_tally(
                                 findings,
                                 introduced,
                                 preexisting,
+                                require_not_run_skip,
                             )
                         });
                     if !class_counts_coherent {
@@ -1467,6 +1486,7 @@ mod tests {
             Some(&policy),
             Some(&details),
             true,
+            true,
             &mut caveats,
         );
 
@@ -1725,6 +1745,92 @@ mod tests {
         assert!(
             check_merge_gate_schema(Some("not-a-version")).is_err(),
             "unparsable schema_version must fail loud"
+        );
+    }
+
+    #[test]
+    fn inline_not_run_pass_is_allowed_for_legacy_schemas_and_rejected_from_3_2() {
+        let checks = serde_json::json!([]);
+        let policy = serde_json::json!({"mode": "warn"});
+        let details = serde_json::json!([]);
+        let inline_legacy_pass = serde_json::json!({
+            "file": null,
+            "status": "not_run",
+            "severity": "warn",
+            "blocking": false,
+            "effective_class": "PASS",
+            "enforcement_disposition": "clean",
+            "findings_count": 0,
+            "introduced_count": 0,
+            "preexisting_count": 0
+        });
+        let inline_skip = serde_json::json!({
+            "file": null,
+            "status": "not_run",
+            "severity": "warn",
+            "blocking": false,
+            "effective_class": "SKIP",
+            "enforcement_disposition": "clean",
+            "findings_count": 0,
+            "introduced_count": 0,
+            "preexisting_count": 0
+        });
+
+        // Legacy schemas (< 3.2, e.g. 2.3 / 3.0 / 3.1 from v0.7.0 / v0.8.0) accept not_run + PASS.
+        for legacy_version in ["2.3", "3.0", "3.1"] {
+            let v = serde_json::json!(legacy_version);
+            assert!(!schema_requires_inline_not_run_skip(Some(&v)));
+            let mut caveats = Vec::new();
+            let tally = read_pack_warning_tally(
+                Some(&checks),
+                Some(&inline_legacy_pass),
+                Some(&policy),
+                Some(&details),
+                schema_requires_enforcement_disposition(Some(&v)),
+                schema_requires_inline_not_run_skip(Some(&v)),
+                &mut caveats,
+            );
+            assert!(
+                !tally.has_unreadable_signal && caveats.is_empty(),
+                "legacy schema {legacy_version} must accept not_run + PASS, caveats: {caveats:?}"
+            );
+        }
+
+        // Schema >= 3.2 strictly rejects not_run + PASS and accepts not_run + SKIP.
+        let v32 = serde_json::json!("3.2");
+        assert!(schema_requires_inline_not_run_skip(Some(&v32)));
+
+        let mut caveats_pass = Vec::new();
+        let tally_pass = read_pack_warning_tally(
+            Some(&checks),
+            Some(&inline_legacy_pass),
+            Some(&policy),
+            Some(&details),
+            schema_requires_enforcement_disposition(Some(&v32)),
+            schema_requires_inline_not_run_skip(Some(&v32)),
+            &mut caveats_pass,
+        );
+        assert!(
+            tally_pass.has_unreadable_signal
+                && caveats_pass
+                    .iter()
+                    .any(|c| c.starts_with("inconsistent_inline_class:")),
+            "schema 3.2 must reject not_run + PASS, caveats: {caveats_pass:?}"
+        );
+
+        let mut caveats_skip = Vec::new();
+        let tally_skip = read_pack_warning_tally(
+            Some(&checks),
+            Some(&inline_skip),
+            Some(&policy),
+            Some(&details),
+            schema_requires_enforcement_disposition(Some(&v32)),
+            schema_requires_inline_not_run_skip(Some(&v32)),
+            &mut caveats_skip,
+        );
+        assert!(
+            !tally_skip.has_unreadable_signal && caveats_skip.is_empty(),
+            "schema 3.2 must accept not_run + SKIP, caveats: {caveats_skip:?}"
         );
     }
 }

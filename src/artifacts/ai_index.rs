@@ -34,6 +34,7 @@ pub(crate) fn generate_ai_index(
     };
     let commit_count = diffs.first().map(|d| d.commits.len()).unwrap_or(0);
     let files_changed = diffs.iter().flat_map(|d| &d.files).count();
+    let sarif_exists = dir.join("30_context/INLINE_FINDINGS.sarif").is_file();
 
     let gate_path = Path::new("00_summary/MERGE_GATE.json");
     let gate_doc = dir
@@ -95,9 +96,7 @@ pub(crate) fn generate_ai_index(
     writeln!(
         md,
         "- PR: {}",
-        config
-            .pr_number
-            .map_or("n/a".to_string(), |n| n.to_string())
+        pr_display(config.pr_number, config.pr_url.as_deref())
     )?;
     writeln!(md, "- Base: {}", base_ref_display(base, base_sha))?;
     if let (Some(req), Some(eff)) = (requested_base_sha, effective_base_sha)
@@ -152,6 +151,25 @@ pub(crate) fn generate_ai_index(
         }
         if let Some(allow) = allow {
             writeln!(md, "- Allow merge: `{}`", allow)?;
+        }
+        let inline_status = gate["inline_findings"]["status"].as_str();
+        let inline_class = gate["inline_findings"]["effective_class"].as_str();
+        if inline_status.is_some_and(|s| s.eq_ignore_ascii_case("not_run"))
+            || inline_class == Some("SKIP")
+        {
+            writeln!(
+                md,
+                "- Inline findings: `not_run` (`SKIP`; no inline scanner executed, no SARIF artifact emitted)"
+            )?;
+        } else if let (Some(status), Some(class)) = (inline_status, inline_class) {
+            if !sarif_exists && status.eq_ignore_ascii_case("passed") {
+                writeln!(
+                    md,
+                    "- Inline findings: `{status}` (`{class}`; 0 findings, no SARIF artifact emitted)"
+                )?;
+            } else {
+                writeln!(md, "- Inline findings: `{status}` (`{class}`)")?;
+            }
         }
         append_review_signals(
             &mut md,
@@ -227,7 +245,7 @@ pub(crate) fn generate_ai_index(
         step
     )?;
     step += 1;
-    if dir.join("30_context/INLINE_FINDINGS.sarif").exists() {
+    if sarif_exists {
         writeln!(
             md,
             "{}. `30_context/INLINE_FINDINGS.sarif` — tool observations: source diagnostics, dependency advisories and general check evidence.",
@@ -236,27 +254,42 @@ pub(crate) fn generate_ai_index(
         if let Ok(raw) = read_to_string_within(dir, Path::new("30_context/INLINE_FINDINGS.sarif"))
             && let Ok(sarif) = serde_json::from_str::<serde_json::Value>(&raw)
         {
-            // Count emitted rows, preserving unknown/legacy classes explicitly.
-            // Origin (`classification`) is a separate axis and never a kind.
-            let mut counts = [0usize; 4];
+            // Count emitted rows along both independent axes (`properties.finding_class`
+            // for observation kind, `properties.classification` for diff origin),
+            // preserving absent/unrecognized values explicitly as `unknown`.
+            let mut class_counts = [0usize; 4];
+            let mut origin_counts = [0usize; 4];
             for row in sarif["runs"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .flat_map(|run| run["results"].as_array().into_iter().flatten())
             {
-                let index = match row["properties"]["finding_class"].as_str() {
+                let class_index = match row["properties"]["finding_class"].as_str() {
                     Some("source") => 0,
                     Some("dependency") => 1,
                     Some("general") => 2,
                     _ => 3,
                 };
-                counts[index] += 1;
+                class_counts[class_index] += 1;
+
+                let origin_index = match row["properties"]["classification"].as_str() {
+                    Some("introduced") => 0,
+                    Some("preexisting") => 1,
+                    Some("unclassified") => 2,
+                    _ => 3,
+                };
+                origin_counts[origin_index] += 1;
             }
             writeln!(
                 md,
-                "   Observation classes: {} source, {} dependency, {} general, {} unknown. Origin is reported separately by each row's `classification`.",
-                counts[0], counts[1], counts[2], counts[3]
+                "   Observation classes (`properties.finding_class`): {} source, {} dependency, {} general, {} unknown.",
+                class_counts[0], class_counts[1], class_counts[2], class_counts[3]
+            )?;
+            writeln!(
+                md,
+                "   Origin is reported separately by `properties.classification` (`properties.in_diff`): {} introduced, {} preexisting, {} unclassified, {} unknown.",
+                origin_counts[0], origin_counts[1], origin_counts[2], origin_counts[3]
             )?;
         }
     }
@@ -275,7 +308,17 @@ pub(crate) fn generate_ai_index(
         md,
         "- `20_quality/` — check logs and quality signal reports."
     )?;
-    writeln!(md, "- `30_context/` — contextual scanners and SARIF.")?;
+    if sarif_exists {
+        writeln!(
+            md,
+            "- `30_context/` — contextual artifacts and `INLINE_FINDINGS.sarif`."
+        )?;
+    } else if dir.join("30_context").is_dir() {
+        writeln!(
+            md,
+            "- `30_context/` — contextual artifacts (no `INLINE_FINDINGS.sarif` emitted for this run)."
+        )?;
+    }
     writeln!(md, "- `report.json` — machine-readable aggregate report.")?;
     if !config.create_dashboard {
         writeln!(md, "- `review.html` — standard browser review export.")?;
@@ -291,8 +334,13 @@ pub(crate) fn generate_ai_index(
         "`00_summary/SANITY.json` and `00_summary/CONSISTENCY_CHECK.json` check selected artifact invariants, counters, provenance and checklist consistency. Manifest verification samples at most five files. Passing self-checks do not independently validate classifier or matching results, security-scan completeness, or the reviewed code.\n"
     )?;
     writeln!(md, "## If you need deeper context\n")?;
-    writeln!(md, "- `20_quality/full-checks.log` — combined quality log.")?;
-    writeln!(md, "- `10_diff/full.patch` — canonical patch text.")?;
+    if dir.join("20_quality/full-checks.log").is_file() {
+        writeln!(md, "- `20_quality/full-checks.log` — combined quality log.")?;
+    }
+    let has_full_patch = dir.join("10_diff/full.patch").is_file();
+    if has_full_patch {
+        writeln!(md, "- `10_diff/full.patch` — canonical patch text.")?;
+    }
     if dir.join("10_diff/per-commit-diffs/00-SUMMARY.md").is_file() {
         if commit_count > MAX_COMMITS_FOR_PER_COMMIT_DIFFS {
             writeln!(
@@ -306,10 +354,15 @@ pub(crate) fn generate_ai_index(
                 "- `10_diff/per-commit-diffs/00-SUMMARY.md` — index of generated individual or batched commit patches."
             )?;
         }
-    } else {
+    } else if has_full_patch {
         writeln!(
             md,
             "- `10_diff/per-commit-diffs/` — no per-commit context was emitted for this run; use `10_diff/full.patch`."
+        )?;
+    } else {
+        writeln!(
+            md,
+            "- `10_diff/per-commit-diffs/` — no per-commit context was emitted for this run."
         )?;
     }
     if dir.join("00_summary/file-status.txt").exists() {
@@ -332,6 +385,42 @@ pub(crate) fn generate_ai_index(
 
     fs::write(dir.join("AI_INDEX.md"), md)?;
     Ok(())
+}
+
+/// Normalize and validate a PR URL for single-line text and Markdown outputs.
+///
+/// Trims leading and trailing whitespace (including trailing `\r`/`\n`) and
+/// rejects values that are empty or contain embedded control characters
+/// (`char::is_control`) or Unicode line/paragraph separators (`\u{2028}`,
+/// `\u{2029}`). This prevents line or heading injection into `AI_INDEX.md`,
+/// `pr-metadata.txt`, and `git_meta.txt`, and keeps whitespace-only values
+/// consistently normalized to `None`.
+pub(crate) fn sanitize_pr_url(pr_url: Option<&str>) -> Option<&str> {
+    let trimmed = pr_url?.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Format the `- PR:` header line from `pr_number` and `pr_url`.
+///
+/// Reviewing a local SHA with `--pr-url` populates `pr_url` without a
+/// `pr_number`, so showing `pr_url` prevents `AI_INDEX.md` from falling back
+/// to `PR: n/a` while keeping the displayed URL aligned with `pr-metadata.txt`.
+pub(crate) fn pr_display(pr_number: Option<u64>, pr_url: Option<&str>) -> String {
+    let pr_url = sanitize_pr_url(pr_url);
+    match (pr_number, pr_url) {
+        (Some(num), Some(url)) => format!("{num} ({url})"),
+        (Some(num), None) => num.to_string(),
+        (None, Some(url)) => url.to_string(),
+        (None, None) => "n/a".to_string(),
+    }
 }
 
 pub(crate) fn short_or_empty(sha: &str) -> &str {

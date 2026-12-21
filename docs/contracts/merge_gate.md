@@ -218,14 +218,23 @@ the harmless warnings-only exception.
 |---|---|---|
 | `file` | string \| null | `"30_context/INLINE_FINDINGS.sarif"` when `findings_count > 0`, else `null` |
 | `file_exists` | boolean | `findings_count > 0` |
-| `status` | string | Inline analysis status |
+| `status` | string | Inline analysis status (`passed` \| `warnings` \| `failed` \| `not_run`); `not_run` when no inline diagnostic/security scanner executed cleanly or emitted parsed findings |
 | `severity` | string | `block` \| `warn` \| `ignore` |
 | `blocking` | boolean | Whether inline findings block the merge |
-| `effective_class` | string | `PASS` \| `INFO` \| `FAIL` — the emitter-side class after trusted pre-existing policy |
+| `effective_class` | string | `PASS` \| `SKIP` \| `INFO` \| `FAIL` — the emitter-side class after trusted pre-existing policy (`SKIP` when `status` is `not_run` in schema 3.2+; legacy `< 3.2` packs may carry `PASS`) |
 | `enforcement_disposition` | string | Per-source `clean` \| `warnings_only` \| `review_required` \| `block` proof (required from schema 2.3) |
 | `findings_count` | integer | Total inline findings |
 | `introduced_count` | integer | Findings this diff introduced (`in_diff == true`) |
 | `preexisting_count` | integer | Pre-existing whole-repo findings (`in_diff == false`) |
+
+`checks[]` and `inline_findings` are distinct axes: `checks[]` records every
+configured gate check (including skipped, errored, and summary-only checks such
+as `heuristics_loctree` and `public_api_diff`), whereas `inline_findings`
+aggregates only inline diagnostic and security scanners that actually passed
+cleanly or produced parseable scanner output/findings. When every inline scanner
+was skipped, errored, disabled, or failed without producing parseable findings,
+`inline_findings.status` is `"not_run"` (never `"passed"`) and
+`inline_findings.effective_class` is `"SKIP"` (never `"PASS"`).
 
 Repository-wide Loctree summaries are general context, not source-line findings.
 They remain available with the check results and as dashboard notes, but do not
@@ -261,7 +270,9 @@ parser's placeholder (for example Cargo test's `(test)` with line 0), empty
 path or nonpositive line is likewise general evidence: no SARIF region,
 `in_diff: null`, `classification: unclassified` and no dashboard file/line.
 Positive source locations outside the diff remain `source`. Pytest rows are `source` with
-`classification: unclassified`. The new property is additive; consumers must
+`classification: unclassified`. `AI_INDEX.md` summarizes both axes explicitly by
+property name (`properties.finding_class` and `properties.classification`) so
+counts and reading instructions stay unambiguous. The new property is additive; consumers must
 retain an unknown-kind fallback for legacy or future producers. These classes
 are not changes to the gate's severity, count or merge policy.
 
@@ -285,11 +296,15 @@ and `P = preexisting_count`, the complete count model is:
 
 | Raw status | Required count shape | Possible effective classes |
 |---|---|---|
-| `passed` / `not_run` | `F = 0` | `PASS` |
+| `passed` | `F = 0` | `PASS` |
+| `not_run` | `F = 0` | `SKIP` (required from schema 3.2; legacy schemas `< 3.2` — e.g. `2.3`, `3.0`, `3.1` from released `v0.7.0`/`v0.8.0` packs — also allow `PASS`) |
 | `warnings` | `F > 0` | `INFO`; also `PASS` only when `I = 0` and `F = P` |
 | `failed` | `F > 0` | `FAIL`; also `INFO` only when `F >= 2` and `P >= 1`; also `PASS` only when `I = 0` and `F = P` |
 
-Every row additionally requires `I + P <= F`. The `failed`/`INFO` condition is
+Every row additionally requires `I + P <= F`. Schema `3.2` and newer strictly
+reject `status: "not_run"` paired with `effective_class: "PASS"`, while readers
+and validators preserve backward compatibility for already-published `< 3.2`
+packs that recorded `not_run` alongside `PASS`. The `failed`/`INFO` condition is
 necessary because the raw error must be pre-existing while a distinct warning
 remains effective. An all-pre-existing count does **not** prove `PASS`, because
 the effective downgrade also depends on baseline/trust provenance that the
@@ -529,7 +544,16 @@ The emitter and validator share this per-source disposition table:
 | `blocking: true` | `block` |
 | `effective_class: FAIL`, non-blocking | `review_required` |
 | `effective_class: INFO`, or a raw `warnings` status with effective `PASS` | `warnings_only` |
-| effective `PASS` with raw `passed`, `failed`, or `not_run` | `clean` |
+| effective `PASS` with raw `passed` or `failed`, or effective `SKIP` with raw `not_run` | `clean` |
+
+`inline_findings.enforcement_disposition` stays `"clean"` when `status` is
+`"not_run"` and `effective_class` is `"SKIP"`: this field measures only the
+per-source disposition of emitted inline findings, and an unexecuted inline
+scanner emits no findings to enforce on this axis. Skipped gate checks and
+scanners are enforced independently on the `checks[]` axis (`class: "SKIP"`,
+`confidence_impact: "degraded"`, `merge_impact: "review_required"`), which
+escalates `decision.enforcement_disposition` and `decision.verdict` without
+double-counting through `inline_findings`.
 
 `blocking` itself is checked against `policy.mode`, inline severity, and
 effective class exactly like `PolicyConfig::is_blocking`: shadow never blocks;
@@ -609,11 +633,15 @@ revision. Same-name crate packages aggregate their digests before any
 package's proofs are collected. Application strings resembling build watch
 records do not enlarge that scope. A file outside the scope that a build script
 or proc macro reads without a literal declaration is not bound. Unresolved
-manifest/config Cargo source replacement, a stale same-name local lock entry,
-or a tracked symlink (including an overlay
-typechange to symlink) keeps the digest non-neutralizable. Additive derive
-unknowns do not suppress confirmed changes to their annotated input item; they
-cover only generated output.
+manifest/config Cargo source replacement or a stale same-name local lock entry
+keeps the digest non-neutralizable. Unresolved tracked symlinks are scoped and
+reported once instead of multiplying across every macro or opaque-return item:
+symlinks inside a package's bounded Cargo inputs emit one non-neutralizable
+`SymlinkProvenance` unknown per snapshot side without blocking pairing of real
+API deltas, while symlinks outside Rust/Cargo inputs are skipped and recorded
+once in the optional `diagnostics` array without inflating `unknown`, SARIF, or
+review signals. Additive derive unknowns do not suppress confirmed changes to
+their annotated input item; they cover only generated output.
 
 `CfgPredicate` evidence for a custom cfg leaf may include
 `cfg-authority-digest:sha256:<digest>` when an active revision-backed build
@@ -1438,9 +1466,18 @@ compatibility caveat.
   already included in the legacy matched total; it does not reweight the ratio.
 - `loctree_evidence.scope` is `whole_repository`. `comparison_kind` is
   `net_count_delta` or `not_available`; `net_counts_unchanged` is nullable.
-  `finding_identities_compared` is false. The same-count result must never be
-  interpreted as proof that every finding pre-existed. The raw warning and
-  gate impact are retained even when all net count deltas are zero.
+  `finding_identities_compared` is false: net count deltas never claim that
+  individual finding identities were compared. When a measured baseline
+  comparison (`net_count_delta` with `base_scanned_files > 0`) records
+  `regression_detected: false` (net improvement or zero net count delta),
+  `heuristics_loctree` emits `status: "passed"` / `class: "PASS"` in
+  `20_quality/heuristics_loctree.result.json` and `MERGE_GATE.json` (with
+  `diagnostic_note` and `loctree_evidence.finding_identities_compared: false`
+  preserving the uncompared-identities diagnostic without raising a warning or
+  review signal). When `regression_detected: true` or when baseline comparison
+  is `not_available` with `dead_exports > 0` or `circular_imports > 0`,
+  `heuristics_loctree` emits `status: "warnings"` / `class: "INFO"` and retains
+  its warning caveat.
 
 `report.json` 3.2 publishes the same `security_scope`/`loctree_evidence` and
 flattens coverage metadata into `quality.coverage`. Legacy `measured`,
@@ -1463,7 +1500,7 @@ base commit.
 
 `regression.tests` additionally carries `metric_fingerprint` (the current
 definition of the test-file classifier and matching,
-`source_test_change_match/xctest-v5`), `comparison_status` (`comparable`,
+`source_test_change_match/rust-hunk-v7`), `comparison_status` (`comparable`,
 `not_comparable`, `unavailable`), `comparison_reason` (present only when the
 status is not `comparable`) and `low_test_match_detected`. A comparison is
 `comparable` only when both runs record the same repository
@@ -1473,10 +1510,14 @@ repositories, and a repository without a GitHub `origin` is `not_comparable`
 because its identity is not recorded), both carry a
 measured ratio in `0..=1` (a count-only or 0/0 record of a run without changed
 source files is provenance, not a measurement) and the previous run carries
-the identical fingerprint. The v5 definition classifies Swift source extensions
-and matches XCTest pairs case-insensitively, including `Foo.SWIFT` and
-`FooTests.swift`; v2/v3/v4 previous runs retain their source and raw ratio but are
-not comparable to v5. A different review range alone does not break
+the identical fingerprint. The v7 definition classifies `.sh` scripts as code,
+recognizes `-selftest`/`_selftest`/`.selftest` test stem suffixes, requires
+changed Rust inline test hunks for inline `#[cfg(test)]` recovery, adds Rust
+internal test-module and same-crate integration test pairing via crate/symbol
+evidence, and preserves case-insensitive Swift source and XCTest pair matching;
+v2/v3/v4/v5/v6 (`selftest-v6`, `rust-hunk-v6`) previous runs retain their source
+and raw ratio but are not comparable to v7. A different review range alone does
+not break
 comparability. `coverage_comparison` repeats the current fingerprint as
 `current_metric_fingerprint`, the status as `comparison_status`, and the
 previous run's `source.metric_fingerprint` and `source.repo_identity` (null
