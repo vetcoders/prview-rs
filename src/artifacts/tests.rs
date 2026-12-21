@@ -5804,6 +5804,12 @@ fn is_test_file_detects_common_patterns() {
     // Python
     assert!(is_test_file("tests/test_main.py"));
     assert!(is_test_file("src/test_utils.py"));
+    assert!(is_test_file("hooks/pre_commit-selftest.py"));
+    assert!(is_test_file("hooks/pre_commit_selftest.py"));
+
+    // Shell
+    assert!(is_test_file("scripts/installer-selftest.sh"));
+    assert!(is_test_file("scripts/installer_selftest.sh"));
 
     // JS/TS
     assert!(is_test_file("src/App.test.tsx"));
@@ -5813,6 +5819,7 @@ fn is_test_file_detects_common_patterns() {
     // Non-test files
     assert!(!is_test_file("src/main.rs"));
     assert!(!is_test_file("src/lib.rs"));
+    assert!(!is_test_file("scripts/installer.sh"));
     assert!(!is_test_file("package.json"));
 }
 
@@ -6518,6 +6525,100 @@ fn changed_tests_filters_correctly() {
     assert!(content.contains("tests/integration.rs"));
     assert!(content.contains("src/App.test.tsx"));
     assert!(!content.contains("src/lib.rs"));
+}
+
+#[test]
+fn selftest_and_shell_scripts_flow_through_changed_tests_coverage_and_pr_review() {
+    use crate::git::{DiffStats, FileChange, FileStatus};
+
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "feat/hooks".to_string(),
+        base_commit_id: "aaa".to_string(),
+        target_commit_id: "bbb".to_string(),
+        files: vec![
+            FileChange {
+                path: "hooks/a.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 10,
+                deletions: 2,
+            },
+            FileChange {
+                path: "hooks/a-selftest.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 12,
+                deletions: 1,
+            },
+            FileChange {
+                path: "hooks/b.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 8,
+                deletions: 1,
+            },
+            FileChange {
+                path: "hooks/b-selftest.py".to_string(),
+                status: FileStatus::Modified,
+                additions: 9,
+                deletions: 0,
+            },
+            FileChange {
+                path: "hooks/c.py".to_string(),
+                status: FileStatus::Added,
+                additions: 20,
+                deletions: 0,
+            },
+            FileChange {
+                path: "hooks/c_selftest.py".to_string(),
+                status: FileStatus::Added,
+                additions: 15,
+                deletions: 0,
+            },
+            FileChange {
+                path: "scripts/installer.sh".to_string(),
+                status: FileStatus::Modified,
+                additions: 14,
+                deletions: 3,
+            },
+            FileChange {
+                path: "scripts/installer-selftest.sh".to_string(),
+                status: FileStatus::Modified,
+                additions: 18,
+                deletions: 2,
+            },
+        ],
+        stats: DiffStats {
+            files_changed: 8,
+            additions: 106,
+            deletions: 9,
+            copied: 0,
+        },
+        commits: vec![],
+    }];
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_changed_tests(&diffs, tmp.path()).expect("changed tests");
+    let changed_tests =
+        std::fs::read_to_string(tmp.path().join("changed-tests.txt")).expect("read");
+    assert!(changed_tests.contains("# Changed test files: 4"));
+    assert!(changed_tests.contains("hooks/a-selftest.py"));
+    assert!(changed_tests.contains("hooks/b-selftest.py"));
+    assert!(changed_tests.contains("hooks/c_selftest.py"));
+    assert!(changed_tests.contains("scripts/installer-selftest.sh"));
+    assert!(!changed_tests.contains("scripts/installer.sh\n"));
+
+    let signal = signal::compute_coverage_signal(&diffs, None, None);
+    assert_eq!(signal.total_source_files, 4);
+    assert_eq!(signal.covered_count, 4);
+    assert_eq!(signal.non_code_count, 0);
+    assert_eq!(signal.coverage_pct, Some(100));
+
+    let delta = signal::CoverageDelta::from_signal(&signal);
+    let config = create_test_config(PolicyConfig::default());
+    generate_pr_review(tmp.path(), &config, &diffs, &[], &[], &delta, None).expect("pr review");
+    let pr_review = std::fs::read_to_string(tmp.path().join("PR_REVIEW.md")).expect("read");
+    assert!(pr_review.contains("**Code (excluding tests):** 4"));
+    assert!(pr_review.contains("**Tests:** 4"));
+    assert!(pr_review.contains("**Non-code:** 0"));
 }
 
 #[test]

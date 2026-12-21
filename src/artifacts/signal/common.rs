@@ -2129,12 +2129,12 @@ mod tests {
 
     /// The 184 paths of one real review (Codescribe PR #225 pack, 2026-11-07),
     /// classified by the same helper the report, dashboard, coverage and risk
-    /// signals read. Asserted is only the correction this fixture documents:
-    /// the 63 Swift sources under `macos/CodescribeTests/` are tests and the
-    /// README beside them is not, which moves the aggregate from
-    /// 149 code / 20 test / 15 other to 86 / 83 / 15. Nothing here claims the
-    /// remaining categories are right; they are recorded as the classifier
-    /// sees them today.
+    /// signals read. Asserted is the XCTest and shell-script classification:
+    /// the 63 Swift sources under `macos/CodescribeTests/` are tests, the README
+    /// beside them stays non-code, and `scripts/build-app.sh` + `scripts/test-swift.sh`
+    /// classify as code, yielding 88 code / 83 test / 13 other. Nothing here
+    /// claims the remaining categories are right; they are recorded as the
+    /// classifier sees them today.
     #[test]
     fn classify_review_file_pr225_paths_count_xctest_sources_as_tests() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2151,7 +2151,7 @@ mod tests {
                 _ => other += 1,
             }
         }
-        assert_eq!((code, test, other), (86, 83, 15));
+        assert_eq!((code, test, other), (88, 83, 13));
 
         let xctest: Vec<&str> = paths
             .iter()
@@ -2197,6 +2197,33 @@ mod tests {
             classify_review_file("src/translations/de.json"),
             ReviewFileCategory::I18n
         );
+    }
+
+    #[test]
+    fn test_classify_selftest_and_shell_scripts() {
+        assert_eq!(
+            classify_review_file("scripts/installer.sh"),
+            ReviewFileCategory::Code
+        );
+        assert_eq!(
+            classify_review_file("hooks/pre_commit-selftest.py"),
+            ReviewFileCategory::Test
+        );
+        assert_eq!(
+            classify_review_file("hooks/pre_commit_selftest.py"),
+            ReviewFileCategory::Test
+        );
+        assert_eq!(
+            classify_review_file("scripts/installer-selftest.sh"),
+            ReviewFileCategory::Test
+        );
+        assert_eq!(
+            classify_review_file("scripts/installer_selftest.sh"),
+            ReviewFileCategory::Test
+        );
+        assert!(!is_non_code_file("scripts/installer.sh"));
+        assert!(!is_non_code_file("scripts/installer-selftest.sh"));
+        assert!(!is_non_code_file("hooks/pre_commit-selftest.py"));
     }
 
     #[test]
