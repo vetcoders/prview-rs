@@ -120,11 +120,7 @@ pub fn is_config_like(path: &str) -> bool {
     }
 
     // Mock files: basename contains "mock" (case-insensitive) with code extension
-    if is_code_file(path) && basename_lower.contains("mock") {
-        return true;
-    }
-
-    false
+    is_code_file(path) && basename_lower.contains("mock")
 }
 
 /// Returns `true` if `path` looks like a test file.
