@@ -14158,3 +14158,216 @@ fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_rus
     );
     assert_eq!(consistency["consistent"], true, "{consistency}");
 }
+
+#[test]
+fn integration_pr92_pr101_pr102_heuristics_only_with_skipped_code_checks_pack_is_consistent_and_valid()
+ {
+    use crate::checks::SkippedCheck;
+    use crate::heuristics::{
+        DeadExport, HeuristicsRegression, HeuristicsResult, HeuristicsSummary, LoctreeAnalysis,
+    };
+
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+    let (repo, merge_base, target_sha) = init_advanced_base_fixture();
+    let governor = crate::governor::ResourceGovernor::new();
+    let output_dir = publication_home.path().join("combo-92-101-102-pack");
+
+    let mut config = test_config_builder()
+        .repo_root(repo.path())
+        .target(Some("feature"))
+        .bases(&["main"])
+        .profile(test_rust_profile(true))
+        .execution_mode(ExecutionMode::Standard)
+        .run_tests(false)
+        .run_lint(false)
+        .do_fetch(false)
+        .use_cache(false)
+        .create_zip(false)
+        .build();
+    config.remote_only = true;
+    config.run_bundle = false;
+    config.run_security = false;
+    config.run_heuristics = true;
+    config.create_dashboard = true;
+    config.quiet = true;
+    config.output_dir = Some(output_dir);
+
+    // Measured baseline showing net improvement (#92): heuristics_loctree must pass, not warn,
+    // even while 2 pre-existing dead exports remain in the whole-repository snapshot.
+    let mut loctree = LoctreeAnalysis {
+        available: true,
+        dead_exports: vec![
+            DeadExport {
+                file: "src/legacy.rs".to_string(),
+                symbol: "old_a".to_string(),
+                line: Some(10),
+                confidence: "high".to_string(),
+            },
+            DeadExport {
+                file: "src/legacy.rs".to_string(),
+                symbol: "old_b".to_string(),
+                line: Some(20),
+                confidence: "high".to_string(),
+            },
+        ],
+        ..Default::default()
+    };
+    loctree.stats.total_files = 10;
+    loctree.stats.total_loc = 400;
+    let heuristics = HeuristicsResult {
+        loctree: Some(loctree),
+        summary: HeuristicsSummary {
+            dead_exports: 2,
+            circular_imports: 0,
+            dead_parrots: 0,
+            exact_twins: 0,
+            total_files: 10,
+            total_loc: 400,
+        },
+        regression: Some(HeuristicsRegression {
+            base_scanned_files: Some(10),
+            base_sha: merge_base[..7].to_string(),
+            target_sha: target_sha[..7].to_string(),
+            dead_exports_delta: -2,
+            cycles_delta: 0,
+            dead_parrots_delta: 0,
+            base_dead_exports: 4,
+            target_dead_exports: 2,
+            base_circular_imports: 0,
+            target_circular_imports: 0,
+            base_dead_parrots: 0,
+            target_dead_parrots: 0,
+            regression_detected: false,
+            improvement_detected: true,
+        }),
+        ..Default::default()
+    };
+
+    let resolved_target = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: target_sha.clone(),
+        is_remote: false,
+    };
+    let resolved_bases = [ResolvedRef {
+        name: "main".to_string(),
+        commit_id: merge_base,
+        is_remote: false,
+    }];
+    let skipped_checks = vec![
+        ("Cargo check", "fast remote-only preset"),
+        ("Clippy", "fast remote-only preset"),
+        ("Rustfmt", "fast remote-only preset"),
+        (
+            "Cargo test",
+            "project execution not authorized; use --allow-project-execution (NOT_RUN)",
+        ),
+        ("Semgrep scan", "security disabled"),
+        ("Cargo audit", "security disabled"),
+    ]
+    .into_iter()
+    .map(|(name, reason)| SkippedCheck {
+        id: check_id_from_name(name),
+        name: name.to_string(),
+        reason: reason.to_string(),
+    })
+    .collect();
+
+    let pack = generate(GenerateInput {
+        config: &config,
+        ledger: &TaskLedger::new(),
+        scope: None,
+        diffs: &[],
+        checks: &[],
+        heuristics: Some(&heuristics),
+        resolved_target: &resolved_target,
+        resolved_bases: &resolved_bases,
+        run_start: Instant::now(),
+        skipped_checks,
+        worktree_clean: Some(true),
+        worktree_status_digest: None,
+        worktree_dirty_paths: Some(std::collections::BTreeSet::new()),
+        worktree_head_sha: Some(target_sha),
+        governor: &governor,
+    })
+    .expect("generate combined 92+101+102 pack");
+
+    let gate: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/MERGE_GATE.json")).unwrap())
+            .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).unwrap()).unwrap();
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).unwrap(),
+    )
+    .unwrap();
+    let sanity: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("00_summary/SANITY.json")).unwrap())
+            .unwrap();
+    let ai_index = fs::read_to_string(pack.join("AI_INDEX.md")).unwrap();
+
+    // #92: heuristics_loctree net-improvement passes without false warning.
+    let loctree_row = gate["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "heuristics_loctree")
+        .expect("heuristics_loctree gate row");
+    assert_eq!(loctree_row["status"], "passed", "{loctree_row}");
+
+    // #101: heuristics_loctree-only + skipped code checks -> quality_status = not_evaluated.
+    assert_eq!(gate["checks_summary"]["executed"], 1, "{gate}");
+    assert_eq!(gate["checks_summary"]["passed"], 1, "{gate}");
+    assert_eq!(gate["checks_summary"]["skipped"], 6, "{gate}");
+    assert_eq!(gate["checks_summary"]["total"], 7, "{gate}");
+    assert_eq!(
+        gate["decision"]["quality_status"], "not_evaluated",
+        "{gate}"
+    );
+    assert_eq!(gate["decision"]["quality_pass"], false, "{gate}");
+    assert_eq!(gate["decision"]["allow_merge"], false, "{gate}");
+    assert_eq!(gate["decision"]["verdict"], "CONDITIONAL", "{gate}");
+
+    // #102: inline findings not_run / SKIP and no SARIF emitted.
+    assert_eq!(gate["inline_findings"]["status"], "not_run", "{gate}");
+    assert_eq!(gate["inline_findings"]["effective_class"], "SKIP", "{gate}");
+    assert_eq!(gate["inline_findings"]["file_exists"], false, "{gate}");
+    assert_eq!(report["quality"]["sarif"]["status"], "not_run", "{report}");
+    assert_eq!(
+        report["quality"]["sarif"]["effective_class"], "SKIP",
+        "{report}"
+    );
+    assert!(
+        ai_index.contains("- Quality status: `not_evaluated`"),
+        "{ai_index}"
+    );
+    assert!(
+        ai_index.contains("Inline findings: `not_run` (`SKIP`"),
+        "{ai_index}"
+    );
+
+    // Consistency + Sanity both pass without tautologies.
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{report}"
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+    assert_eq!(sanity["valid"], true, "{sanity}");
+    for check in sanity["checks"].as_array().unwrap() {
+        assert_eq!(check["passed"], true, "{check}");
+    }
+
+    // validate_merge_gate.py passes cleanly on schema 3.2 output.
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/validate_merge_gate.py");
+    let output = std::process::Command::new("python3")
+        .arg(&validator)
+        .arg(pack.join("00_summary/MERGE_GATE.json"))
+        .output()
+        .expect("run validate_merge_gate.py");
+    assert!(
+        output.status.success(),
+        "validate_merge_gate.py failed on combined 92+101+102 gate:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
