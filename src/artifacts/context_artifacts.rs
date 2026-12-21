@@ -4,6 +4,27 @@ use super::*;
 use crate::governor::{GovernorPermit, ResourceGovernor, Weight};
 use crate::ledger::{SubstrateKey, TaskEntry, TaskKey, TaskKind, TaskLedger, TaskState};
 
+const TAURI_CONFIG_FILE_NAMES: &[&str] = &[
+    // JSON is the default, with JSON5 and legacy TOML names supported by the
+    // Tauri config loader when their corresponding features are on.
+    "tauri.conf.json",
+    "tauri.conf.json5",
+    "tauri.conf.toml",
+    "Tauri.toml",
+    // Tauri merges these platform-specific configurations with the base
+    // configuration automatically.
+    "tauri.linux.conf.json",
+    "tauri.macos.conf.json",
+    "tauri.windows.conf.json",
+    "tauri.android.conf.json",
+    "tauri.ios.conf.json",
+    "Tauri.linux.toml",
+    "Tauri.macos.toml",
+    "Tauri.windows.toml",
+    "Tauri.android.toml",
+    "Tauri.ios.toml",
+];
+
 /// The substrate a context command reading `scan_root` would report, resolved
 /// exactly the way the matching check resolves its own provenance.
 ///
@@ -428,7 +449,7 @@ pub(super) fn plan_tauri_info_artifact(
         };
     }
 
-    let changed_tauri_files = find_tauri_diagnostic_changes(diffs);
+    let changed_tauri_files = find_tauri_diagnostic_changes(config, scan_root, diffs);
     let decision = if changed_tauri_files.is_empty() {
         ContextArtifactDecision {
             key: "tauri_info",
@@ -466,27 +487,33 @@ pub(super) fn plan_tauri_info_artifact(
     decision
 }
 
-pub(super) fn find_tauri_diagnostic_changes(diffs: &[Diff]) -> Vec<String> {
+/// Return the changed paths that make a deferred Tauri probe useful.
+///
+/// Tauri config names are explicit signals regardless of where a project keeps
+/// its Tauri root. Generic Rust build files are not: monorepos commonly have
+/// many `Cargo.toml` and `build.rs` files, so they only qualify when they belong
+/// to the resolved Tauri crate (or to a root-level Tauri project).
+pub(super) fn find_tauri_diagnostic_changes(
+    config: &Config,
+    scan_root: &Path,
+    diffs: &[Diff],
+) -> Vec<String> {
     let mut matches = Vec::new();
+    let tauri_crate = super::tauri_dir_in_context_tree(config, scan_root);
 
     for file in diffs.iter().flat_map(|diff| &diff.files) {
         let path = file.path.as_str();
-        let file_name = Path::new(path)
+        let changed_path = Path::new(path);
+        let is_tauri_config = changed_path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or(path);
-        let is_tauri_config = matches!(
-            file_name,
-            "tauri.conf.json"
-                | "tauri.linux.conf.json"
-                | "tauri.macos.conf.json"
-                | "tauri.windows.conf.json"
-                | "build.rs"
-                | "Cargo.toml"
-        );
-        let is_tauri_capability = path.starts_with("src-tauri/capabilities/");
+            .is_some_and(is_tauri_config_name);
+        let is_tauri_build_file = is_tauri_build_file(changed_path, &tauri_crate, scan_root);
+        let is_tauri_capability =
+            is_path_in_dir(changed_path, &tauri_crate.join("capabilities"), scan_root)
+                || path.starts_with("src-tauri/capabilities/");
 
-        if is_tauri_config || is_tauri_capability {
+        if is_tauri_config || is_tauri_build_file || is_tauri_capability {
             matches.push(path.to_string());
         }
     }
@@ -495,6 +522,78 @@ pub(super) fn find_tauri_diagnostic_changes(diffs: &[Diff]) -> Vec<String> {
     matches.dedup();
     matches.truncate(3);
     matches
+}
+
+fn is_tauri_config_name(name: &str) -> bool {
+    TAURI_CONFIG_FILE_NAMES.contains(&name)
+}
+
+fn is_tauri_build_file(changed_path: &Path, tauri_crate: &Path, scan_root: &Path) -> bool {
+    let is_build_surface = matches!(
+        changed_path.file_name().and_then(|name| name.to_str()),
+        Some("Cargo.toml" | "build.rs")
+    );
+    if !is_build_surface {
+        return false;
+    }
+
+    if is_file_in_dir(changed_path, tauri_crate, scan_root) {
+        return true;
+    }
+
+    // A project may place its Tauri crate at the repository root. Preserve the
+    // existing root detection, but do not let a nested Tauri app turn every
+    // unrelated root Cargo manifest into a Tauri diagnostic.
+    changed_path.components().count() == 1 && is_root_tauri_project(scan_root)
+}
+
+fn is_path_in_dir(changed_path: &Path, directory: &Path, scan_root: &Path) -> bool {
+    directory
+        .strip_prefix(scan_root)
+        .ok()
+        .is_some_and(|relative_dir| changed_path.starts_with(relative_dir))
+}
+
+fn is_file_in_dir(changed_path: &Path, directory: &Path, scan_root: &Path) -> bool {
+    directory
+        .strip_prefix(scan_root)
+        .ok()
+        .is_some_and(|relative_dir| changed_path.parent() == Some(relative_dir))
+}
+
+fn is_root_tauri_project(repo_root: &Path) -> bool {
+    let has_root_config = TAURI_CONFIG_FILE_NAMES
+        .iter()
+        .any(|name| repo_root.join(name).exists());
+    if has_root_config {
+        return true;
+    }
+
+    fs::read_to_string(repo_root.join("Cargo.toml"))
+        .ok()
+        .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
+        .is_some_and(|manifest| manifest_declares_tauri_dependency(&manifest))
+}
+
+fn manifest_declares_tauri_dependency(manifest: &toml::Value) -> bool {
+    let declares_tauri = |table: Option<&toml::map::Map<String, toml::Value>>| {
+        table.is_some_and(|dependencies| {
+            dependencies.contains_key("tauri") || dependencies.contains_key("tauri-build")
+        })
+    };
+    declares_tauri(manifest.get("dependencies").and_then(toml::Value::as_table))
+        || declares_tauri(
+            manifest
+                .get("build-dependencies")
+                .and_then(toml::Value::as_table),
+        )
+        || declares_tauri(
+            manifest
+                .get("workspace")
+                .and_then(toml::Value::as_table)
+                .and_then(|workspace| workspace.get("dependencies"))
+                .and_then(toml::Value::as_table),
+        )
 }
 
 /// Descriptor for an external context command to run in parallel.
@@ -2138,8 +2237,9 @@ mod tests {
     };
     use crate::artifacts::{ContextArtifactDecision, ContextCommandTiming};
     use crate::checks::{CheckProvenance, CheckResult, CheckStatus};
-    use crate::config::{Config, test_config, test_js_profile};
+    use crate::config::{Config, test_config, test_js_profile, test_rust_profile};
     use crate::git::cmd::git_cmd;
+    use crate::git::{Diff, DiffStats, FileChange, FileStatus};
     use crate::governor::{ResourceGovernor, Weight};
     use crate::ledger::{SubstrateKey, TaskEntry, TaskKey, TaskKind, TaskLedger, TaskState};
     use crate::owned_output::fs;
@@ -3474,6 +3574,143 @@ mod tests {
             decision.reason,
             "the ledger and RUN.json must give one account of the same decision",
         );
+    }
+
+    fn tauri_diagnostic_diff(paths: &[&str]) -> Vec<Diff> {
+        vec![Diff {
+            base: "main".to_string(),
+            target: "feature/desktop".to_string(),
+            base_commit_id: "def5678def5678def5678def5678def5678de".to_string(),
+            target_commit_id: "abc1234abc1234abc1234abc1234abc1234ab".to_string(),
+            files: paths
+                .iter()
+                .map(|path| FileChange {
+                    path: (*path).to_string(),
+                    status: FileStatus::Modified,
+                    additions: 1,
+                    deletions: 1,
+                })
+                .collect(),
+            stats: DiffStats {
+                files_changed: paths.len(),
+                additions: paths.len(),
+                deletions: paths.len(),
+                copied: 0,
+            },
+            commits: vec![],
+        }]
+    }
+
+    #[test]
+    fn tauri_diagnostic_signals_only_tauri_crate_build_files_and_explicit_configs() {
+        let repo = tempfile::tempdir().expect("repo");
+        let tauri_dir = repo.path().join("src-tauri");
+        fs::create_dir_all(tauri_dir.join("capabilities")).expect("tauri capabilities");
+        fs::write(
+            tauri_dir.join("Cargo.toml"),
+            "[package]\nname = \"desktop\"\n",
+        )
+        .expect("tauri manifest");
+
+        let mut config = test_config();
+        config.repo_root = repo.path().to_owned();
+        config.profile = test_rust_profile(true);
+        config.profile.cargo_root = Some(tauri_dir);
+
+        let diffs = tauri_diagnostic_diff(&[
+            "engine/os-app/Cargo.toml",
+            "engine/os-server/build.rs",
+            "src-tauri/Cargo.toml",
+            "src-tauri/build.rs",
+            "src-tauri/tauri.conf.json",
+            "desktop/tauri.ios.conf.json",
+            "desktop/Tauri.macos.toml",
+            "src-tauri/capabilities/default.json",
+        ]);
+
+        assert_eq!(
+            super::find_tauri_diagnostic_changes(&config, repo.path(), &diffs),
+            vec![
+                "desktop/Tauri.macos.toml",
+                "desktop/tauri.ios.conf.json",
+                "src-tauri/Cargo.toml",
+            ],
+            "the three-path budget stays stable while generic Rust manifests are excluded"
+        );
+        for path in ["src-tauri/build.rs", "src-tauri/capabilities/default.json"] {
+            assert_eq!(
+                super::find_tauri_diagnostic_changes(
+                    &config,
+                    repo.path(),
+                    &tauri_diagnostic_diff(&[path]),
+                ),
+                vec![path],
+                "the established Tauri surface must remain a signal: {path}"
+            );
+        }
+
+        config.remote_only = true;
+        let unrelated = tauri_diagnostic_diff(&["engine/os-app/Cargo.toml"]);
+        let unrelated_ledger = TaskLedger::new();
+        let unrelated_decision =
+            super::plan_tauri_info_artifact(&config, repo.path(), &unrelated, &unrelated_ledger);
+        assert!(!unrelated_decision.generated);
+        assert!(!unrelated_decision.recommended);
+        assert_eq!(
+            reason_of(&context_entry(&unrelated_ledger, "tauri info", repo.path()).state),
+            unrelated_decision.reason,
+            "ledger and deferred artifact decision must remain one account"
+        );
+
+        let tauri_change = tauri_diagnostic_diff(&["src-tauri/Cargo.toml"]);
+        let tauri_ledger = TaskLedger::new();
+        let tauri_decision =
+            super::plan_tauri_info_artifact(&config, repo.path(), &tauri_change, &tauri_ledger);
+        assert!(!tauri_decision.generated);
+        assert!(tauri_decision.recommended);
+        assert_eq!(
+            reason_of(&context_entry(&tauri_ledger, "tauri info", repo.path()).state),
+            tauri_decision.reason,
+            "ledger and deferred artifact decision must remain one account"
+        );
+    }
+
+    #[test]
+    fn tauri_diagnostic_keeps_root_tauri_build_files() {
+        let repo = tempfile::tempdir().expect("repo");
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "[dependencies]\ntauri = \"2\"\n",
+        )
+        .expect("root tauri manifest");
+        let mut config = test_config();
+        config.repo_root = repo.path().to_owned();
+        config.profile = test_rust_profile(true);
+        config.profile.cargo_root = Some(repo.path().to_owned());
+
+        assert!(super::is_root_tauri_project(repo.path()));
+        let diffs = tauri_diagnostic_diff(&["Cargo.toml", "build.rs"]);
+        assert_eq!(
+            super::find_tauri_diagnostic_changes(&config, repo.path(), &diffs),
+            vec!["Cargo.toml", "build.rs"]
+        );
+    }
+
+    #[test]
+    fn tauri_diagnostic_does_not_infer_root_tauri_from_text_only() {
+        let repo = tempfile::tempdir().expect("repo");
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "# tauri is not a dependency\n[package]\nname = \"tauri-notes\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("ordinary root manifest");
+        let mut config = test_config();
+        config.repo_root = repo.path().to_owned();
+        config.profile = test_rust_profile(true);
+        config.profile.cargo_root = Some(repo.path().to_owned());
+
+        let diffs = tauri_diagnostic_diff(&["Cargo.toml", "build.rs"]);
+        assert!(super::find_tauri_diagnostic_changes(&config, repo.path(), &diffs).is_empty());
     }
 
     #[test]
