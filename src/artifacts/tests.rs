@@ -1239,6 +1239,158 @@ fn junk_files_excluded_from_zip_and_manifest() {
 }
 
 #[test]
+fn portable_zip_redacts_host_metadata_and_rehashes_its_export_manifest() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let summary = out.join("00_summary");
+    fs::create_dir_all(&summary).expect("summary");
+    let host = "/private/prview-fixture";
+    let previous = format!("{host}/previous/report.json");
+
+    fs::write(
+        summary.join("RUN.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "repo": {"root": format!("{host}/repo")},
+            "artifacts_root": format!("{host}/out"),
+            "regression": {"tests": {"coverage_comparison": {"source": {"report_path": previous}}}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        summary.join("EXECUTION_ROOTS.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "caller_root": format!("{host}/caller"),
+            "execution_repo": format!("{host}/execution"),
+            "target_root": format!("{host}/snapshot"),
+            "output_root": format!("{host}/out"),
+            "path_encoding": "utf8_lossy_display",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        out.join("report.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "regression": {"tests": {"coverage_comparison": {"source": {"report_path": previous}}}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        summary.join("PROVENANCE.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "checks": [{"cwd": format!("{host}/execution")}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(out.join("20_quality")).unwrap();
+    fs::write(
+        out.join("20_quality/cargo.result.json"),
+        serde_json::to_string_pretty(&serde_json::json!({"cwd": format!("{host}/execution")}))
+            .unwrap(),
+    )
+    .unwrap();
+    for surface in ["PR_REVIEW.md", "REVIEW_SUMMARY.md", "review.html"] {
+        fs::write(
+            out.join(surface),
+            format!("previous: {previous}; root: {host}/out"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        out.join("dashboard.html"),
+        "Coverage trend: previous run previous (/private/prview-fixt… | 1 commit)",
+    )
+    .unwrap();
+    // Patches are user evidence: the export boundary must not rewrite them.
+    fs::create_dir_all(out.join("10_diff")).unwrap();
+    fs::write(
+        out.join("10_diff/full.patch"),
+        format!("+path = {host}/user-data\n"),
+    )
+    .unwrap();
+
+    generate_manifest(out).expect("manifest");
+    fs::write(summary.join("SANITY.json"), b"{\"valid\":true}").unwrap();
+    create_zip(out, false).expect("portable zip");
+
+    assert!(
+        fs::read_to_string(summary.join("RUN.json"))
+            .unwrap()
+            .contains(host),
+        "the local registry remains the operational record"
+    );
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(out.join("artifacts.zip")).unwrap())
+        .expect("open portable zip");
+    let mut exported = BTreeMap::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        exported.insert(name, bytes);
+    }
+    for surface in [
+        "00_summary/RUN.json",
+        "00_summary/EXECUTION_ROOTS.json",
+        "00_summary/PROVENANCE.json",
+        "20_quality/cargo.result.json",
+        "report.json",
+        "PR_REVIEW.md",
+        "REVIEW_SUMMARY.md",
+        "dashboard.html",
+        "review.html",
+    ] {
+        assert!(
+            !String::from_utf8_lossy(exported.get(surface).unwrap()).contains(host),
+            "portable {surface} leaked a host locator"
+        );
+    }
+    assert!(
+        !String::from_utf8_lossy(exported.get("dashboard.html").unwrap())
+            .contains("/private/prview-fixt"),
+        "the dashboard's abbreviated history summary must not leak a host prefix"
+    );
+    assert_eq!(
+        exported.get("10_diff/full.patch").unwrap(),
+        format!("+path = {host}/user-data\n").as_bytes(),
+        "user patch evidence must not be rewritten"
+    );
+
+    let run: serde_json::Value =
+        serde_json::from_slice(exported["00_summary/RUN.json"].as_slice()).unwrap();
+    assert_eq!(run["artifacts_root"], ".");
+    assert_eq!(
+        run["repo"]["root"],
+        "reviewed-repository (local; not included)"
+    );
+    let roots: serde_json::Value =
+        serde_json::from_slice(exported["00_summary/EXECUTION_ROOTS.json"].as_slice()).unwrap();
+    assert_eq!(roots["output_root"], ".");
+    assert_eq!(roots["path_encoding"], "portable_roles");
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(exported["00_summary/MANIFEST.json"].as_slice()).unwrap();
+    for entry in manifest["files"].as_array().unwrap() {
+        let path = entry["path"].as_str().unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(exported.get(path).unwrap());
+        assert_eq!(
+            entry["sha256"],
+            format!("{:x}", hasher.finalize()),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn create_zip_preserves_unicode_names_and_binary_payloads() {
     use std::io::Read;
 

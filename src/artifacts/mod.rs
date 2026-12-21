@@ -73,7 +73,7 @@ use signal::{
     BreakingFinding, BreakingKind, CoverageDelta, ProvenanceConsistency, ReviewFileCategory,
     RunProvenance, classify_review_file, detect_provenance_contradictions,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as FmtWrite;
 #[cfg(unix)]
 use std::fs::File;
@@ -3245,11 +3245,10 @@ fn create_zip(dir: &Path, emit_human_stdout: bool) -> Result<()> {
 
     let zip_rel_path = Path::new("artifacts.zip");
     let zip_path = dir.join(zip_rel_path);
+    let entries = portable_zip_projection(dir)?;
     let file = crate::paths::create_file_within(dir, zip_rel_path)?;
     let mut zip = ZipWriter::new(file);
-
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
     for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path == zip_path || path.extension().map(|e| e == "zip").unwrap_or(false) {
@@ -3266,9 +3265,16 @@ fn create_zip(dir: &Path, emit_human_stdout: bool) -> Result<()> {
             if is_packaging_junk(name) || is_mcp_control_file(name) {
                 continue;
             }
-            zip.start_file(name.to_string_lossy(), options)?;
-            let content = read_within(dir, name)?;
-            zip.write_all(&content)?;
+            let name = name.to_string_lossy().replace('\\', "/");
+            zip.start_file(&name, options)?;
+            if let Some(content) = entries.get(&name) {
+                zip.write_all(content)?;
+            } else {
+                // Preserve the established one-file-at-a-time behavior for
+                // evidence: only metadata projections are retained in memory.
+                let content = read_within(dir, Path::new(&name))?;
+                zip.write_all(&content)?;
+            }
         }
     }
 
@@ -3293,6 +3299,264 @@ fn create_zip(dir: &Path, emit_human_stdout: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Build the small ZIP-only projection before streaming the rest of the pack.
+/// Keeping this allowlist explicit prevents a large source patch or diagnostic
+/// artifact from becoming resident solely because it is being archived.
+fn portable_zip_projection(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for name in [
+        "00_summary/RUN.json",
+        "00_summary/EXECUTION_ROOTS.json",
+        "00_summary/PROVENANCE.json",
+        "00_summary/MANIFEST.json",
+        "report.json",
+        "PR_REVIEW.md",
+        "REVIEW_SUMMARY.md",
+        "dashboard.html",
+        "review.html",
+    ] {
+        let path = Path::new(name);
+        if dir.join(path).is_file() {
+            entries.insert(name.to_owned(), read_within(dir, path)?);
+        }
+    }
+    let quality_dir = dir.join("20_quality");
+    if quality_dir.is_dir() {
+        for entry in walkdir::WalkDir::new(&quality_dir)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_file())
+        {
+            let path = entry.path();
+            let relative = path.strip_prefix(dir).unwrap_or(path);
+            let name = relative.to_string_lossy().replace('\\', "/");
+            if name.ends_with(".result.json") {
+                entries.insert(name, read_within(dir, relative)?);
+            }
+        }
+    }
+    redact_portable_zip_entries(&mut entries)?;
+    Ok(entries)
+}
+
+/// Redact only metadata representations which describe this host. The live pack
+/// remains the operational record used by history and storage; this projection
+/// exists solely for a copied ZIP and deliberately never touches source/diff
+/// evidence.
+fn redact_portable_zip_entries(entries: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let mut replacements = BTreeMap::new();
+
+    if let Some(run) = portable_json_entry(entries, "00_summary/RUN.json")? {
+        let mut run = run;
+        replace_json_string(
+            &mut run,
+            "/repo/root",
+            "reviewed-repository (local; not included)",
+            &mut replacements,
+        );
+        replace_json_string(&mut run, "/artifacts_root", ".", &mut replacements);
+        replace_json_string(
+            &mut run,
+            "/regression/tests/coverage_comparison/source/report_path",
+            "local-registry previous-run report (not included)",
+            &mut replacements,
+        );
+        put_portable_json_entry(entries, "00_summary/RUN.json", &run)?;
+    }
+
+    if let Some(roots) = portable_json_entry(entries, "00_summary/EXECUTION_ROOTS.json")? {
+        let mut roots = roots;
+        for (pointer, role) in [
+            ("/caller_root", "caller-checkout (local; not included)"),
+            (
+                "/execution_repo",
+                "execution-repository (local; not included)",
+            ),
+            ("/target_root", "review-snapshot (local; not included)"),
+            ("/output_root", "."),
+        ] {
+            replace_json_string(&mut roots, pointer, role, &mut replacements);
+        }
+        if let Some(object) = roots.as_object_mut() {
+            object.insert("path_encoding".into(), serde_json::json!("portable_roles"));
+        }
+        put_portable_json_entry(entries, "00_summary/EXECUTION_ROOTS.json", &roots)?;
+    }
+
+    for name in ["report.json", "00_summary/PROVENANCE.json"] {
+        if let Some(json) = portable_json_entry(entries, name)? {
+            let mut json = json;
+            replace_json_string(
+                &mut json,
+                "/regression/tests/coverage_comparison/source/report_path",
+                "local-registry previous-run report (not included)",
+                &mut replacements,
+            );
+            redact_json_cwds(&mut json, &mut replacements);
+            put_portable_json_entry(entries, name, &json)?;
+        }
+    }
+
+    for (name, bytes) in entries.iter_mut() {
+        if name.starts_with("20_quality/")
+            && name.ends_with(".result.json")
+            && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(bytes)
+        {
+            redact_json_cwds(&mut json, &mut replacements);
+            *bytes = serde_json::to_vec_pretty(&json)?;
+        }
+    }
+
+    // These are projections of the metadata above. Restrict exact substitutions
+    // to renderer-owned handoff surfaces; patches and user-provided evidence are
+    // intentionally outside this boundary.
+    let mut ordered_replacements: Vec<_> = replacements.iter().collect();
+    ordered_replacements.sort_by_key(|(absolute, _)| std::cmp::Reverse(absolute.len()));
+    for name in [
+        "PR_REVIEW.md",
+        "REVIEW_SUMMARY.md",
+        "dashboard.html",
+        "review.html",
+    ] {
+        if let Some(bytes) = entries.get_mut(name)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            let mut portable = text.to_owned();
+            for (absolute, role) in &ordered_replacements {
+                portable = portable.replace(*absolute, role);
+            }
+            if name == "dashboard.html" {
+                portable = redact_dashboard_coverage_summary(&portable);
+            }
+            *bytes = portable.into_bytes();
+        }
+    }
+
+    rewrite_portable_manifest(entries)
+}
+
+/// Dashboard section summaries abbreviate the narrative after rendering. That
+/// can split an otherwise known previous-run locator with an ellipsis, so the
+/// exact replacement above cannot see it. Limit this second pass to that
+/// renderer-owned history summary; never scan source, patches, or generic HTML.
+fn redact_dashboard_coverage_summary(html: &str) -> String {
+    let marker = "Coverage trend: previous run ";
+    let mut portable = String::with_capacity(html.len());
+    let mut remaining = html;
+    while let Some(start) = remaining.find(marker) {
+        let (before, matched) = remaining.split_at(start);
+        portable.push_str(before);
+        let Some(open) = matched.find('(') else {
+            portable.push_str(matched);
+            return portable;
+        };
+        let (prefix, from_open) = matched.split_at(open);
+        let Some(close) = from_open.find(')') else {
+            portable.push_str(matched);
+            return portable;
+        };
+        let locator = &from_open[1..close];
+        if locator.contains('…') && locator.starts_with('/') {
+            portable.push_str(prefix);
+            portable.push_str("(local-registry previous-run report (not included))");
+            remaining = &from_open[close + 1..];
+        } else {
+            portable.push_str(matched);
+            return portable;
+        }
+    }
+    portable.push_str(remaining);
+    portable
+}
+
+fn portable_json_entry(
+    entries: &BTreeMap<String, Vec<u8>>,
+    name: &str,
+) -> Result<Option<serde_json::Value>> {
+    entries
+        .get(name)
+        .map(|bytes| serde_json::from_slice(bytes).with_context(|| name.to_owned()))
+        .transpose()
+}
+
+fn put_portable_json_entry(
+    entries: &mut BTreeMap<String, Vec<u8>>,
+    name: &str,
+    json: &serde_json::Value,
+) -> Result<()> {
+    entries.insert(name.to_owned(), serde_json::to_vec_pretty(json)?);
+    Ok(())
+}
+
+fn replace_json_string(
+    json: &mut serde_json::Value,
+    pointer: &str,
+    replacement: &str,
+    replacements: &mut BTreeMap<String, String>,
+) {
+    if let Some(value) = json.pointer_mut(pointer)
+        && let Some(original) = value.as_str()
+        && Path::new(original).is_absolute()
+    {
+        replacements.insert(original.to_owned(), replacement.to_owned());
+        *value = serde_json::json!(replacement);
+    }
+}
+
+fn redact_json_cwds(json: &mut serde_json::Value, replacements: &mut BTreeMap<String, String>) {
+    match json {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object.iter_mut() {
+                if key == "cwd" {
+                    if let Some(original) = value.as_str()
+                        && Path::new(original).is_absolute()
+                    {
+                        replacements.insert(
+                            original.to_owned(),
+                            "reviewed-repository (local; not included)".to_owned(),
+                        );
+                        *value = serde_json::json!("reviewed-repository (local; not included)");
+                    }
+                } else {
+                    redact_json_cwds(value, replacements);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                redact_json_cwds(value, replacements);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_portable_manifest(entries: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let Some(manifest_bytes) = entries.get("00_summary/MANIFEST.json") else {
+        return Ok(());
+    };
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(manifest_bytes).context("00_summary/MANIFEST.json")?;
+    let Some(files) = manifest["files"].as_array_mut() else {
+        return Ok(());
+    };
+    for file in files {
+        let Some(path) = file["path"].as_str() else {
+            continue;
+        };
+        let Some(content) = entries.get(path) else {
+            continue;
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(content);
+        file["sha256"] = serde_json::json!(format!("{:x}", hasher.finalize()));
+        file["size"] = serde_json::json!(content.len());
+    }
+    put_portable_json_entry(entries, "00_summary/MANIFEST.json", &manifest)
 }
 
 /// Metadata files every shipped `artifacts.zip` must contain so a consumer can
