@@ -1231,6 +1231,23 @@ mod tests {
 
     #[test]
     fn typescript_function_parameter_changes_reach_legacy_artifacts() {
+        for (path, expected) in [
+            ("src/index.ts", true),
+            ("tests/index.ts", false),
+            ("src/__tests__/index.ts", false),
+            ("src/__mocks__/index.ts", false),
+            ("src/api.config.ts", false),
+            // `index.mjs` is Code, not one of `is_config_like`'s four barrel
+            // names, so it remains admitted through the ordinary Code path.
+            ("src/index.mjs", true),
+        ] {
+            assert_eq!(
+                super::super::common::is_public_api_candidate(path),
+                expected,
+                "unexpected API-candidate classification for {path}"
+            );
+        }
+
         let patch = "diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1,3 +1,3 @@\n-export function sample(value: string): string {\n+export function sample(value: string, extra: string): string {\n   return value;\n }\n";
 
         let diff = analyze_js_ts_public_api_diff(&[patch.to_owned()]);
@@ -1296,6 +1313,18 @@ mod tests {
             "a simple optional trailing parameter is not an incompatible call signature: {optional_findings:#?}"
         );
 
+        let async_optional_patch =
+            optional_patch.replace("export function", "export async function");
+        assert!(
+            !super::super::breaking::analyze_js_ts_breaking_changes(&[async_optional_patch])
+                .iter()
+                .any(|finding| matches!(
+                    finding.kind,
+                    super::super::breaking::BreakingKind::ChangedSignature { .. }
+                )),
+            "unchanged async modifier and return type keep the simple optional extension non-breaking"
+        );
+
         for changed_optional_patch in [
             optional_patch.replace(
                 "+export function sample(value: string, extra?: string): string {",
@@ -1312,6 +1341,26 @@ mod tests {
                         super::super::breaking::BreakingKind::ChangedSignature { .. }
                     )),
                 "a return type, modifier, or second appended parameter must remain conservative"
+            );
+        }
+
+        for uncertain_optional_patch in [
+            optional_patch.replace("value: string", "value: \"literal\""),
+            optional_patch.replace(
+                "value: string, extra?: string",
+                "value: string /* uncertain */, extra?: string",
+            ),
+        ] {
+            assert!(
+                super::super::breaking::analyze_js_ts_breaking_changes(
+                    &[uncertain_optional_patch,]
+                )
+                .iter()
+                .any(|finding| matches!(
+                    finding.kind,
+                    super::super::breaking::BreakingKind::ChangedSignature { .. }
+                )),
+                "quoted or commented parameter text must stay conservative"
             );
         }
 

@@ -106,16 +106,29 @@ pub(crate) fn classify_review_file(path: &str) -> ReviewFileCategory {
 /// the diff-only public API signal: a barrel is one of the most likely places
 /// for an externally callable TypeScript function to live.
 pub(crate) fn is_public_api_candidate(path: &str) -> bool {
-    matches!(classify_review_file(path), ReviewFileCategory::Code)
-        || (is_js_ts_path(path)
-            && matches!(
-                Path::new(path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("index.ts" | "index.js" | "index.tsx" | "index.jsx")
-            ))
+    match classify_review_file(path) {
+        ReviewFileCategory::Code => true,
+        // `is_config_like` labels only these four TypeScript/JavaScript barrel
+        // names as Config. Keep that coverage-specific decision, but admit
+        // their public exports here. Test paths retain their Test category even
+        // when they have an `index.*` basename and must not cross this boundary.
+        ReviewFileCategory::Config => is_js_ts_path(path) && is_js_ts_barrel_entry_point(path),
+        ReviewFileCategory::Test
+        | ReviewFileCategory::Asset
+        | ReviewFileCategory::I18n
+        | ReviewFileCategory::NonCode => false,
+    }
+}
+
+fn is_js_ts_barrel_entry_point(path: &str) -> bool {
+    matches!(
+        Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("index.ts" | "index.js" | "index.tsx" | "index.jsx")
+    )
 }
 
 /// Retain only JS/TS file sections from a unified Git patch.
@@ -815,7 +828,11 @@ fn simple_named_js_ts_function_parameters(line: &str) -> Option<SimpleNamedJsTsF
     let params = rest.strip_prefix('(')?;
     let close = params.find(')')?;
     let raw_params = &params[..close];
-    if raw_params.contains(['(', ')', '[', ']', '{', '}', '<', '>']) {
+    if raw_params.contains(['"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>'])
+        || raw_params.contains("//")
+        || raw_params.contains("/*")
+        || raw_params.contains("*/")
+    {
         return None;
     }
     let open = line.find('(')?;
