@@ -541,7 +541,7 @@ fn strip_git_side_prefix(path: &str) -> Option<&str> {
 
 /// Parse one Git path token, including the C-style quoted form emitted when a
 /// path contains whitespace, quotes, backslashes, or non-ASCII bytes.
-fn parse_git_path_token(input: &mut &str) -> Option<String> {
+pub(crate) fn parse_git_path_token(input: &mut &str) -> Option<String> {
     *input = input.trim_start();
     if !input.starts_with('"') {
         let end = input.find(char::is_whitespace).unwrap_or(input.len());
@@ -598,7 +598,7 @@ fn parse_git_path_token(input: &mut &str) -> Option<String> {
     None
 }
 
-fn is_js_ts_path(path: &str) -> bool {
+pub(super) fn is_js_ts_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
         .iter()
@@ -1903,7 +1903,7 @@ pub(super) fn contains_token_match(haystack: &str, needle: &str) -> bool {
 /// keyword against a file PATH — `auth_token.rs` matches "auth", while "author"
 /// still does NOT match "auth" (the trailing 'o' is alphanumeric)
 /// (PR #12 review #23).
-pub(super) fn contains_path_token_match(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_path_token_match(haystack: &str, needle: &str) -> bool {
     haystack.match_indices(needle).any(|(pos, _)| {
         let before_ok = pos == 0 || !haystack.as_bytes()[pos - 1].is_ascii_alphanumeric();
         let after_pos = pos + needle.len();
@@ -2225,12 +2225,12 @@ mod tests {
 
     /// The 184 paths of one real review (Codescribe PR #225 pack, 2026-11-07),
     /// classified by the same helper the report, dashboard, coverage and risk
-    /// signals read. Asserted is only the correction this fixture documents:
-    /// the 63 Swift sources under `macos/CodescribeTests/` are tests and the
-    /// README beside them is not, which moves the aggregate from
-    /// 149 code / 20 test / 15 other to 86 / 83 / 15. Nothing here claims the
-    /// remaining categories are right; they are recorded as the classifier
-    /// sees them today.
+    /// signals read. Asserted is the XCTest and shell-script classification:
+    /// the 63 Swift sources under `macos/CodescribeTests/` are tests, the README
+    /// beside them stays non-code, and `scripts/build-app.sh` + `scripts/test-swift.sh`
+    /// classify as code, yielding 88 code / 83 test / 13 other. Nothing here
+    /// claims the remaining categories are right; they are recorded as the
+    /// classifier sees them today.
     #[test]
     fn classify_review_file_pr225_paths_count_xctest_sources_as_tests() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2247,7 +2247,7 @@ mod tests {
                 _ => other += 1,
             }
         }
-        assert_eq!((code, test, other), (86, 83, 15));
+        assert_eq!((code, test, other), (88, 83, 13));
 
         let xctest: Vec<&str> = paths
             .iter()
@@ -2293,6 +2293,33 @@ mod tests {
             classify_review_file("src/translations/de.json"),
             ReviewFileCategory::I18n
         );
+    }
+
+    #[test]
+    fn test_classify_selftest_and_shell_scripts() {
+        assert_eq!(
+            classify_review_file("scripts/installer.sh"),
+            ReviewFileCategory::Code
+        );
+        assert_eq!(
+            classify_review_file("hooks/pre_commit-selftest.py"),
+            ReviewFileCategory::Test
+        );
+        assert_eq!(
+            classify_review_file("hooks/pre_commit_selftest.py"),
+            ReviewFileCategory::Test
+        );
+        assert_eq!(
+            classify_review_file("scripts/installer-selftest.sh"),
+            ReviewFileCategory::Test
+        );
+        assert_eq!(
+            classify_review_file("scripts/installer_selftest.sh"),
+            ReviewFileCategory::Test
+        );
+        assert!(!is_non_code_file("scripts/installer.sh"));
+        assert!(!is_non_code_file("scripts/installer-selftest.sh"));
+        assert!(!is_non_code_file("hooks/pre_commit-selftest.py"));
     }
 
     #[test]

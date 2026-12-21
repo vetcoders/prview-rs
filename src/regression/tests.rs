@@ -13,8 +13,8 @@ const NON_CODE_CAP: usize = 20;
 
 /// Source code extensions we consider "must be tested".
 const CODE_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "cts", "mts", "py", "swift", "go", "java", "kt",
-    "c", "cpp", "h", "hpp",
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "cts", "mts", "py", "sh", "swift", "go", "java",
+    "kt", "c", "cpp", "h", "hpp",
 ];
 
 /// Directory markers that indicate a test directory.
@@ -30,7 +30,16 @@ const TEST_DIR_MARKERS: &[&str] = &[
 ];
 
 /// Basename suffix markers (before the extension) that indicate a test file.
-const TEST_SUFFIX_MARKERS: &[&str] = &["_test", "_tests", ".test", "_spec", ".spec"];
+const TEST_SUFFIX_MARKERS: &[&str] = &[
+    "_test",
+    "_tests",
+    ".test",
+    "_spec",
+    ".spec",
+    "-selftest",
+    "_selftest",
+    ".selftest",
+];
 
 /// Definition fingerprint of the source/test-change matching metric: what counts
 /// as a test file, what counts as code, and how the ratio is formed. Bump it
@@ -39,11 +48,12 @@ const TEST_SUFFIX_MARKERS: &[&str] = &["_test", "_tests", ".test", "_spec", ".sp
 /// definition stay comparable, and a different review range alone does not
 /// break comparability either (the trend is previous-run, never PR-base).
 ///
-/// `rust-hunk-v6`: Rust inline-test recovery requires added code inside an
-/// inline test hunk (untouched `#[cfg(test)]` modules no longer count), and
-/// Rust internal `src/tests/*.rs` / same-crate integration test pairing uses
-/// crate/symbol evidence. Earlier `xctest-v5` runs are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/rust-hunk-v6";
+/// `rust-hunk-v7`: combines `.sh` source classification and `-selftest`/`_selftest`/`.selftest`
+/// test stem recognition with hunk-aware Rust inline-test recovery (added code inside an inline
+/// test hunk required; untouched `#[cfg(test)]` modules no longer count) and Rust internal
+/// `src/tests/*.rs` / same-crate integration test pairing via crate/symbol evidence. Earlier
+/// `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/rust-hunk-v7";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -142,7 +152,7 @@ pub fn is_test_file(path: &str) -> bool {
         None => basename,
     };
 
-    // 3. Suffix markers: stem must END with `_test`, `.test`, `_spec`, `.spec`
+    // 3. Suffix markers: stem must END with `_test`, `_tests`, `.test`, `_spec`, `.spec`, `-selftest`, `_selftest`, or `.selftest`
     for marker in TEST_SUFFIX_MARKERS {
         if stem.ends_with(marker) {
             return true;
@@ -527,6 +537,8 @@ mod tests_unit {
     #[test]
     fn test_is_code_file_other_langs() {
         assert!(is_code_file("main.py"));
+        assert!(is_code_file("scripts/deploy.sh"));
+        assert!(is_code_file("installer.sh"));
         assert!(is_code_file("main.go"));
         assert!(is_code_file("Main.java"));
         assert!(is_code_file("Main.kt"));
@@ -546,7 +558,6 @@ mod tests_unit {
         assert!(!is_code_file("Cargo.toml"));
         assert!(!is_code_file("package.json"));
         assert!(!is_code_file("docs/guide.md"));
-        assert!(!is_code_file("scripts/deploy.sh"));
         assert!(!is_code_file(".env.production"));
         assert!(!is_code_file("Dockerfile"));
         assert!(!is_code_file("docker-compose.yml"));
@@ -566,6 +577,12 @@ mod tests_unit {
         assert!(is_test_file("src/foo.spec.ts"));
         assert!(is_test_file("src/regression/tests.rs"));
         assert!(is_test_file("test_utils.py"));
+        // Selftest suffixes across Python, shell, and other languages
+        assert!(is_test_file("hooks/pre-commit-selftest.py"));
+        assert!(is_test_file("hooks/pre_commit_selftest.py"));
+        assert!(is_test_file("installer-selftest.sh"));
+        assert!(is_test_file("scripts/installer_selftest.sh"));
+        assert!(is_test_file("scripts/runner.selftest.py"));
         // Mock, fixture, and spec dirs
         assert!(is_test_file("__mocks__/api.ts"));
         assert!(is_test_file("src/__mocks__/service.ts"));
@@ -581,6 +598,9 @@ mod tests_unit {
         assert!(!is_test_file("src/app.ts"));
         assert!(!is_test_file("src/testsupport.rs"));
         assert!(!is_test_file("src/evidence_tests_support.rs"));
+        assert!(!is_test_file("scripts/installer.sh"));
+        assert!(!is_test_file("scripts/selftest_helper.py"));
+        assert!(!is_test_file("scripts/selftest.py"));
     }
 
     /// XCTest: the `<Target>Tests` directory and the `SomethingTests.swift`
@@ -636,12 +656,13 @@ mod tests_unit {
             untested_critical_files: vec![
                 "src/main.rs".into(),
                 "src/lib.rs".into(),
+                "scripts/deploy.sh".into(),
                 ".env".into(),
                 "README.md".into(),
                 "Makefile".into(),
-                "scripts/deploy.sh".into(),
+                "Cargo.toml".into(),
             ],
-            // 2 untested out of 8 code files → 75% coverage → no regression
+            // 3 untested out of 8 code files → 62.5% coverage → no regression
             file_stats: (0..8)
                 .map(|i| (format!("src/mod_{}.rs", i), 'M', 10, 5))
                 .collect(),
@@ -650,15 +671,15 @@ mod tests_unit {
 
         let result = analyze(&ctx);
 
-        assert_eq!(result.untested_code_count, 2);
+        assert_eq!(result.untested_code_count, 3);
         assert_eq!(result.untested_non_code_count, 4);
-        assert_eq!(result.untested_critical_count, 2); // backward compat = code only
+        assert_eq!(result.untested_critical_count, 3); // backward compat = code only
         assert_eq!(
             result.untested_critical_files,
-            vec!["src/main.rs", "src/lib.rs"]
+            vec!["src/main.rs", "src/lib.rs", "scripts/deploy.sh"]
         );
         assert!(!result.coverage_regression_detected); // no previous run at all
-        assert!(!result.low_test_match_detected); // 2/8 = 75% matched
+        assert!(!result.low_test_match_detected); // 5/8 = 62.5% matched
         assert_eq!(
             result.comparison_status,
             CoverageComparisonStatus::Unavailable
@@ -672,6 +693,9 @@ mod tests_unit {
                 "src/main.rs".into(),
                 "tests/integration.rs".into(),
                 "__tests__/App.test.tsx".into(),
+                "hooks/check-selftest.py".into(),
+                "scripts/installer-selftest.sh".into(),
+                "hooks/lint_selftest.py".into(),
             ],
             ..Default::default()
         };
@@ -870,28 +894,36 @@ mod tests_unit {
     }
 
     #[test]
-    fn review80_round2_swift_source_classification_rejects_v4_history() {
+    fn rust_hunk_v7_rejects_v6_v5_and_v4_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/rust-hunk-v6"
+            "source_test_change_match/rust-hunk-v7"
         );
-        let ctx = RegressionContext {
-            coverage_ratio: Some(0.5),
-            base_coverage_ratio: Some(0.8),
-            base_metric_fingerprint: Some("source_test_change_match/xctest-v4".into()),
-            repo_identity: Some("acme/widgets".into()),
-            base_repo_identity: Some("acme/widgets".into()),
-            ..Default::default()
-        };
-        let result = analyze(&ctx);
-        assert_eq!(
-            result.comparison_status,
-            CoverageComparisonStatus::NotComparable
-        );
-        assert_eq!(result.base_coverage_ratio, Some(0.8));
-        assert_eq!(result.coverage_delta, None);
-        assert!(!result.coverage_regression_detected);
-        assert!(!result.coverage_improvement_detected);
+        for prior in [
+            "source_test_change_match/rust-hunk-v6",
+            "source_test_change_match/selftest-v6",
+            "source_test_change_match/xctest-v5",
+            "source_test_change_match/xctest-v4",
+        ] {
+            let ctx = RegressionContext {
+                coverage_ratio: Some(0.5),
+                base_coverage_ratio: Some(0.8),
+                base_metric_fingerprint: Some(prior.into()),
+                repo_identity: Some("acme/widgets".into()),
+                base_repo_identity: Some("acme/widgets".into()),
+                ..Default::default()
+            };
+            let result = analyze(&ctx);
+            assert_eq!(
+                result.comparison_status,
+                CoverageComparisonStatus::NotComparable,
+                "{prior}"
+            );
+            assert_eq!(result.base_coverage_ratio, Some(0.8), "{prior}");
+            assert_eq!(result.coverage_delta, None, "{prior}");
+            assert!(!result.coverage_regression_detected, "{prior}");
+            assert!(!result.coverage_improvement_detected, "{prior}");
+        }
     }
 
     #[test]

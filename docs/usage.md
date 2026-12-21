@@ -1515,7 +1515,10 @@ quality, policy, and permission axes beside that explanation.
   locations for Cargo audit advisories, and the combined check log for general
   evidence. Structured test failures without a real file/positive line also
   remain general log evidence, with unknown origin and no fabricated source
-  line. `AI_INDEX.md` reports counts from the emitted rows.
+  line. `AI_INDEX.md` reports counts from the emitted rows for both
+  `properties.finding_class` (`source`, `dependency`, `general`, `unknown`) and
+  `properties.classification` (`introduced`, `preexisting`, `unclassified`,
+  `unknown`).
 - In Rust runs, `PR_REVIEW.md` and `FAILURES_SUMMARY.md` can surface dependency paths to vulnerable crates based on `30_context/cargo-tree.txt`.
 - `10_diff/per-commit-diffs/00-SUMMARY.md` carries both the batching and thematic batch labels.
 - `20_quality/coverage-delta.txt` is a heuristic; for Rust it drops DELETED files in favor of disk searches for orphaned tests (raising an `ORPHANED_TEST_DETECTED` flag). Inline `#[cfg(test)]` modules are handled silently, without false alarms.
@@ -1606,8 +1609,14 @@ For example, 25/41 (60%, truncated) includes any declared weak matches. It is
 not measured line/branch coverage or proof of tested behavior. The report names
 the method and weak count while keeping legacy JSON fields compatible.
 
-Loctree warnings describe the whole analyzed repository. Zero net count deltas
-do not establish identical finding sets and do not automatically produce PASS.
+Loctree counts describe the whole analyzed repository, and
+`finding_identities_compared: false` records that net count deltas do not
+compare individual finding identities. When a measured baseline comparison shows
+no metric regression (`regression_detected: false`, including net improvements),
+`heuristics_loctree` reports `passed`/`PASS` without raising a warning caveat
+while keeping the uncompared-identities diagnostic explicit; true metric
+regressions (`regression_detected: true`) and runs without a baseline that find
+dead exports or circular imports still emit `warnings`.
 Coverage trends use a previous run, which can have a different pair of revisions;
 `regression.tests.coverage_comparison` identifies that source explicitly and
 never labels it as a measurement of the current PR base. A trend is only derived
@@ -1618,17 +1627,19 @@ ratio over changed source files and the previous run carries the same
 compared, and no coverage regression is reported. Low matching in the current
 change is a separate signal, `low_test_match_detected`, not a regression.
 Swift source classification and XCTest matching accept Swift extensions
-case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Rust inline
-`#[cfg(test)]` recovery requires added substantive lines inside a verified
-inline test block rather than pre-existing untouched test modules; Rust module
-roots pair with internal `tests.rs` / `tests/*.rs` modules only via `crate::`
-or `super::` imports plus symbol or external `mod tests;` evidence (medium
-confidence), and same-crate integration tests pair only with both `Cargo.toml`
-crate identifier and declared symbol evidence (low confidence). Other
-language classification remains unchanged. Unrelated test names do not cover a
-source file merely by sharing the test directory. This definition uses
-fingerprint `source_test_change_match/rust-hunk-v6`; previous v2/v3/v4/v5
-metrics retain provenance and are not compared to v6.
+case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Shell scripts
+(`.sh`) count as source code, and `-selftest`/`_selftest`/`.selftest` suffixes
+count as tests and pair with matching source stems. Rust inline `#[cfg(test)]`
+recovery requires added substantive lines inside a verified inline test block
+rather than pre-existing untouched test modules; Rust module roots pair with
+internal `tests.rs` / `tests/*.rs` modules only via `crate::` or `super::`
+imports plus symbol or external `mod tests;` evidence (medium confidence), and
+same-crate integration tests pair only with both `Cargo.toml` crate identifier
+and declared symbol evidence (low confidence). Unrelated test names do not cover
+a source file merely by sharing the test directory. This definition uses
+fingerprint `source_test_change_match/rust-hunk-v7`; previous v2/v3/v4/v5/v6
+(`selftest-v6`, `rust-hunk-v6`) metrics retain provenance and are not compared
+to v7.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

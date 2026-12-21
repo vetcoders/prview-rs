@@ -1159,4 +1159,84 @@ mod tests {
         assert!(contains_word_bounded("todo!(\"x\")", "todo!("));
         assert!(!contains_word_bounded("mytodo!(\"x\")", "todo!("));
     }
+
+    #[test]
+    fn pattern_scan_classifies_console_log_in_selftest_files_as_test_only() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "hooks/check-selftest.py",
+                "def test_empty():\n    pass\n",
+                "def test_empty():\n    sample = \"console.log('fixture')\"\n",
+            ),
+            (
+                "hooks/lint_selftest.py",
+                "def test_ok():\n    pass\n",
+                "def test_ok():\n    sample = \"console.log('check')\"\n",
+            ),
+            (
+                "scripts/installer-selftest.sh",
+                "#!/usr/bin/env sh\n",
+                "#!/usr/bin/env sh\necho \"console.log('smoke')\"\n",
+            ),
+        ]);
+        let out = TempDir::new().unwrap();
+        let diffs = vec![make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("hooks/check-selftest.py", FileStatus::Modified, 1, 0),
+                mock_file_change("hooks/lint_selftest.py", FileStatus::Modified, 1, 0),
+                mock_file_change("scripts/installer-selftest.sh", FileStatus::Modified, 1, 0),
+            ],
+        )];
+
+        generate_pattern_scan(out.path(), &diffs, &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        assert_eq!(
+            parsed["prod_hits"].as_u64(),
+            Some(0),
+            "console.log in selftest files must not inflate prod_hits"
+        );
+        assert_eq!(parsed["test_hits"].as_u64(), Some(3));
+        let console_entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pattern"] == "console")
+            .expect("console pattern entry");
+        assert_eq!(console_entry["prod_count"].as_u64(), Some(0));
+        assert_eq!(console_entry["test_count"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn pattern_scan_control_detects_production_console_log() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[(
+            "src/app.js",
+            "export function run() {}\n",
+            "export function run() {\n  console.log('prod debug');\n}\n",
+        )]);
+        let out = TempDir::new().unwrap();
+        let diffs = vec![make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/app.js", FileStatus::Modified, 1, 0)],
+        )];
+
+        generate_pattern_scan(out.path(), &diffs, &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1));
+        assert_eq!(parsed["test_hits"].as_u64(), Some(0));
+        let console_entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pattern"] == "console")
+            .expect("console pattern entry");
+        assert_eq!(console_entry["prod_count"].as_u64(), Some(1));
+        assert_eq!(console_entry["test_count"].as_u64(), Some(0));
+    }
 }

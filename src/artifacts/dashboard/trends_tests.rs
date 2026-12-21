@@ -946,6 +946,51 @@ fn test_file_category_source_code() {
     assert_eq!(file_category("src/main.rs"), "code");
     assert_eq!(file_category("src/app.ts"), "code");
     assert_eq!(file_category("src/components/Button.tsx"), "code");
+    assert_eq!(file_category("scripts/installer.sh"), "code");
+}
+
+#[test]
+fn test_file_category_selftest_files_are_tests() {
+    assert_eq!(file_category("hooks/check-selftest.py"), "test");
+    assert_eq!(file_category("hooks/check_selftest.py"), "test");
+    assert_eq!(file_category("scripts/installer-selftest.sh"), "test");
+    assert_eq!(file_category("scripts/installer_selftest.sh"), "test");
+}
+
+#[test]
+fn test_build_file_breakdown_counts_selftests_and_shell_scripts() {
+    let mut diff = mock_diff();
+    diff.files = vec![
+        FileChange {
+            path: "hooks/a.py".into(),
+            status: FileStatus::Modified,
+            additions: 10,
+            deletions: 1,
+        },
+        FileChange {
+            path: "hooks/a-selftest.py".into(),
+            status: FileStatus::Modified,
+            additions: 10,
+            deletions: 1,
+        },
+        FileChange {
+            path: "scripts/installer.sh".into(),
+            status: FileStatus::Modified,
+            additions: 10,
+            deletions: 1,
+        },
+        FileChange {
+            path: "scripts/installer-selftest.sh".into(),
+            status: FileStatus::Modified,
+            additions: 10,
+            deletions: 1,
+        },
+    ];
+    let breakdown = build_file_breakdown(Some(&diff));
+    assert_eq!(breakdown.total, 4);
+    assert_eq!(breakdown.code, 2);
+    assert_eq!(breakdown.tests, 2);
+    assert_eq!(breakdown.non_code, 0);
 }
 
 #[test]

@@ -703,6 +703,122 @@ pub(super) fn generate_changed_tests(diffs: &[Diff], dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn strip_git_mnemonic_prefix(token: &str) -> Option<&str> {
+    let bytes = token.as_bytes();
+    if bytes.len() > 2
+        && matches!(
+            bytes[0],
+            b'a' | b'b' | b'c' | b'i' | b'w' | b'o' | b'1' | b'2'
+        )
+        && bytes[1] == b'/'
+    {
+        Some(&token[2..])
+    } else {
+        None
+    }
+}
+
+fn parse_diff_git_target_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?.trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+
+    // Quoted old path (with either quoted or unquoted new path).
+    if rest.starts_with('"') {
+        let mut cursor = rest;
+        let _old = signal::parse_git_path_token(&mut cursor)?;
+        let after_old = cursor.strip_prefix(' ')?;
+        if after_old.is_empty() {
+            return None;
+        }
+        if after_old.starts_with('"') {
+            let mut new_cursor = after_old;
+            let new_tok = signal::parse_git_path_token(&mut new_cursor)?;
+            if !new_cursor.is_empty() || new_tok.is_empty() {
+                return None;
+            }
+            return Some(
+                strip_git_mnemonic_prefix(&new_tok)
+                    .unwrap_or(&new_tok)
+                    .to_string(),
+            );
+        }
+        return Some(
+            strip_git_mnemonic_prefix(after_old)
+                .unwrap_or(after_old)
+                .to_string(),
+        );
+    }
+
+    // Unquoted old path (possibly containing spaces) + quoted new path.
+    // Git always C-quotes any path containing `"`, so the first ` "` marks
+    // the opening quote of the new path even if the new path ends in a space.
+    if let Some(idx) = rest.find(" \"") {
+        let old_part = &rest[..idx];
+        if old_part.is_empty() {
+            return None;
+        }
+        let mut new_cursor = &rest[idx + 1..];
+        let new_tok = signal::parse_git_path_token(&mut new_cursor)?;
+        if !new_cursor.is_empty() || new_tok.is_empty() {
+            return None;
+        }
+        return Some(
+            strip_git_mnemonic_prefix(&new_tok)
+                .unwrap_or(&new_tok)
+                .to_string(),
+        );
+    }
+
+    if rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.as_bytes()[mid] == b' ' {
+            let old_tok = &rest[..mid];
+            let new_tok = &rest[mid + 1..];
+            if old_tok == new_tok {
+                return Some(
+                    strip_git_mnemonic_prefix(new_tok)
+                        .unwrap_or(new_tok)
+                        .to_string(),
+                );
+            }
+            if let (Some(old_rel), Some(new_rel)) = (
+                strip_git_mnemonic_prefix(old_tok),
+                strip_git_mnemonic_prefix(new_tok),
+            ) && old_rel == new_rel
+            {
+                return Some(new_rel.to_string());
+            }
+        }
+    }
+
+    for prefix in [" b/", " c/", " i/", " w/", " o/", " 1/", " 2/"] {
+        if let Some(idx) = rest.rfind(prefix) {
+            let old_tok = rest[..idx].trim_end();
+            let new_tok = &rest[idx + 1..];
+            if strip_git_mnemonic_prefix(old_tok).is_some()
+                && let Some(new_rel) = strip_git_mnemonic_prefix(new_tok)
+            {
+                return Some(new_rel.to_string());
+            }
+        }
+    }
+
+    let mut cursor = rest;
+    let old_tok = signal::parse_git_path_token(&mut cursor)?;
+    let new_tok = signal::parse_git_path_token(&mut cursor)?;
+    if !old_tok.is_empty() && !new_tok.is_empty() && cursor.trim().is_empty() {
+        return Some(
+            strip_git_mnemonic_prefix(&new_tok)
+                .unwrap_or(&new_tok)
+                .to_string(),
+        );
+    }
+
+    None
+}
+
 /// Parse a patch string and return per-file diff stats
 pub(super) fn compute_diff_stat(patch: &str) -> Vec<(String, usize, usize)> {
     let mut stats: Vec<(String, usize, usize)> = Vec::new();
@@ -711,15 +827,12 @@ pub(super) fn compute_diff_stat(patch: &str) -> Vec<(String, usize, usize)> {
     let mut dels = 0usize;
 
     for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git a/") {
+        if line.starts_with("diff --git ") {
             // Flush previous file
             if let Some(file) = current_file.take() {
                 stats.push((file, adds, dels));
             }
-            // Parse "diff --git a/FILE b/FILE" — take the b/ part
-            if let Some(b_part) = rest.split(" b/").nth(1) {
-                current_file = Some(b_part.to_string());
-            }
+            current_file = parse_diff_git_target_path(line);
             adds = 0;
             dels = 0;
         } else if line.starts_with('+') && !line.starts_with("+++") {
@@ -930,7 +1043,6 @@ pub(super) fn generate_batched_commits(
         let batch_start = global_idx + 1;
         let batch_end = global_idx + batch.len();
         let batch_filename = format!("batch-{:02}.patch", batch_idx + 1);
-        let batch_theme = infer_batch_theme(batch);
 
         let mut batch_content = String::new();
         let mut all_stats: Vec<(String, usize, usize)> = Vec::new();
@@ -950,6 +1062,7 @@ pub(super) fn generate_batched_commits(
             commit_patches.push((commit.id.clone(), patch));
         }
 
+        let batch_theme = infer_batch_theme(batch, &all_stats);
         let total_adds: usize = all_stats.iter().map(|(_, a, _)| *a).sum();
         let total_dels: usize = all_stats.iter().map(|(_, _, d)| *d).sum();
 
@@ -1006,109 +1119,514 @@ pub(super) fn generate_batched_commits(
     Ok(())
 }
 
-pub(super) fn infer_batch_theme(batch: &[crate::git::CommitInfo]) -> String {
-    const THEMES: &[(&str, &[&str])] = &[
-        (
-            "search infrastructure",
-            &[
-                "search", "query", "bm25", "hybrid", "retriev", "index", "ranking", "rank",
-                "vector",
-            ],
-        ),
-        (
-            "storage and persistence",
-            &[
-                "storage", "db", "database", "sqlite", "cache", "persist", "store", "lance",
-            ],
-        ),
-        (
-            "api and runtime",
-            &[
-                "api", "server", "http", "grpc", "rpc", "runtime", "service", "resolver",
-            ],
-        ),
-        (
-            "artifacts and review flow",
-            &[
-                "artifact",
-                "report",
-                "review",
-                "sarif",
-                "dashboard",
-                "merge",
-                "gate",
-                "signal",
-            ],
-        ),
-        (
-            "tests and validation",
-            &[
-                "test",
-                "e2e",
-                "integration",
-                "fixture",
-                "contract",
-                "validate",
-                "qa",
-            ],
-        ),
-        (
-            "dependencies and security",
-            &[
-                "dependency",
-                "dependencies",
-                "dep ",
-                "upgrade",
-                "bump",
-                "rustsec",
-                "audit",
-                "security",
-            ],
-        ),
-        (
-            "docs and tooling",
-            &[
-                "docs", "readme", "ci", "clippy", "fmt", "tool", "hook", "build",
-            ],
-        ),
-        (
-            "ui and tui polish",
-            &["ui", "tui", "panel", "layout", "view"],
-        ),
-    ];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BatchTopic {
+    UiAndTuiPolish,
+    SearchInfrastructure,
+    StorageAndPersistence,
+    ApiAndRuntime,
+    ArtifactsAndReviewFlow,
+    TestsAndValidation,
+    DependenciesAndSecurity,
+    DocsAndTooling,
+    I18nAndLocalization,
+    CoreAndApplicationCode,
+}
 
-    let messages: Vec<String> = batch
-        .iter()
-        .map(|commit| commit.message.to_ascii_lowercase())
-        .collect();
+impl BatchTopic {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::UiAndTuiPolish => "ui and tui polish",
+            Self::SearchInfrastructure => "search infrastructure",
+            Self::StorageAndPersistence => "storage and persistence",
+            Self::ApiAndRuntime => "api and runtime",
+            Self::ArtifactsAndReviewFlow => "artifacts and review flow",
+            Self::TestsAndValidation => "tests and validation",
+            Self::DependenciesAndSecurity => "dependencies and security",
+            Self::DocsAndTooling => "docs and tooling",
+            Self::I18nAndLocalization => "i18n and localization",
+            Self::CoreAndApplicationCode => "core and application code",
+        }
+    }
+}
 
-    let mut best_label = "mixed changes";
-    let mut best_score = 0usize;
-    for (label, keywords) in THEMES {
-        let score = messages
-            .iter()
-            .map(|message| {
-                keywords
-                    .iter()
-                    .filter(|keyword| message.contains(**keyword))
-                    .count()
-            })
-            .sum::<usize>();
-        if score > best_score {
-            best_score = score;
-            best_label = label;
+const DOMINANT_BATCH_TOPIC_PERCENT: usize = 60;
+
+const CODE_DOMAIN_KEYWORDS: &[(BatchTopic, &[&str])] = &[
+    (
+        BatchTopic::UiAndTuiPolish,
+        &[
+            "ui",
+            "tui",
+            "panel",
+            "panels",
+            "layout",
+            "view",
+            "views",
+            "dashboard",
+            "frontend",
+            "component",
+            "components",
+            "widget",
+            "widgets",
+            "overlay",
+            "window",
+        ],
+    ),
+    (
+        BatchTopic::SearchInfrastructure,
+        &[
+            "search",
+            "query",
+            "queries",
+            "bm25",
+            "hybrid",
+            "retrieval",
+            "retriever",
+            "ranking",
+            "rank",
+            "vector",
+            "vectors",
+            "embedding",
+            "embeddings",
+        ],
+    ),
+    (
+        BatchTopic::StorageAndPersistence,
+        &[
+            "storage",
+            "db",
+            "database",
+            "sqlite",
+            "postgres",
+            "cache",
+            "persist",
+            "persistence",
+            "store",
+            "lance",
+            "lancedb",
+            "migration",
+            "migrations",
+        ],
+    ),
+    (
+        BatchTopic::ApiAndRuntime,
+        &[
+            "api",
+            "server",
+            "http",
+            "https",
+            "grpc",
+            "rpc",
+            "runtime",
+            "service",
+            "services",
+            "resolver",
+            "router",
+            "routes",
+            "endpoint",
+            "endpoints",
+            "mcp",
+        ],
+    ),
+    (
+        BatchTopic::ArtifactsAndReviewFlow,
+        &[
+            "artifact",
+            "artifacts",
+            "report",
+            "reports",
+            "review",
+            "sarif",
+            "findings",
+            "verdict",
+        ],
+    ),
+];
+
+const FALLBACK_NON_CODE_KEYWORDS: &[(BatchTopic, &[&str])] = &[
+    (
+        BatchTopic::TestsAndValidation,
+        &[
+            "test",
+            "tests",
+            "testing",
+            "e2e",
+            "integration",
+            "fixture",
+            "fixtures",
+            "contract",
+            "validate",
+            "qa",
+        ],
+    ),
+    (
+        BatchTopic::DependenciesAndSecurity,
+        &[
+            "dependency",
+            "dependencies",
+            "deps",
+            "upgrade",
+            "bump",
+            "rustsec",
+            "audit",
+            "security",
+        ],
+    ),
+    (
+        BatchTopic::DocsAndTooling,
+        &[
+            "docs",
+            "doc",
+            "readme",
+            "ci",
+            "clippy",
+            "fmt",
+            "tooling",
+            "changelog",
+        ],
+    ),
+];
+
+/// Strip leading agent envelopes (`[agent/workflow] `) and Conventional Commit
+/// `type(scope)!: ` headers so commit prefix/scope tokens cannot bias topic inference.
+fn strip_commit_prefix(message: &str) -> &str {
+    let mut rest = message.lines().next().unwrap_or("").trim();
+    while let Some(after_open) = rest.strip_prefix('[') {
+        let Some((tag, after_close)) = after_open.split_once(']') else {
+            break;
+        };
+        if tag.is_empty()
+            || tag.len() > 64
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+            || !after_close.starts_with(' ')
+        {
+            break;
+        }
+        rest = after_close.trim_start();
+    }
+
+    if let Some((header, description)) = rest.split_once(':') {
+        let header = header.strip_suffix('!').unwrap_or(header);
+        let kind = if let Some((k, scope)) = header.split_once('(') {
+            let Some(scope) = scope.strip_suffix(')') else {
+                return rest;
+            };
+            if scope.is_empty()
+                || scope
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '(' | ')'))
+            {
+                return rest;
+            }
+            k
+        } else {
+            header
+        };
+        if !kind.is_empty()
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_')
+            && description.starts_with(' ')
+        {
+            return description.trim();
         }
     }
 
-    if best_score == 0
-        && batch
+    rest
+}
+
+fn has_dir_segment(lower_path: &str, segments: &[&str]) -> bool {
+    segments.iter().any(|seg| {
+        lower_path.starts_with(&format!("{seg}/")) || lower_path.contains(&format!("/{seg}/"))
+    })
+}
+
+fn matches_any_ext(lower_path: &str, exts: &[&str]) -> bool {
+    exts.iter().any(|ext| lower_path.ends_with(ext))
+}
+
+fn is_lockfile(lower_path: &str) -> bool {
+    let fname = Path::new(lower_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    lower_path.ends_with(".lock")
+        || matches!(
+            fname,
+            "cargo.lock"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "bun.lock"
+                | "bun.lockb"
+                | "poetry.lock"
+                | "pipfile.lock"
+                | "go.sum"
+                | "gemfile.lock"
+                | "package.resolved"
+                | "podfile.lock"
+        )
+}
+
+fn is_dependency_or_security_file(lower_path: &str, fname: &str) -> bool {
+    is_lockfile(lower_path)
+        || matches!(
+            fname,
+            "cargo.toml"
+                | "package.json"
+                | "pyproject.toml"
+                | "pipfile"
+                | "go.mod"
+                | "gemfile"
+                | "package.swift"
+                | "podfile"
+                | "deny.toml"
+                | "audit.toml"
+                | "renovate.json"
+                | "dependabot.yml"
+                | "dependabot.yaml"
+        )
+        || (fname.starts_with("requirements") && lower_path.ends_with(".txt"))
+        || has_dir_segment(lower_path, &[".dependabot"])
+}
+
+fn is_doc_path(lower_path: &str, fname: &str) -> bool {
+    matches_any_ext(lower_path, &[".md", ".mdx", ".rst", ".adoc", ".txt"])
+        || has_dir_segment(lower_path, &["docs", "doc"])
+        || matches!(
+            fname,
+            "readme" | "changelog" | "license" | "authors" | "contributing"
+        )
+}
+
+fn is_doc_or_tooling_file(lower_path: &str, fname: &str) -> bool {
+    is_doc_path(lower_path, fname)
+        || has_dir_segment(
+            lower_path,
+            &[
+                ".github",
+                ".circleci",
+                ".husky",
+                ".githooks",
+                "scripts",
+                "tools",
+            ],
+        )
+        || matches_any_ext(lower_path, &[".sh", ".bash", ".zsh", ".ps1"])
+        || matches_any_ext(
+            lower_path,
+            &[
+                ".config.js",
+                ".config.ts",
+                ".config.mjs",
+                ".config.cjs",
+                ".setup.js",
+                ".setup.ts",
+            ],
+        )
+        || matches!(
+            fname,
+            "makefile"
+                | "justfile"
+                | "dockerfile"
+                | "docker-compose.yml"
+                | "docker-compose.yaml"
+                | ".gitlab-ci.yml"
+                | ".gitignore"
+                | ".gitattributes"
+                | ".dockerignore"
+                | ".editorconfig"
+                | "rustfmt.toml"
+                | ".rustfmt.toml"
+                | "clippy.toml"
+                | ".clippy.toml"
+                | "semgrep.yml"
+                | ".semgrep.yml"
+                | ".prview-policy.yml"
+                | ".eslintrc"
+                | ".eslintrc.json"
+                | ".eslintrc.js"
+                | ".prettierrc"
+                | ".prettierrc.json"
+                | "tsconfig.json"
+        )
+}
+
+fn is_extra_code_file(lower_path: &str, fname: &str) -> bool {
+    lower_path.ends_with(".d.ts")
+        || matches!(
+            fname,
+            "index.ts" | "index.js" | "index.tsx" | "index.jsx" | "types.ts"
+        )
+        || matches_any_ext(lower_path, &[".rb", ".cs", ".php", ".scala", ".ex", ".exs"])
+}
+
+fn match_keyword_group(haystack: &str, groups: &[(BatchTopic, &[&str])]) -> Option<BatchTopic> {
+    let mut best_topic = None;
+    let mut best_hits = 0usize;
+    for &(topic, keywords) in groups {
+        let hits = keywords
             .iter()
-            .all(|commit| commit.message.to_ascii_lowercase().contains("test"))
-    {
-        return "tests and validation".to_string();
+            .filter(|kw| signal::contains_path_token_match(haystack, kw))
+            .count();
+        if hits > best_hits {
+            best_hits = hits;
+            best_topic = Some(topic);
+        }
+    }
+    best_topic
+}
+
+fn classify_file_topic(path: &str) -> BatchTopic {
+    if is_test_file(path) {
+        return BatchTopic::TestsAndValidation;
     }
 
-    best_label.to_string()
+    let lower = path.to_ascii_lowercase();
+    let fname = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+
+    let review_category = classify_review_file(path);
+
+    if review_category == ReviewFileCategory::I18n
+        || matches_any_ext(&lower, &[".xcstrings", ".strings", ".po", ".pot"])
+        || (has_dir_segment(&lower, &["locales", "i18n", "translations"])
+            && !is_doc_path(&lower, fname))
+    {
+        return BatchTopic::I18nAndLocalization;
+    }
+
+    if is_dependency_or_security_file(&lower, fname) {
+        return BatchTopic::DependenciesAndSecurity;
+    }
+
+    if is_doc_or_tooling_file(&lower, fname) {
+        return BatchTopic::DocsAndTooling;
+    }
+
+    if review_category == ReviewFileCategory::Asset
+        || matches_any_ext(
+            &lower,
+            &[
+                ".css", ".scss", ".sass", ".less", ".html", ".htm", ".vue", ".svelte", ".astro",
+            ],
+        )
+        || has_dir_segment(&lower, &["storybook", ".storybook", "stories", "devtools"])
+    {
+        return BatchTopic::UiAndTuiPolish;
+    }
+
+    if review_category == ReviewFileCategory::Code || is_extra_code_file(&lower, fname) {
+        if let Some(domain) = match_keyword_group(&lower, CODE_DOMAIN_KEYWORDS) {
+            return domain;
+        }
+        if ["security", "rustsec", "advisory"]
+            .iter()
+            .any(|kw| signal::contains_path_token_match(&lower, kw))
+        {
+            return BatchTopic::DependenciesAndSecurity;
+        }
+        return BatchTopic::CoreAndApplicationCode;
+    }
+
+    BatchTopic::DocsAndTooling
+}
+
+fn select_dominant_topic(
+    scores: &std::collections::BTreeMap<BatchTopic, usize>,
+) -> Option<BatchTopic> {
+    let total: usize = scores.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let (&best_topic, &best_weight) = scores.iter().max_by_key(|&(_, weight)| weight)?;
+    if best_weight * 100 < total * DOMINANT_BATCH_TOPIC_PERCENT {
+        return None;
+    }
+    Some(best_topic)
+}
+
+fn select_dominant_description_topic(
+    batch: &[crate::git::CommitInfo],
+    groups: &[&[(BatchTopic, &[&str])]],
+) -> Option<BatchTopic> {
+    if batch.is_empty() {
+        return None;
+    }
+
+    let mut commit_counts: std::collections::BTreeMap<BatchTopic, usize> =
+        std::collections::BTreeMap::new();
+    for commit in batch {
+        let description = strip_commit_prefix(&commit.message).to_ascii_lowercase();
+        let mut matched_topics = std::collections::BTreeSet::new();
+        for group in groups {
+            for &(topic, keywords) in *group {
+                if keywords
+                    .iter()
+                    .any(|kw| signal::contains_path_token_match(&description, kw))
+                {
+                    matched_topics.insert(topic);
+                }
+            }
+        }
+        for topic in matched_topics {
+            *commit_counts.entry(topic).or_insert(0) += 1;
+        }
+    }
+
+    let total_votes: usize = commit_counts.values().sum();
+    if total_votes == 0 {
+        return None;
+    }
+
+    let (&best_topic, &best_commits) = commit_counts.iter().max_by_key(|&(_, count)| count)?;
+    let min_commits = if batch.len() > 1 { 2 } else { 1 };
+    let denominator = batch.len().max(total_votes);
+    if best_commits < min_commits || best_commits * 100 < denominator * DOMINANT_BATCH_TOPIC_PERCENT
+    {
+        return None;
+    }
+    Some(best_topic)
+}
+
+/// Infer a human-readable batch topic from actual changed files and churn weights,
+/// falling back to prefix-stripped commit descriptions only when no file diff exists.
+pub(super) fn infer_batch_theme(
+    batch: &[crate::git::CommitInfo],
+    file_stats: &[(String, usize, usize)],
+) -> String {
+    if !file_stats.is_empty() {
+        let mut scores = std::collections::BTreeMap::new();
+        for (path, adds, dels) in file_stats {
+            let topic = classify_file_topic(path);
+            let weight = if is_lockfile(&path.to_ascii_lowercase()) {
+                1
+            } else {
+                let churn = adds + dels;
+                1 + (churn.saturating_sub(1) / 25).min(4)
+            };
+            *scores.entry(topic).or_insert(0) += weight;
+        }
+
+        let Some(dominant) = select_dominant_topic(&scores) else {
+            return "mixed changes".to_string();
+        };
+        if dominant == BatchTopic::CoreAndApplicationCode
+            && let Some(refined) = select_dominant_description_topic(batch, &[CODE_DOMAIN_KEYWORDS])
+        {
+            return refined.label().to_string();
+        }
+        return dominant.label().to_string();
+    }
+
+    select_dominant_description_topic(batch, &[CODE_DOMAIN_KEYWORDS, FALLBACK_NON_CODE_KEYWORDS])
+        .map(|topic| topic.label().to_string())
+        .unwrap_or_else(|| "mixed changes".to_string())
 }
 
 /// Generate full.patch and return the raw patch texts per diff (for reuse by breaking_changes).

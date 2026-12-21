@@ -471,6 +471,24 @@ pub(crate) fn generate_pr_review(
             "- Loctree twins: {} exact twin pair(s) and {} unused symbol(s).",
             exact_twins, dead_parrots
         )?;
+        if let Some(reg) = h
+            .regression
+            .as_ref()
+            .filter(|reg| has_measured_baseline(reg) && !reg.regression_detected)
+        {
+            let delta_label = if reg.improvement_detected {
+                "net improvement, no regression"
+            } else {
+                "no count regression"
+            };
+            writeln!(
+                md,
+                "- Loctree structural delta ({delta_label}): dead exports {:+}, cycles {:+}, unused symbols {:+} (whole-repository net count comparison; finding identities not compared).",
+                reg.dead_exports_delta,
+                reg.cycles_delta,
+                reg.unused_symbols_delta(),
+            )?;
+        }
 
         // Show twin pair details if available
         if let Some(loctree) = &h.loctree
@@ -830,6 +848,13 @@ pub(crate) fn generate_pr_review(
                     findings.len(),
                     ids
                 ));
+            } else if cargo_audit_report_advisory_keys(&wc.output).is_none()
+                && let Some(summary) = cargo_audit_cli_summary(&wc.output)
+            {
+                warnings.push(format!(
+                    "Cargo audit: {} — see `20_quality/cargo_audit.log`",
+                    summary
+                ));
             } else {
                 warnings.push(format!("{} produced warnings", wc.name));
             }
@@ -971,6 +996,7 @@ mod api_evidence_tests {
                 unknown: 1,
             },
             findings: vec![],
+            diagnostics: vec![],
         };
         append_api_evidence(dir.path(), &breaking_evidence(&[], Some(&view), true)).unwrap();
         super::super::review_html::generate_review_summary(dir.path(), &[]).unwrap();
