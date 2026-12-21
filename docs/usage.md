@@ -1629,10 +1629,17 @@ change is a separate signal, `low_test_match_detected`, not a regression.
 Swift source classification and XCTest matching accept Swift extensions
 case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Shell scripts
 (`.sh`) count as source code, and `-selftest`/`_selftest`/`.selftest` suffixes
-count as tests and pair with matching source stems. Unrelated test names do not
-cover a source file merely by sharing the test directory. This definition uses
-fingerprint `source_test_change_match/selftest-v6`; previous v2/v3/v4/v5 metrics
-retain provenance and are not compared to v6.
+count as tests and pair with matching source stems. Rust inline `#[cfg(test)]`
+recovery requires added substantive lines inside a verified inline test block
+rather than pre-existing untouched test modules; Rust module roots pair with
+internal `tests.rs` / `tests/*.rs` modules only via `crate::` or `super::`
+imports plus symbol or external `mod tests;` evidence (medium confidence), and
+same-crate integration tests pair only with both `Cargo.toml` crate identifier
+and declared symbol evidence (low confidence). Unrelated test names do not cover
+a source file merely by sharing the test directory. This definition uses
+fingerprint `source_test_change_match/rust-hunk-v7`; previous v2/v3/v4/v5/v6
+(`selftest-v6`, `rust-hunk-v6`) metrics retain provenance and are not compared
+to v7.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

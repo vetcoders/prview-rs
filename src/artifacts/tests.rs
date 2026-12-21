@@ -12545,3 +12545,517 @@ fn unrelated_tracked_symlink_does_not_bloat_pack_or_inflate_unknown_sarif_and_re
         report_bytes.len()
     );
 }
+
+/// End-to-end coverage consistency proof:
+/// A Rust PR whose changed file adds an inline `#[test]` inside `#[cfg(test)] mod tests`
+/// with zero separate test files MUST report 1/1 (100%), 0 untested files across
+/// `coverage-delta.txt`, `report.json`, `PR_REVIEW.md`, and `REVIEW_SUMMARY.md` with NO
+/// `"Coverage alert: ... without test changes"` warning — and planting any contradiction
+/// across those files MUST flip `00_summary/CONSISTENCY_CHECK.json` to `consistent: false`.
+#[test]
+fn inline_tested_rust_pack_is_consistent_and_checker_catches_coverage_contradictions() {
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"inline_pack_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/lib.rs",
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    );
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "feature"]);
+    let target = write_commit_fixture(
+        repo_dir.path(),
+        "src/lib.rs",
+        "pub fn greet() -> &'static str { \"hello\" }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn greet_returns_hello() {\n\
+                 assert_eq!(super::greet(), \"hello\");\n\
+             }\n\
+         }\n",
+    );
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("inline-rust-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("inline rust fixture pack");
+
+    let delta_txt = fs::read_to_string(pack.join("20_quality/coverage-delta.txt")).expect("delta");
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).expect("report.json"))
+            .expect("parse report.json");
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json"))
+            .expect("CONSISTENCY_CHECK.json"),
+    )
+    .expect("parse CONSISTENCY_CHECK.json");
+
+    // 1. All artifacts agree on 1/1 (100%) and 0 untested files, with zero false alert.
+    assert!(
+        delta_txt.contains("Summary: 1/1 changed code files have matching test changes (100%)"),
+        "{delta_txt}"
+    );
+    assert!(
+        delta_txt.contains("via changed inline #[cfg(test)] test hunks"),
+        "{delta_txt}"
+    );
+    assert_eq!(report["quality"]["coverage"]["matched"], 1, "{report}");
+    assert_eq!(report["quality"]["coverage"]["total"], 1, "{report}");
+    assert_eq!(
+        report["regression"]["tests"]["untested_code_count"], 0,
+        "{report}"
+    );
+    assert_eq!(
+        report["regression"]["tests"]["rust_inline_test_files"],
+        serde_json::json!(["src/lib.rs"]),
+        "{report}"
+    );
+    assert!(
+        !pr_review.contains("Coverage alert:") && !pr_review.contains("without test changes"),
+        "PR_REVIEW.md must not emit zero-test alert when inline tests cover src/lib.rs:\n{pr_review}"
+    );
+    assert!(
+        !review_summary.contains("Coverage alert:")
+            && !review_summary.contains("without test changes"),
+        "REVIEW_SUMMARY.md must not emit zero-test alert when inline tests cover src/lib.rs:\n{review_summary}"
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+
+    // 2. Needle A: inject a zero-test-change alert into PR_REVIEW.md -> caught!
+    let contradicting_pr =
+        format!("{pr_review}\n- Coverage alert: 1 code files changed without test changes\n");
+    fs::write(pack.join("PR_REVIEW.md"), &contradicting_pr).expect("plant PR_REVIEW needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for PR_REVIEW needle");
+    let check_a: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_a"),
+    )
+    .expect("parse check_a");
+    assert_eq!(check_a["consistent"], false, "{check_a}");
+    assert!(
+        check_a["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_narrative"),
+        "{check_a}"
+    );
+
+    // 3. Needle B: restore PR_REVIEW.md, plant mismatch in REVIEW_SUMMARY.md -> caught!
+    fs::write(pack.join("PR_REVIEW.md"), &pr_review).expect("restore PR_REVIEW");
+    let contradicting_summary =
+        format!("{review_summary}\n- Coverage alert: 1 code files changed without test changes\n");
+    fs::write(pack.join("REVIEW_SUMMARY.md"), &contradicting_summary)
+        .expect("plant REVIEW_SUMMARY needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for REVIEW_SUMMARY needle");
+    let check_b: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_b"),
+    )
+    .expect("parse check_b");
+    assert_eq!(check_b["consistent"], false, "{check_b}");
+    assert!(
+        check_b["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_narrative"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("REVIEW_SUMMARY.md"))),
+        "{check_b}"
+    );
+
+    // 4. Needle C: restore REVIEW_SUMMARY.md, tamper coverage-delta.txt ratio -> caught!
+    fs::write(pack.join("REVIEW_SUMMARY.md"), &review_summary).expect("restore REVIEW_SUMMARY");
+    let tampered_delta = delta_txt.replace(
+        "Summary: 1/1 changed code files have matching test changes (100%)",
+        "Summary: 0/1 changed code files have matching test changes (0%)",
+    );
+    fs::write(pack.join("20_quality/coverage-delta.txt"), &tampered_delta)
+        .expect("plant delta needle");
+    generate_consistency_check(
+        &pack.join("00_summary"),
+        &pack,
+        &[],
+        &ProvenanceConsistency::default(),
+    )
+    .expect("re-run checker for delta needle");
+    let check_c: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).expect("check_c"),
+    )
+    .expect("parse check_c");
+    assert_eq!(check_c["consistent"], false, "{check_c}");
+    assert!(
+        check_c["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "coverage_matched"),
+        "{check_c}"
+    );
+}
+
+#[test]
+fn deletion_only_code_pr_stays_consistent_without_false_coverage_alert() {
+    let repo_dir = tempfile::tempdir().expect("repo dir");
+    let publication_home = tempfile::tempdir().expect("publication home");
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"delete_only_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/legacy.rs",
+        "pub fn obsolete() -> u32 { 42 }\n",
+    );
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "remove-legacy"]);
+    run_git_fixture(repo_dir.path(), &["rm", "-q", "src/legacy.rs"]);
+    run_git_fixture(
+        repo_dir.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "chore: remove legacy module",
+        ],
+    );
+    let target = String::from_utf8(
+        git_cmd()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .expect("utf8 head")
+    .trim()
+    .to_string();
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "remove-legacy".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("delete-only-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("deletion-only fixture pack");
+
+    let pr_review = fs::read_to_string(pack.join("PR_REVIEW.md")).expect("PR_REVIEW.md");
+    let review_summary =
+        fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).expect("report.json"))
+            .expect("parse report.json");
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json"))
+            .expect("CONSISTENCY_CHECK.json"),
+    )
+    .expect("parse CONSISTENCY_CHECK.json");
+
+    assert!(
+        !pr_review.contains("Coverage alert:") && !pr_review.contains("without test changes"),
+        "deletion-only PR must not emit zero-test alert in PR_REVIEW.md:\n{pr_review}"
+    );
+    assert!(
+        !review_summary.contains("Coverage alert:")
+            && !review_summary.contains("without test changes"),
+        "deletion-only PR must not emit zero-test alert in REVIEW_SUMMARY.md:\n{review_summary}"
+    );
+    assert_eq!(report["quality"]["coverage"]["total"], 0, "{report}");
+    assert_eq!(report["quality"]["coverage"]["matched"], 0, "{report}");
+    assert_eq!(report["quality"]["coverage"]["measured"], false, "{report}");
+    assert!(
+        report["quality"]["coverage"]["heuristic_ratio"].is_null(),
+        "{report}"
+    );
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+}
+
+#[test]
+fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_rust_hunk_v7() {
+    let publication_home = tempfile::tempdir().unwrap();
+    let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
+
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    run_git_fixture(repo_dir.path(), &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(repo_dir.path().join("scripts")).expect("scripts dir");
+    std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+    write_commit_fixture(
+        repo_dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"combo_91_100\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "scripts/deploy.sh",
+        "#!/usr/bin/env sh\necho deploy-v1\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "scripts/deploy-selftest.sh",
+        "#!/usr/bin/env sh\n. ./deploy.sh\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "scripts/legacy.sh",
+        "#!/usr/bin/env sh\necho legacy\n",
+    );
+    write_commit_fixture(
+        repo_dir.path(),
+        "src/untouched_inline.rs",
+        "pub fn alpha() -> i32 { 1 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn alpha_is_one() {\n\
+                 assert_eq!(super::alpha(), 1);\n\
+             }\n\
+         }\n",
+    );
+    let base = write_commit_fixture(
+        repo_dir.path(),
+        "src/touched_inline.rs",
+        "pub fn beta() -> i32 { 1 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn beta_is_one() {\n\
+                 assert_eq!(super::beta(), 1);\n\
+             }\n\
+         }\n",
+    );
+
+    run_git_fixture(repo_dir.path(), &["checkout", "-q", "-b", "feature"]);
+    // 1. Shell script + matching -selftest.sh (#91)
+    std::fs::write(
+        repo_dir.path().join("scripts/deploy.sh"),
+        "#!/usr/bin/env sh\necho deploy-v2\n",
+    )
+    .expect("update deploy.sh");
+    std::fs::write(
+        repo_dir.path().join("scripts/deploy-selftest.sh"),
+        "#!/usr/bin/env sh\n. ./deploy.sh\necho ok\n",
+    )
+    .expect("update deploy-selftest.sh");
+    // 2. Rust file changing production code ONLY — untouched inline #[cfg(test)] must NOT count (#100)
+    std::fs::write(
+        repo_dir.path().join("src/untouched_inline.rs"),
+        "pub fn alpha() -> i32 { 2 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn alpha_is_one() {\n\
+                 assert_eq!(super::alpha(), 1);\n\
+             }\n\
+         }\n",
+    )
+    .expect("update untouched_inline.rs");
+    // 3. Rust file adding a new inline #[test] inside #[cfg(test)] (#100)
+    std::fs::write(
+        repo_dir.path().join("src/touched_inline.rs"),
+        "pub fn beta() -> i32 { 2 }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn beta_is_one() {\n\
+                 assert_eq!(super::beta(), 1);\n\
+             }\n\
+             #[test]\n\
+             fn beta_is_two() {\n\
+                 assert_eq!(super::beta(), 2);\n\
+             }\n\
+         }\n",
+    )
+    .expect("update touched_inline.rs");
+    // 4. Deleted shell script — deletion must not inflate total_source (#91 + #100)
+    run_git_fixture(repo_dir.path(), &["rm", "-q", "scripts/legacy.sh"]);
+    run_git_fixture(repo_dir.path(), &["add", "-A"]);
+    run_git_fixture(
+        repo_dir.path(),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "combined selftest + rust inline hunk + deleted sh",
+        ],
+    );
+    let target = String::from_utf8(
+        git_cmd()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .expect("utf8 sha")
+    .trim()
+    .to_string();
+
+    let git_repo = Repository::open(repo_dir.path()).expect("open fixture repo");
+    let target_ref = ResolvedRef {
+        name: "feature".to_string(),
+        commit_id: target.clone(),
+        is_remote: false,
+    };
+    let base_ref = ResolvedRef {
+        name: "main".to_string(),
+        commit_id: base.clone(),
+        is_remote: false,
+    };
+    let diffs = git_repo
+        .generate_diffs(&target_ref, &[base_ref], true)
+        .expect("generate fixture diffs");
+
+    let governor = crate::governor::ResourceGovernor::new();
+    let output = publication_home.path().join("combo-91-100-pack");
+    let pack = generate_fixture_pack_with_ledger_and_diffs(
+        repo_dir.path(),
+        &output,
+        &target,
+        &base,
+        &governor,
+        &TaskLedger::new(),
+        FixturePackOptions {
+            diffs: &diffs,
+            ..Default::default()
+        },
+    )
+    .expect("generate combined 91+100 pack");
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pack.join("report.json")).unwrap()).unwrap();
+    let consistency: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pack.join("00_summary/CONSISTENCY_CHECK.json")).unwrap(),
+    )
+    .unwrap();
+    let delta_txt = fs::read_to_string(pack.join("20_quality/coverage-delta.txt")).unwrap();
+
+    // Active changed source files: scripts/deploy.sh, src/untouched_inline.rs, src/touched_inline.rs (3 total; scripts/legacy.sh deleted)
+    // Covered: scripts/deploy.sh (-> deploy-selftest.sh) + src/touched_inline.rs (inline test hunk) = 2/3 (66%)
+    // Uncovered: src/untouched_inline.rs = 1
+    assert_eq!(report["quality"]["coverage"]["total"], 3, "{report}");
+    assert_eq!(report["quality"]["coverage"]["matched"], 2, "{report}");
+    assert_eq!(
+        report["regression"]["tests"]["untested_code_count"], 1,
+        "{report}"
+    );
+    assert_eq!(
+        report["regression"]["tests"]["metric_fingerprint"],
+        "source_test_change_match/rust-hunk-v7",
+        "{report}"
+    );
+    assert_eq!(
+        report["regression"]["tests"]["rust_inline_test_files"],
+        serde_json::json!(["src/touched_inline.rs"]),
+        "{report}"
+    );
+    assert!(
+        delta_txt.contains("Summary: 2/3 changed code files have matching test changes (66%)"),
+        "{delta_txt}"
+    );
+    assert!(
+        delta_txt.contains("scripts/deploy.sh  <->  scripts/deploy-selftest.sh"),
+        "{delta_txt}"
+    );
+    assert!(delta_txt.contains("src/untouched_inline.rs"), "{delta_txt}");
+    assert_eq!(
+        report["quality"]["consistency"]["consistent"], true,
+        "{}",
+        report["quality"]["consistency"]
+    );
+    assert_eq!(consistency["consistent"], true, "{consistency}");
+}

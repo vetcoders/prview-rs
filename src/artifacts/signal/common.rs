@@ -348,6 +348,131 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
     ))
 }
 
+/// Parse the new-side repo-relative path from a `diff --git` header.
+///
+/// Supports standard `a/`/`b/` prefixes, `diff.mnemonicPrefix` (`c/`/`i/`/`w/`/`o/`),
+/// `diff.noprefix`, C-quoted paths, and repo paths that literally begin with `b/`.
+pub(super) fn parse_diff_git_target_path(line: &str) -> Option<String> {
+    let mut rest = line.strip_prefix("diff --git ")?.trim_end();
+    if !rest.contains('"') {
+        for (old_pref, sep, new_pref) in [
+            ("a/", " b/", "b/"),
+            ("i/", " w/", "w/"),
+            ("c/", " w/", "w/"),
+            ("c/", " i/", "i/"),
+            ("o/", " w/", "w/"),
+        ] {
+            if !rest.starts_with(old_pref) {
+                continue;
+            }
+            let mut single_match: Option<&str> = None;
+            let mut match_count = 0usize;
+            for (index, _) in rest.match_indices(sep) {
+                let old_path = rest[..index].strip_prefix(old_pref);
+                let new_path = rest[index + 1..].strip_prefix(new_pref);
+                if let (Some(old_path), Some(new_path)) = (old_path, new_path)
+                    && !old_path.is_empty()
+                    && !new_path.is_empty()
+                {
+                    if old_path == new_path {
+                        return Some(new_path.to_owned());
+                    }
+                    match_count += 1;
+                    single_match = Some(new_path);
+                }
+            }
+            if match_count == 1 {
+                return single_match.map(str::to_owned);
+            }
+            if match_count > 1 {
+                // Ambiguous unquoted rename whose path contains the side separator
+                // (e.g. ` b/`): let the subsequent `+++ ` header establish the target path.
+                return None;
+            }
+        }
+        // `diff.noprefix = true` same-path header (including paths with spaces or
+        // literal `b/` prefixes such as `diff --git src/a b/widget.rs src/a b/widget.rs`).
+        if rest.len() >= 3 && rest.len() % 2 == 1 {
+            let mid = rest.len() / 2;
+            if rest.as_bytes()[mid] == b' ' && rest[..mid] == rest[mid + 1..] {
+                return Some(rest[mid + 1..].to_owned());
+            }
+        }
+    }
+    let old = parse_git_path_token(&mut rest)?;
+    let new = parse_git_path_token(&mut rest)?;
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    let prefix_of = |p: &str| -> Option<u8> {
+        let bytes = p.as_bytes();
+        if bytes.len() > 2
+            && bytes[1] == b'/'
+            && matches!(bytes[0], b'a' | b'b' | b'c' | b'i' | b'w' | b'o')
+        {
+            Some(bytes[0])
+        } else {
+            None
+        }
+    };
+    // Prefixed diffs always pair two distinct side prefixes (`a/`/`b/`, `i/`/`w/`,
+    // `c/`/`w/`, `c/`/`i/`, `o/`/`w/`). When `diff.noprefix = true` on a file
+    // literally inside `b/`, both sides start with `b/` and must not be stripped.
+    if let (Some(old_p), Some(new_p)) = (prefix_of(&old), prefix_of(&new))
+        && old_p != new_p
+    {
+        return Some(new[2..].to_owned());
+    }
+    Some(new)
+}
+
+/// Parse the target repo-relative path from a `+++ ` unified diff header.
+///
+/// Uses `diff_git_target` (when established by a preceding `diff --git` line)
+/// to disambiguate `diff.noprefix = true` and paths literally starting with `b/`.
+/// Returns `None` for `/dev/null` or headers that contradict `diff_git_target`.
+pub(super) fn parse_plus_header_path(line: &str, diff_git_target: Option<&str>) -> Option<String> {
+    let raw = line.strip_prefix("+++ ")?.trim_end_matches('\r');
+    if raw.split('\t').next().unwrap_or(raw) == "/dev/null" {
+        return None;
+    }
+    let decoded = if raw.starts_with('"') {
+        let mut rest = raw;
+        let path = parse_git_path_token(&mut rest)?;
+        if !rest.is_empty() && !rest.starts_with('\t') {
+            return None;
+        }
+        path
+    } else {
+        raw.split('\t').next()?.to_owned()
+    };
+    if decoded.is_empty() {
+        return None;
+    }
+    if let Some(expected) = diff_git_target {
+        if decoded == expected {
+            return Some(decoded);
+        }
+        if matches!(
+            decoded.get(..2),
+            Some("b/" | "c/" | "i/" | "w/" | "o/" | "a/")
+        ) && &decoded[2..] == expected
+        {
+            return Some(expected.to_owned());
+        }
+        return None;
+    }
+    if decoded.len() > 2
+        && matches!(
+            decoded.get(..2),
+            Some("b/" | "c/" | "i/" | "w/" | "o/" | "a/")
+        )
+    {
+        return Some(decoded[2..].to_owned());
+    }
+    Some(decoded)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PatchMarker {
     Path(String),
@@ -3109,5 +3234,57 @@ mod tests {
             sides.read(line);
         }
         assert!(!sides.copy, "{filtered}");
+    }
+
+    #[test]
+    fn parse_diff_git_target_path_handles_internal_side_separator_and_noprefix() {
+        // Path containing literal ` b/` must not be truncated by `rfind(" b/")`.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/a b/widget.rs b/src/a b/widget.rs")
+                .as_deref(),
+            Some("src/a b/widget.rs")
+        );
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/a b/x b/y.rs b/src/a b/x b/y.rs")
+                .as_deref(),
+            Some("src/a b/x b/y.rs")
+        );
+        // Mnemonic prefix with internal separator.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git c/src/a i/widget.rs i/src/a i/widget.rs")
+                .as_deref(),
+            Some("src/a i/widget.rs")
+        );
+        // Unambiguous rename with spaces.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/old name.rs b/src/new name.rs").as_deref(),
+            Some("src/new name.rs")
+        );
+        // Ambiguous unquoted rename with internal ` b/` returns None so `+++ ` resolves cleanly.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git a/src/old.rs b/src/a b/new.rs"),
+            None
+        );
+        assert_eq!(
+            parse_plus_header_path("+++ b/src/a b/new.rs", None).as_deref(),
+            Some("src/a b/new.rs")
+        );
+        // `diff.noprefix = true` with spaces and literal `b/` directory.
+        assert_eq!(
+            parse_diff_git_target_path("diff --git src/a b/widget.rs src/a b/widget.rs").as_deref(),
+            Some("src/a b/widget.rs")
+        );
+        assert_eq!(
+            parse_diff_git_target_path("diff --git b/src/lib.rs b/src/lib.rs").as_deref(),
+            Some("b/src/lib.rs")
+        );
+        // C-quoted path containing literal ` b/`.
+        assert_eq!(
+            parse_diff_git_target_path(
+                "diff --git \"a/src/a b/widget.rs\" \"b/src/a b/widget.rs\""
+            )
+            .as_deref(),
+            Some("src/a b/widget.rs")
+        );
     }
 }
