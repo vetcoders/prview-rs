@@ -694,6 +694,207 @@ pub(crate) fn cargo_audit_advisory_ids(findings: &[CargoAuditFinding], limit: us
     ids.join(", ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CargoAuditInfraKind {
+    AdvisoryDatabaseUnavailable,
+    UnreadableReport,
+}
+
+fn has_advisory_db_infra_marker_line(lower: &str) -> bool {
+    if lower.contains("couldn't fetch advisory database")
+        || lower.contains("could not fetch advisory database")
+        || lower.contains("failed to fetch advisory")
+        || lower.contains("error loading advisory database")
+        || lower.contains("error fetching advisory database")
+        || lower.contains("database unavailable")
+    {
+        return true;
+    }
+
+    let mentions_db = lower.contains("advisory database")
+        || lower.contains("advisory db")
+        || lower.contains("advisory-db");
+    if !mentions_db {
+        return false;
+    }
+
+    lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("couldn't")
+        || lower.contains("could not")
+        || lower.contains("unable to")
+        || lower.contains("unavailable")
+        || lower.contains("io error")
+        || lower.contains("git operation")
+        || lower.contains("no such file")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dns")
+        || lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("network")
+        || lower.contains("offline")
+        || lower.contains("http error")
+        || lower.contains("http status")
+}
+
+fn has_advisory_db_infra_marker(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| has_advisory_db_infra_marker_line(&line.to_ascii_lowercase()))
+}
+
+fn has_nonzero_vulnerability_count(lower: &str) -> bool {
+    let mut prev_nonzero = false;
+    for token in lower.split_whitespace() {
+        let cleaned = token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        if prev_nonzero && cleaned.starts_with("vulnerabilit") {
+            return true;
+        }
+        prev_nonzero = cleaned
+            .parse::<usize>()
+            .ok()
+            .is_some_and(|count| count >= 1);
+    }
+    false
+}
+
+fn has_zero_vulnerability_count(lower: &str) -> bool {
+    if lower.contains("no vulnerabilit") {
+        return true;
+    }
+    let mut prev_zero = false;
+    for token in lower.split_whitespace() {
+        let cleaned = token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        if prev_zero && cleaned.starts_with("vulnerabilit") {
+            return true;
+        }
+        prev_zero = !cleaned.is_empty() && cleaned.bytes().all(|byte| byte == b'0');
+    }
+    false
+}
+
+pub(crate) fn cargo_audit_plain_text_zero_vulnerabilities(output: &str) -> bool {
+    output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        let trimmed = lower.trim_start();
+        !trimmed.starts_with('"')
+            && !trimmed.starts_with('{')
+            && !lower.contains("\"vulnerabilit")
+            && has_zero_vulnerability_count(&lower)
+    })
+}
+
+pub(crate) fn cargo_audit_plain_text_vulnerability_line(output: &str) -> Option<&str> {
+    output.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        let trimmed = lower.trim_start();
+        if !lower.contains("vulnerabilit")
+            || trimmed.starts_with('"')
+            || trimmed.starts_with('{')
+            || lower.contains("\"vulnerabilit")
+            || has_zero_vulnerability_count(&lower)
+            || has_advisory_db_infra_marker_line(&lower)
+        {
+            return false;
+        }
+        if trimmed.starts_with("error:") {
+            has_nonzero_vulnerability_count(&lower)
+        } else {
+            true
+        }
+    })
+}
+
+/// Classify whether a `cargo audit` output with no parsed structured
+/// vulnerabilities represents scanner or advisory-DB infrastructure
+/// unavailability rather than reported RustSec advisories.
+pub(crate) fn classify_cargo_audit_infra_failure(output: &str) -> Option<CargoAuditInfraKind> {
+    if !parse_cargo_audit_findings(output).is_empty() {
+        return None;
+    }
+
+    // Any JSON object output without parsed vulnerabilities (e.g. an error
+    // payload, malformed schema, or a zero-vulnerability report on a failed
+    // exit) is not evidence of reported advisories.
+    let is_json_object_payload = output
+        .lines()
+        .any(|line| line.trim_start().starts_with('{'))
+        && extract_embedded_json(output).is_some_and(|value| value.is_object());
+
+    if !is_json_object_payload
+        && (output.contains("RUSTSEC-")
+            || cargo_audit_plain_text_vulnerability_line(output).is_some())
+    {
+        return None;
+    }
+
+    if has_advisory_db_infra_marker(output) {
+        return Some(CargoAuditInfraKind::AdvisoryDatabaseUnavailable);
+    }
+
+    Some(CargoAuditInfraKind::UnreadableReport)
+}
+
+fn extract_json_error_diagnostic(parsed: &serde_json::Value) -> Option<String> {
+    if let Some(err) = parsed.get("error") {
+        if let Some(text) = err.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(text.to_string());
+        }
+        if let Some(obj) = err.as_object() {
+            for key in ["message", "msg", "reason", "detail"] {
+                if let Some(text) = obj
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(text.to_string());
+                }
+            }
+            if let Ok(compact) = serde_json::to_string(err) {
+                return Some(compact);
+            }
+        }
+    }
+
+    parsed
+        .get("message")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn cargo_audit_diagnostic_line(output: &str) -> String {
+    if let Some(line) = output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.to_ascii_lowercase().contains("error:"))
+    {
+        return line.to_string();
+    }
+
+    if let Some(parsed) = extract_embedded_json(output)
+        && let Some(message) = extract_json_error_diagnostic(&parsed)
+    {
+        return message;
+    }
+
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line
+                    .chars()
+                    .all(|ch| matches!(ch, '{' | '}' | '[' | ']' | ',' | ':'))
+        })
+        .or_else(|| output.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("")
+        .to_string()
+}
+
 pub(crate) fn cargo_audit_cli_summary(output: &str) -> Option<String> {
     let findings = parse_cargo_audit_findings(output);
     if !findings.is_empty() {
@@ -1297,5 +1498,103 @@ mod tests {
             assert!(cargo_audit_report_advisory_keys(&report).is_none());
             assert!(parse_cargo_audit_findings(&report).is_empty());
         }
+    }
+
+    #[test]
+    fn cli_summary_distinguishes_db_fetch_failure_from_vulnerabilities() {
+        let output = "error: couldn't fetch advisory database: git operation failed\n";
+        let summary = cargo_audit_cli_summary(output).expect("cli summary");
+        assert!(summary.contains("unavailable"));
+        assert!(summary.contains("couldn't fetch advisory database"));
+        assert!(!summary.contains("Security vulnerabilities found"));
+    }
+
+    #[test]
+    fn plain_text_fetch_banner_with_rustsec_vulnerability_is_not_infra_failure() {
+        let output = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+ID: RUSTSEC-2024-0001\n\
+error: 1 vulnerability found!\n";
+        assert_eq!(classify_cargo_audit_infra_failure(output), None);
+        assert_eq!(
+            cargo_audit_plain_text_vulnerability_line(output),
+            Some("error: 1 vulnerability found!")
+        );
+
+        let root_cause = extract_cargo_audit_root_cause(output).expect("root cause");
+        assert_eq!(root_cause.cause, "error: 1 vulnerability found!");
+        assert_eq!(root_cause.evidence, "ID: RUSTSEC-2024-0001");
+
+        // Multi-digit counts ending in 0 must not trip zero-vulnerability detection.
+        let ten_vulns = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+error: 10 vulnerabilities found!\n";
+        assert_eq!(classify_cargo_audit_infra_failure(ten_vulns), None);
+        assert_eq!(
+            cargo_audit_plain_text_vulnerability_line(ten_vulns),
+            Some("error: 10 vulnerabilities found!")
+        );
+
+        // Zero vulnerabilities and infra error lines mentioning "vulnerability" are rejected.
+        assert_eq!(
+            cargo_audit_plain_text_vulnerability_line("error: 0 vulnerabilities found"),
+            None
+        );
+        assert_eq!(
+            cargo_audit_plain_text_vulnerability_line("error: no vulnerabilities found"),
+            None
+        );
+        assert_eq!(
+            cargo_audit_plain_text_vulnerability_line(
+                "error: failed to load vulnerability database"
+            ),
+            None
+        );
+        assert_eq!(
+            cargo_audit_plain_text_vulnerability_line(
+                r#"{"vulnerabilities":{"found":false,"count":0,"list":[]}}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fetch_banner_with_missing_cargo_lock_is_unreadable_report_not_db_unavailable() {
+        let output = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+error: couldn't load Cargo.lock: No such file or directory\n";
+        assert_eq!(
+            classify_cargo_audit_infra_failure(output),
+            Some(CargoAuditInfraKind::UnreadableReport)
+        );
+        assert_eq!(
+            cargo_audit_diagnostic_line(output),
+            "error: couldn't load Cargo.lock: No such file or directory"
+        );
+    }
+
+    #[test]
+    fn fetch_banner_followed_by_advisory_db_error_is_db_unavailable() {
+        let output = "Fetching advisory database from https://github.com/RustSec/advisory-db.git\n\
+error: failed to fetch advisory database: git operation failed\n";
+        assert_eq!(
+            classify_cargo_audit_infra_failure(output),
+            Some(CargoAuditInfraKind::AdvisoryDatabaseUnavailable)
+        );
+    }
+
+    #[test]
+    fn diagnostic_line_handles_multiline_json_error_without_bare_brace() {
+        let json_err = "{\n  \"error\": \"database unavailable\"\n}\n";
+        let diag = cargo_audit_diagnostic_line(json_err);
+        assert_ne!(diag, "{");
+        assert_eq!(diag, "database unavailable");
+
+        let nested_json_err = "{\n  \"error\": {\n    \"kind\": \"Io\",\n    \"msg\": \"failed to fetch advisory database\"\n  }\n}\n";
+        let nested_diag = cargo_audit_diagnostic_line(nested_json_err);
+        assert_ne!(nested_diag, "{");
+        assert_eq!(nested_diag, "failed to fetch advisory database");
+
+        let unknown_multiline_json = "{\n  \"unexpected\": \"payload\"\n}\n";
+        let fallback_diag = cargo_audit_diagnostic_line(unknown_multiline_json);
+        assert_ne!(fallback_diag, "{");
+        assert!(fallback_diag.contains("\"unexpected\""));
     }
 }
