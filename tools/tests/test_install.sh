@@ -19,6 +19,7 @@ TAG="v9.9.9"
 VERSION="9.9.9"
 GOOD_SHA="0123456789abcdef0123456789abcdef01234567"
 LINUX_TARGET="x86_64-unknown-linux-gnu"
+ARM_LINUX_TARGET="aarch64-unknown-linux-musl"
 DARWIN_TARGET="aarch64-apple-darwin"
 
 HOST_OS=$(uname -s)
@@ -238,11 +239,11 @@ assert_no_staged_tmp() {
 printf 'install.sh offline contract tests (host %s/%s)\n\n' "${HOST_OS}" "${HOST_ARCH}"
 
 # --- 1. happy path, `latest` resolved from the tag marker ---------------------
-fx=$(make_fixture happy "${LINUX_TARGET}" good)
+fx_x86=$(make_fixture happy "${LINUX_TARGET}" good)
 dest="${WORK}/dest-happy"
 run_case "happy path: latest resolves, verifies, installs" 0 "prview 9.9.9 installed to" \
 	PRVIEW_TEST_UNAME_S=Linux PRVIEW_TEST_UNAME_M=x86_64 \
-	PRVIEW_BASE_URL="file://${fx}" PRVIEW_INSTALL_DIR="${dest}"
+	PRVIEW_BASE_URL="file://${fx_x86}" PRVIEW_INSTALL_DIR="${dest}"
 
 installed_ok=0
 if [ -x "${dest}/prview" ] && [ "$("${dest}/prview" --version)" = "prview ${VERSION}" ]; then
@@ -256,13 +257,26 @@ assert_true "happy path: reports the 40-hex build source commit" "${sha_reported
 
 assert_no_staged_tmp "happy path: no staged .prview.*.tmp left behind" "${dest}"
 
+# --- 1a. Linux ARM64 resolves the static musl release artifact ----------------
+fx=$(make_fixture happy-arm64 "${ARM_LINUX_TARGET}" good)
+dest="${WORK}/dest-happy-arm64"
+run_case "Linux arm64: resolves, verifies, installs the musl artifact" 0 "for ${ARM_LINUX_TARGET}" \
+	PRVIEW_TEST_UNAME_S=Linux PRVIEW_TEST_UNAME_M=aarch64 \
+	PRVIEW_BASE_URL="file://${fx}" PRVIEW_INSTALL_DIR="${dest}"
+
+arm_installed_ok=0
+if [ -x "${dest}/prview" ] && [ "$("${dest}/prview" --build-source-sha)" = "${GOOD_SHA}" ]; then
+	arm_installed_ok=1
+fi
+assert_true "Linux arm64: binary present with build provenance" "${arm_installed_ok}"
+
 # --- 1b. a staging leftover from an earlier crashed run is never installed ----
 stale_dir="${WORK}/dest-stale"
 mkdir -p "${stale_dir}"
 write_fake_prview "${stale_dir}/.prview.999999.tmp" "6.6.6" "2222222222222222222222222222222222222222"
 run_case "stale .prview.*.tmp in the install dir is ignored" 0 "prview 9.9.9 installed to" \
 	PRVIEW_TEST_UNAME_S=Linux PRVIEW_TEST_UNAME_M=x86_64 \
-	PRVIEW_BASE_URL="file://${fx}" PRVIEW_INSTALL_DIR="${stale_dir}"
+	PRVIEW_BASE_URL="file://${fx_x86}" PRVIEW_INSTALL_DIR="${stale_dir}"
 
 stale_unused=0
 if [ -x "${stale_dir}/prview" ] && [ "$("${stale_dir}/prview" --version)" = "prview ${VERSION}" ]; then
@@ -273,7 +287,7 @@ assert_true "stale staging file was not the binary installed" "${stale_unused}"
 # --- 2. explicit version ------------------------------------------------------
 run_case "explicit PRVIEW_VERSION=9.9.9 installs without resolving latest" 0 "prview 9.9.9 installed to" \
 	PRVIEW_TEST_UNAME_S=Linux PRVIEW_TEST_UNAME_M=x86_64 PRVIEW_VERSION="${VERSION}" \
-	PRVIEW_BASE_URL="file://${fx}" PRVIEW_INSTALL_DIR="${WORK}/dest-explicit"
+	PRVIEW_BASE_URL="file://${fx_x86}" PRVIEW_INSTALL_DIR="${WORK}/dest-explicit"
 
 # --- 3. checksum mismatch -----------------------------------------------------
 fx=$(make_fixture badsum "${LINUX_TARGET}" badsum)

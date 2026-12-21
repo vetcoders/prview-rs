@@ -6,7 +6,7 @@
 # cannot be verified, the script fails and installs nothing.
 #
 # What is verified, in order:
-#   1. the platform is one of the two supported release targets;
+#   1. the platform is one of the three supported release targets;
 #   2. the requested version resolves to a concrete release tag;
 #   3. the archive and SHA256SUMS both download;
 #   4. the archive matches its exact SHA256SUMS entry;
@@ -58,7 +58,7 @@ set -eu
 REPO="vetcoders/prview-rs"
 BIN="prview"
 DOCS_URL="https://github.com/vetcoders/prview-rs/blob/main/docs/INSTALL.md"
-SUPPORTED_TARGETS="aarch64-apple-darwin (macOS arm64), x86_64-unknown-linux-gnu (glibc Linux x86_64)"
+SUPPORTED_TARGETS="aarch64-apple-darwin (macOS arm64), x86_64-unknown-linux-gnu (glibc Linux x86_64), aarch64-unknown-linux-musl (static Linux arm64)"
 
 DEFAULT_BASE_URL="https://github.com/${REPO}/releases"
 
@@ -158,6 +158,7 @@ detect_target() {
 						TARGET="x86_64-unknown-linux-gnu"
 					fi
 					;;
+				arm64 | aarch64) TARGET="aarch64-unknown-linux-musl" ;;
 				*) TARGET="" ;;
 			esac
 			;;
