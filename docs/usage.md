@@ -1515,7 +1515,10 @@ quality, policy, and permission axes beside that explanation.
   locations for Cargo audit advisories, and the combined check log for general
   evidence. Structured test failures without a real file/positive line also
   remain general log evidence, with unknown origin and no fabricated source
-  line. `AI_INDEX.md` reports counts from the emitted rows.
+  line. `AI_INDEX.md` reports counts from the emitted rows for both
+  `properties.finding_class` (`source`, `dependency`, `general`, `unknown`) and
+  `properties.classification` (`introduced`, `preexisting`, `unclassified`,
+  `unknown`).
 - In Rust runs, `PR_REVIEW.md` and `FAILURES_SUMMARY.md` can surface dependency paths to vulnerable crates based on `30_context/cargo-tree.txt`.
 - `10_diff/per-commit-diffs/00-SUMMARY.md` carries both the batching and thematic batch labels.
 - `20_quality/coverage-delta.txt` is a heuristic; for Rust it drops DELETED files in favor of disk searches for orphaned tests (raising an `ORPHANED_TEST_DETECTED` flag). Inline `#[cfg(test)]` modules are handled silently, without false alarms.
@@ -1624,11 +1627,12 @@ ratio over changed source files and the previous run carries the same
 compared, and no coverage regression is reported. Low matching in the current
 change is a separate signal, `low_test_match_detected`, not a regression.
 Swift source classification and XCTest matching accept Swift extensions
-case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Other language
-classification remains unchanged. Unrelated test names do not cover a source file
-merely by sharing the test directory. This definition uses fingerprint
-`source_test_change_match/xctest-v5`; previous v2/v3/v4 metrics retain provenance
-and are not compared to v5.
+case-insensitively, so `FooTests.SWIFT` can pair with `Foo.SwIfT`. Shell scripts
+(`.sh`) count as source code, and `-selftest`/`_selftest`/`.selftest` suffixes
+count as tests and pair with matching source stems. Unrelated test names do not
+cover a source file merely by sharing the test directory. This definition uses
+fingerprint `source_test_change_match/selftest-v6`; previous v2/v3/v4/v5 metrics
+retain provenance and are not compared to v6.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

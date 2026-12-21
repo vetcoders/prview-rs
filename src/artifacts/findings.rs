@@ -239,6 +239,28 @@ pub(super) fn origin_classification(in_diff: Option<bool>) -> &'static str {
     }
 }
 
+/// Canonical SARIF `properties` core shared by every inline-finding emitter.
+///
+/// Keeps observation kind (`finding_class`) and diff origin (`classification`
+/// derived solely from `in_diff`) consistent across Cargo audit advisories,
+/// structured tool parsers, and generic fallback diagnostics.
+fn sarif_base_properties(
+    finding_class: InlineFindingClass,
+    in_diff: Option<bool>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut props = serde_json::Map::new();
+    props.insert("in_diff".to_string(), serde_json::json!(in_diff));
+    props.insert(
+        "classification".to_string(),
+        serde_json::json!(origin_classification(in_diff)),
+    );
+    props.insert(
+        "finding_class".to_string(),
+        serde_json::json!(finding_class.as_str()),
+    );
+    props
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CargoAuditBaselineCounts {
     new: usize,
@@ -751,6 +773,12 @@ pub(super) fn generate_inline_findings_with_execution(
                     in_diff: current_audit_in_diff,
                 });
 
+                let mut properties =
+                    sarif_base_properties(InlineFindingClass::Dependency, current_audit_in_diff);
+                properties.insert("check".to_string(), json!("cargo_audit"));
+                properties.insert("package".to_string(), json!(finding.package_display()));
+                properties.insert("severity".to_string(), json!(finding.severity));
+
                 sarif_results.push(json!({
                     "ruleId": finding.advisory_id,
                     "level": finding.sarif_level,
@@ -768,14 +796,7 @@ pub(super) fn generate_inline_findings_with_execution(
                             1,
                         )
                     },
-                    "properties": {
-                        "check": "cargo_audit",
-                        "finding_class": InlineFindingClass::Dependency.as_str(),
-                        "in_diff": current_audit_in_diff,
-                        "classification": origin_classification(current_audit_in_diff),
-                        "package": finding.package_display(),
-                        "severity": finding.severity,
-                    }
+                    "properties": properties
                 }));
             }
             for (label, in_diff) in cargo_audit_unrepresented_advisories(
@@ -1000,6 +1021,9 @@ pub(super) fn generate_inline_findings_with_execution(
                 "defaultConfiguration": { "level": level }
             }));
         }
+        let mut generic_properties = sarif_base_properties(finding_class, generic_in_diff);
+        generic_properties.insert("source".to_string(), json!(&check_id));
+
         sarif_results.push(json!({
             "ruleId": rule_id,
             "level": level,
@@ -1009,12 +1033,7 @@ pub(super) fn generate_inline_findings_with_execution(
             // findings. A row that fell back to the combined log has no
             // established location, so it reports `null`/`unclassified` rather
             // than silently omitting the properties a consumer reads.
-            "properties": {
-                "in_diff": generic_in_diff,
-                "classification": origin_classification(generic_in_diff),
-                "finding_class": finding_class.as_str(),
-                "source": &check_id,
-            }
+            "properties": generic_properties
         }));
     }
 
@@ -1066,7 +1085,6 @@ pub(super) fn generate_inline_findings_with_execution(
             // traceback location alone cannot classify the failure's origin.
             let in_diff = (has_source_location && tool_set.source != "pytest")
                 .then(|| is_in_diff(&finding.file));
-            let classification = origin_classification(in_diff);
             match in_diff {
                 Some(true) => in_diff_count += 1,
                 Some(false) => preexisting_count += 1,
@@ -1101,6 +1119,9 @@ pub(super) fn generate_inline_findings_with_execution(
                 location["physicalLocation"]["region"]["startColumn"] = json!(col);
             }
 
+            let mut tool_properties = sarif_base_properties(finding_class, in_diff);
+            tool_properties.insert("source".to_string(), json!(tool_set.source));
+
             sarif_results.push(json!({
                 "ruleId": rule_id,
                 "level": finding.level,
@@ -1113,12 +1134,7 @@ pub(super) fn generate_inline_findings_with_execution(
                         finding.line,
                     )
                 },
-                "properties": {
-                    "in_diff": in_diff,
-                    "classification": classification,
-                    "finding_class": finding_class.as_str(),
-                    "source": tool_set.source,
-                }
+                "properties": tool_properties
             }));
             emitted_count += 1;
         }
