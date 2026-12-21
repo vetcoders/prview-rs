@@ -445,7 +445,7 @@ fn strip_git_side_prefix(path: &str) -> Option<&str> {
 
 /// Parse one Git path token, including the C-style quoted form emitted when a
 /// path contains whitespace, quotes, backslashes, or non-ASCII bytes.
-fn parse_git_path_token(input: &mut &str) -> Option<String> {
+pub(crate) fn parse_git_path_token(input: &mut &str) -> Option<String> {
     *input = input.trim_start();
     if !input.starts_with('"') {
         let end = input.find(char::is_whitespace).unwrap_or(input.len());
@@ -1807,7 +1807,7 @@ pub(super) fn contains_token_match(haystack: &str, needle: &str) -> bool {
 /// keyword against a file PATH — `auth_token.rs` matches "auth", while "author"
 /// still does NOT match "auth" (the trailing 'o' is alphanumeric)
 /// (PR #12 review #23).
-pub(super) fn contains_path_token_match(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_path_token_match(haystack: &str, needle: &str) -> bool {
     haystack.match_indices(needle).any(|(pos, _)| {
         let before_ok = pos == 0 || !haystack.as_bytes()[pos - 1].is_ascii_alphanumeric();
         let after_pos = pos + needle.len();
