@@ -332,6 +332,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unified check execution counts, quality status, and base SHA metadata (#101).**
+  `MERGE_GATE.json`, `report.json`, `RUN.json`, `PROVENANCE.json`, `AI_INDEX.md`,
+  `PR_REVIEW.md`, `MERGE_GATE.md`, and the HTML dashboard (including delta and
+  trends history) now share one deduplicated `checks_summary`, four-state
+  `quality_status` (`passed`, `failed`, `not_evaluated`, `incomplete`), and
+  explicit `requested_base_sha` vs `effective_base_sha` metadata. Zero-executed
+  and heuristics-only runs with skipped code checks no longer report
+  `quality_pass: true`, `incomplete` quality status escalates `merge_recommendation`
+  consistently without `core_inconsistency`, and `tools/validate_merge_gate.py`,
+  `SANITY.json`, CLI, and MCP readers enforce the contract fail-closed.
+- **Unexecuted and unparsed inline scanners report `not_run`/`SKIP` instead of
+  `PASS` (#102).** When no inline diagnostic/security scanner executes (or a
+  failed/warning scanner produces no parseable findings), `MERGE_GATE.json`
+  (`schema_version >= 3.2`), `report.json`, and `AI_INDEX.md` report
+  `status: "not_run"` with `effective_class: "SKIP"`, `file: null`, and no
+  phantom `INLINE_FINDINGS.sarif` link. Legacy packs with `schema_version < 3.2`
+  retain backward-compatible reader/validator support for `not_run` + `PASS`.
+- **Hunk-aware Rust inline test coverage and cross-artifact consistency (#100).**
+  Rust source files are only counted as inline-tested when added substantive lines
+  (lexed via `SourceScanner`, including multiline string expectations) actually
+  touch a verified `#[cfg(test)]` test region (excluding `#[cfg(not(test))]`),
+  with hunk-length diff tracking and hardened internal/integration test pairing
+  (`Strategy 5b`). `CONSISTENCY_CHECK.json` and `report.json` now cross-check
+  coverage ratios, `measured`, narrative claims, and malformed counters;
+  deletion-only code PRs no longer trigger false `Coverage alert` contradictions.
+  Combined with `#91`, the test-change matching fingerprint advances to
+  `source_test_change_match/rust-hunk-v7`.
+- **Consistent `-selftest` and `.sh` test classification (#91).** Shell scripts
+  (`.sh`) are classified as code while `*-selftest.*`, `*_selftest.*`, and
+  `*.selftest.*` pair case-insensitively across direct pairing, shell
+  `source`/`.` import recovery, and case-insensitive ghost-test discovery (using
+  exact `src` path-component mirroring).
+- **Optional environment variable reads ignored and requirements deduplicated
+  (#99).** `BREAKING_CHANGES.md` / `env_requirements` now distinguishes optional
+  and guarded reads from required environment variables across Rust, JS/TS,
+  Python, and Shell (including `.sh` scripts classified as code), bounding block
+  lookahead and avoiding false positives on unchanged diff context.
+- **Unresolved tracked symlinks no longer explode into unknown Rust API deltas
+  (#96).** Symlinks outside a package's bounded Cargo input closure stay in
+  diagnostics instead of multiplying across API items, while in-scope symlinks
+  record a single `SymlinkProvenance` issue under their local package owner and
+  root-level Rust modules resolve nested inline ancestors and non-root stems.
+- **RustSec infrastructure failures distinguished from vulnerabilities (#98).**
+  Advisory database fetch errors and unreadable `cargo audit` logs are separated
+  from actual `RUSTSEC-*` findings across `FAILURES_SUMMARY.md`, `PR_REVIEW.md`,
+  `report.json`, and the dashboard without letting normal `Fetching advisory
+  database` progress banners mask real plain-text vulnerabilities or break
+  plain-text `0 vulnerabilities` reporting.
+- **Net Loctree improvements and zero-delta measured baselines no longer emit
+  warnings (#92).** Measured Loctree baseline comparisons (`base_scanned_files > 0`)
+  with `regression_detected: false` pass consistently across `MERGE_GATE.json`,
+  `report.json`, `heuristics_loctree.result.json`, and `PR_REVIEW.md`, while
+  unmeasured baselines (`None` or `Some(0)`) stay `warnings` with
+  `comparison_kind: "not_available"`.
+- **SARIF `classification` and `finding_class` aligned with `AI_INDEX.md` (#97).**
+  All SARIF emitters share `sarif_base_properties`, keeping `in_diff`,
+  `classification`, and `finding_class` aligned between `INLINE_FINDINGS.sarif`
+  and `AI_INDEX.md`.
+- **Explicit unreferenced commit SHAs transported under `--remote-only
+  --no-fetch` (#95).** Full 40-character hex commit OIDs present in the caller's
+  local object store are copied locally without network access or mutating the
+  caller, while shorter hex-only branch names preserve remote ref error messages.
+- **Sanitized `--pr-url` surfaced in `AI_INDEX.md` when PR number is absent
+  (#94).** Control characters and whitespace-only `--pr-url` inputs are rejected
+  consistently across `AI_INDEX.md`, `pr-metadata.txt`, `git_meta.txt`, and
+  `RUN.json`.
+- **Commit batch topics derived from diff content instead of commit prefixes
+  (#93).** Batch summaries reuse `parse_git_path_token` for UTF-8/quoted paths,
+  cap lockfile diff weight, and require batch-wide consensus before refining a
+  topic from commit messages.
 - **Dashboard HTML sanitizer picks up the fix for RUSTSEC-2026-0533.** `ammonia`
   moves from 4.1.8 to 4.1.9, which closes a mutation XSS through embedded SVG
   and MathML in sanitized Markdown. The requirement stays on the patched 4.1
