@@ -168,27 +168,42 @@ pub(crate) fn generate_ai_index(
         if let Ok(raw) = read_to_string_within(dir, Path::new("30_context/INLINE_FINDINGS.sarif"))
             && let Ok(sarif) = serde_json::from_str::<serde_json::Value>(&raw)
         {
-            // Count emitted rows, preserving unknown/legacy classes explicitly.
-            // Origin (`classification`) is a separate axis and never a kind.
-            let mut counts = [0usize; 4];
+            // Count emitted rows along both independent axes (`properties.finding_class`
+            // for observation kind, `properties.classification` for diff origin),
+            // preserving absent/unrecognized values explicitly as `unknown`.
+            let mut class_counts = [0usize; 4];
+            let mut origin_counts = [0usize; 4];
             for row in sarif["runs"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .flat_map(|run| run["results"].as_array().into_iter().flatten())
             {
-                let index = match row["properties"]["finding_class"].as_str() {
+                let class_index = match row["properties"]["finding_class"].as_str() {
                     Some("source") => 0,
                     Some("dependency") => 1,
                     Some("general") => 2,
                     _ => 3,
                 };
-                counts[index] += 1;
+                class_counts[class_index] += 1;
+
+                let origin_index = match row["properties"]["classification"].as_str() {
+                    Some("introduced") => 0,
+                    Some("preexisting") => 1,
+                    Some("unclassified") => 2,
+                    _ => 3,
+                };
+                origin_counts[origin_index] += 1;
             }
             writeln!(
                 md,
-                "   Observation classes: {} source, {} dependency, {} general, {} unknown. Origin is reported separately by each row's `classification`.",
-                counts[0], counts[1], counts[2], counts[3]
+                "   Observation classes (`properties.finding_class`): {} source, {} dependency, {} general, {} unknown.",
+                class_counts[0], class_counts[1], class_counts[2], class_counts[3]
+            )?;
+            writeln!(
+                md,
+                "   Origin is reported separately by `properties.classification` (`properties.in_diff`): {} introduced, {} preexisting, {} unclassified, {} unknown.",
+                origin_counts[0], origin_counts[1], origin_counts[2], origin_counts[3]
             )?;
         }
     }
