@@ -260,7 +260,9 @@ parser's placeholder (for example Cargo test's `(test)` with line 0), empty
 path or nonpositive line is likewise general evidence: no SARIF region,
 `in_diff: null`, `classification: unclassified` and no dashboard file/line.
 Positive source locations outside the diff remain `source`. Pytest rows are `source` with
-`classification: unclassified`. The new property is additive; consumers must
+`classification: unclassified`. `AI_INDEX.md` summarizes both axes explicitly by
+property name (`properties.finding_class` and `properties.classification`) so
+counts and reading instructions stay unambiguous. The new property is additive; consumers must
 retain an unknown-kind fallback for legacy or future producers. These classes
 are not changes to the gate's severity, count or merge policy.
 

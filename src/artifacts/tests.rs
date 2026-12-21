@@ -10102,7 +10102,8 @@ fn reporting_prv08_index_preserves_unknown_class_for_legacy_rows() {
     let config = create_test_config(PolicyConfig::default());
     generate_ai_index(tmp.path(), &config, &[], &[], &reporting_empty_coverage()).expect("index");
     let index = std::fs::read_to_string(tmp.path().join("AI_INDEX.md")).expect("index");
-    assert!(index.contains("0 source, 0 dependency, 0 general, 2 unknown"));
+    assert!(index.contains("Observation classes (`properties.finding_class`): 0 source, 0 dependency, 0 general, 2 unknown."));
+    assert!(index.contains("Origin is reported separately by `properties.classification` (`properties.in_diff`): 1 introduced, 0 preexisting, 0 unclassified, 1 unknown."));
 }
 
 #[test]
@@ -10381,6 +10382,122 @@ fn reporting_prv08_unlocated_cargo_test_failure_remains_general_log_evidence() {
             .expect("index");
             let index = std::fs::read_to_string(tmp.path().join("AI_INDEX.md")).expect("index");
             assert!(index.contains("0 source, 0 dependency, 1 general, 0 unknown"));
+            assert!(index.contains("0 introduced, 0 preexisting, 1 unclassified, 0 unknown"));
         }
     }
+}
+
+#[test]
+fn reporting_sarif_and_ai_index_keep_class_and_origin_counts_aligned() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let context = tmp.path().join("30_context");
+    std::fs::create_dir_all(&context).expect("context dir");
+
+    let semgrep_output = "\
+┌──────────────────┐
+│ 2 Code Findings  │
+└──────────────────┘
+
+    src/changed.rs
+    ❯❱ rust.lang.security.audit.example.changed
+          Finding in changed file.
+          Details: https://sg.run/aaaa
+
+          10┆ let x = touched();
+
+    src/untouched.rs
+    ❯❱ rust.lang.security.audit.example.untouched
+          Finding in untouched file.
+          Details: https://sg.run/bbbb
+
+          20┆ let y = inherited();
+";
+    let audit = serde_json::json!({
+        "vulnerabilities": {
+            "found": true,
+            "count": 1,
+            "list": [{
+                "advisory": {
+                    "id": "RUSTSEC-2026-0001",
+                    "title": "Preexisting dependency advisory",
+                    "cvss": {"score": 7.5}
+                },
+                "package": {"name": "fixture-dep", "version": "1.0.0"},
+                "versions": {"patched": [">=1.0.1"]}
+            }]
+        },
+        "warnings": {}
+    });
+    let mut audit_check = reporting_check("Cargo audit", &audit.to_string());
+    let mut provenance = snapshot_provenance("target");
+    provenance.command = "cargo audit --json".into();
+    provenance.cwd = "/external/checked-project".into();
+    provenance.exit_code = Some(1);
+    audit_check.provenance = Some(provenance);
+
+    let checks = [
+        reporting_check("Semgrep scan", semgrep_output),
+        audit_check,
+        reporting_check(
+            "Pytest",
+            "================ FAILURES ================\n___ test_case ___\nE AssertionError: controlled\ntests/test_fixture.py:7: AssertionError\n",
+        ),
+        reporting_check("API compatibility", "API comparison unavailable"),
+    ];
+    let diffs = [reporting_diff(vec![])];
+
+    let summary =
+        generate_inline_findings(&context, &checks, &diffs, None, None).expect("inline findings");
+    assert_eq!(summary.findings_count, 5);
+
+    let sarif = reporting_sarif(tmp.path());
+    let rows = sarif["runs"][0]["results"].as_array().expect("results");
+    assert_eq!(rows.len(), 5);
+
+    let mut class_counts = [0usize; 4];
+    let mut origin_counts = [0usize; 4];
+    for row in rows {
+        let props = &row["properties"];
+        let in_diff = props["in_diff"].as_bool();
+        assert_eq!(
+            props["classification"].as_str(),
+            Some(crate::artifacts::findings::origin_classification(in_diff)),
+            "classification must always match in_diff tri-state: {props}"
+        );
+        match props["finding_class"].as_str() {
+            Some("source") => class_counts[0] += 1,
+            Some("dependency") => class_counts[1] += 1,
+            Some("general") => {
+                class_counts[2] += 1;
+                assert!(props["in_diff"].is_null());
+                assert_eq!(props["classification"], "unclassified");
+            }
+            _ => class_counts[3] += 1,
+        }
+        match props["classification"].as_str() {
+            Some("introduced") => origin_counts[0] += 1,
+            Some("preexisting") => origin_counts[1] += 1,
+            Some("unclassified") => origin_counts[2] += 1,
+            _ => origin_counts[3] += 1,
+        }
+    }
+    assert_eq!(class_counts, [3, 1, 1, 0]);
+    assert_eq!(origin_counts, [1, 2, 2, 0]);
+
+    let config = create_test_config(PolicyConfig::default());
+    generate_ai_index(
+        tmp.path(),
+        &config,
+        &diffs,
+        &checks,
+        &reporting_empty_coverage(),
+    )
+    .expect("AI index");
+    let index = std::fs::read_to_string(tmp.path().join("AI_INDEX.md")).expect("index");
+    assert!(index.contains(
+        "Observation classes (`properties.finding_class`): 3 source, 1 dependency, 1 general, 0 unknown."
+    ));
+    assert!(index.contains(
+        "Origin is reported separately by `properties.classification` (`properties.in_diff`): 1 introduced, 2 preexisting, 2 unclassified, 0 unknown."
+    ));
 }
