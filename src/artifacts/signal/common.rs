@@ -98,6 +98,26 @@ pub(crate) fn classify_review_file(path: &str) -> ReviewFileCategory {
     ReviewFileCategory::NonCode
 }
 
+/// Whether a path can carry a legacy public-API declaration.
+///
+/// The regression classifier intentionally treats `index.ts`-style barrel
+/// files as config-like because coverage does not require a matching test for a
+/// re-export-only barrel. That distinction must not erase their exports from
+/// the diff-only public API signal: a barrel is one of the most likely places
+/// for an externally callable TypeScript function to live.
+pub(crate) fn is_public_api_candidate(path: &str) -> bool {
+    matches!(classify_review_file(path), ReviewFileCategory::Code)
+        || (is_js_ts_path(path)
+            && matches!(
+                Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("index.ts" | "index.js" | "index.tsx" | "index.jsx")
+            ))
+}
+
 /// Retain only JS/TS file sections from a unified Git patch.
 ///
 /// The legacy API analyzers remain the JavaScript/TypeScript backend in 0.8,
@@ -144,13 +164,13 @@ fn flush_js_ts_section(output: &mut String, section: &str, header_paths: Option<
             if old_marker.is_some() {
                 marker_error = true;
             } else {
-                old_marker = Some(parse_patch_marker(value, "a/"));
+                old_marker = Some(parse_patch_marker(value, &header_old));
             }
         } else if let Some(value) = line.strip_prefix("+++ ").filter(|_| !in_hunk) {
             if new_marker.is_some() {
                 marker_error = true;
             } else {
-                new_marker = Some(parse_patch_marker(value, "b/"));
+                new_marker = Some(parse_patch_marker(value, &header_new));
             }
         } else if line.starts_with("new file mode ") {
             new_file = true;
@@ -327,25 +347,34 @@ fn legacy_safe_patch_path(path: &str) -> String {
 
 fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
     let mut rest = line.strip_prefix("diff --git ")?.trim_end();
-    if !rest.starts_with('"')
-        && let Some(index) = rest.rfind(" b/")
-    {
-        let old = rest[..index].trim_end();
-        let new = &rest[index + 1..];
-        return Some((
-            strip_git_side_prefix(old)?.to_owned(),
-            strip_git_side_prefix(new)?.to_owned(),
-        ));
+    if !rest.starts_with('"') {
+        for (old_prefix, separator, new_prefix) in [
+            ("a/", " b/", "b/"),
+            ("i/", " w/", "w/"),
+            ("c/", " w/", "w/"),
+            ("c/", " i/", "i/"),
+            ("c/", " c/", "c/"),
+            ("o/", " w/", "w/"),
+        ] {
+            if !rest.starts_with(old_prefix) {
+                continue;
+            }
+            if let Some(index) = rest.rfind(separator) {
+                let old = rest[..index].trim_end();
+                let new = &rest[index + 1..];
+                if new.starts_with(new_prefix) {
+                    return strip_git_side_prefixes(old, new)
+                        .map(|(old, new)| (old.to_owned(), new.to_owned()));
+                }
+            }
+        }
     }
     let old = parse_git_path_token(&mut rest)?;
     let new = parse_git_path_token(&mut rest)?;
     if !rest.trim().is_empty() {
         return None;
     }
-    Some((
-        strip_git_side_prefix(&old)?.to_owned(),
-        strip_git_side_prefix(&new)?.to_owned(),
-    ))
+    strip_git_side_prefixes(&old, &new).map(|(old, new)| (old.to_owned(), new.to_owned()))
 }
 
 /// Parse the new-side repo-relative path from a `diff --git` header.
@@ -480,7 +509,7 @@ enum PatchMarker {
     Invalid,
 }
 
-fn parse_patch_marker(value: &str, expected_prefix: &str) -> PatchMarker {
+fn parse_patch_marker(value: &str, expected_path: &str) -> PatchMarker {
     let value = value.trim_end();
     if value == "/dev/null" {
         return PatchMarker::DevNull;
@@ -500,13 +529,17 @@ fn parse_patch_marker(value: &str, expected_prefix: &str) -> PatchMarker {
         };
         path.to_owned()
     };
-    let Some(path) = path.strip_prefix(expected_prefix) else {
-        return PatchMarker::Invalid;
-    };
-    if path.is_empty() {
-        return PatchMarker::Invalid;
+    if path == expected_path {
+        return PatchMarker::Path(path);
     }
-    PatchMarker::Path(path.to_owned())
+    for prefix in ["a/", "b/", "c/", "i/", "w/", "o/"] {
+        if let Some(path) = path.strip_prefix(prefix)
+            && path == expected_path
+        {
+            return PatchMarker::Path(path.to_owned());
+        }
+    }
+    PatchMarker::Invalid
 }
 
 /// Resolve the section's effective sides without allowing hunk markers to
@@ -564,8 +597,17 @@ fn coherent_patch_paths(
     }
 }
 
-fn strip_git_side_prefix(path: &str) -> Option<&str> {
-    path.strip_prefix("a/").or_else(|| path.strip_prefix("b/"))
+fn strip_git_side_prefixes<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
+    let (old_prefix, new_prefix) = (git_side_prefix(old)?, git_side_prefix(new)?);
+    let supported_pair = matches!(
+        (old_prefix, new_prefix),
+        ("a/", "b/") | ("i/", "w/") | ("c/", "w/") | ("c/", "i/") | ("c/", "c/") | ("o/", "w/")
+    );
+    supported_pair.then_some((&old[2..], &new[2..]))
+}
+
+fn git_side_prefix(path: &str) -> Option<&str> {
+    matches!(path.get(..2), Some("a/" | "b/" | "c/" | "i/" | "w/" | "o/")).then(|| &path[..2])
 }
 
 /// Parse one Git path token, including the C-style quoted form emitted when a
@@ -699,6 +741,91 @@ pub(crate) fn is_js_ts_export_line(file: &str, trimmed: &str) -> bool {
         separated || matches!(rest.chars().next(), Some('{' | '*' | '='))
     });
     unpaired_export || js_ts_export(file, trimmed).is_some()
+}
+
+/// Returns true only for the narrow TypeScript form where one simple optional
+/// parameter is appended to an otherwise identical named export function.
+///
+/// This is a call-compatible extension for existing callers, but it does not
+/// prove semantic compatibility. Any nested type syntax, default value,
+/// rest parameter, overload, or reordering stays outside this helper and
+/// therefore keeps the existing conservative changed-signature observation.
+pub(crate) fn js_ts_added_simple_optional_trailing_parameter(before: &str, after: &str) -> bool {
+    let Some(before) = simple_named_js_ts_function_parameters(before) else {
+        return false;
+    };
+    let Some(after) = simple_named_js_ts_function_parameters(after) else {
+        return false;
+    };
+    if before.name != after.name {
+        return false;
+    }
+
+    let added = if before.params.is_empty() {
+        after.params.as_str()
+    } else {
+        let Some(added) = after
+            .params
+            .strip_prefix(&before.params)
+            .and_then(|rest| rest.strip_prefix(','))
+        else {
+            return false;
+        };
+        added
+    };
+    let Some((name, ty)) = added.split_once("?:") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.chars().all(is_js_identifier_char)
+        && !name.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && !ty.is_empty()
+        && !added.contains(['=', '.', ',', '(', ')', '[', ']', '{', '}', '<', '>'])
+        && js_ts_export_contract(before.original, JsDeclKind::Function, false)
+            == js_ts_export_contract(
+                &format!("{}({}){}", after.head, before.params, after.tail),
+                JsDeclKind::Function,
+                false,
+            )
+}
+
+struct SimpleNamedJsTsFunction<'a> {
+    original: &'a str,
+    name: String,
+    params: String,
+    head: &'a str,
+    tail: &'a str,
+}
+
+fn simple_named_js_ts_function_parameters(line: &str) -> Option<SimpleNamedJsTsFunction<'_>> {
+    let declaration = strip_js_keyword(line.trim(), "export")?;
+    let declaration = strip_js_modifiers(declaration, &["declare", "async"]);
+    let rest = strip_js_keyword(declaration, "function")?;
+    if rest.starts_with('*') {
+        return None;
+    }
+    let name: String = rest
+        .chars()
+        .take_while(|ch| is_js_identifier_char(*ch))
+        .collect();
+    if name.is_empty() || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let rest = rest[name.len()..].trim_start();
+    let params = rest.strip_prefix('(')?;
+    let close = params.find(')')?;
+    let raw_params = &params[..close];
+    if raw_params.contains(['(', ')', '[', ']', '{', '}', '<', '>']) {
+        return None;
+    }
+    let open = line.find('(')?;
+    Some(SimpleNamedJsTsFunction {
+        original: line,
+        name,
+        params: compact_js(raw_params),
+        head: &line[..open],
+        tail: &params[close + 1..],
+    })
 }
 
 /// Whether a JS/TS file may write JSX: any JavaScript file, and TypeScript as

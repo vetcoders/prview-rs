@@ -2,8 +2,9 @@
 
 use super::api_delta::{ApiArtifactView, ApiDeltaConfidence, ApiDeltaKind};
 use super::common::{
-    LegacyPatchHeader, LegacyPatchSides, ReviewFileCategory, classify_review_file,
-    is_js_ts_export_line, js_ts_export, js_ts_export_is_nested, js_ts_patch_sections,
+    LegacyPatchHeader, LegacyPatchSides, is_js_ts_export_line, is_public_api_candidate,
+    js_ts_added_simple_optional_trailing_parameter, js_ts_export, js_ts_export_is_nested,
+    js_ts_patch_sections,
 };
 use crate::owned_output::fs;
 use anyhow::Result;
@@ -944,7 +945,12 @@ fn pair_js_ts_exports(
             };
             removed_paired[r_index] = true;
             added_used[a_index] = true;
-            if !require_equal_contract {
+            if !require_equal_contract
+                && !js_ts_added_simple_optional_trailing_parameter(
+                    &removed[r_index].1,
+                    &added[a_index].1,
+                )
+            {
                 findings.push(BreakingFinding {
                     file: r_file.clone(),
                     kind: BreakingKind::ChangedSignature {
@@ -1496,7 +1502,7 @@ fn emit_decl(
 }
 
 fn should_scan_for_breaking_changes(path: &str) -> bool {
-    matches!(classify_review_file(path), ReviewFileCategory::Code)
+    is_public_api_candidate(path)
 }
 
 /// Has this (possibly partial) public declaration reached its end?
