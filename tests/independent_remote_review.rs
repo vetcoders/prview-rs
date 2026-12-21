@@ -273,3 +273,284 @@ exec "$PRVIEW_TEST_REAL_GIT" "$@"
     assert!(patch.contains("+target"));
     assert!(!patch.contains("parallel"));
 }
+
+#[test]
+fn remote_only_no_fetch_reviews_unreferenced_target_and_base_shas_without_touching_caller() {
+    let parent = tempfile::tempdir().unwrap();
+    let (caller, _foreign) = fixture(parent.path());
+
+    // Create two unreferenced commits in the caller's object store (neither is
+    // reachable from any branch, tag, or HEAD) and configure a failing origin
+    // upload-pack to prove --no-fetch never reaches out to origin.
+    let source = git2::Repository::open(&caller).unwrap();
+    let main_commit = source
+        .find_reference("refs/heads/main")
+        .unwrap()
+        .peel_to_commit()
+        .unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+
+    let base_blob = source.blob(b"unreferenced base content\n").unwrap();
+    let mut base_builder = source
+        .treebuilder(Some(&main_commit.tree().unwrap()))
+        .unwrap();
+    base_builder
+        .insert("source.txt", base_blob, 0o100644)
+        .unwrap();
+    let base_tree = source.find_tree(base_builder.write().unwrap()).unwrap();
+    let unref_base = source
+        .commit(
+            None,
+            &sig,
+            &sig,
+            "unreferenced base",
+            &base_tree,
+            &[&main_commit],
+        )
+        .unwrap();
+
+    let target_blob = source.blob(b"unreferenced target content\n").unwrap();
+    let mut target_builder = source.treebuilder(Some(&base_tree)).unwrap();
+    target_builder
+        .insert("source.txt", target_blob, 0o100644)
+        .unwrap();
+    target_builder
+        .insert("unref-only.txt", target_blob, 0o100644)
+        .unwrap();
+    let target_tree = source.find_tree(target_builder.write().unwrap()).unwrap();
+    let unref_base_commit = source.find_commit(unref_base).unwrap();
+    let unref_target = source
+        .commit(
+            None,
+            &sig,
+            &sig,
+            "unreferenced target",
+            &target_tree,
+            &[&unref_base_commit],
+        )
+        .unwrap();
+
+    let trap_marker = parent.path().join("origin-network-used");
+    let trap_uploadpack = parent.path().join("trap-upload-pack");
+    fs::write(
+        &trap_uploadpack,
+        format!(
+            "#!/bin/sh\nprintf x >> '{}'\nexit 42\n",
+            trap_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&trap_uploadpack, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &caller,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!(
+                "file://{}",
+                parent.path().join("missing-upstream.git").display()
+            ),
+        ],
+    );
+    git(
+        &caller,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            trap_uploadpack.to_str().unwrap(),
+        ],
+    );
+
+    let head_before = fs::read(caller.join(".git/HEAD")).unwrap();
+    let index_before = fs::read(caller.join(".git/index")).unwrap();
+    let config_before = fs::read(caller.join(".git/config")).unwrap();
+    let refs_before = git(&caller, &["show-ref"]);
+    let status_before = git(&caller, &["status", "--porcelain"]);
+
+    // 1. Unreferenced target SHA vs remote-tracking `main` base.
+    let pack_vs_main = parent.path().join("pack-vs-main");
+    let mut cmd_vs_main = Command::new(assert_cmd::cargo::cargo_bin!("prview"));
+    cmd_vs_main
+        .current_dir(&caller)
+        .env("PRVIEW_HOME", parent.path().join("home"))
+        .args([
+            "--allow-project-execution",
+            &unref_target.to_string(),
+            "main",
+            "--remote-only",
+            "--no-fetch",
+            "--no-cache",
+            "--skip-security",
+            "--no-zip",
+            "--no-dashboard",
+            "--profile",
+            "generic",
+            "--no-color",
+            "--deadline",
+            "30s",
+            "--output-dir",
+        ])
+        .arg(&pack_vs_main);
+    cmd_vs_main.assert().success();
+    let patch_vs_main = fs::read_to_string(pack_vs_main.join("10_diff/full.patch")).unwrap();
+    assert!(patch_vs_main.contains("+unreferenced target content"));
+    assert!(patch_vs_main.contains("unref-only.txt"));
+
+    // 2. Unreferenced target SHA vs unreferenced base SHA.
+    let pack_vs_unref_base = parent.path().join("pack-vs-unref-base");
+    let mut cmd_vs_unref = Command::new(assert_cmd::cargo::cargo_bin!("prview"));
+    cmd_vs_unref
+        .current_dir(&caller)
+        .env("PRVIEW_HOME", parent.path().join("home"))
+        .args([
+            "--allow-project-execution",
+            &unref_target.to_string(),
+            &unref_base.to_string(),
+            "--remote-only",
+            "--no-fetch",
+            "--no-cache",
+            "--skip-security",
+            "--no-zip",
+            "--no-dashboard",
+            "--profile",
+            "generic",
+            "--no-color",
+            "--deadline",
+            "30s",
+            "--output-dir",
+        ])
+        .arg(&pack_vs_unref_base);
+    cmd_vs_unref.assert().success();
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(pack_vs_unref_base.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["diff"]["stats"]["files_changed"], 2);
+    let patch_vs_unref = fs::read_to_string(pack_vs_unref_base.join("10_diff/full.patch")).unwrap();
+    assert!(patch_vs_unref.contains("-unreferenced base content"));
+    assert!(patch_vs_unref.contains("+unreferenced target content"));
+
+    assert!(
+        !trap_marker.exists(),
+        "--no-fetch must never contact origin"
+    );
+    assert_eq!(fs::read(caller.join(".git/HEAD")).unwrap(), head_before);
+    assert_eq!(fs::read(caller.join(".git/index")).unwrap(), index_before);
+    assert_eq!(fs::read(caller.join(".git/config")).unwrap(), config_before);
+    assert_eq!(git(&caller, &["show-ref"]), refs_before);
+    assert_eq!(git(&caller, &["status", "--porcelain"]), status_before);
+}
+
+#[test]
+fn remote_only_no_fetch_rejects_missing_target_sha_without_network_fetch() {
+    let parent = tempfile::tempdir().unwrap();
+    let (caller, _foreign) = fixture(parent.path());
+    let trap_marker = parent.path().join("origin-network-used");
+    let trap_uploadpack = parent.path().join("trap-upload-pack");
+    fs::write(
+        &trap_uploadpack,
+        format!(
+            "#!/bin/sh\nprintf x >> '{}'\nexit 42\n",
+            trap_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&trap_uploadpack, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &caller,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!(
+                "file://{}",
+                parent.path().join("missing-upstream.git").display()
+            ),
+        ],
+    );
+    git(
+        &caller,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            trap_uploadpack.to_str().unwrap(),
+        ],
+    );
+
+    let missing_sha = "1111111111111111111111111111111111111111";
+    let pack = parent.path().join("pack-missing");
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("prview"));
+    cmd.current_dir(&caller)
+        .env("PRVIEW_HOME", parent.path().join("home"))
+        .args([
+            "--allow-project-execution",
+            missing_sha,
+            "main",
+            "--remote-only",
+            "--no-fetch",
+            "--no-cache",
+            "--skip-security",
+            "--no-zip",
+            "--no-dashboard",
+            "--profile",
+            "generic",
+            "--no-color",
+            "--deadline",
+            "30s",
+            "--output-dir",
+        ])
+        .arg(&pack);
+    let output = cmd.output().unwrap();
+    assert!(!output.status.success(), "missing SHA must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(missing_sha),
+        "expected explicit error mentioning {missing_sha}, got: {stderr}"
+    );
+    assert!(!pack.exists(), "failed run must not publish a pack");
+    assert!(
+        !trap_marker.exists(),
+        "--no-fetch must never contact origin"
+    );
+}
+
+#[test]
+fn remote_only_no_fetch_preserves_remote_ref_error_for_missing_hex_only_branch() {
+    let parent = tempfile::tempdir().unwrap();
+    let (caller, _foreign) = fixture(parent.path());
+    let pack = parent.path().join("pack-hex-branch");
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("prview"));
+    cmd.current_dir(&caller)
+        .env("PRVIEW_HOME", parent.path().join("home"))
+        .args([
+            "--allow-project-execution",
+            "topic",
+            "deadbeef",
+            "--remote-only",
+            "--no-fetch",
+            "--no-cache",
+            "--skip-security",
+            "--no-zip",
+            "--no-dashboard",
+            "--profile",
+            "generic",
+            "--no-color",
+            "--deadline",
+            "30s",
+            "--output-dir",
+        ])
+        .arg(&pack);
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Could not resolve remote ref: origin/deadbeef"),
+        "expected original remote ref resolution error on stderr, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("ref 'deadbeef' does not point to a commit"),
+        "hex-only branch name must not be misclassified as a full OID: {stderr}"
+    );
+    assert!(
+        !stderr.contains("is not a full commit object id"),
+        "hex-only branch name must not enter explicit OID resolution: {stderr}"
+    );
+}

@@ -1515,7 +1515,10 @@ quality, policy, and permission axes beside that explanation.
   locations for Cargo audit advisories, and the combined check log for general
   evidence. Structured test failures without a real file/positive line also
   remain general log evidence, with unknown origin and no fabricated source
-  line. `AI_INDEX.md` reports counts from the emitted rows.
+  line. `AI_INDEX.md` reports counts from the emitted rows for both
+  `properties.finding_class` (`source`, `dependency`, `general`, `unknown`) and
+  `properties.classification` (`introduced`, `preexisting`, `unclassified`,
+  `unknown`).
 - In Rust runs, `PR_REVIEW.md` and `FAILURES_SUMMARY.md` can surface dependency paths to vulnerable crates based on `30_context/cargo-tree.txt`.
 - `10_diff/per-commit-diffs/00-SUMMARY.md` carries both the batching and thematic batch labels.
 - `20_quality/coverage-delta.txt` is a heuristic; for Rust it drops DELETED files in favor of disk searches for orphaned tests (raising an `ORPHANED_TEST_DETECTED` flag). Inline `#[cfg(test)]` modules are handled silently, without false alarms.
