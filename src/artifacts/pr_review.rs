@@ -972,6 +972,7 @@ mod api_evidence_tests {
                 unknown: 1,
             },
             findings: vec![],
+            diagnostics: vec![],
         };
         append_api_evidence(dir.path(), &breaking_evidence(&[], Some(&view), true)).unwrap();
         super::super::review_html::generate_review_summary(dir.path(), &[]).unwrap();

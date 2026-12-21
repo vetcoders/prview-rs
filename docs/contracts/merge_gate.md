@@ -610,11 +610,15 @@ revision. Same-name crate packages aggregate their digests before any
 package's proofs are collected. Application strings resembling build watch
 records do not enlarge that scope. A file outside the scope that a build script
 or proc macro reads without a literal declaration is not bound. Unresolved
-manifest/config Cargo source replacement, a stale same-name local lock entry,
-or a tracked symlink (including an overlay
-typechange to symlink) keeps the digest non-neutralizable. Additive derive
-unknowns do not suppress confirmed changes to their annotated input item; they
-cover only generated output.
+manifest/config Cargo source replacement or a stale same-name local lock entry
+keeps the digest non-neutralizable. Unresolved tracked symlinks are scoped and
+reported once instead of multiplying across every macro or opaque-return item:
+symlinks inside a package's bounded Cargo inputs emit one non-neutralizable
+`SymlinkProvenance` unknown per snapshot side without blocking pairing of real
+API deltas, while symlinks outside Rust/Cargo inputs are skipped and recorded
+once in the optional `diagnostics` array without inflating `unknown`, SARIF, or
+review signals. Additive derive unknowns do not suppress confirmed changes to
+their annotated input item; they cover only generated output.
 
 `CfgPredicate` evidence for a custom cfg leaf may include
 `cfg-authority-digest:sha256:<digest>` when an active revision-backed build

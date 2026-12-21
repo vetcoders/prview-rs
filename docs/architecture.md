@@ -3543,10 +3543,18 @@ a finite superset of the module directories rustc may use. Anything the model
 cannot bound widens that package back to the whole revision: a non-literal
 include argument, an include or `#[path]` inside `macro_rules!`/`quote!`, a
 `#[path]` escaping an included source, a source that does not lex, an
-unresolvable path-dependency graph, a Cargo source override, or a tracked
-symlink. Snapshot-wide preconditions still fail every package alike, a package
-at the repository root keeps the whole revision, and a crate name shared by
-several packages binds all of them. Same-name package digests are aggregated
+unresolvable path-dependency graph, or a Cargo source override. Snapshot-wide
+lock and source-override preconditions still fail every package alike, a package
+at the repository root bounds its standard Cargo directories (`src/`, `tests/`,
+`benches/`, `examples/`), `build.rs`, declared targets, literal includes, and
+Cargo authority files instead of sweeping unrelated root directories, and a
+crate name shared by several packages binds all of them. Unresolved tracked
+symlinks are reported once per symlink rather than tainting every per-item
+macro or opaque-return digest: symlinks inside a package's bounded Cargo inputs
+emit a single `SymlinkProvenance` unknown per snapshot side without blocking
+pairing of unrelated items, while symlinks outside Rust/Cargo inputs (such as
+agent skill links) are recorded once in `diagnostics` without inflating
+`unknown` counts, SARIF, or review signals. Same-name package digests are aggregated
 before any crate root is walked, so even the first package's evidence binds
 later packages' inputs. An unloadable root cannot erase another package's
 aggregate. Ordinary application strings that resemble `rerun-if-changed`
