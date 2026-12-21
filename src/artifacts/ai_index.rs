@@ -46,9 +46,7 @@ pub(crate) fn generate_ai_index(
     writeln!(
         md,
         "- PR: {}",
-        config
-            .pr_number
-            .map_or("n/a".to_string(), |n| n.to_string())
+        pr_display(config.pr_number, config.pr_url.as_deref())
     )?;
     writeln!(md, "- Base: {}", base_ref_display(base, base_sha))?;
     writeln!(md, "- Head: `{}`", target)?;
@@ -281,6 +279,42 @@ pub(crate) fn generate_ai_index(
 
     fs::write(dir.join("AI_INDEX.md"), md)?;
     Ok(())
+}
+
+/// Normalize and validate a PR URL for single-line text and Markdown outputs.
+///
+/// Trims leading and trailing whitespace (including trailing `\r`/`\n`) and
+/// rejects values that are empty or contain embedded control characters
+/// (`char::is_control`) or Unicode line/paragraph separators (`\u{2028}`,
+/// `\u{2029}`). This prevents line or heading injection into `AI_INDEX.md`,
+/// `pr-metadata.txt`, and `git_meta.txt`, and keeps whitespace-only values
+/// consistently normalized to `None`.
+pub(crate) fn sanitize_pr_url(pr_url: Option<&str>) -> Option<&str> {
+    let trimmed = pr_url?.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Format the `- PR:` header line from `pr_number` and `pr_url`.
+///
+/// Reviewing a local SHA with `--pr-url` populates `pr_url` without a
+/// `pr_number`, so showing `pr_url` prevents `AI_INDEX.md` from falling back
+/// to `PR: n/a` while keeping the displayed URL aligned with `pr-metadata.txt`.
+pub(crate) fn pr_display(pr_number: Option<u64>, pr_url: Option<&str>) -> String {
+    let pr_url = sanitize_pr_url(pr_url);
+    match (pr_number, pr_url) {
+        (Some(num), Some(url)) => format!("{num} ({url})"),
+        (Some(num), None) => num.to_string(),
+        (None, Some(url)) => url.to_string(),
+        (None, None) => "n/a".to_string(),
+    }
 }
 
 pub(crate) fn short_or_empty(sha: &str) -> &str {

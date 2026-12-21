@@ -5671,6 +5671,233 @@ fn generate_ai_index_writes_reading_order_and_verdict() {
 }
 
 #[test]
+fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range() {
+    use crate::git::DiffStats;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "deadbeef1234567890abcdef".to_string(),
+        base_commit_id: "11112222333344445555".to_string(),
+        target_commit_id: "deadbeef1234567890abcdef".to_string(),
+        files: vec![],
+        stats: DiffStats {
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            copied: 0,
+        },
+        commits: vec![],
+    }];
+    let coverage = CoverageDelta {
+        total_source: 0,
+        covered_count: 0,
+        pct: None,
+        uncovered: vec![],
+        covered: vec![],
+        non_code_count: 0,
+        ghost_tests: vec![],
+    };
+
+    let url = "https://github.com/vetcoders/prview-rs/pull/86";
+    let cases = [
+        (None, Some(url), format!("- PR: {url}")),
+        (Some(86), None, "- PR: 86".to_string()),
+        (Some(86), Some(url), format!("- PR: 86 ({url})")),
+        (None, None, "- PR: n/a".to_string()),
+        (None, Some("   "), "- PR: n/a".to_string()),
+        (Some(86), Some(""), "- PR: 86".to_string()),
+    ];
+
+    for (pr_number, pr_url, expected_pr_line) in cases {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.pr_number = pr_number;
+        config.pr_url = pr_url.map(str::to_string);
+
+        generate_ai_index(out, &config, &diffs, &[], &coverage).expect("ai index");
+        let index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md");
+
+        let pr_line = index
+            .lines()
+            .find(|line| line.starts_with("- PR:"))
+            .expect("AI_INDEX.md must include a - PR: line");
+        assert_eq!(pr_line, expected_pr_line);
+        if pr_url.is_some_and(|raw| !raw.trim().is_empty()) {
+            assert_ne!(pr_line, "- PR: n/a");
+        }
+        assert!(index.contains("- Base: `main` (`111122223333`)"));
+        assert!(index.contains("- Head: `deadbeef1234567890abcdef`"));
+        assert!(index.contains("- Reviewed range: `111122223333`...`deadbeef1234`"));
+    }
+}
+
+#[test]
+fn ai_index_sanitize_pr_url_handles_valid_whitespace_and_control_chars() {
+    let clean = "https://github.com/vetcoders/prview-rs/pull/94";
+
+    // Positive cases: clean URL and surrounding whitespace / trailing newline.
+    assert_eq!(sanitize_pr_url(Some(clean)), Some(clean));
+    assert_eq!(
+        sanitize_pr_url(Some(&format!("  {clean}\r\n"))),
+        Some(clean)
+    );
+    assert_eq!(pr_display(None, Some(&format!(" {clean}\n"))), clean);
+    assert_eq!(
+        pr_display(Some(94), Some(&format!("  {clean}  "))),
+        format!("94 ({clean})")
+    );
+
+    // Negative cases: empty, whitespace-only, embedded CR/LF, NUL, ESC, tab,
+    // DEL, C1 controls, and Unicode line/paragraph separators.
+    let rejected = [
+        "",
+        "   ",
+        "\t\r\n  ",
+        "https://github.com/vetcoders/prview-rs/pull/94\n## Injected",
+        "https://github.com/vetcoders/prview-rs/pull/94\rHEAD: fake (0000)",
+        "https://github.com/vetcoders/prview-rs/pull/94\r\nBASE: fake",
+        "https://github.com/vetcoders/prview-rs/pull/94\x00",
+        "\x1b[31mhttps://github.com/vetcoders/prview-rs/pull/94",
+        "https://github.com/vetcoders/prview-rs/pull/94\tmore",
+        "https://github.com/vetcoders/prview-rs/pull/94\x7f",
+        "https://github.com/vetcoders/prview-rs/pull/94\u{0085}next",
+        "https://github.com/vetcoders/prview-rs/pull/94\u{2028}injected",
+        "https://github.com/vetcoders/prview-rs/pull/94\u{2029}injected",
+    ];
+
+    assert_eq!(sanitize_pr_url(None), None);
+    for raw in rejected {
+        assert_eq!(
+            sanitize_pr_url(Some(raw)),
+            None,
+            "expected pr_url {raw:?} to be rejected"
+        );
+        assert_eq!(
+            pr_display(None, Some(raw)),
+            "n/a",
+            "expected pr_display without number to fall back to n/a for {raw:?}"
+        );
+        assert_eq!(
+            pr_display(Some(94), Some(raw)),
+            "94",
+            "expected pr_display with number to drop tainted url {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn ai_index_and_pr_metadata_sanitize_pr_url_consistently() {
+    use crate::git::DiffStats;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let diffs = vec![Diff {
+        base: "main".to_string(),
+        target: "deadbeef1234567890abcdef".to_string(),
+        base_commit_id: "11112222333344445555".to_string(),
+        target_commit_id: "deadbeef1234567890abcdef".to_string(),
+        files: vec![],
+        stats: DiffStats {
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            copied: 0,
+        },
+        commits: vec![],
+    }];
+    let coverage = CoverageDelta {
+        total_source: 0,
+        covered_count: 0,
+        pct: None,
+        uncovered: vec![],
+        covered: vec![],
+        non_code_count: 0,
+        ghost_tests: vec![],
+    };
+    let resolved_target = ResolvedRef {
+        name: "deadbeef1234567890abcdef".to_string(),
+        commit_id: "deadbeef1234567890abcdef".to_string(),
+        is_remote: false,
+    };
+    let resolved_bases = vec![ResolvedRef {
+        name: "main".to_string(),
+        commit_id: "11112222333344445555".to_string(),
+        is_remote: false,
+    }];
+
+    let clean = "https://github.com/vetcoders/prview-rs/pull/94";
+    let cases: &[(&str, Option<&str>)] = &[
+        (
+            "  https://github.com/vetcoders/prview-rs/pull/94\r\n",
+            Some(clean),
+        ),
+        ("   ", None),
+        ("\t\n\r", None),
+        (
+            "https://github.com/vetcoders/prview-rs/pull/94\n## Injected\nHEAD: fake (0000)",
+            None,
+        ),
+        (
+            "https://github.com/vetcoders/prview-rs/pull/94\rBASE: fake",
+            None,
+        ),
+        (
+            "https://github.com/vetcoders/prview-rs/pull/94\x00evil",
+            None,
+        ),
+    ];
+
+    for (raw_url, expected) in cases {
+        let mut config = create_test_config(PolicyConfig::default());
+        config.pr_number = None;
+        config.pr_url = Some((*raw_url).to_string());
+
+        generate_ai_index(out, &config, &diffs, &[], &coverage).expect("ai index");
+        generate_metadata(out, &config, &diffs, &[], &resolved_target).expect("pr-metadata");
+        generate_git_meta(out, &config, &resolved_target, &resolved_bases).expect("git_meta");
+
+        let index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md");
+        let metadata =
+            std::fs::read_to_string(out.join("pr-metadata.txt")).expect("pr-metadata.txt");
+        let git_meta = std::fs::read_to_string(out.join("git_meta.txt")).expect("git_meta.txt");
+
+        let pr_line = index
+            .lines()
+            .find(|line| line.starts_with("- PR:"))
+            .expect("AI_INDEX.md must contain - PR:");
+        let metadata_pr_line = metadata
+            .lines()
+            .find(|line| line.starts_with("PR_URL:"))
+            .expect("pr-metadata.txt must contain PR_URL:");
+
+        match expected {
+            Some(expected_url) => {
+                assert_eq!(pr_line, format!("- PR: {expected_url}"));
+                assert_eq!(metadata_pr_line, format!("PR_URL: {expected_url}"));
+                assert!(
+                    git_meta
+                        .lines()
+                        .any(|line| line == format!("pr_url: {expected_url}"))
+                );
+            }
+            None => {
+                assert_eq!(pr_line, "- PR: n/a");
+                assert_eq!(metadata_pr_line, "PR_URL: n/a");
+                assert!(!git_meta.lines().any(|line| line.starts_with("pr_url:")));
+            }
+        }
+
+        for content in [&index, &metadata, &git_meta] {
+            assert!(!content.contains("## Injected"));
+            assert!(!content.contains("HEAD: fake"));
+            assert!(!content.contains("BASE: fake"));
+            assert!(!content.contains('\x00'));
+        }
+    }
+}
+
+#[test]
 fn standard_review_html_is_generated_from_pack_markdown() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tmp.path();
