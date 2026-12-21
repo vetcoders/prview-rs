@@ -67,6 +67,8 @@ pub(crate) fn env_dialect_for_path(path: &str) -> Option<EnvDialect> {
                 Some(EnvDialect::JsTs)
             } else if lower.ends_with(".py") {
                 Some(EnvDialect::Python)
+            } else if is_shell_script_path(path) {
+                Some(EnvDialect::Shell)
             } else {
                 Some(EnvDialect::OtherCode)
             }
