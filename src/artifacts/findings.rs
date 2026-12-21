@@ -1255,10 +1255,7 @@ pub(super) fn is_pathish_candidate(candidate: &str) -> bool {
     const CODE_CHARS: &[char] = &[
         '{', '}', '"', '=', '(', ')', ';', ',', '\'', '`', '*', '<', '>', '[', ']',
     ];
-    if candidate.contains(CODE_CHARS) || candidate.chars().any(char::is_whitespace) {
-        return false;
-    }
-    true
+    !(candidate.contains(CODE_CHARS) || candidate.chars().any(char::is_whitespace))
 }
 
 /// Does `candidate` (the text before a `:line:` token in Pytest output) name a
