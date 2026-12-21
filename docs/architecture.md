@@ -2946,8 +2946,9 @@ Cargo audit advisories are dependency observations, parsed/extracted source
 locations with a nonempty, non-placeholder path and a positive line are source
 observations. Unlocated generic or structured results are general observations
 pointing at the check log, with unknown origin and no fabricated source region. That axis is independent of diff-origin `classification`;
-the AI index counts emitted result rows rather than inferring kind from origin
-or title text. PR narrative categorization uses the shared commit classifier,
+the AI index counts emitted result rows across both `properties.finding_class`
+and `properties.classification` rather than inferring kind from origin or title
+text. PR narrative categorization uses the shared commit classifier,
 which accepts one bounded optional agent prefix and retains original titles.
 
 The default run generates one HTML entry point, `dashboard.html`.
@@ -3542,10 +3543,18 @@ a finite superset of the module directories rustc may use. Anything the model
 cannot bound widens that package back to the whole revision: a non-literal
 include argument, an include or `#[path]` inside `macro_rules!`/`quote!`, a
 `#[path]` escaping an included source, a source that does not lex, an
-unresolvable path-dependency graph, a Cargo source override, or a tracked
-symlink. Snapshot-wide preconditions still fail every package alike, a package
-at the repository root keeps the whole revision, and a crate name shared by
-several packages binds all of them. Same-name package digests are aggregated
+unresolvable path-dependency graph, or a Cargo source override. Snapshot-wide
+lock and source-override preconditions still fail every package alike, a package
+at the repository root bounds its standard Cargo directories (`src/`, `tests/`,
+`benches/`, `examples/`), `build.rs`, declared targets, literal includes, and
+Cargo authority files instead of sweeping unrelated root directories, and a
+crate name shared by several packages binds all of them. Unresolved tracked
+symlinks are reported once per symlink rather than tainting every per-item
+macro or opaque-return digest: symlinks inside a package's bounded Cargo inputs
+emit a single `SymlinkProvenance` unknown per snapshot side without blocking
+pairing of unrelated items, while symlinks outside Rust/Cargo inputs (such as
+agent skill links) are recorded once in `diagnostics` without inflating
+`unknown` counts, SARIF, or review signals. Same-name package digests are aggregated
 before any crate root is walked, so even the first package's evidence binds
 later packages' inputs. An unloadable root cannot erase another package's
 aggregate. Ordinary application strings that resemble `rerun-if-changed`
@@ -3906,16 +3915,23 @@ Types and functions used across multiple signal modules:
   error/warning lines (with +/- 2 lines of context) from failed check outputs.
   Compilation noise (`Compiling`, `Downloading`, `Updating`) is filtered out.
 
-#### signal/breaking.rs — breaking changes detection
+#### signal/breaking.rs & signal/env_requirements.rs — breaking changes & env requirements
 
 Legacy diff scan retained only for JavaScript/TypeScript API changes and the
-separate non-API Rust environment-requirement signal:
+separate non-API environment-requirement signal across code and shell scripts:
 
 - `BreakingRisk` enum (`High`, `Medium`, `Low`) — publicness heuristic based on file path depth and barrel/re-export file detection
 - `BreakingFinding` struct with `BreakingKind` (`RemovedSymbol`, `RelocatedSymbol`, `ChangedSignature`, `NewEnvRequirement`)
 - `analyze_js_ts_breaking_changes(patches)` — legacy API facts after structural JS/TS-only filtering
-- `analyze_rust_env_requirements(patches)` — added-line env markers only; cannot emit Rust API facts
+- `analyze_rust_env_requirements(patches)` — added-line Rust env requirements only; cannot emit Rust API facts
+- `analyze_non_js_non_rust_env_requirements(patches)` — added-line env requirements for Python, shell scripts, and other code languages
+- `deduplicate_env_requirements(findings)` — deduplicates `NewEnvRequirement` findings by variable name across the diff while preserving the highest risk level
 - `write_breaking_changes_with_api(...)` — writes lossless Rust JSON and the compatible Markdown view
+
+Environment-requirement semantics (`signal/env_requirements.rs`):
+- Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
+- Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
+- Repeated references to the same variable across lines, hunks, files, or languages are deduplicated to a single `NewEnvRequirement` finding.
 
 Production Rust public symbols no longer enter this diff-only API analyzer.
 JS/TS `export` removals/signature changes remain here. Rust env requirements are
@@ -4440,9 +4456,14 @@ Requested mode, cached evidence, fresh execution, runtime skips and errors stay
 separate. The public CLI JSON and regression Rust structs keep their shapes.
 
 `artifacts::evidence_scope` describes source/test-change matching, counts weak
-associations and explains Loctree whole-repository warnings. Loctree's comparison
-is a net count delta, not a set-identity comparison: zero never clears warnings.
-The same pure projections feed gate/report/RUN and the narrative warning.
+associations and explains Loctree whole-repository scope and net count deltas
+(`finding_identities_compared: false`, not a set-identity comparison). When a
+measured baseline comparison reports `regression_detected: false` (net
+improvement or no count increase), `heuristics_loctree` emits `passed`/`PASS`
+and records the uncompared-identities note explicitly instead of flagging a
+warning; measured metric regressions (`regression_detected: true`) and
+uncompared runs with dead exports or cycles still warn. The same pure projections
+feed gate/report/RUN, `heuristics_loctree.result.json`, and narrative warnings.
 
 `artifacts::history` loads the previous metric and its report path/run ID once;
 its original review-range and run-freshness metadata travel to report/RUN under
@@ -4460,12 +4481,17 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/xctest-v5` definition classifies Swift source extensions
-case-insensitively and strips the CamelCase `Tests` suffix only for Swift
-matching, so `FooTests.SWIFT` can pair with `Foo.SwIfT`.
-It preserves the existing confidence rules: a stem match across different
-modules remains low confidence. Previous v2/v3/v4 metrics retain their provenance
-but are not compared to v5. Otherwise
+`source_test_change_match/rust-hunk-v7` definition adds `.sh` scripts to source
+code classification, recognizes `-selftest`/`_selftest`/`.selftest` test stem
+suffixes (and pairs `*-selftest.*`/`*_selftest.*`/`*.selftest.*` with their source files),
+requires changed Rust inline test hunks for inline `#[cfg(test)]` recovery
+(untouched pre-existing inline test modules no longer inflate coverage), pairs
+Rust module roots (`lib.rs`, `main.rs`, `mod.rs`) with internal `tests/*.rs`
+modules and same-crate integration tests via crate/symbol evidence, and
+preserves Swift's case-insensitive extension classification and CamelCase `Tests`
+matching. It preserves the existing confidence rules: a stem match across
+different modules remains low confidence. Previous v2/v3/v4/v5/v6 (`selftest-v6`,
+`rust-hunk-v6`) metrics retain their provenance but are not compared to v7. Otherwise
 `comparison_status` is `not_comparable` (fingerprint missing or different, the
 previous run recorded another or no `meta.repo.full_name`, or either side has
 no measured ratio: a count-only previous record or a current run without
@@ -4487,7 +4513,8 @@ matching, not an execution-based line or branch coverage measurement:
 - `CoverageDelta` struct — legacy wrapper with `from_signal()` conversion
 - `CoverageFile` struct — a single changed source file with its matched test files and matching state
 - `CoveragePair` struct — a matched (source file, test file) pair with the match strategy used
-- `compute_coverage_signal(diffs, repo_root, repo)` — the canonical computation function
+- `compute_coverage_signal_with_patches(diffs, repo_root, repo, patch_texts)` — the canonical computation function used during pack generation with pre-indexed unified diffs
+- `compute_coverage_signal(diffs, repo_root, repo)` — thin public wrapper delegating with empty `patch_texts` (resolves per-file diffs via libgit2)
 - `generate_coverage_delta(dir, signal)` — renders `coverage-delta.txt` from a pre-computed signal
 - `format_coverage_pct(Option<u32>)` — the one renderer for the percentage; `None` becomes `not measured`
 
@@ -4539,14 +4566,22 @@ C/C++ (including headers), and Java/Kotlin each form a compatible family.
 Unrelated languages such as JavaScript and Rust cannot match each other:
 
 - High confidence: normalized source/test names in the corresponding module or
-  mirrored test path. Test suffixes include `_test`, `_tests`, `.test`, `.spec`
-  and the `test_` prefix. A real inline Rust test at the target revision is also
-  high-confidence evidence; a test-only helper or import alone is insufficient.
+  mirrored test path. Test suffixes include `_test`, `_tests`, `.test`, `.spec`,
+  `-selftest`, `_selftest`, `.selftest` and the `test_` prefix. For Rust inline
+  `#[cfg(test)]` modules and standalone `#[test]` functions, high-confidence
+  recovery requires added substantive lines in the diff inside a verified inline
+  test block (untouched pre-existing `#[cfg(test)]` modules and test-only helpers
+  or imports without a real `#[test]` attribute are excluded).
 - Medium confidence: an explicit import of the source module in a test file
-  read from the target revision.
-- Low confidence: matching stems outside the corresponding module, or keyword
+  read from the target revision, or internal Rust module tests
+  (`<dir>/tests.rs` / `<dir>/tests/*.rs`) paired with a changed module root
+  (`lib.rs`, `main.rs`, `mod.rs`) that imports via `crate::`/`super::` with
+  symbol or external `mod tests;` evidence.
+- Low confidence: matching stems outside the corresponding module, keyword
   recovery requiring the source stem and at least two source path segments in
-  the test name.
+  the test name, or same-crate Rust integration tests (`<crate>/tests/**/*.rs`)
+  referencing the crate's `Cargo.toml` identifier and a symbol declared in the
+  changed source file (heuristic only; does not prove execution coverage).
 
 A nearby `tests.rs` or tests directory does not by itself match every source
 in that directory. Test files are excluded from the evaluated source count.
@@ -4555,17 +4590,18 @@ Test files are recognised by one shared rule set, `regression::tests::is_test_fi
 which every consumer reads (report `diff.files` categories, dashboard filters,
 this matching, risk/breaking/perf signals and the regression analysis): the
 `tests/`, `test/`, `__tests__/`, `e2e/`, `spec/`, `__mocks__/`, `__fixtures__/`
-directory markers, the `_test`/`_tests`/`.test`/`_spec`/`.spec` stem suffixes,
-the `test_` basename prefix, a bare `tests`/`test` stem, and the Swift XCTest
-convention: a `.swift` file inside a `<Target>Tests/` directory or named
-`SomethingTests.swift`. `Tests` is a CamelCase word boundary there, so
+directory markers, the `_test`/`_tests`/`.test`/`_spec`/`.spec`/`-selftest`/`_selftest`/`.selftest`
+stem suffixes, the `test_` basename prefix, a bare `tests`/`test` stem, and the
+Swift XCTest convention: a `.swift` file inside a `<Target>Tests/` directory or
+named `SomethingTests.swift`. `Tests` is a CamelCase word boundary there, so
 `Protests.swift` is not a test; and the XCTest rule is Swift-only, so a README
 or JSON fixture inside the test target stays non-code. The boundary is a plain
 suffix check, so a domain name ending in `Tests` (`BloodTests.swift`, a
 `LabTests/` feature folder) is classified as a test as well; Objective-C XCTest
-files are not covered. The 184-path reference
-fixture `tests/fixtures/review_file_paths/codescribe_pr225.paths` pins the
-corrected classification (86 code / 83 test / 15 other).
+files are not covered. Shell scripts (`.sh`) are classified as code unless
+matched as tests. The 184-path reference fixture
+`tests/fixtures/review_file_paths/codescribe_pr225.paths` pins the corrected
+classification (88 code / 83 test / 13 other).
 
 #### signal/diffs.rs — per-file diff generation
 

@@ -60,6 +60,7 @@ pub fn analyze_all_breaking_changes(patch_texts: &[String]) -> Vec<BreakingFindi
         added_symbols.extend(collect_added_public_symbols(patch));
     }
     reclassify_relocated_symbols(&mut all, &added_symbols);
+    super::env_requirements::deduplicate_env_requirements(&mut all);
     all
 }
 
@@ -77,61 +78,12 @@ pub fn analyze_js_ts_breaking_changes(patch_texts: &[String]) -> Vec<BreakingFin
 
 /// Preserve the legacy non-API environment-requirement signal for Rust without
 /// invoking the superseded Rust API analyzer. This parser owns only added-line
-/// env markers; it cannot emit public symbol/signature findings.
+/// env requirements; it cannot emit public symbol/signature findings.
 pub fn analyze_rust_env_requirements(patch_texts: &[String]) -> Vec<BreakingFinding> {
-    let mut findings = Vec::new();
-    for patch in patch_texts {
-        let mut current_file = String::new();
-        let mut scan_rust = false;
-        for line in patch.lines() {
-            if let Some(rest) = line.strip_prefix("diff --git a/") {
-                if let Some(space_idx) = rest.find(" b/") {
-                    current_file = rest[space_idx + 3..].to_owned();
-                    scan_rust = current_file.ends_with(".rs")
-                        && matches!(
-                            classify_review_file(&current_file),
-                            ReviewFileCategory::Code
-                        );
-                }
-                continue;
-            }
-            if scan_rust
-                && let Some(content) = line.strip_prefix('+')
-                && !line.starts_with("+++")
-            {
-                findings.extend(new_env_requirement_findings(&current_file, content.trim()));
-            }
-        }
-    }
-    findings
-}
-
-fn new_env_requirement_findings(file: &str, trimmed: &str) -> Vec<BreakingFinding> {
-    if !trimmed.contains("REQUIRED_ENV") && !trimmed.contains(".env") {
-        return Vec::new();
-    }
-    let mut findings = Vec::new();
-    for word in trimmed.split_whitespace() {
-        for candidate in word.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-            if candidate.len() > 3
-                && candidate != "REQUIRED_ENV"
-                && candidate.contains('_')
-                && candidate
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c == '_')
-            {
-                findings.push(BreakingFinding {
-                    file: file.to_owned(),
-                    kind: BreakingKind::NewEnvRequirement {
-                        variable: candidate.to_owned(),
-                    },
-                    line: trimmed.to_owned(),
-                    risk_level: compute_breaking_risk(file),
-                });
-            }
-        }
-    }
-    findings
+    super::env_requirements::analyze_env_requirements(
+        patch_texts,
+        super::env_requirements::EnvScanScope::RustOnly,
+    )
 }
 
 /// Public-symbol declaration prefixes and the symbol-type label they map to.
@@ -581,6 +533,14 @@ pub fn write_breaking_changes_with_api(
             view.counts.unknown,
         );
 
+        if !view.diagnostics.is_empty() {
+            md.push_str("## Analysis diagnostics\n\n");
+            for diagnostic in &view.diagnostics {
+                let _ = writeln!(md, "- {diagnostic}");
+            }
+            md.push('\n');
+        }
+
         for kind in [
             ApiDeltaKind::Removed,
             ApiDeltaKind::Changed,
@@ -632,7 +592,7 @@ pub fn write_breaking_changes_with_api(
 }
 
 /// Compute breaking risk level based on file path publicness (B3).
-fn compute_breaking_risk(path: &str) -> BreakingRisk {
+pub(super) fn compute_breaking_risk(path: &str) -> BreakingRisk {
     let fname = path.rsplit('/').next().unwrap_or(path);
     let lower_fname = fname.to_lowercase();
 
@@ -825,8 +785,6 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
                     js_ts_export_is_nested(content),
                 ));
             }
-
-            findings.extend(new_env_requirement_findings(&sides.new, trimmed));
             continue;
         }
 
@@ -926,6 +884,11 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
     }
 
     pair_js_ts_exports(&removed_exports, &added_exports, &mut findings);
+
+    findings.extend(super::env_requirements::analyze_env_requirements_in_patch(
+        patch,
+        super::env_requirements::EnvScanScope::AllCodeAndScripts,
+    ));
 
     findings
 }

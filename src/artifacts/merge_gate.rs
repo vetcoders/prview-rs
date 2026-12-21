@@ -1424,6 +1424,7 @@ mod tests {
                 unknown: 0,
             },
             findings: Vec::new(),
+            diagnostics: Vec::new(),
         };
         generate_merge_gate(MergeGateInput {
             dir: tmp.path(),

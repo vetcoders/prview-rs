@@ -114,12 +114,19 @@ given run:
 - `00_summary/file-status.txt`
 - `30_context/changed-tests.txt`
 
-When SARIF is readable, the index counts its emitted result rows by
-`properties.finding_class`: source, dependency, general, and unknown for absent
-or unrecognized values. It describes these as tool observations, keeping
-`properties.classification` (diff origin) separate. A dependency or general row
-must not be described as a diagnostic in changed source. Raw SARIF remains
-canonical for per-row location, severity and origin.
+When SARIF is readable, the index counts its emitted result rows along both
+orthogonal property axes and names each SARIF property explicitly:
+
+- Observation classes (`properties.finding_class`): `source`, `dependency`,
+  `general`, and `unknown` for absent or unrecognized values.
+- Diff origins (`properties.classification`, corresponding to
+  `properties.in_diff`): `introduced`, `preexisting`, `unclassified`, and
+  `unknown` for absent or unrecognized values.
+
+A dependency or general row must not be described as a diagnostic in changed
+source, and a `general` row with `in_diff: null` naturally carries
+`finding_class: "general"` alongside `classification: "unclassified"`. Raw SARIF
+remains canonical for per-row location, severity and origin.
 
 An optional `## Deferred diagnostics` section may appear when the run
 intentionally skips heavy context artifacts but wants to explain whether they
