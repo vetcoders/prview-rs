@@ -25,7 +25,12 @@ metadata bullets near the top:
 - `Reviewed range`
 
 The header may also include compact structural context such as hotspot counts or
-loctree twin counts.
+loctree twin counts. When `00_summary/MERGE_GATE.json` is readable, the header
+also includes `Gate verdict`, `Allow merge` (when present), and `Inline findings`:
+
+- ``Inline findings: `not_run` (`SKIP`; no inline scanner executed, no SARIF artifact emitted)`` when no inline scanner executed (`inline_findings.status` is `not_run` or `effective_class` is `SKIP`)
+- ``Inline findings: `passed` (`PASS`; 0 findings, no SARIF artifact emitted)`` when an inline scanner ran cleanly with zero findings and no SARIF file was emitted
+- ``Inline findings: `<status>` (`<class>`)`` otherwise
 
 ## Required sections
 
@@ -72,12 +77,19 @@ manifest verification samples at most five files. Their success does not
 independently validate classifier or matching results, scan completeness, or
 the reviewed code.
 
-The deeper-context section must always include references to:
+The deeper-context section conditionally includes references only when the
+referenced artifacts exist on disk (never advertising missing files):
 
-- `20_quality/full-checks.log`
-- `10_diff/full.patch`
+- `20_quality/full-checks.log` when present on disk
+- `10_diff/full.patch` when present on disk
 - `10_diff/per-commit-diffs/00-SUMMARY.md` when emitted, otherwise a compact
-  note that no per-commit context was emitted, naming the directory and full patch
+  note that no per-commit context was emitted (pointing to `10_diff/full.patch`
+  only when `10_diff/full.patch` exists)
+
+In the `## Layout` section, `30_context/` mentions `INLINE_FINDINGS.sarif` as an
+emitted artifact only when `30_context/INLINE_FINDINGS.sarif` exists on disk;
+otherwise, when `30_context/` exists, it explicitly notes that no
+`INLINE_FINDINGS.sarif` was emitted for the run.
 
 At most 50 commits receive individual or batched patch files. Above that limit,
 the index describes the per-commit directory as **summary-only**, states the

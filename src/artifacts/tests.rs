@@ -10344,6 +10344,11 @@ fn informational_notes_keep_current_and_historical_counts_comparable() {
         resolved_target: &resolved_target,
         resolved_bases: &resolved_bases,
         ctx: &previous_ctx,
+        inline_status: &inline.status,
+        inline_effective_class: gate_class_to_str(effective_inline_gate_class(
+            &inline,
+            &CleanComparison::for_test(true, true),
+        )),
         run_started_at: "2026-01-01T00:00:00Z",
         heuristics: None,
         regression: None,
@@ -12058,6 +12063,171 @@ fn reporting_prv08_unlocated_cargo_test_failure_remains_general_log_evidence() {
             assert!(index.contains("0 introduced, 0 preexisting, 1 unclassified, 0 unknown"));
         }
     }
+}
+
+#[test]
+fn missing_sarif_pack_reports_not_run_skip_consistently_across_gate_report_and_ai_index() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let summary_dir = out.join("00_summary");
+    let diff_dir = out.join("10_diff");
+    let context_dir = out.join("30_context");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+    std::fs::create_dir_all(&diff_dir).expect("diff dir");
+    std::fs::create_dir_all(&context_dir).expect("context dir");
+
+    let config = create_test_config(PolicyConfig::default());
+    let checks = vec![
+        CheckResult {
+            name: "Semgrep scan".to_string(),
+            status: CheckStatus::Skipped,
+            duration: Duration::ZERO,
+            output: "security disabled".to_string(),
+            cached: false,
+            provenance: None,
+        },
+        CheckResult {
+            name: "Cargo audit".to_string(),
+            status: CheckStatus::Skipped,
+            duration: Duration::ZERO,
+            output: "project execution not authorized".to_string(),
+            cached: false,
+            provenance: None,
+        },
+    ];
+    let diffs = vec![reporting_diff(vec![])];
+    let inline = generate_inline_findings(&context_dir, &checks, &diffs, None, None)
+        .expect("inline findings");
+    assert_eq!(inline.status, "not_run");
+    assert_eq!(inline.findings_count, 0);
+    assert!(!context_dir.join("INLINE_FINDINGS.sarif").exists());
+
+    let resolved_target = ResolvedRef {
+        name: "feature/no-sarif".to_string(),
+        commit_id: "1111111111111111111111111111111111111111".to_string(),
+        is_remote: false,
+    };
+    let resolved_bases = vec![ResolvedRef {
+        name: "main".to_string(),
+        commit_id: "0000000000000000000000000000000000000000".to_string(),
+        is_remote: false,
+    }];
+    let coverage = reporting_empty_coverage();
+
+    generate_merge_gate_test!(
+        &summary_dir,
+        &config,
+        &checks,
+        None,
+        &inline,
+        &[],
+        &coverage,
+        &[],
+        &resolved_target,
+        &resolved_bases,
+    )
+    .expect("merge gate");
+
+    let gate: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(summary_dir.join("MERGE_GATE.json")).expect("read gate"),
+    )
+    .expect("parse gate");
+    assert_eq!(gate["inline_findings"]["status"], "not_run");
+    assert_eq!(gate["inline_findings"]["effective_class"], "SKIP");
+    assert_eq!(gate["inline_findings"]["file_exists"], false);
+    assert!(gate["inline_findings"]["file"].is_null());
+    assert!(gate["files"]["inline_findings"].is_null());
+    assert_eq!(gate["inline_findings"]["enforcement_disposition"], "clean");
+
+    let mut reader_caveats = Vec::new();
+    let tally = crate::gate::read_pack_warning_tally(
+        gate.get("checks"),
+        gate.get("inline_findings"),
+        gate.get("policy"),
+        gate["decision"].get("quality_failure_details"),
+        true,
+        true,
+        &mut reader_caveats,
+    );
+    assert!(
+        !tally.has_unreadable_signal,
+        "gate reader must accept not_run/SKIP cleanly, caveats: {reader_caveats:?}"
+    );
+    assert!(
+        !reader_caveats.iter().any(|c| c.contains("inline")),
+        "gate reader must emit no inline inconsistency caveats: {reader_caveats:?}"
+    );
+
+    let clean_comparison = CleanComparison::for_test(true, true);
+    let inline_effective_class =
+        gate_class_to_str(effective_inline_gate_class(&inline, &clean_comparison));
+    assert_eq!(inline_effective_class, "SKIP");
+    let ctx = build_dashboard_context(DashboardContextInput {
+        review_range: &ReviewRange::default(),
+        config: &config,
+        checks: &checks,
+        heuristics: None,
+        inline: &inline,
+        breaking: vec![],
+        rust_api_delta: None,
+        coverage: coverage.clone(),
+        diff_dir: &diff_dir,
+        skipped_checks: vec![],
+        out_dir: out,
+        diffs: &diffs,
+        ownership_map: vec![],
+        clean_comparison,
+        snapshot_integrity: None,
+        provenance: &ProvenanceConsistency::default(),
+        scope: None,
+    });
+
+    report::generate(&report::ReportInput {
+        dir: out,
+        config: &config,
+        diffs: &diffs,
+        checks: &checks,
+        resolved_target: &resolved_target,
+        resolved_bases: &resolved_bases,
+        ctx: &ctx,
+        inline_status: &inline.status,
+        inline_effective_class,
+        run_started_at: "2026-01-01T00:00:00Z",
+        heuristics: None,
+        regression: None,
+        coverage_history: None,
+        provenance: &ProvenanceConsistency::default(),
+        scope: None,
+    })
+    .expect("report.json");
+    let report_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out.join("report.json")).expect("read report"),
+    )
+    .expect("parse report");
+    assert_eq!(report_json["quality"]["sarif"]["status"], "not_run");
+    assert_eq!(report_json["quality"]["sarif"]["effective_class"], "SKIP");
+    assert_eq!(report_json["quality"]["sarif"]["findings_count"], 0);
+    assert!(report_json["quality"]["sarif"].get("sarif_path").is_none());
+    assert_eq!(report_json["quality"]["consistency"]["consistent"], true);
+
+    generate_ai_index(out, &config, &diffs, &checks, &coverage).expect("ai index");
+    let ai_index = std::fs::read_to_string(out.join("AI_INDEX.md")).expect("read ai index");
+    assert!(
+        ai_index.contains("Inline findings: `not_run` (`SKIP`"),
+        "AI_INDEX.md must surface inline_findings not_run/SKIP, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("contextual scanners and SARIF"),
+        "AI_INDEX.md must not advertise SARIF when absent, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("20_quality/full-checks.log"),
+        "AI_INDEX.md must not advertise non-existent full-checks.log, got:\n{ai_index}"
+    );
+    assert!(
+        !ai_index.contains("10_diff/full.patch"),
+        "AI_INDEX.md must not advertise non-existent full.patch, got:\n{ai_index}"
+    );
 }
 
 #[test]

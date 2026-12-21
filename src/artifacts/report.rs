@@ -52,6 +52,12 @@ pub struct ReportInput<'a> {
     pub resolved_target: &'a ResolvedRef,
     pub resolved_bases: &'a [ResolvedRef],
     pub ctx: &'a DashboardContext,
+    /// Inline scanner status (`passed` | `warnings` | `failed` | `not_run`)
+    /// derived from `InlineFindingsSummary` independently of `MERGE_GATE.json`.
+    pub inline_status: &'a str,
+    /// Emitter-side inline gate class (`PASS` | `SKIP` | `INFO` | `FAIL`)
+    /// derived from `InlineFindingsSummary` and `CleanComparison`.
+    pub inline_effective_class: &'static str,
     pub run_started_at: &'a str,
     pub heuristics: Option<&'a crate::heuristics::HeuristicsResult>,
     pub regression: Option<&'a crate::regression::RegressionReport>,
@@ -634,6 +640,8 @@ struct RiskZoneEntry {
 
 #[derive(Serialize)]
 struct SarifSection {
+    status: String,
+    effective_class: &'static str,
     findings_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     sarif_path: Option<&'static str>,
@@ -1122,6 +1130,8 @@ fn build_report_for_range(
             changed_tests_path: "30_context/changed-tests.txt",
         },
         sarif: SarifSection {
+            status: input.inline_status.to_string(),
+            effective_class: input.inline_effective_class,
             findings_count: sarif_findings_count,
             sarif_path: if sarif_findings_count == 0 {
                 None
@@ -1196,6 +1206,10 @@ fn build_report_for_range(
                 commit_count_report: None,
                 verdict_gate: disk.verdict_gate,
                 verdict_report: Some(ctx.verdict.to_string()),
+                inline_status_gate: disk.inline_status_gate,
+                inline_status_report: Some(input.inline_status.to_string()),
+                inline_effective_class_gate: disk.inline_effective_class_gate,
+                inline_effective_class_report: Some(input.inline_effective_class.to_string()),
             }
             .check_consistency();
             // Semantics, not just counters — and the SAME fold
@@ -1605,6 +1619,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -1775,6 +1791,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-09-15T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -1902,6 +1920,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2023,6 +2043,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2152,6 +2174,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2296,6 +2320,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics: Some(&heuristics),
             regression: None,
@@ -2399,6 +2425,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics,
             regression: None,
@@ -2485,6 +2513,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &[],
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-09-09T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2828,6 +2858,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-03-12T00:00:00Z",
             heuristics: None,
             regression: None,
@@ -2922,6 +2954,8 @@ test result: FAILED. 0 passed; 1 failed
             resolved_target: &target,
             resolved_bases: &bases,
             ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
             run_started_at: "2026-09-11T00:00:00Z",
             heuristics: None,
             regression: None,

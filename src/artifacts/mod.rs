@@ -1368,6 +1368,10 @@ fn generate_guarded(
         .collect();
     let ownership_map =
         build_ownership_map_at_revision(&repo, &resolved_target.commit_id, &file_paths);
+    let inline_effective_class = gate_class_to_str(effective_inline_gate_class(
+        &inline_summary,
+        &clean_comparison,
+    ));
     let dash_ctx = build_dashboard_context(DashboardContextInput {
         review_range: &review_range,
         config,
@@ -1405,6 +1409,8 @@ fn generate_guarded(
             resolved_target,
             resolved_bases,
             ctx: &dash_ctx,
+            inline_status: &inline_summary.status,
+            inline_effective_class,
             run_started_at: &run_started_at,
             heuristics,
             regression: Some(&regression_report),
@@ -1931,6 +1937,10 @@ fn generate_consistency_check(
         commit_count_report: disk.commit_count_report,
         verdict_gate: disk.verdict_gate,
         verdict_report: disk.verdict_report,
+        inline_status_gate: disk.inline_status_gate,
+        inline_status_report: disk.inline_status_report,
+        inline_effective_class_gate: disk.inline_effective_class_gate,
+        inline_effective_class_report: disk.inline_effective_class_report,
     };
     let mut report = counters.check_consistency();
     // Semantics, not just counters: a pack whose run-level substrate and

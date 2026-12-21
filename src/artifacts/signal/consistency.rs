@@ -21,10 +21,14 @@ use std::path::Path;
 pub struct DiskArtifactCounters {
     pub verdict_gate: Option<String>,
     pub findings_count_gate: Option<usize>,
+    pub inline_status_gate: Option<String>,
+    pub inline_effective_class_gate: Option<String>,
     pub findings_count_sarif: Option<usize>,
     pub verdict_report: Option<String>,
     pub files_changed_report: Option<usize>,
     pub findings_count_report: Option<usize>,
+    pub inline_status_report: Option<String>,
+    pub inline_effective_class_report: Option<String>,
     pub commit_count_report: Option<usize>,
     /// Checklist marks rendered in `PR_REVIEW.md` (pack root); `None` only when
     /// the file itself is absent or unreadable.
@@ -218,6 +222,8 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
     if let Some(gate) = gate.as_ref() {
         out.verdict_gate = string_at(gate, "/decision/verdict");
         out.findings_count_gate = usize_at(gate, "/inline_findings/findings_count");
+        out.inline_status_gate = string_at(gate, "/inline_findings/status");
+        out.inline_effective_class_gate = string_at(gate, "/inline_findings/effective_class");
     }
     // The gate independently serializes every evaluated check. Compare the
     // complete set of executed rows, including name, status and cache state:
@@ -274,6 +280,8 @@ pub fn read_disk_artifact_counters(pack_root: &Path) -> DiskArtifactCounters {
         out.verdict_report = string_at(&report, "/gate/verdict");
         out.files_changed_report = usize_at(&report, "/diff/stats/files_changed");
         out.findings_count_report = usize_at(&report, "/quality/sarif/findings_count");
+        out.inline_status_report = string_at(&report, "/quality/sarif/status");
+        out.inline_effective_class_report = string_at(&report, "/quality/sarif/effective_class");
         out.commit_count_report = usize_at(&report, "/diff/stats/commits");
         if let Some(coverage_section) = report.pointer("/quality/coverage") {
             let parsed_matched = coverage_section
@@ -939,6 +947,10 @@ pub struct ArtifactCounters {
     pub commit_count_report: Option<usize>,
     pub verdict_gate: Option<String>,
     pub verdict_report: Option<String>,
+    pub inline_status_gate: Option<String>,
+    pub inline_status_report: Option<String>,
+    pub inline_effective_class_gate: Option<String>,
+    pub inline_effective_class_report: Option<String>,
 }
 
 impl ArtifactCounters {
@@ -1032,6 +1044,24 @@ impl ArtifactCounters {
                 });
             }
         }
+
+        checked += check_pair(
+            &mut warnings,
+            "inline_findings.status",
+            self.inline_status_gate.as_deref(),
+            "MERGE_GATE",
+            self.inline_status_report.as_deref(),
+            "report.json",
+        );
+
+        checked += check_pair(
+            &mut warnings,
+            "inline_findings.effective_class",
+            self.inline_effective_class_gate.as_deref(),
+            "MERGE_GATE",
+            self.inline_effective_class_report.as_deref(),
+            "report.json",
+        );
 
         let consistent = warnings.is_empty();
         ConsistencyReport {
@@ -2425,6 +2455,79 @@ _Copy below for GitHub PR description:_\n\n```markdown\n## Description\n\
             .expect("the contradiction must surface as a consistency warning");
         assert!(warning.message.starts_with(PROVENANCE_CONTRADICTION_CODE));
         assert_eq!(warning.sources.len(), 2);
+    }
+
+    #[test]
+    fn disk_reader_detects_inline_status_and_effective_class_drift_between_gate_and_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("00_summary")).unwrap();
+        std::fs::write(
+            root.join("00_summary/MERGE_GATE.json"),
+            r#"{"decision":{"verdict":"CONDITIONAL"},"inline_findings":{"status":"not_run","effective_class":"SKIP","findings_count":0}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("report.json"),
+            r#"{"gate":{"verdict":"CONDITIONAL"},"diff":{"stats":{"files_changed":1,"commits":1}},"quality":{"sarif":{"status":"passed","effective_class":"PASS","findings_count":0}}}"#,
+        )
+        .unwrap();
+
+        let disk = read_disk_artifact_counters(root);
+        let counters = ArtifactCounters {
+            verdict_gate: disk.verdict_gate,
+            verdict_report: disk.verdict_report,
+            inline_status_gate: disk.inline_status_gate,
+            inline_status_report: disk.inline_status_report,
+            inline_effective_class_gate: disk.inline_effective_class_gate,
+            inline_effective_class_report: disk.inline_effective_class_report,
+            ..Default::default()
+        };
+        let report = counters.check_consistency();
+        assert!(
+            !report.consistent,
+            "diverging inline status/effective_class must fail consistency"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.field == "inline_findings.status"),
+            "missing inline_findings.status warning: {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.field == "inline_findings.effective_class"),
+            "missing inline_findings.effective_class warning: {:?}",
+            report.warnings
+        );
+
+        // Now align report.json with MERGE_GATE.json -> must pass cleanly.
+        std::fs::write(
+            root.join("report.json"),
+            r#"{"gate":{"verdict":"CONDITIONAL"},"diff":{"stats":{"files_changed":1,"commits":1}},"quality":{"sarif":{"status":"not_run","effective_class":"SKIP","findings_count":0}}}"#,
+        )
+        .unwrap();
+        let aligned_disk = read_disk_artifact_counters(root);
+        let aligned_report = ArtifactCounters {
+            verdict_gate: aligned_disk.verdict_gate,
+            verdict_report: aligned_disk.verdict_report,
+            inline_status_gate: aligned_disk.inline_status_gate,
+            inline_status_report: aligned_disk.inline_status_report,
+            inline_effective_class_gate: aligned_disk.inline_effective_class_gate,
+            inline_effective_class_report: aligned_disk.inline_effective_class_report,
+            ..Default::default()
+        }
+        .check_consistency();
+        assert!(
+            aligned_report.consistent,
+            "matching inline status/effective_class must be consistent: {:?}",
+            aligned_report.warnings
+        );
+        assert_eq!(aligned_report.checked_fields, 3);
     }
 
     #[test]

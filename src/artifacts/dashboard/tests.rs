@@ -2094,6 +2094,8 @@ fn automatic_merge_and_real_failures_reach_all_rendered_surfaces() {
         snapshot_integrity: None,
     })
     .unwrap();
+    let inline_effective_class =
+        super::super::gate_class_to_str(super::super::effective_inline_gate_class(&inline, &clean));
     let ctx = build_dashboard_context(DashboardContextInput {
         review_range: &range,
         config: &config,
@@ -2125,6 +2127,8 @@ fn automatic_merge_and_real_failures_reach_all_rendered_surfaces() {
         resolved_target: &target,
         resolved_bases: &bases,
         ctx: &ctx,
+        inline_status: &inline.status,
+        inline_effective_class,
         run_started_at: "2026-11-08T00:00:00Z",
         heuristics: None,
         regression: None,
