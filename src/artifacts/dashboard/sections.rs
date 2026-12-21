@@ -264,26 +264,39 @@ pub(super) fn build_header(
     );
 
     // Quality badge next to merge chip
-    let quality_badge = if ctx.check_gates.is_empty() {
+    let quality_badge = if ctx.check_gates.is_empty() && ctx.skipped_checks.is_empty() {
         String::new()
-    } else if ctx.quality_pass {
-        format!(
-            r#"<span class="badge badge-success">{}</span>"#,
-            i18n_template("badge.qualityPass", "Change quality: PASS", &[])
-        )
     } else {
-        format!(
-            r#"<span class="badge badge-error" title="{} introduced failed check(s); mixed and unclassified listed separately">{}</span>"#,
-            crate::artifacts::DecisionReadout::count_label(
-                crate::artifacts::build_decision_readout(
-                    ctx.allow_merge,
-                    &ctx.quality_failures,
-                    &ctx.quality_failure_details,
-                )
-                .introduced_failures,
+        match ctx.effective_quality_status() {
+            crate::artifacts::QualityEvaluationStatus::Passed => format!(
+                r#"<span class="badge badge-success">{}</span>"#,
+                i18n_template("badge.qualityPass", "Change quality: PASS", &[])
             ),
-            i18n_template("badge.qualityFail", "Change quality: FAIL", &[])
-        )
+            crate::artifacts::QualityEvaluationStatus::Failed => format!(
+                r#"<span class="badge badge-error" title="{} introduced failed check(s); mixed and unclassified listed separately">{}</span>"#,
+                crate::artifacts::DecisionReadout::count_label(
+                    crate::artifacts::build_decision_readout(
+                        ctx.allow_merge,
+                        &ctx.quality_failures,
+                        &ctx.quality_failure_details,
+                    )
+                    .introduced_failures,
+                ),
+                i18n_template("badge.qualityFail", "Change quality: FAIL", &[])
+            ),
+            crate::artifacts::QualityEvaluationStatus::NotEvaluated => format!(
+                r#"<span class="badge badge-warning">{}</span>"#,
+                i18n_template(
+                    "badge.qualityNotEvaluated",
+                    "Change quality: NOT EVALUATED",
+                    &[]
+                )
+            ),
+            crate::artifacts::QualityEvaluationStatus::Incomplete => format!(
+                r#"<span class="badge badge-warning">{}</span>"#,
+                i18n_template("badge.qualityIncomplete", "Change quality: INCOMPLETE", &[])
+            ),
+        }
     };
 
     let blocking_detail = if !ctx.blocking_issues.is_empty() {
@@ -589,24 +602,33 @@ pub(super) fn build_delta_section(ctx: &DashboardContext, checks: &[CheckResult]
 
     // Quality pass status change
     {
-        let class = match (prev.quality_pass_before, ctx.quality_pass) {
+        let before_status = prev.effective_quality_status_before();
+        let current_status = ctx.effective_quality_status();
+        let class = match (before_status.is_pass(), current_status.is_pass()) {
             (false, true) => "delta-better",
             (true, false) => "delta-worse",
             _ => "delta-same",
         };
-        let state = |passed| {
-            if passed {
+        let format_status_span = |status: crate::artifacts::QualityEvaluationStatus| match status {
+            crate::artifacts::QualityEvaluationStatus::Passed => {
                 r#"<span class="green">PASS</span>"#
-            } else {
-                r#"<span class="red">FAIL</span>"#
+            }
+            crate::artifacts::QualityEvaluationStatus::Failed => r#"<span class="red">FAIL</span>"#,
+            crate::artifacts::QualityEvaluationStatus::NotEvaluated => {
+                r#"<span style="color:var(--warn)">NOT EVALUATED</span>"#
+            }
+            crate::artifacts::QualityEvaluationStatus::Incomplete => {
+                r#"<span style="color:var(--warn)">INCOMPLETE</span>"#
             }
         };
+        let before = format_status_span(before_status);
+        let after = format_status_span(current_status);
         let _ = write!(
             badges,
             r#"<span class="delta-badge {cls}"><span class="delta-label" data-i18n="label.quality">Quality</span> {before}&#x2192;{after}</span>"#,
             cls = class,
-            before = state(prev.quality_pass_before),
-            after = state(ctx.quality_pass),
+            before = before,
+            after = after,
         );
     }
 
@@ -699,15 +721,19 @@ pub(super) fn build_trends_section(ctx: &DashboardContext) -> String {
         } else {
             "trends-row"
         };
-        let quality_icon = if run.quality_pass {
-            "&#x2713;"
-        } else {
-            "&#x2717;"
-        };
-        let quality_class = if run.quality_pass {
-            "trends-pass"
-        } else {
-            "trends-fail"
+        let (quality_class, quality_icon, quality_title) = match run.effective_quality_status() {
+            crate::artifacts::QualityEvaluationStatus::Passed => {
+                ("trends-pass", "&#x2713;", "PASS")
+            }
+            crate::artifacts::QualityEvaluationStatus::Failed => {
+                ("trends-fail", "&#x2717;", "FAIL")
+            }
+            crate::artifacts::QualityEvaluationStatus::NotEvaluated => {
+                ("trends-warn", "NOT EVALUATED", "NOT EVALUATED")
+            }
+            crate::artifacts::QualityEvaluationStatus::Incomplete => {
+                ("trends-warn", "INCOMPLETE", "INCOMPLETE")
+            }
         };
 
         // Format timestamp: "20260302-143022" -> "03-02 14:30"
@@ -730,7 +756,7 @@ pub(super) fn build_trends_section(ctx: &DashboardContext) -> String {
 <td><span class="trends-bar trends-bar-pass" style="width:{passed_pct}%"></span> <span class="trends-val">{passed}</span></td>
 <td><span class="trends-bar trends-bar-fail" style="width:{failed_pct}%"></span> <span class="trends-val">{failed}</span></td>
 <td><span class="trends-bar trends-bar-warn" style="width:{warned_pct}%"></span> <span class="trends-val">{warned}</span></td>
-<td class="{quality_class}">{quality_icon}</td>
+<td class="{quality_class}" title="{quality_title}">{quality_icon}</td>
 <td><span class="trends-val">{findings}</span></td>
 </tr>"#,
             row_class = row_class,
@@ -743,6 +769,7 @@ pub(super) fn build_trends_section(ctx: &DashboardContext) -> String {
             warned_pct = warned_pct,
             warned = run.checks_warned,
             quality_class = quality_class,
+            quality_title = quality_title,
             quality_icon = quality_icon,
             findings = run.findings_count,
         );
@@ -3446,16 +3473,27 @@ pub(super) fn build_merge_decision_card(ctx: &DashboardContext) -> String {
     };
 
     // Quality badge
-    let (quality_class, quality_label) = if ctx.quality_pass {
-        (
+    let (quality_class, quality_label) = match ctx.effective_quality_status() {
+        crate::artifacts::QualityEvaluationStatus::Passed => (
             "mdb-pass",
             i18n_template("badge.qualityPass", "Change quality: PASS", &[]),
-        )
-    } else {
-        (
+        ),
+        crate::artifacts::QualityEvaluationStatus::Failed => (
             "mdb-fail",
             i18n_template("badge.qualityFail", "Change quality: FAIL", &[]),
-        )
+        ),
+        crate::artifacts::QualityEvaluationStatus::NotEvaluated => (
+            "mdb-hold",
+            i18n_template(
+                "badge.qualityNotEvaluated",
+                "Change quality: NOT EVALUATED",
+                &[],
+            ),
+        ),
+        crate::artifacts::QualityEvaluationStatus::Incomplete => (
+            "mdb-hold",
+            i18n_template("badge.qualityIncomplete", "Change quality: INCOMPLETE", &[]),
+        ),
     };
 
     // Merge badge: GO / HOLD / BLOCK

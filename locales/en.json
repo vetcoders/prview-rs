@@ -16,6 +16,8 @@
   "badge.policyAllow": "Policy: no automatic block",
   "badge.policyBlock": "Policy: blocks merge",
   "badge.qualityFail": "Change quality: FAIL",
+  "badge.qualityIncomplete": "Change quality: INCOMPLETE",
+  "badge.qualityNotEvaluated": "Change quality: NOT EVALUATED",
   "badge.qualityPass": "Change quality: PASS",
   "chip.artifactPackOk": "Artifact Pack OK",
   "chip.artifactPackIntegrityOk": "Artifact pack integrity: OK",
@@ -366,5 +368,6 @@
   "readout.dependencyAudit": "Cargo dependency audit",
   "readout.scope": "Change quality excludes proven pre-existing failures; all-check status is separate. Semgrep scans source patterns; Cargo audit checks dependency advisories. Their recorded statuses are independent.",
   "readout.reviewRecommendation": "Review recommendation",
+  "readout.skippedChecks": "skipped",
   "readout.warningChecks": "with warnings"
 }

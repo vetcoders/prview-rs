@@ -10,6 +10,20 @@ pub(crate) struct PreviousRunDelta {
     /// A count is comparable only when the previous API analysis was complete.
     pub breaking_before: Option<usize>,
     pub quality_pass_before: bool,
+    pub quality_status_before: Option<QualityEvaluationStatus>,
+}
+
+impl PreviousRunDelta {
+    /// Typed previous quality status, falling back to the legacy boolean
+    /// `quality_pass_before` for older reports that predate `quality_status`.
+    pub(crate) fn effective_quality_status_before(&self) -> QualityEvaluationStatus {
+        self.quality_status_before
+            .unwrap_or(if self.quality_pass_before {
+                QualityEvaluationStatus::Passed
+            } else {
+                QualityEvaluationStatus::Failed
+            })
+    }
 }
 
 /// A single historical run extracted from a previous report.json.
@@ -19,7 +33,20 @@ pub(crate) struct HistoricalRun {
     pub checks_failed: usize,
     pub checks_warned: usize,
     pub quality_pass: bool,
+    pub quality_status: Option<QualityEvaluationStatus>,
     pub findings_count: usize,
+}
+
+impl HistoricalRun {
+    /// Typed historical quality status, falling back to the legacy boolean
+    /// `quality_pass` for older reports that predate `quality_status`.
+    pub(crate) fn effective_quality_status(&self) -> QualityEvaluationStatus {
+        self.quality_status.unwrap_or(if self.quality_pass {
+            QualityEvaluationStatus::Passed
+        } else {
+            QualityEvaluationStatus::Failed
+        })
+    }
 }
 
 /// PRV-204: Flaky score for a single check across historical runs.
@@ -66,6 +93,7 @@ pub(crate) struct DashboardContext {
     pub analysis_status: crate::policy::engine::AnalysisStatus,
     pub merge_recommendation: crate::policy::engine::MergeRecommendation,
     pub allow_merge: bool,
+    pub quality_status: QualityEvaluationStatus,
     pub quality_pass: bool,
     pub policy_allow_merge: bool,
     pub recommended_merge: bool,
@@ -110,6 +138,18 @@ pub(crate) struct DashboardContext {
     pub ownership_map: Vec<(String, String)>,
     pub risk_scores: Vec<signal::FileRiskScore>,
     pub i18n_delta: Option<signal::I18nDelta>,
+}
+
+impl DashboardContext {
+    /// Effective quality status, keeping legacy test fixtures that only flip
+    /// `ctx.quality_pass = false` aligned with `Failed`.
+    pub(crate) fn effective_quality_status(&self) -> QualityEvaluationStatus {
+        if !self.quality_pass && self.quality_status == QualityEvaluationStatus::Passed {
+            QualityEvaluationStatus::Failed
+        } else {
+            self.quality_status
+        }
+    }
 }
 
 pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> DashboardContext {
@@ -178,9 +218,11 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
     }
 
     // Heuristics gate — only add if not already present via synthetic check in all_checks
-    if !checks
+    // or in skipped_checks (mirrors merge_gate.rs so both surfaces derive identical counts).
+    let synthetic_heuristics = if !policy_summary
+        .evaluations
         .iter()
-        .any(|c| check_id_from_name(&c.name) == "heuristics_loctree")
+        .any(|eval| eval.check_id == "heuristics_loctree")
     {
         let result = super::build_heuristics_check(heuristics, config);
         let evaluation = engine.evaluate_run(&result);
@@ -199,7 +241,23 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
             class: gate_class_to_str(evaluation.gate_class),
             severity: policy_severity_to_str(evaluation.severity),
         });
-    }
+        Some(result)
+    } else {
+        None
+    };
+
+    let check_confidence = worst_confidence;
+    let effective_checks_storage;
+    let effective_checks: &[CheckResult] = if let Some(ref synth) = synthetic_heuristics {
+        let mut combined = checks.to_vec();
+        combined.push(synth.clone());
+        effective_checks_storage = combined;
+        &effective_checks_storage
+    } else {
+        checks
+    };
+    let (check_counts, _) = summarize_checks(effective_checks, &skipped_checks);
+    let non_heuristic_executed = non_heuristic_executed_from_checks(effective_checks);
 
     // Inline findings blocking — THREAD 7: gate on introduced/unclassified
     // findings, not the raw error count, so the dashboard agrees with the merge
@@ -214,17 +272,29 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
 
     let policy_allow_merge = blocking_issues.is_empty();
 
-    // quality_pass: only new/indeterminate failures count — pre-existing ones
-    // are not introduced by this diff and should not block the gate.
-    // (`quality_failures` is computed once, above, and shared with the effective
-    // outcome.)
-    let quality_pass = !quality_failures.has_new_failures();
+    // quality_pass: only new/indeterminate failures or unevaluated/incomplete
+    // check analysis keep quality from passing — pre-existing failures do not
+    // fail the change, and skipped/not-run suites cannot claim PASS.
+    let quality_status = evaluate_quality_status(
+        &quality_failures,
+        &check_counts,
+        non_heuristic_executed,
+        check_confidence,
+    );
+    let quality_pass = quality_status.is_pass();
 
     if !quality_pass && worst_merge == MergeRecommendation::Approve {
         worst_merge = MergeRecommendation::ReviewRequired;
     }
-    if !quality_pass && worst_confidence == AnalysisStatus::Complete {
+    if quality_status == QualityEvaluationStatus::Failed
+        && worst_confidence == AnalysisStatus::Complete
+    {
         worst_confidence = AnalysisStatus::Degraded;
+    }
+    if quality_status == QualityEvaluationStatus::NotEvaluated
+        && worst_confidence == AnalysisStatus::Complete
+    {
+        worst_confidence = AnalysisStatus::Incomplete;
     }
 
     review_caveats.extend(build_review_caveats(
@@ -322,6 +392,7 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
                 .filter(|c| c.status == crate::checks::CheckStatus::Warnings)
                 .count(),
             quality_pass,
+            quality_status: Some(quality_status),
             // Same list, same predicate as `quality.sarif.findings_count` in
             // report.json — which is what `load_run_history` reads back for
             // every earlier run.
@@ -422,6 +493,7 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
         analysis_status: worst_confidence,
         merge_recommendation: worst_merge,
         allow_merge: decision.allow_merge,
+        quality_status,
         quality_pass,
         policy_allow_merge,
         recommended_merge,

@@ -113,6 +113,7 @@ struct Report {
     checks: Vec<CheckEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     checks_skipped: Vec<SkippedCheckEntry>,
+    checks_summary: super::CheckCounts,
     diff: DiffSection,
     quality: Quality,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -137,6 +138,7 @@ struct SkippedCheckEntry {
     id: String,
     name: String,
     reason: String,
+    execution_state: &'static str,
 }
 
 #[derive(Serialize)]
@@ -174,7 +176,13 @@ struct PrMeta {
 struct RangeMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_base_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_base_sha: Option<String>,
     head: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_base: Option<String>,
 }
@@ -186,6 +194,7 @@ struct Gate {
     merge_recommendation: crate::policy::engine::MergeRecommendation,
     allow_merge: bool,
     policy_allow_merge: bool,
+    quality_status: &'static str,
     quality_pass: bool,
     recommended_merge: bool,
     recommended_label: String,
@@ -240,6 +249,9 @@ struct CheckEntry {
     id: String,
     name: String,
     status: &'static str,
+    execution_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<String>,
     blocking: bool,
     cached: bool,
     duration_ms: u64,
@@ -752,6 +764,9 @@ fn build_report_for_range(
     let diff_merge_base = super::provenance_bases(diffs, resolved_bases, resolved_target)
         .first()
         .map(|(_, sha)| (*sha).to_owned());
+    let requested_base_sha = resolved_bases.first().map(|b| b.commit_id.clone());
+    let effective_quality_status = ctx.effective_quality_status();
+    let (check_counts, normalized_skipped) = super::summarize_checks(checks, &ctx.skipped_checks);
 
     // -- meta --
     let meta = Meta {
@@ -770,7 +785,10 @@ fn build_report_for_range(
         }),
         range: RangeMeta {
             base: resolved_bases.first().map(|b| b.name.clone()),
+            requested_base_sha,
+            effective_base_sha: diff_merge_base.clone(),
             head: resolved_target.name.clone(),
+            head_sha: Some(resolved_target.commit_id.clone()),
             merge_base: diff_merge_base,
         },
     };
@@ -832,6 +850,7 @@ fn build_report_for_range(
         merge_recommendation: ctx.merge_recommendation,
         allow_merge: ctx.allow_merge,
         policy_allow_merge: ctx.policy_allow_merge,
+        quality_status: effective_quality_status.as_str(),
         quality_pass: ctx.quality_pass,
         recommended_merge: ctx.recommended_merge,
         recommended_label: decision.state.gate_label().to_string(),
@@ -858,13 +877,21 @@ fn build_report_for_range(
     };
 
     // -- checks --
+    let mut seen_report_ids = std::collections::BTreeSet::new();
     let check_entries: Vec<CheckEntry> = checks
         .iter()
-        .map(|c| {
+        .filter_map(|c| {
             let gate_entry = ctx.check_gates.iter().find(|g| g.name == c.name);
             let id = gate_entry
                 .map(|g| g.id.clone())
                 .unwrap_or_else(|| crate::check_id::check_id_from_name(&c.name));
+            if c.status == CheckStatus::Skipped {
+                if !seen_report_ids.insert(id.clone()) {
+                    return None;
+                }
+            } else {
+                seen_report_ids.insert(id.clone());
+            }
             let blocking = gate_entry.map(|g| g.blocking).unwrap_or(false);
 
             let status_str = match c.status {
@@ -873,6 +900,20 @@ fn build_report_for_range(
                 CheckStatus::Error => "ERROR",
                 CheckStatus::Skipped => "SKIP",
                 CheckStatus::Warnings => "WARN",
+            };
+
+            let (execution_state, skip_reason) = if c.status == CheckStatus::Skipped {
+                let reason = super::skip_reason_from_check(c);
+                let reason_lower = reason.to_lowercase();
+                let empty_scope = crate::policy::engine::proved_empty_test_scope(c, &reason_lower);
+                let state = crate::policy::engine::classify_skip_execution_state(
+                    &reason_lower,
+                    empty_scope,
+                )
+                .as_str();
+                (state, Some(reason))
+            } else {
+                ("executed", None)
             };
 
             let error_excerpt = if matches!(c.status, CheckStatus::Failed | CheckStatus::Error) {
@@ -907,10 +948,12 @@ fn build_report_for_range(
                 Vec::new()
             };
 
-            CheckEntry {
+            Some(CheckEntry {
                 id: id.clone(),
                 name: c.name.clone(),
                 status: status_str,
+                execution_state,
+                skip_reason,
                 blocking,
                 cached: c.cached,
                 duration_ms: c.duration.as_millis() as u64,
@@ -937,7 +980,7 @@ fn build_report_for_range(
                     log_path: Some(format!("20_quality/{}.log", id)),
                     result_json_path: Some(format!("20_quality/{}.result.json", id)),
                 },
-            }
+            })
         })
         .collect();
 
@@ -1193,15 +1236,23 @@ fn build_report_for_range(
             // as before, could never catch a mismatch.
             let disk = read_disk_artifact_counters(input.dir);
             let mut consistency = ArtifactCounters {
-                files_changed_diff: Some(all_files.len()),
+                // `report.json` is not on disk yet, so leave diff-vs-report
+                // file/commit counts unset here rather than self-comparing
+                // `all_files.len()` / `total_commits` against `diff_section.stats`
+                // built from the same slice; `CONSISTENCY_CHECK.json` runs right
+                // after `report.json` is written and independently checks both
+                // against the serialized file on disk.
+                files_changed_diff: None,
                 files_changed_report: None,
                 findings_count_sarif: disk.findings_count_sarif,
                 findings_count_gate: disk.findings_count_gate,
                 findings_count_report: Some(sarif_findings_count),
                 breaking_count_signal: None,
                 breaking_count_report: None,
-                skipped_checks_gate: None,
-                skipped_checks_report: None,
+                executed_checks_gate: disk.executed_checks_gate,
+                executed_checks_report: Some(check_counts.executed),
+                skipped_checks_gate: disk.skipped_checks_gate,
+                skipped_checks_report: Some(check_counts.skipped),
                 commit_count_diff: None,
                 commit_count_report: None,
                 verdict_gate: disk.verdict_gate,
@@ -1210,6 +1261,10 @@ fn build_report_for_range(
                 inline_status_report: Some(input.inline_status.to_string()),
                 inline_effective_class_gate: disk.inline_effective_class_gate,
                 inline_effective_class_report: Some(input.inline_effective_class.to_string()),
+                quality_pass_gate: disk.quality_pass_gate,
+                quality_pass_report: Some(ctx.quality_pass),
+                quality_status_gate: disk.quality_status_gate,
+                quality_status_report: Some(effective_quality_status.as_str().to_string()),
             }
             .check_consistency();
             // Semantics, not just counters — and the SAME fold
@@ -1302,13 +1357,13 @@ fn build_report_for_range(
         default_sort: "CHURN_DESC",
     });
 
-    let checks_skipped: Vec<SkippedCheckEntry> = ctx
-        .skipped_checks
-        .iter()
+    let checks_skipped: Vec<SkippedCheckEntry> = normalized_skipped
+        .into_iter()
         .map(|s| SkippedCheckEntry {
-            id: s.id.clone(),
-            name: s.name.clone(),
-            reason: s.reason.clone(),
+            id: s.id,
+            name: s.name,
+            reason: s.reason,
+            execution_state: s.execution_state,
         })
         .collect();
 
@@ -1348,6 +1403,7 @@ fn build_report_for_range(
         ),
         checks: check_entries,
         checks_skipped,
+        checks_summary: check_counts,
         diff: diff_section,
         quality,
         ownership,
@@ -1557,6 +1613,7 @@ test result: FAILED. 0 passed; 1 failed
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Block,
             allow_merge: false,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Failed,
             quality_pass: false,
             policy_allow_merge: true,
             recommended_merge: false,
@@ -1722,6 +1779,7 @@ test result: FAILED. 0 passed; 1 failed
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
             allow_merge: true,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
             quality_pass: true,
             policy_allow_merge: true,
             recommended_merge: true,
@@ -1852,6 +1910,7 @@ test result: FAILED. 0 passed; 1 failed
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
             allow_merge: true,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
             quality_pass: true,
             policy_allow_merge: true,
             recommended_merge: true,
@@ -1978,6 +2037,7 @@ test result: FAILED. 0 passed; 1 failed
             merge_recommendation: crate::policy::engine::MergeRecommendation::ReviewRequired,
             allow_merge: true,
             // A warning-origin entry never fails the quality gate.
+            quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
             quality_pass: true,
             policy_allow_merge: true,
             recommended_merge: true,
@@ -2087,6 +2147,7 @@ test result: FAILED. 0 passed; 1 failed
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Block,
             allow_merge: false,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Failed,
             quality_pass: false,
             policy_allow_merge: true,
             recommended_merge: false,
@@ -2220,6 +2281,7 @@ test result: FAILED. 0 passed; 1 failed
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
             allow_merge: true,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
             quality_pass: true,
             policy_allow_merge: true,
             recommended_merge: true,
@@ -2353,6 +2415,7 @@ test result: FAILED. 0 passed; 1 failed
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
             allow_merge: true,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
             quality_pass: true,
             policy_allow_merge: true,
             recommended_merge: true,
@@ -2797,6 +2860,7 @@ test result: FAILED. 0 passed; 1 failed
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
             allow_merge: true,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
             quality_pass: true,
             policy_allow_merge: true,
             recommended_merge: true,
@@ -3131,5 +3195,104 @@ test result: FAILED. 0 passed; 1 failed
         assert_eq!(api["status"], "NOT_RUN");
         assert_eq!(api["removed_public_symbols_count"], 1);
         assert_eq!(api["has_breaking"], true);
+    }
+
+    #[test]
+    fn report_change_scoped_empty_test_scope_emits_skipped_and_preserves_guards() {
+        use crate::checks::CheckProvenance;
+        use crate::checks::scope::{ExecutedScope, NO_TESTS_RELATED_TO_THE_CHANGE};
+        use crate::config::test_config;
+        use crate::git::ResolvedRef;
+        use std::time::Duration;
+
+        let prov = |executed_scope| {
+            Some(CheckProvenance {
+                command: "cargo test -p core".to_string(),
+                tool_version: None,
+                cwd: ".".to_string(),
+                target_sha: None,
+                tree_state: None,
+                exit_code: Some(0),
+                executed_scope: Some(executed_scope),
+                started_at: "2026-12-20T00:00:00Z".to_string(),
+                finished_at: "2026-12-20T00:00:01Z".to_string(),
+                hard_fail_signatures: vec![],
+                cache_key: None,
+            })
+        };
+
+        let checks = vec![
+            CheckResult {
+                name: "Cargo test".to_string(),
+                status: CheckStatus::Skipped,
+                duration: Duration::ZERO,
+                output: format!("{NO_TESTS_RELATED_TO_THE_CHANGE} (0 matched)"),
+                cached: false,
+                provenance: prov(ExecutedScope::ChangeScoped {
+                    selected: 0,
+                    selector: "-p core".to_string(),
+                }),
+            },
+            CheckResult {
+                name: "Clippy".to_string(),
+                status: CheckStatus::Skipped,
+                duration: Duration::ZERO,
+                output: NO_TESTS_RELATED_TO_THE_CHANGE.to_string(),
+                cached: false,
+                provenance: prov(ExecutedScope::NothingSelected),
+            },
+        ];
+
+        let config = test_config();
+        let ctx = skip_as_zero_ctx(coverage_delta(0, 0, None));
+        let target = ResolvedRef {
+            name: "feature/scope".to_string(),
+            commit_id: "deadbeef".to_string(),
+            is_remote: false,
+        };
+        let bases = vec![ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "cafebabe".to_string(),
+            is_remote: false,
+        }];
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        generate(&ReportInput {
+            dir: tmp.path(),
+            config: &config,
+            diffs: &[],
+            checks: &checks,
+            resolved_target: &target,
+            resolved_bases: &bases,
+            ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
+            run_started_at: "2026-12-20T00:00:00Z",
+            heuristics: None,
+            regression: None,
+            coverage_history: None,
+            provenance: &ProvenanceConsistency::default(),
+            scope: None,
+        })
+        .expect("generate report.json");
+
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("report.json")).expect("read report.json"),
+        )
+        .expect("parse report.json");
+
+        let check_rows = report["checks"].as_array().expect("checks array");
+        assert_eq!(check_rows[0]["id"], "cargo_test");
+        assert_eq!(check_rows[0]["execution_state"], "skipped");
+        assert_eq!(check_rows[1]["id"], "clippy");
+        assert_eq!(check_rows[1]["execution_state"], "unknown");
+
+        let skipped_rows = report["checks_skipped"]
+            .as_array()
+            .expect("checks_skipped array");
+        assert_eq!(skipped_rows[0]["id"], "cargo_test");
+        assert_eq!(skipped_rows[0]["execution_state"], "skipped");
+        assert_eq!(skipped_rows[1]["id"], "clippy");
+        assert_eq!(skipped_rows[1]["execution_state"], "unknown");
     }
 }

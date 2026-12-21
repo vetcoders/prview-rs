@@ -77,6 +77,7 @@ VALID_MERGE_IMPACTS = {"approve", "review_required", "block"}
 # written these.
 VALID_ANALYSIS_STATUSES = {"complete", "degraded", "incomplete"}
 VALID_MERGE_RECOMMENDATIONS = {"approve", "review_required", "block"}
+VALID_QUALITY_STATUSES = {"passed", "failed", "not_evaluated", "incomplete"}
 # Schema 3.0 names disagreements between the run's substrate and a check's own
 # provenance row. Mirrors `ProvenanceContradiction` in
 # src/artifacts/signal/consistency.rs (`#[serde(rename_all = "kebab-case")]`).
@@ -164,24 +165,20 @@ def require_non_negative_integer(value: Any, ctx: str, issues: list[str]) -> Non
 
 
 def check_quality_pass_agrees_with_details(
-    decision: dict[str, Any], details: list[Any]
+    decision: dict[str, Any],
+    details: list[Any],
+    schema_version: Any = None,
+    checks: Any = None,
 ) -> list[str]:
-    """Cross-check `quality_pass` against the details it is computed from.
+    """Cross-check `quality_pass` (and optional 3.0+ `quality_status`) against
+    `quality_failure_details` and recorded `checks[]`.
 
-    `quality_pass` is not an independent opinion. The writer sets it to
-    `!QualityFailureSummary::has_new_failures()` and serializes the very same
-    details 1:1 into `quality_failure_details`, so the two are one fact written
-    twice and the check is an EQUIVALENCE, enforced in both directions.
-
-    An entry gates the diff when its origin is `failure` AND its classification
-    is anything but `pre-existing`. Both halves matter, and the second is the
-    reason the obvious rule -- "a failure-origin entry forces quality_pass
-    false" -- is WRONG: a purely pre-existing failure is emitted next to
-    `quality_pass: true` on purpose, because it predates the diff and must not
-    block the merge. `security_full_preexisting_semgrep_finding_is_advisory_only`
-    in src/artifacts/merge_gate.rs produces exactly that pack, and rejecting it
-    would make the validator cry wolf on a genuine one -- which costs more than
-    the hole it closes, because a validator nobody trusts gates nothing.
+    `quality_pass` is not an independent opinion. On schema <= 2.3 (or 3.x packs
+    without `quality_status`), it mirrors `!QualityFailureSummary::has_new_failures()`.
+    When 3.0+ packs emit `quality_status` (`passed|failed|not_evaluated|incomplete`),
+    only `passed` may accompany `quality_pass: true`; zero executed checks with
+    skipped/not-run analysis loss is `not_evaluated`, and partial/degraded runs
+    without new failures are `incomplete` — both with `quality_pass: false`.
 
     Only entries whose own shape already validated are counted, so a malformed
     detail is reported once as a shape error rather than twice.
@@ -201,11 +198,153 @@ def check_quality_pass_agrees_with_details(
         and detail.get("classification") in VALID_QUALITY_FAILURE_CLASSES
         and detail.get("classification") != "pre-existing"
     ]
+    executed_count = (
+        sum(
+            1
+            for check in checks
+            if isinstance(check, dict) and check.get("status") != "skipped"
+        )
+        if isinstance(checks, list)
+        else None
+    )
+    non_heuristic_executed_count = (
+        sum(
+            1
+            for check in checks
+            if isinstance(check, dict)
+            and check.get("status") != "skipped"
+            and check.get("id") != "heuristics_loctree"
+        )
+        if isinstance(checks, list)
+        else None
+    )
+    has_non_trivial_skip = (
+        any(
+            isinstance(check, dict)
+            and check.get("status") == "skipped"
+            and isinstance(check.get("confidence_impact"), str)
+            and check.get("confidence_impact") in {"degraded", "incomplete"}
+            for check in checks
+        )
+        if isinstance(checks, list)
+        else False
+    )
+    analysis_status = decision.get("analysis_status")
+
+    if schema_at_least(schema_version, (3, 0)) and "quality_status" in decision:
+        quality_status = decision.get("quality_status")
+        if (
+            not isinstance(quality_status, str)
+            or quality_status not in VALID_QUALITY_STATUSES
+        ):
+            return [
+                "decision.quality_status must be one of "
+                f"{sorted(VALID_QUALITY_STATUSES)}"
+            ]
+        issues: list[str] = []
+        if quality_status == "passed":
+            if not quality_pass:
+                issues.append(
+                    "decision.quality_pass must be true when decision.quality_status is 'passed'"
+                )
+            if gating:
+                issues.append(
+                    "decision.quality_status cannot be 'passed' with gating failure details: "
+                    f"{sorted(map(str, gating))}"
+                )
+            if executed_count == 0 and has_non_trivial_skip:
+                issues.append(
+                    "decision.quality_status cannot be 'passed' when zero checks executed "
+                    "and skipped/not-run checks degraded analysis"
+                )
+            elif (
+                non_heuristic_executed_count == 0
+                and executed_count
+                and has_non_trivial_skip
+            ):
+                issues.append(
+                    "decision.quality_status cannot be 'passed' when only synthetic "
+                    "heuristics_loctree executed and skipped/not-run checks degraded analysis"
+                )
+        elif quality_status == "failed":
+            if quality_pass:
+                issues.append(
+                    "decision.quality_pass must be false when decision.quality_status is 'failed'"
+                )
+            if not gating:
+                issues.append(
+                    "decision.quality_status 'failed' requires at least one non-pre-existing "
+                    "origin='failure' quality_failure_details entry"
+                )
+        elif quality_status == "not_evaluated":
+            if quality_pass:
+                issues.append(
+                    "decision.quality_pass must be false when decision.quality_status is 'not_evaluated'"
+                )
+            if gating:
+                issues.append(
+                    "decision.quality_status cannot be 'not_evaluated' with gating failure details: "
+                    f"{sorted(map(str, gating))}"
+                )
+            if analysis_status == "complete":
+                issues.append(
+                    "decision.quality_status 'not_evaluated' requires decision.analysis_status != 'complete', "
+                    "got 'complete'"
+                )
+            if non_heuristic_executed_count is not None and (
+                non_heuristic_executed_count > 0
+                or (
+                    executed_count is not None
+                    and executed_count > 0
+                    and not has_non_trivial_skip
+                )
+            ):
+                issues.append(
+                    "decision.quality_status 'not_evaluated' requires zero executed checks "
+                    "(or only synthetic heuristics_loctree alongside degraded skips), "
+                    f"got {executed_count}"
+                )
+        elif quality_status == "incomplete":
+            if quality_pass:
+                issues.append(
+                    "decision.quality_pass must be false when decision.quality_status is 'incomplete'"
+                )
+            if gating:
+                issues.append(
+                    "decision.quality_status cannot be 'incomplete' with gating failure details: "
+                    f"{sorted(map(str, gating))}"
+                )
+            if (
+                isinstance(analysis_status, str)
+                and analysis_status in VALID_ANALYSIS_STATUSES
+                and analysis_status != "incomplete"
+            ):
+                issues.append(
+                    "decision.quality_status 'incomplete' requires decision.analysis_status == 'incomplete', "
+                    f"got {analysis_status!r}"
+                )
+            if executed_count == 0:
+                issues.append(
+                    "decision.quality_status 'incomplete' requires at least one executed check "
+                    "(use 'not_evaluated' when zero checks executed)"
+                )
+        return issues
+
     if quality_pass and gating:
         return [
             "decision.quality_pass must be false when a quality_failure_details "
             "entry has origin 'failure' and a classification other than "
             f"'pre-existing': got quality_pass=true with {sorted(map(str, gating))}"
+        ]
+    if (
+        schema_at_least(schema_version, (3, 0))
+        and quality_pass
+        and non_heuristic_executed_count == 0
+        and has_non_trivial_skip
+    ):
+        return [
+            "decision.quality_pass cannot be true when zero checks executed (or only synthetic "
+            "heuristics_loctree executed) and skipped/not-run checks degraded analysis"
         ]
     if not quality_pass and not gating:
         return [
@@ -214,6 +353,60 @@ def check_quality_pass_agrees_with_details(
             "'pre-existing': got quality_pass=false with no such entry"
         ]
     return []
+
+
+def validate_checks_summary(data: dict[str, Any]) -> list[str]:
+    """Validate optional root `checks_summary` counts against `checks[]`."""
+    if "checks_summary" not in data:
+        return []
+    summary = data["checks_summary"]
+    if not isinstance(summary, dict):
+        return ["checks_summary must be an object"]
+    fields = ("executed", "passed", "failed", "warned", "skipped", "total")
+    issues = ensure_keys(summary, fields, "checks_summary")
+    for field in fields:
+        if field in summary:
+            require_non_negative_integer(
+                summary.get(field), f"checks_summary.{field}", issues
+            )
+    if issues:
+        return issues
+    if summary["passed"] + summary["failed"] + summary["warned"] != summary["executed"]:
+        issues.append(
+            "checks_summary.executed must equal passed + failed + warned"
+        )
+    if summary["executed"] + summary["skipped"] != summary["total"]:
+        issues.append("checks_summary.total must equal executed + skipped")
+    checks = data.get("checks")
+    if isinstance(checks, list):
+        expected = {
+            "passed": 0,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 0,
+        }
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            status = check.get("status")
+            if status == "passed":
+                expected["passed"] += 1
+            elif status in {"failed", "error"}:
+                expected["failed"] += 1
+            elif status == "warnings":
+                expected["warned"] += 1
+            elif status == "skipped":
+                expected["skipped"] += 1
+        expected["executed"] = (
+            expected["passed"] + expected["failed"] + expected["warned"]
+        )
+        expected["total"] = expected["executed"] + expected["skipped"]
+        for field in fields:
+            if summary[field] != expected[field]:
+                issues.append(
+                    f"checks_summary.{field} ({summary[field]}) disagrees with checks[] ({expected[field]})"
+                )
+    return issues
 
 
 def check_blocker_flag_agrees_with_blocking_issues(decision: dict[str, Any]) -> list[str]:
@@ -567,6 +760,8 @@ def validate(path: Path) -> list[str]:
         )
     if schema_at_least(data["schema_version"], (3, 2)):
         issues.extend(validate_evidence_scope(data))
+    if schema_at_least(data["schema_version"], (3, 0)):
+        issues.extend(validate_checks_summary(data))
     require_iso_datetime(data["generated_at"], "generated_at", issues)
     if (
         isinstance(data["bridge_stage"], bool)
@@ -1284,7 +1479,14 @@ def validate(path: Path) -> list[str]:
                             f"{ctx}.origin must be one of "
                             f"{sorted(VALID_QUALITY_FAILURE_ORIGINS)} (schema 2.2)"
                         )
-                issues.extend(check_quality_pass_agrees_with_details(decision, details))
+                issues.extend(
+                    check_quality_pass_agrees_with_details(
+                        decision,
+                        details,
+                        schema_version=data.get("schema_version"),
+                        checks=data.get("checks"),
+                    )
+                )
 
         if schema_at_least(data.get("schema_version"), (2, 3)):
             typed_checks = data.get("checks") if isinstance(data.get("checks"), list) else []

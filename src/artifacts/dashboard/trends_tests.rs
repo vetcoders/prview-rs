@@ -81,6 +81,7 @@ fn mock_ctx() -> DashboardContext {
         analysis_status: crate::policy::engine::AnalysisStatus::Complete,
         merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
         allow_merge: true,
+        quality_status: crate::artifacts::QualityEvaluationStatus::Passed,
         quality_pass: true,
         policy_allow_merge: true,
         recommended_merge: true,
@@ -135,6 +136,7 @@ fn test_trends_single_run() {
         checks_failed: 0,
         checks_warned: 1,
         quality_pass: true,
+        quality_status: None,
         findings_count: 0,
     }];
     let html = build_trends_section(&ctx);
@@ -155,6 +157,7 @@ fn test_trends_multiple_runs() {
             checks_failed: 0,
             checks_warned: 1,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
         HistoricalRun {
@@ -163,6 +166,7 @@ fn test_trends_multiple_runs() {
             checks_failed: 2,
             checks_warned: 1,
             quality_pass: false,
+            quality_status: None,
             findings_count: 3,
         },
         HistoricalRun {
@@ -171,6 +175,7 @@ fn test_trends_multiple_runs() {
             checks_failed: 3,
             checks_warned: 0,
             quality_pass: false,
+            quality_status: None,
             findings_count: 5,
         },
     ];
@@ -207,6 +212,7 @@ fn test_trends_degrading() {
             checks_failed: 4,
             checks_warned: 0,
             quality_pass: false,
+            quality_status: None,
             findings_count: 10,
         },
         HistoricalRun {
@@ -215,6 +221,7 @@ fn test_trends_degrading() {
             checks_failed: 1,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 2,
         },
     ];
@@ -240,6 +247,7 @@ fn test_trends_mixed_conflicting_signals() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: false,
+            quality_status: None,
             findings_count: 10,
         },
         HistoricalRun {
@@ -248,6 +256,7 @@ fn test_trends_mixed_conflicting_signals() {
             checks_failed: 4,
             checks_warned: 0,
             quality_pass: false,
+            quality_status: None,
             findings_count: 2,
         },
     ];
@@ -274,6 +283,7 @@ fn test_trends_stable() {
             checks_failed: 1,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 2,
         },
         HistoricalRun {
@@ -282,6 +292,7 @@ fn test_trends_stable() {
             checks_failed: 1,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 2,
         },
     ];
@@ -319,6 +330,7 @@ fn test_trends_nav_present_with_history() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
         HistoricalRun {
@@ -327,6 +339,7 @@ fn test_trends_nav_present_with_history() {
             checks_failed: 1,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 1,
         },
     ];
@@ -413,6 +426,7 @@ fn test_flaky_section_hidden_with_single_run() {
         checks_failed: 0,
         checks_warned: 1,
         quality_pass: true,
+        quality_status: None,
         findings_count: 0,
     }];
     let html = build_flaky_section(&ctx);
@@ -430,6 +444,7 @@ fn test_flaky_section_stable_card() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
         HistoricalRun {
@@ -438,6 +453,7 @@ fn test_flaky_section_stable_card() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
     ];
@@ -462,6 +478,7 @@ fn test_flaky_section_with_flaky_checks() {
             checks_failed: 1,
             checks_warned: 0,
             quality_pass: false,
+            quality_status: None,
             findings_count: 0,
         },
         HistoricalRun {
@@ -470,6 +487,7 @@ fn test_flaky_section_with_flaky_checks() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
         HistoricalRun {
@@ -478,6 +496,7 @@ fn test_flaky_section_with_flaky_checks() {
             checks_failed: 1,
             checks_warned: 0,
             quality_pass: false,
+            quality_status: None,
             findings_count: 0,
         },
     ];
@@ -517,6 +536,7 @@ fn test_flaky_section_score_classes() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
         HistoricalRun {
@@ -525,6 +545,7 @@ fn test_flaky_section_score_classes() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
     ];
@@ -603,6 +624,7 @@ fn test_flaky_nav_link_conditional() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
         HistoricalRun {
@@ -611,6 +633,7 @@ fn test_flaky_nav_link_conditional() {
             checks_failed: 0,
             checks_warned: 0,
             quality_pass: true,
+            quality_status: None,
             findings_count: 0,
         },
     ];
@@ -1077,4 +1100,64 @@ fn test_extract_finding_path_line_col() {
     assert_eq!(line, Some(10));
     // After line 10, rest is "5: unused variable" — parser takes 5 as col, returns msg
     assert!(msg.contains("unused variable"));
+}
+
+#[test]
+fn trends_section_renders_not_evaluated_and_incomplete_without_fail_marker() {
+    use super::super::{HistoricalRun, QualityEvaluationStatus};
+
+    let mut ctx = mock_ctx();
+    ctx.run_history = vec![
+        HistoricalRun {
+            timestamp: "20261220-120000".into(),
+            checks_passed: 0,
+            checks_failed: 0,
+            checks_warned: 0,
+            quality_pass: false,
+            quality_status: Some(QualityEvaluationStatus::NotEvaluated),
+            findings_count: 0,
+        },
+        HistoricalRun {
+            timestamp: "20261220-110000".into(),
+            checks_passed: 2,
+            checks_failed: 0,
+            checks_warned: 0,
+            quality_pass: false,
+            quality_status: Some(QualityEvaluationStatus::Incomplete),
+            findings_count: 0,
+        },
+    ];
+    let html = build_trends_section(&ctx);
+    assert!(
+        html.contains(r#"<td class="trends-warn" title="NOT EVALUATED">NOT EVALUATED</td>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<td class="trends-warn" title="INCOMPLETE">INCOMPLETE</td>"#),
+        "{html}"
+    );
+    assert!(
+        !html.contains("trends-fail"),
+        "not_evaluated/incomplete runs must never render trends-fail:\n{html}"
+    );
+    assert!(
+        !html.contains("&#x2717;"),
+        "not_evaluated/incomplete runs must never render fail cross:\n{html}"
+    );
+
+    // Legacy report without quality_status falls back to quality_pass boolean.
+    ctx.run_history.push(HistoricalRun {
+        timestamp: "20261220-100000".into(),
+        checks_passed: 1,
+        checks_failed: 1,
+        checks_warned: 0,
+        quality_pass: false,
+        quality_status: None,
+        findings_count: 1,
+    });
+    let html_with_legacy = build_trends_section(&ctx);
+    assert!(
+        html_with_legacy.contains(r#"<td class="trends-fail" title="FAIL">&#x2717;</td>"#),
+        "{html_with_legacy}"
+    );
 }

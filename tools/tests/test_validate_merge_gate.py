@@ -430,5 +430,393 @@ class InlineFindingsNotRunContractTests(unittest.TestCase):
         )
 
 
+class QualityStatusAndChecksSummaryContractTests(unittest.TestCase):
+    """3.0+ quality_status and checks_summary prevent empty/skipped runs from passing."""
+
+    def setUp(self) -> None:
+        self.base = json.loads((FIXTURES / "valid_base.json").read_text(encoding="utf-8"))
+
+    def issues(self, gate: dict) -> list[str]:
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "MERGE_GATE.json"
+            path.write_text(json.dumps(gate), encoding="utf-8")
+            return MODULE.validate(path)
+
+    def zero_executed_gate(self) -> dict:
+        gate = copy.deepcopy(self.base)
+        gate["checks"] = [
+            {
+                "id": f"check_{idx}",
+                "name": f"Check {idx}",
+                "status": "skipped",
+                "execution_state": "skipped",
+                "outcome": "skipped",
+                "class": "SKIP",
+                "severity": "warn",
+                "policy_conclusion": "advisory",
+                "confidence_impact": "degraded",
+                "merge_impact": "review_required",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": None,
+                "reason": "fast remote-only preset",
+                "evidence": "fast remote-only preset",
+                "log": None,
+            }
+            for idx in range(12)
+        ]
+        gate["checks_summary"] = {
+            "executed": 0,
+            "passed": 0,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 12,
+            "total": 12,
+        }
+        gate["inline_findings"] = {
+            "file": None,
+            "file_exists": False,
+            "status": "not_run",
+            "severity": "warn",
+            "blocking": False,
+            "effective_class": "SKIP",
+            "enforcement_disposition": "clean",
+            "findings_count": 0,
+            "introduced_count": 0,
+            "preexisting_count": 0,
+        }
+        gate["files"]["inline_findings"] = None
+        gate["decision"].update(
+            {
+                "verdict": "CONDITIONAL",
+                "allow_merge": False,
+                "analysis_status": "degraded",
+                "merge_recommendation": "review_required",
+                "policy_allow_merge": True,
+                "enforcement_disposition": "review_required",
+                "quality_status": "not_evaluated",
+                "quality_pass": False,
+                "quality_failures": [],
+                "introduced_quality_failures": [],
+                "preexisting_quality_failures": [],
+                "mixed_quality_failures": [],
+                "unclassified_quality_failures": [],
+                "quality_failure_details": [],
+                "blocking_issues": [],
+            }
+        )
+        return gate
+
+    def test_zero_executed_twelve_skipped_not_evaluated_validates(self) -> None:
+        self.assertEqual(self.issues(self.zero_executed_gate()), [])
+
+    def test_zero_executed_degraded_pack_cannot_claim_quality_pass(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["decision"]["quality_status"] = "passed"
+        gate["decision"]["quality_pass"] = True
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("zero checks executed" in issue for issue in issues), issues
+        )
+
+        # Even if quality_status is omitted on a 3.x pack, 0 executed + degraded skips cannot pass.
+        del gate["decision"]["quality_status"]
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("zero checks executed" in issue for issue in issues), issues
+        )
+
+    def test_incomplete_quality_status_validates_with_executed_check(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks"] = [
+            {
+                "id": "semgrep_scan",
+                "name": "Semgrep scan",
+                "status": "passed",
+                "execution_state": "executed",
+                "outcome": "passed",
+                "class": "PASS",
+                "severity": "warn",
+                "policy_conclusion": "satisfied",
+                "confidence_impact": "complete",
+                "merge_impact": "approve",
+                "blocking": False,
+                "duration_secs": 0.2,
+                "cached": False,
+                "reason": None,
+                "evidence": "20_quality/semgrep_scan.result.json",
+                "log": "20_quality/semgrep_scan.log",
+            },
+            {
+                "id": "cargo_test",
+                "name": "Cargo test",
+                "status": "skipped",
+                "execution_state": "skipped",
+                "outcome": "skipped",
+                "class": "SKIP",
+                "severity": "warn",
+                "policy_conclusion": "advisory",
+                "confidence_impact": "incomplete",
+                "merge_impact": "review_required",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": None,
+                "reason": "project execution not authorized; use --allow-project-execution (NOT_RUN)",
+                "evidence": "project execution not authorized; use --allow-project-execution (NOT_RUN)",
+                "log": None,
+            },
+        ]
+        gate["checks_summary"] = {
+            "executed": 1,
+            "passed": 1,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 1,
+            "total": 2,
+        }
+        gate["decision"]["analysis_status"] = "incomplete"
+        gate["decision"]["quality_status"] = "incomplete"
+        gate["decision"]["quality_pass"] = False
+        self.assertEqual(self.issues(gate), [])
+
+        # Reject not_evaluated when at least one check actually ran.
+        gate["decision"]["quality_status"] = "not_evaluated"
+        self.assertTrue(
+            any("requires zero executed checks" in issue for issue in self.issues(gate))
+        )
+
+    def test_incomplete_rejected_when_zero_checks_executed(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["decision"]["quality_status"] = "incomplete"
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("requires at least one executed check" in issue for issue in issues),
+            issues,
+        )
+
+    def test_checks_summary_mismatch_is_rejected(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks_summary"]["executed"] = 1
+        gate["checks_summary"]["total"] = 13
+        issues = self.issues(gate)
+        self.assertTrue(any("checks_summary" in issue for issue in issues), issues)
+
+    def test_incomplete_quality_status_requires_incomplete_analysis_status(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks"] = [
+            {
+                "id": "semgrep_scan",
+                "name": "Semgrep scan",
+                "status": "passed",
+                "execution_state": "executed",
+                "outcome": "passed",
+                "class": "PASS",
+                "severity": "warn",
+                "policy_conclusion": "satisfied",
+                "confidence_impact": "complete",
+                "merge_impact": "approve",
+                "blocking": False,
+                "duration_secs": 0.2,
+                "cached": False,
+                "reason": None,
+                "evidence": "20_quality/semgrep_scan.result.json",
+                "log": "20_quality/semgrep_scan.log",
+            },
+        ]
+        gate["checks_summary"] = {
+            "executed": 1,
+            "passed": 1,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 0,
+            "total": 1,
+        }
+        gate["decision"]["quality_status"] = "incomplete"
+        gate["decision"]["quality_pass"] = False
+        for bad_analysis in ("complete", "degraded"):
+            with self.subTest(analysis_status=bad_analysis):
+                mutated = copy.deepcopy(gate)
+                mutated["decision"]["analysis_status"] = bad_analysis
+                issues = self.issues(mutated)
+                self.assertTrue(
+                    any("analysis_status == 'incomplete'" in issue for issue in issues),
+                    issues,
+                )
+
+    def test_not_evaluated_quality_status_rejects_complete_analysis_status(self) -> None:
+        gate = self.zero_executed_gate()
+        gate["decision"]["analysis_status"] = "complete"
+        issues = self.issues(gate)
+        self.assertTrue(
+            any("analysis_status != 'complete'" in issue for issue in issues),
+            issues,
+        )
+
+    def test_heuristics_only_with_degraded_code_skips_accepts_not_evaluated_and_rejects_passed(
+        self,
+    ) -> None:
+        gate = self.zero_executed_gate()
+        gate["checks"] = [
+            {
+                "id": "heuristics_loctree",
+                "name": "heuristics_loctree",
+                "status": "passed",
+                "execution_state": "executed",
+                "outcome": "passed",
+                "class": "PASS",
+                "severity": "warn",
+                "policy_conclusion": "satisfied",
+                "confidence_impact": "complete",
+                "merge_impact": "approve",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": False,
+                "reason": None,
+                "evidence": "20_quality/heuristics_loctree.result.json",
+                "log": "20_quality/heuristics_loctree.log",
+            },
+            {
+                "id": "cargo",
+                "name": "Cargo check",
+                "status": "skipped",
+                "execution_state": "skipped",
+                "outcome": "skipped",
+                "class": "SKIP",
+                "severity": "warn",
+                "policy_conclusion": "advisory",
+                "confidence_impact": "degraded",
+                "merge_impact": "review_required",
+                "blocking": False,
+                "duration_secs": 0.0,
+                "cached": None,
+                "reason": "fast remote-only preset",
+                "evidence": "fast remote-only preset",
+                "log": None,
+            },
+        ]
+        gate["checks_summary"] = {
+            "executed": 1,
+            "passed": 1,
+            "failed": 0,
+            "warned": 0,
+            "skipped": 1,
+            "total": 2,
+        }
+        gate["decision"]["analysis_status"] = "degraded"
+        gate["decision"]["quality_status"] = "not_evaluated"
+        gate["decision"]["quality_pass"] = False
+        self.assertEqual(self.issues(gate), [])
+
+        forged_pass = copy.deepcopy(gate)
+        forged_pass["decision"]["quality_status"] = "passed"
+        forged_pass["decision"]["quality_pass"] = True
+        issues = self.issues(forged_pass)
+        self.assertTrue(
+            any("heuristics_loctree" in issue for issue in issues),
+            issues,
+        )
+
+    def test_unhashable_quality_status_returns_validation_error_instead_of_type_error(
+        self,
+    ) -> None:
+        for bad_value in ([], {}):
+            with self.subTest(quality_status=bad_value):
+                gate = self.zero_executed_gate()
+                gate["decision"]["quality_status"] = bad_value
+                issues = self.issues(gate)
+                self.assertTrue(
+                    any("decision.quality_status must be one of" in issue for issue in issues),
+                    issues,
+                )
+
+    def test_ignored_unavailable_skip_does_not_block_passed_quality_status(self) -> None:
+        for exec_state, outcome, reason in (
+            ("unavailable", "unavailable", "semgrep not installed"),
+            ("unknown", "unknown", "custom ignored skip"),
+        ):
+            with self.subTest(execution_state=exec_state):
+                gate = self.zero_executed_gate()
+                gate["checks"] = [
+                    {
+                        "id": "semgrep_scan",
+                        "name": "Semgrep scan",
+                        "status": "skipped",
+                        "execution_state": exec_state,
+                        "outcome": outcome,
+                        "class": "SKIP",
+                        "severity": "ignore",
+                        "policy_conclusion": "satisfied",
+                        "confidence_impact": "complete",
+                        "merge_impact": "approve",
+                        "blocking": False,
+                        "duration_secs": 0.0,
+                        "cached": None,
+                        "reason": reason,
+                        "evidence": reason,
+                        "log": None,
+                    },
+                ]
+                gate["checks_summary"] = {
+                    "executed": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "warned": 0,
+                    "skipped": 1,
+                    "total": 1,
+                }
+                gate["decision"].update(
+                    {
+                        "verdict": "PASS",
+                        "allow_merge": True,
+                        "analysis_status": "complete",
+                        "merge_recommendation": "approve",
+                        "policy_allow_merge": True,
+                        "enforcement_disposition": "clean",
+                        "quality_status": "passed",
+                        "quality_pass": True,
+                    }
+                )
+                self.assertEqual(self.issues(gate), [])
+
+                # Adding a degraded/incomplete skip still rejects quality_status=passed.
+                degraded = copy.deepcopy(gate)
+                degraded["checks"].append(
+                    {
+                        "id": "cargo",
+                        "name": "Cargo check",
+                        "status": "skipped",
+                        "execution_state": "skipped",
+                        "outcome": "skipped",
+                        "class": "SKIP",
+                        "severity": "warn",
+                        "policy_conclusion": "advisory",
+                        "confidence_impact": "degraded",
+                        "merge_impact": "review_required",
+                        "blocking": False,
+                        "duration_secs": 0.0,
+                        "cached": None,
+                        "reason": "fast remote-only preset",
+                        "evidence": "fast remote-only preset",
+                        "log": None,
+                    }
+                )
+                degraded["checks_summary"]["skipped"] = 2
+                degraded["checks_summary"]["total"] = 2
+                degraded["decision"].update(
+                    {
+                        "verdict": "CONDITIONAL",
+                        "allow_merge": False,
+                        "analysis_status": "degraded",
+                        "merge_recommendation": "review_required",
+                        "enforcement_disposition": "review_required",
+                    }
+                )
+                issues = self.issues(degraded)
+                self.assertTrue(
+                    any("zero checks executed" in issue for issue in issues),
+                    issues,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

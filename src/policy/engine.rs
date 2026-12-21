@@ -229,6 +229,17 @@ pub enum CheckExecutionState {
     Unknown,
 }
 
+impl CheckExecutionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::Skipped => "skipped",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckEvaluation {
     pub check_id: String,
@@ -500,8 +511,17 @@ impl<'a> PolicyEngine<'a> {
         let mut merge_recommendation = MergeRecommendation::Approve;
         let mut blocking_issues = Vec::new();
         let mut review_caveats = Vec::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
 
         for check in checks {
+            let id = check_id_from_name(&check.name);
+            if check.status == CheckStatus::Skipped {
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+            } else {
+                seen_ids.insert(id);
+            }
             let eval = self.evaluate_run(check);
             bump_summary_status(&mut analysis_status, &mut merge_recommendation, &eval);
             if eval.conclusion == PolicyConclusion::Blocked {
@@ -517,6 +537,10 @@ impl<'a> PolicyEngine<'a> {
         }
 
         for skipped in skipped_checks {
+            let id = check_id_from_name(&skipped.name);
+            if !seen_ids.insert(id) {
+                continue;
+            }
             let eval = self.evaluate_skip(skipped);
             bump_summary_status(&mut analysis_status, &mut merge_recommendation, &eval);
             if eval.conclusion == PolicyConclusion::Blocked {
@@ -565,7 +589,7 @@ fn is_no_tests_related_skip(reason: &str) -> bool {
 ///    leaving no record of having decided anything gets no exception, and a
 ///    check that ran the FULL suite and then reported it contradicts itself.
 ///    Either way the contradiction is resolved against the claim.
-fn proved_empty_test_scope(result: &CheckResult, reason: &str) -> bool {
+pub(crate) fn proved_empty_test_scope(result: &CheckResult, reason: &str) -> bool {
     use crate::checks::scope::{Ecosystem, ExecutedScope};
 
     if Ecosystem::owning_check(&result.name).is_none() || !is_no_tests_related_skip(reason) {
@@ -613,7 +637,10 @@ fn skip_outcome_for(execution_state: CheckExecutionState) -> ToolOutcome {
 /// `empty_test_scope` carries the same proof [`skip_policy_outcome`] gets, so
 /// the two cannot disagree about what a skip was: a reason that merely reads
 /// like an empty selection is classified by the rules below it, not by its text.
-fn classify_skip_execution_state(reason: &str, empty_test_scope: bool) -> CheckExecutionState {
+pub(crate) fn classify_skip_execution_state(
+    reason: &str,
+    empty_test_scope: bool,
+) -> CheckExecutionState {
     if reason.is_empty() {
         return CheckExecutionState::Unknown;
     }

@@ -199,6 +199,187 @@ pub(super) fn run_sanity_checks(out_dir: &Path) -> Result<SanityResult> {
     }
     check_results.push(("timings_outputs_present", failures.len() == pre_failures));
 
+    // 6. Cross-artifact check counts and skipped-reason parity.
+    // RUN.json, MERGE_GATE.json, report.json, and PROVENANCE.json are all on
+    // disk at this point; fail closed if any required checks_summary is absent,
+    // counts disagree, RUN.json checks_skipped disagrees, or PROVENANCE.json is
+    // missing a row / non-empty skip reason for any skipped check.
+    let pre_failures = failures.len();
+    let read_json = |path: PathBuf| -> Option<serde_json::Value> {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    };
+    let read_counts = |doc: &serde_json::Value| -> Option<(u64, u64, u64)> {
+        let executed = doc
+            .pointer("/checks_summary/executed")
+            .and_then(serde_json::Value::as_u64)?;
+        let skipped = doc
+            .pointer("/checks_summary/skipped")
+            .and_then(serde_json::Value::as_u64)?;
+        let total = doc
+            .pointer("/checks_summary/total")
+            .and_then(serde_json::Value::as_u64)?;
+        Some((executed, skipped, total))
+    };
+
+    if let Some(run_json) = read_json(summary_dir.join("RUN.json")) {
+        let run_executed = run_json
+            .pointer("/outcome/checks_run")
+            .and_then(serde_json::Value::as_u64);
+        let run_skipped = run_json
+            .pointer("/outcome/checks_skipped")
+            .and_then(serde_json::Value::as_u64);
+        let run_summary = read_counts(&run_json);
+
+        let (Some(run_executed), Some(run_skipped), Some((sum_exec, sum_skip, sum_total))) =
+            (run_executed, run_skipped, run_summary)
+        else {
+            failures.push("RUN.json is missing outcome check counts or checks_summary".to_string());
+            check_results.push(("check_counts_consistency", failures.len() == pre_failures));
+            return write_sanity_result(&summary_dir, check_results, failures);
+        };
+
+        if sum_exec != run_executed || sum_skip != run_skipped || sum_exec + sum_skip != sum_total {
+            failures.push(format!(
+                "RUN.json checks_summary ({sum_exec} executed, {sum_skip} skipped, {sum_total} total) disagrees with outcome ({run_executed} executed, {run_skipped} skipped)"
+            ));
+        }
+
+        let run_skipped_arr = run_json["checks_skipped"].as_array();
+        match run_skipped_arr {
+            Some(entries) => {
+                if entries.len() as u64 != run_skipped {
+                    failures.push(format!(
+                        "RUN.json checks_skipped has {} entries but outcome.checks_skipped is {run_skipped}",
+                        entries.len()
+                    ));
+                }
+                for entry in entries {
+                    let id = entry["id"].as_str().unwrap_or("?");
+                    if entry["reason"]
+                        .as_str()
+                        .is_none_or(|reason| reason.trim().is_empty())
+                    {
+                        failures.push(format!(
+                            "RUN.json checks_skipped entry '{id}' has null/empty reason"
+                        ));
+                    }
+                }
+            }
+            None => {
+                failures.push("RUN.json is missing checks_skipped array".to_string());
+            }
+        }
+
+        for (label, path) in [
+            ("MERGE_GATE.json", summary_dir.join("MERGE_GATE.json")),
+            ("report.json", out_dir.join("report.json")),
+            ("PROVENANCE.json", summary_dir.join("PROVENANCE.json")),
+        ] {
+            let Some(doc) = read_json(path) else {
+                failures.push(format!(
+                    "{label} is missing or unreadable for check_counts_consistency"
+                ));
+                continue;
+            };
+            let Some((actual_exec, actual_skip, actual_total)) = read_counts(&doc) else {
+                failures.push(format!("{label} is missing checks_summary"));
+                continue;
+            };
+            if actual_exec + actual_skip != actual_total {
+                failures.push(format!(
+                    "{label} checks_summary.total ({actual_total}) != executed ({actual_exec}) + skipped ({actual_skip})"
+                ));
+            }
+            if run_executed != actual_exec {
+                failures.push(format!(
+                    "executed check count mismatch: RUN.json reports {run_executed}, {label} reports {actual_exec}"
+                ));
+            }
+            if run_skipped != actual_skip {
+                failures.push(format!(
+                    "skipped check count mismatch: RUN.json reports {run_skipped}, {label} reports {actual_skip}"
+                ));
+            }
+        }
+
+        if let Some(prov_json) = read_json(summary_dir.join("PROVENANCE.json")) {
+            let Some(prov_checks) = prov_json["checks"].as_array() else {
+                failures.push("PROVENANCE.json is missing checks array".to_string());
+                check_results.push(("check_counts_consistency", failures.len() == pre_failures));
+                return write_sanity_result(&summary_dir, check_results, failures);
+            };
+            if let Some(run_checks) = run_json["checks"].as_array() {
+                for check in run_checks {
+                    if check["status"].as_str() == Some("skipped") {
+                        let Some(gate_id) = check["gate"].as_str() else {
+                            failures.push(
+                                "RUN.json contains a skipped check row without a gate id"
+                                    .to_string(),
+                            );
+                            continue;
+                        };
+                        match prov_checks
+                            .iter()
+                            .find(|row| row["id"].as_str() == Some(gate_id))
+                        {
+                            None => failures.push(format!(
+                                "PROVENANCE.json is missing check '{gate_id}' for runtime-skipped check in RUN.json"
+                            )),
+                            Some(prov_row)
+                                if prov_row["skipped"]
+                                    .as_str()
+                                    .is_none_or(|reason| reason.trim().is_empty()) =>
+                            {
+                                failures.push(format!(
+                                    "PROVENANCE.json check '{gate_id}' was skipped in RUN.json but has null/empty skipped reason"
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            if let Some(entries) = run_skipped_arr {
+                for entry in entries {
+                    let Some(gate_id) = entry["id"].as_str() else {
+                        continue;
+                    };
+                    match prov_checks
+                        .iter()
+                        .find(|row| row["id"].as_str() == Some(gate_id))
+                    {
+                        None => failures.push(format!(
+                            "PROVENANCE.json is missing check '{gate_id}' listed in RUN.json checks_skipped"
+                        )),
+                        Some(prov_row)
+                            if prov_row["skipped"]
+                                .as_str()
+                                .is_none_or(|reason| reason.trim().is_empty()) =>
+                        {
+                            failures.push(format!(
+                                "PROVENANCE.json check '{gate_id}' listed in RUN.json checks_skipped has null/empty skipped reason"
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    } else {
+        failures.push("RUN.json is missing or unreadable for check_counts_consistency".to_string());
+    }
+    check_results.push(("check_counts_consistency", failures.len() == pre_failures));
+
+    write_sanity_result(&summary_dir, check_results, failures)
+}
+
+fn write_sanity_result(
+    summary_dir: &Path,
+    check_results: Vec<(&'static str, bool)>,
+    failures: Vec<String>,
+) -> Result<SanityResult> {
     let checks_run = check_results.len();
     let checks_passed = check_results.iter().filter(|(_, passed)| *passed).count();
     let valid = failures.is_empty();

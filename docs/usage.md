@@ -1449,8 +1449,8 @@ is human guidance: HOLD can accompany a non-blocking failed check because
 quality failed even though policy did not hard-block. MERGE_GATE.md names the
 quality, policy, and permission axes beside that explanation.
 
-- `00_summary/MERGE_GATE.json` is the canonical source of check statuses. Schema 3.0 records the loaded policy as `origin: file` with a source path, or `origin: builtin-default` with `source: null`; later filesystem changes do not rewrite that observation.
-- `00_summary/PROVENANCE.json` schema 2.0 answers *what was judged*: `target_sha` and the base commits,
+- `00_summary/MERGE_GATE.json` is the canonical source of check statuses. Schema 3.0 records the loaded policy as `origin: file` with a source path, or `origin: builtin-default` with `source: null`; later filesystem changes do not rewrite that observation. Schema 3.2 publishes `checks_summary` (`executed`, `passed`, `failed`, `warned`, `skipped`, `total`) across `MERGE_GATE.json`, `RUN.json`, `PROVENANCE.json`, and `report.json`, and `decision.quality_status` (`passed` | `failed` | `not_evaluated` | `incomplete`) alongside `decision.quality_pass` (`true` only for `passed`). Older packs written with the same schema numbers (`MERGE_GATE.json` 3.2 / `PROVENANCE.json` 2.0 prior to these additive fields) may omit these optional fields.
+- `00_summary/PROVENANCE.json` schema 2.0 answers *what was judged*: `target_sha` and the base commits (`requested_base_sha` vs `effective_base_sha`, mirrored in `RUN.json` and `report.json.meta.range`),
   separately from the pre-check operator checkout (`worktree_head_sha`) and `operator_worktree`
   cleanliness/digest (including dirty content). Unknown operator observations remain `null`.
   A HEAD change detected between the start and end of capture makes all operator fields

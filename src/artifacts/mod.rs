@@ -201,6 +201,7 @@ struct RunJsonInput<'a> {
     heuristics: Option<&'a HeuristicsResult>,
     resolved_target: &'a ResolvedRef,
     resolved_bases: &'a [ResolvedRef],
+    review_range: Option<&'a ReviewRange>,
     run_started_at: &'a str,
     total_duration_secs: f32,
     stage_timings: &'a [StageTiming],
@@ -1199,7 +1200,7 @@ fn generate_guarded(
         clean_comparison: clean_comparison.clone(),
         snapshot_integrity: snapshot_integrity.as_ref(),
     })?;
-    generate_failures_summary(&summary_dir, &all_checks)?;
+    generate_failures_summary_with_skips(&summary_dir, &all_checks, &skipped_checks)?;
     stage_timings.push(finish_timing(
         emit_human_stdout,
         "MERGE_GATE + FAILURES_SUMMARY",
@@ -1468,6 +1469,7 @@ fn generate_guarded(
         heuristics,
         resolved_target,
         resolved_bases,
+        review_range: Some(&review_range),
         run_started_at: &run_started_at,
         total_duration_secs: run_start.elapsed().as_secs_f32(),
         stage_timings: &stage_timings,
@@ -1931,8 +1933,10 @@ fn generate_consistency_check(
         // unset rather than compare a value to itself (the old tautology).
         breaking_count_signal: None,
         breaking_count_report: None,
-        skipped_checks_gate: None,
-        skipped_checks_report: None,
+        executed_checks_gate: disk.executed_checks_gate,
+        executed_checks_report: disk.executed_checks_report,
+        skipped_checks_gate: disk.skipped_checks_gate,
+        skipped_checks_report: disk.skipped_checks_report,
         commit_count_diff: Some(commit_count),
         commit_count_report: disk.commit_count_report,
         verdict_gate: disk.verdict_gate,
@@ -1941,6 +1945,10 @@ fn generate_consistency_check(
         inline_status_report: disk.inline_status_report,
         inline_effective_class_gate: disk.inline_effective_class_gate,
         inline_effective_class_report: disk.inline_effective_class_report,
+        quality_pass_gate: disk.quality_pass_gate,
+        quality_pass_report: disk.quality_pass_report,
+        quality_status_gate: disk.quality_status_gate,
+        quality_status_report: disk.quality_status_report,
     };
     let mut report = counters.check_consistency();
     // Semantics, not just counters: a pack whose run-level substrate and
@@ -2358,10 +2366,24 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
         contradictions,
     } = input;
 
-    let executed = checks.iter().map(|c| {
+    let (check_counts, _) = summarize_checks(checks, skipped_checks);
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut check_rows: Vec<serde_json::Value> =
+        Vec::with_capacity(checks.len() + skipped_checks.len());
+    for c in checks {
+        let id = check_id_from_name(&c.name);
+        let skipped_reason = if c.status == crate::checks::CheckStatus::Skipped {
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            serde_json::Value::String(skip_reason_from_check(c))
+        } else {
+            seen_ids.insert(id.clone());
+            serde_json::Value::Null
+        };
         let prov = c.provenance.as_ref();
-        json!({
-            "id": check_id_from_name(&c.name),
+        check_rows.push(json!({
+            "id": id,
             "cwd": prov.map(|p| p.cwd.as_str()),
             "target_sha": prov.and_then(|p| p.target_sha.as_deref()),
             "tree_state": prov.and_then(|p| p.tree_state).map(|s| s.as_str()),
@@ -2370,31 +2392,46 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
             // provenance; this flag is what separates it from a fresh run.
             "cached": c.cached,
             // Present on every row so the two kinds are told apart by VALUE
-            // rather than by a missing key: null means the check ran.
-            "skipped": serde_json::Value::Null,
-        })
-    });
+            // rather than by a missing key: null means the check ran, while any
+            // runtime-skipped check carries a guaranteed non-empty reason.
+            "skipped": skipped_reason,
+        }));
+    }
     // A check ruled out before it ran read no tree, so every substrate field is
     // null — but it was configured, and silence about it is indistinguishable
     // from never having been scheduled. The reason is what makes the row worth
     // reading.
-    let skipped = skipped_checks.iter().map(|s| {
-        json!({
-            "id": s.id,
+    for s in skipped_checks {
+        let id = check_id_from_name(&s.name);
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        check_rows.push(json!({
+            "id": id,
             "cwd": serde_json::Value::Null,
             "target_sha": serde_json::Value::Null,
             "tree_state": serde_json::Value::Null,
             "started_at": serde_json::Value::Null,
             "cached": false,
-            "skipped": s.reason,
-        })
-    });
-    let check_rows: Vec<serde_json::Value> = executed.chain(skipped).collect();
+            "skipped": normalize_skip_reason(&s.reason),
+        }));
+    }
 
     let bases = provenance_bases(diffs, resolved_bases, resolved_target);
     let base_rows: Vec<serde_json::Value> = bases
         .iter()
-        .map(|(name, sha)| json!({ "name": name, "sha": sha }))
+        .map(|(name, sha)| {
+            let requested = resolved_bases
+                .iter()
+                .find(|base| base.name == *name)
+                .map(|base| base.commit_id.as_str());
+            json!({
+                "name": name,
+                "sha": sha,
+                "effective_base_sha": sha,
+                "requested_base_sha": requested,
+            })
+        })
         .collect();
 
     let provenance = json!({
@@ -2408,6 +2445,10 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
         // Kept for consumers that predate `bases[]`; it is that array's first
         // `sha` by construction, so the two cannot disagree.
         "base_sha": bases.first().map(|(_, sha)| *sha),
+        // Explicit distinction between the requested base tip and the effective
+        // diff baseline (`merge-base`), matching `review_range` and `RUN.json`.
+        "requested_base_sha": resolved_bases.first().map(|base| base.commit_id.as_str()),
+        "effective_base_sha": bases.first().map(|(_, sha)| *sha),
         // Every baseline, named: a multi-base run produces one patch per base,
         // and a reviewer holding the pack must be able to place each of them.
         "bases": base_rows,
@@ -2420,6 +2461,7 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
             "status_digest": worktree_status_digest,
         },
         "checks": check_rows,
+        "checks_summary": check_counts,
         // The file's own cross-check: every row above is held against the run
         // state above it, and a disagreement is named here rather than left for
         // a reader to spot. Empty means checked and agreed — `comparisons`
@@ -2531,6 +2573,7 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         heuristics,
         resolved_target,
         resolved_bases,
+        review_range,
         run_started_at,
         total_duration_secs,
         stage_timings,
@@ -2542,20 +2585,33 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         coverage_history,
     } = input;
 
-    let policy_summary =
-        crate::policy::engine::PolicyEngine::new(config).evaluate_all(checks, skipped_checks);
+    let engine = crate::policy::engine::PolicyEngine::new(config);
+    let (check_counts, normalized_skipped) = summarize_checks(checks, skipped_checks);
+    let mut seen_run_ids = std::collections::BTreeSet::new();
     let check_results: Vec<serde_json::Value> = checks
         .iter()
-        .zip(&policy_summary.evaluations)
-        .map(|(c, evaluation)| {
+        .filter_map(|c| {
+            let id = check_id_from_name(&c.name);
+            if c.status == crate::checks::CheckStatus::Skipped {
+                if !seen_run_ids.insert(id) {
+                    return None;
+                }
+            } else {
+                seen_run_ids.insert(id);
+            }
+            let evaluation = engine.evaluate_run(c);
             let mut entry = json!({
                 "gate": evaluation.check_id,
                 "name": c.name,
                 "status": evaluation.raw_status,
+                "execution_state": evaluation.execution_state,
                 "class": gate_class_to_str(evaluation.gate_class),
                 "duration_secs": c.duration.as_secs_f32(),
                 "cached": c.cached,
             });
+            if c.status == crate::checks::CheckStatus::Skipped {
+                entry["reason"] = json!(skip_reason_from_check(c));
+            }
             if let Some(ref prov) = c.provenance {
                 entry["exit_code"] = json!(prov.exit_code);
                 entry["hard_fail_signatures"] = json!(prov.hard_fail_signatures);
@@ -2575,13 +2631,24 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
             if let Some(report) = scope.and_then(|scope| scope.report_for_check(c)) {
                 entry["scope"] = json!(report);
             }
-            entry
+            Some(entry)
         })
         .collect();
 
     let has_failures = checks.iter().any(|c| c.is_failure());
 
     let generated_at = chrono::Local::now().to_rfc3339();
+
+    let effective_base_for = |name: &str, fallback_sha: &str| -> String {
+        review_range
+            .and_then(|range| range.comparisons.iter().find(|c| c.base == name))
+            .map(|c| c.effective_base_sha.clone())
+            .unwrap_or_else(|| fallback_sha.to_string())
+    };
+    let primary_requested_base_sha = resolved_bases.first().map(|b| b.commit_id.as_str());
+    let primary_effective_base_sha = resolved_bases
+        .first()
+        .map(|b| effective_base_for(&b.name, &b.commit_id));
 
     let mut runner = serde_json::to_value(generator_identity::current())?;
     runner["tool"] = json!(env!("CARGO_PKG_NAME"));
@@ -2592,6 +2659,7 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
     let run = json!({
         "project_execution": {"allowed": config.allow_project_execution, "authority": "invocation", "host_write_confinement": false},
         "schema_version": "1.0",
+        "review_range": review_range,
         "run_started_at": run_started_at,
         "run_finished_at": &generated_at,
         "total_duration_secs": total_duration_secs,
@@ -2599,6 +2667,9 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
             "fresh": true,
             "target_sha": resolved_target.commit_id,
             "base_sha": resolved_bases.first().map(|b| b.commit_id.as_str()).unwrap_or(""),
+            "requested_base_sha": primary_requested_base_sha,
+            "effective_base_sha": primary_effective_base_sha,
+            "merge_base_sha": primary_effective_base_sha,
             "generated_at": &generated_at,
         },
         "repo": {
@@ -2611,10 +2682,16 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         "refs": {
             "target": resolved_target.name,
             "target_sha": resolved_target.commit_id,
-            "bases": resolved_bases.iter().map(|b| json!({
-                "name": b.name,
-                "sha": b.commit_id,
-            })).collect::<Vec<_>>(),
+            "bases": resolved_bases.iter().map(|b| {
+                let effective = effective_base_for(&b.name, &b.commit_id);
+                json!({
+                    "name": b.name,
+                    "sha": b.commit_id,
+                    "requested_base_sha": b.commit_id,
+                    "effective_base_sha": effective,
+                    "merge_base_sha": effective,
+                })
+            }).collect::<Vec<_>>(),
         },
         "profile": config.profile.kind.as_str(),
         "flags": {
@@ -2646,6 +2723,8 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         },
         "runner": runner,
         "checks": check_results,
+        "checks_skipped": normalized_skipped,
+        "checks_summary": check_counts,
         "analysis": {
             "mode": if !config.run_heuristics {
                 "disabled"
@@ -2670,10 +2749,13 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
         }),
         "outcome": {
             "has_failures": has_failures,
-            "checks_run": checks.len(),
-            "checks_passed": checks.iter().filter(|c| matches!(c.status, crate::checks::CheckStatus::Passed)).count(),
-            "checks_failed": checks.iter().filter(|c| c.is_failure()).count(),
-            "checks_warned": checks.iter().filter(|c| matches!(c.status, crate::checks::CheckStatus::Warnings)).count(),
+            "checks_run": check_counts.executed,
+            "checks_executed": check_counts.executed,
+            "checks_passed": check_counts.passed,
+            "checks_failed": check_counts.failed,
+            "checks_warned": check_counts.warned,
+            "checks_skipped": check_counts.skipped,
+            "checks_total": check_counts.total,
         },
         "regression": regression.map(|r| regression_with_coverage_history(r, coverage_history)),
         "security_scope": crate::checks::security_scope::recorded(config, checks, skipped_checks),
@@ -2922,16 +3004,49 @@ fn collect_quick_wins(config: &Config, checks: &[CheckResult]) -> Vec<String> {
 }
 
 /// FAILURES_SUMMARY.md (Artifact Pack v1)
+#[cfg(test)]
 fn generate_failures_summary(dir: &Path, checks: &[CheckResult]) -> Result<()> {
+    generate_failures_summary_with_skips(dir, checks, &[])
+}
+
+fn generate_failures_summary_with_skips(
+    dir: &Path,
+    checks: &[CheckResult],
+    skipped_checks: &[crate::checks::SkippedCheck],
+) -> Result<()> {
     let failures: Vec<&CheckResult> = checks.iter().filter(|c| c.is_failure()).collect();
+    let (counts, normalized_skipped) = summarize_checks(checks, skipped_checks);
 
     let mut md = String::new();
     let cargo_tree = dir.parent().and_then(load_cargo_tree_index);
     md.push_str("# Failures Summary\n\n");
 
     if failures.is_empty() {
-        md.push_str("No blocking check failures.\n\n");
-        md.push_str(&format!("{} check(s) recorded.\n", checks.len()));
+        if counts.executed == 0 && counts.skipped > 0 {
+            md.push_str("No blocking check failures (no checks were executed).\n\n");
+            md.push_str(&format!(
+                "0 check(s) executed; {} check(s) skipped/not run ({} total).\n",
+                counts.skipped, counts.total
+            ));
+        } else if counts.skipped > 0 {
+            md.push_str("No blocking check failures.\n\n");
+            md.push_str(&format!(
+                "{} check(s) executed; {} check(s) skipped/not run ({} total).\n",
+                counts.executed, counts.skipped, counts.total
+            ));
+        } else if counts.executed > 0 {
+            md.push_str("No blocking check failures.\n\n");
+            md.push_str(&format!("{} check(s) recorded.\n", counts.executed));
+        } else {
+            md.push_str("No blocking check failures.\n\n");
+            md.push_str("0 check(s) executed; 0 check(s) skipped/not run (0 total).\n");
+        }
+        if !normalized_skipped.is_empty() {
+            md.push_str("\n## Skipped / Not Run Checks\n\n");
+            for item in &normalized_skipped {
+                md.push_str(&format!("- **{}**: {}\n", item.name, item.reason));
+            }
+        }
         fs::write(dir.join("FAILURES_SUMMARY.md"), md)?;
         return Ok(());
     }

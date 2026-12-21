@@ -465,6 +465,13 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
         &mut unreadable,
     )
     .and_then(Value::as_bool);
+    let raw_quality_status = crate::gate::readable_signal(
+        "quality_status",
+        decision.get("quality_status"),
+        crate::gate::JsonKind::String,
+        &mut unreadable,
+    )
+    .and_then(Value::as_str);
     // The confidence axis. The contract permits `PASS` only when the analysis is
     // `complete`, so this ranks beside the policy axes instead of being read
     // afterwards for display — which is what let an `incomplete` run publish a
@@ -596,6 +603,28 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
     let quality_rank = (raw_quality_pass == Some(false)
         || warning_tally.has_new_quality_failure_signal)
         .then_some(2);
+    let quality_status_rank = match raw_quality_status {
+        Some(raw) if crate::gate::known_quality_status(raw) => {
+            crate::gate::rank_from_quality_status(raw)
+        }
+        Some(raw) => {
+            caveats.push(format!(
+                "unknown_quality_status: MERGE_GATE.json quality_status `{raw}` is not in the \
+                 passed/failed/not_evaluated/incomplete vocabulary; normalized to review_required"
+            ));
+            Some(2)
+        }
+        None => None,
+    };
+    let quality_status_contradicts = raw_quality_status.is_some_and(|status| {
+        crate::gate::known_quality_status(status)
+            && (raw_quality_pass.is_some_and(|qp| qp != (status == "passed"))
+                || (status == "incomplete"
+                    && raw_analysis_status.is_some_and(|a| {
+                        crate::gate::known_analysis_status(a) && a != "incomplete"
+                    }))
+                || (status == "not_evaluated" && raw_analysis_status == Some("complete")))
+    });
     if warning_tally.has_new_quality_failure_signal && raw_quality_pass != Some(false) {
         caveats.push(
             "quality_failure_inconsistency: typed introduced/mixed/unclassified failure details \
@@ -633,6 +662,7 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
         recommendation_rank,
         allow_rank,
         quality_rank,
+        quality_status_rank,
         analysis_rank,
         check_review_rank,
         blocker_rank,
@@ -672,12 +702,14 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
         .iter()
         .flatten()
         .any(|rank| *rank != final_rank)
-        || raw_allow_merge.is_some_and(|allow| allow != (final_rank == 1));
+        || raw_allow_merge.is_some_and(|allow| allow != (final_rank == 1))
+        || quality_status_contradicts;
     if !normalized_to_block && axes_disagree {
         caveats.push(format!(
             "core_inconsistency: MERGE_GATE.json states verdict={verdict}, \
-             merge_recommendation={}, allow_merge={}, quality_pass={}, analysis_status={}, \
-             blocking_issues={}, policy_allow_merge={}; the most conservative signal wins",
+             merge_recommendation={}, allow_merge={}, quality_pass={}, quality_status={}, \
+             analysis_status={}, blocking_issues={}, policy_allow_merge={}; the most conservative \
+             signal wins",
             raw_recommendation.unwrap_or("null"),
             raw_allow_merge
                 .map(|b| b.to_string())
@@ -685,6 +717,7 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
             raw_quality_pass
                 .map(|b| b.to_string())
                 .unwrap_or_else(|| "null".to_string()),
+            raw_quality_status.unwrap_or("null"),
             raw_analysis_status.unwrap_or("null"),
             raw_blocking_issues
                 .map(|issues| issues.len().to_string())
@@ -710,6 +743,7 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
     if final_rank == 3 {
         enforcement_disposition.raise_to(crate::policy::engine::EnforcementDisposition::Block);
     } else if raw_quality_pass == Some(false)
+        || quality_status_rank.is_some()
         || analysis_rank.is_some()
         || check_review_rank.is_some()
         || blocker_rank.is_some()
@@ -743,11 +777,12 @@ fn read_merge_gate_summary(output_dir: &Path) -> anyhow::Result<MergeGateSummary
     // specifically and stays conservative. This cannot launder a MISTYPED
     // value: an unreadable signal normalizes the whole decision to `BLOCK`, so
     // `allow_merge` is already false by the time it is read here.
-    let quality_pass = if warning_tally.has_new_quality_failure_signal {
-        false
-    } else {
-        raw_quality_pass.unwrap_or(allow_merge)
-    };
+    let quality_pass =
+        if warning_tally.has_new_quality_failure_signal || quality_status_rank.is_some() {
+            false
+        } else {
+            raw_quality_pass.unwrap_or(allow_merge)
+        };
 
     // Reuses the value typed above, so a mistyped `analysis_status` reaches this
     // fallback as absent rather than being read a second time by a laxer rule.
@@ -5112,5 +5147,30 @@ api-router/app/core/cache.py
         assert!(!expensive.contains("tsc"), "got: {expensive}");
         assert!(!expensive.contains("eslint"), "got: {expensive}");
         assert!(expensive.contains("semgrep") || expensive == "none selected");
+    }
+
+    #[test]
+    fn read_merge_gate_summary_flags_quality_status_contradicting_quality_pass() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let summary_dir = tmp.path().join("00_summary");
+        std::fs::create_dir_all(&summary_dir).expect("mkdir");
+        std::fs::write(
+            summary_dir.join("MERGE_GATE.json"),
+            r#"{"decision":{"verdict":"PASS","merge_recommendation":"approve","allow_merge":true,"analysis_status":"complete","quality_status":"not_evaluated","quality_pass":true}}"#,
+        )
+        .expect("write gate");
+
+        let gate = read_merge_gate_summary(tmp.path()).expect("read gate");
+        assert_eq!(gate.verdict, "CONDITIONAL");
+        assert!(!gate.allow_merge);
+        assert!(!gate.quality_pass);
+        assert!(
+            gate.caveats
+                .iter()
+                .any(|c| c.starts_with("core_inconsistency:")
+                    && c.contains("quality_status=not_evaluated")),
+            "expected core_inconsistency caveat, got: {:?}",
+            gate.caveats
+        );
     }
 }

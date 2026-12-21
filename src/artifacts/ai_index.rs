@@ -34,12 +34,61 @@ pub(crate) fn generate_ai_index(
     };
     let commit_count = diffs.first().map(|d| d.commits.len()).unwrap_or(0);
     let files_changed = diffs.iter().flat_map(|d| &d.files).count();
-    let failed_checks = checks.iter().filter(|check| check.is_failure()).count();
-    let warned_checks = checks
-        .iter()
-        .filter(|check| matches!(check.status, CheckStatus::Warnings))
-        .count();
     let sarif_exists = dir.join("30_context/INLINE_FINDINGS.sarif").is_file();
+
+    let gate_path = Path::new("00_summary/MERGE_GATE.json");
+    let gate_doc = dir
+        .join(gate_path)
+        .exists()
+        .then(|| read_to_string_within(dir, gate_path).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+
+    let check_counts = gate_doc
+        .as_ref()
+        .and_then(|gate| {
+            gate.get("checks_summary")
+                .and_then(|summary| serde_json::from_value::<CheckCounts>(summary.clone()).ok())
+                .or_else(|| {
+                    gate.get("checks")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|rows| check_counts_from_gate_rows(rows))
+                })
+        })
+        .unwrap_or_else(|| summarize_checks(checks, &[]).0);
+
+    let report_path = Path::new("report.json");
+    let report_range = dir
+        .join(report_path)
+        .exists()
+        .then(|| read_to_string_within(dir, report_path).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|report| {
+            let range = report.pointer("/meta/range")?;
+            let req = range
+                .get("requested_base_sha")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let eff = range
+                .get("effective_base_sha")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            Some((req, eff))
+        });
+    let requested_base_sha = report_range
+        .as_ref()
+        .and_then(|(req, _)| req.as_deref())
+        .or_else(|| {
+            config
+                .required_base
+                .as_ref()
+                .map(|required| required.commit_id.as_str())
+        });
+    let effective_base_sha = report_range
+        .as_ref()
+        .and_then(|(_, eff)| eff.as_deref())
+        .or((!base_sha.is_empty()).then_some(base_sha));
 
     let mut md = String::new();
     writeln!(md, "# AI Review Index\n")?;
@@ -50,6 +99,18 @@ pub(crate) fn generate_ai_index(
         pr_display(config.pr_number, config.pr_url.as_deref())
     )?;
     writeln!(md, "- Base: {}", base_ref_display(base, base_sha))?;
+    if let (Some(req), Some(eff)) = (requested_base_sha, effective_base_sha)
+        && !req.is_empty()
+        && !eff.is_empty()
+        && req != eff
+    {
+        writeln!(
+            md,
+            "- Base SHA delta: requested `{}` vs effective merge-base `{}`",
+            short_or_empty(req),
+            short_or_empty(eff)
+        )?;
+    }
     writeln!(md, "- Head: `{}`", target)?;
     writeln!(md, "- Commits: {}", commit_count)?;
     writeln!(md, "- Files changed: {}", files_changed)?;
@@ -61,8 +122,13 @@ pub(crate) fn generate_ai_index(
     )?;
     writeln!(
         md,
-        "- Check summary: {} failure(s), {} warning(s)",
-        failed_checks, warned_checks
+        "- Check summary: {} executed ({} passed, {} failure(s), {} warning(s)), {} skipped/not run ({} total)",
+        check_counts.executed,
+        check_counts.passed,
+        check_counts.failed,
+        check_counts.warned,
+        check_counts.skipped,
+        check_counts.total,
     )?;
     writeln!(
         md,
@@ -71,18 +137,18 @@ pub(crate) fn generate_ai_index(
         coverage.total_source,
         crate::artifacts::signal::format_coverage_pct(coverage.pct)
     )?;
-    let gate_path = Path::new("00_summary/MERGE_GATE.json");
-    if dir.join(gate_path).exists()
-        && let Ok(raw) = read_to_string_within(dir, gate_path)
-        && let Ok(gate) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
+    if let Some(gate) = gate_doc.as_ref() {
         let verdict = gate["decision"]["verdict"].as_str().unwrap_or("UNKNOWN");
         let reason = gate["decision"]["decision_reason"]
             .as_str()
             .or_else(|| gate["decision"]["reason"].as_str())
             .unwrap_or("no reason recorded");
         let allow = gate["decision"]["allow_merge"].as_bool();
+        let quality_status = gate["decision"]["quality_status"].as_str();
         writeln!(md, "- Gate verdict: `{}` — {}", verdict, reason)?;
+        if let Some(quality_status) = quality_status {
+            writeln!(md, "- Quality status: `{}`", quality_status)?;
+        }
         if let Some(allow) = allow {
             writeln!(md, "- Allow merge: `{}`", allow)?;
         }

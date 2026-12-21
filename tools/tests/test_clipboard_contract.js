@@ -61,4 +61,23 @@ assert.match(copy(skipped), /Semgrep source scan:\*\* NOT_RUN/);
 assert.match(copy(skipped), /Cargo dependency audit:\*\* UNKNOWN/);
 assert.match(copy({...skipped, checks: [{id: 'semgrep_scan', status: 'FAIL'}]}), /Semgrep source scan:\*\* FAIL/);
 assert.match(copy({...skipped, security_scope: {...skipped.security_scope, source: 'requested_config'}}), /Semgrep source scan:\*\* UNKNOWN/);
-console.log('clipboard-contract: PASS (canonical permission, failure counts, actual WARN totals, UNKNOWN, duplicates/missing security rows, EN/PL)');
+
+const notEvaluated = {
+    ...fixture,
+    gate: {allow_merge: false, recommended_merge: false, quality_pass: false, quality_status: 'not_evaluated', status: 'CONDITIONAL'},
+    checks: [],
+    checks_summary: {executed: 0, passed: 0, failed: 0, warned: 0, skipped: 12, total: 12},
+};
+assert.match(copy(notEvaluated), /Change quality:\*\* NOT_EVALUATED/);
+assert.match(copy(notEvaluated), /All checks:\*\* 0 passed, 0 failed, 0 with warnings, 12 skipped/);
+assert.match(copy(notEvaluated, 'pl'), /Jakość zmiany:\*\* NOT_EVALUATED/);
+assert.match(copy(notEvaluated, 'pl'), /Wszystkie kontrole:\*\* 0 zaliczone, 0 niezaliczone, 0 z ostrzeżeniami, 12 pominiętych/);
+const incomplete = {
+    ...notEvaluated,
+    gate: {...notEvaluated.gate, quality_status: 'incomplete'},
+    checks_summary: {executed: 1, passed: 1, failed: 0, warned: 0, skipped: 1, total: 2},
+    checks: [{id: 'semgrep_scan', status: 'PASS'}],
+};
+assert.match(copy(incomplete), /Change quality:\*\* INCOMPLETE/);
+assert.match(copy(incomplete), /All checks:\*\* 1 passed, 0 failed, 0 with warnings, 1 skipped/);
+console.log('clipboard-contract: PASS (canonical permission, failure counts, quality_status, skipped totals, actual WARN totals, UNKNOWN, duplicates/missing security rows, EN/PL)');

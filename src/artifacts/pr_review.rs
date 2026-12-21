@@ -635,46 +635,78 @@ pub(crate) fn generate_pr_review(
         )?;
     }
 
+    let (counts, normalized_skipped) = summarize_checks(checks, skipped_checks);
+    writeln!(
+        md,
+        "Executed: {} ({} passed, {} failed, {} warnings) · Skipped/Not run: {} · Total: {}\n",
+        counts.executed, counts.passed, counts.failed, counts.warned, counts.skipped, counts.total
+    )?;
+
     writeln!(md, "| Check | Status |")?;
     writeln!(md, "|-------|--------|")?;
 
-    let ran: HashMap<String, &CheckResult> =
-        checks.iter().map(|c| (c.name.to_lowercase(), c)).collect();
-    let skipped: HashMap<String, &crate::checks::SkippedCheck> = skipped_checks
+    let format_check_status = |result: &CheckResult| -> (&'static str, String) {
+        match result.status {
+            crate::checks::CheckStatus::Passed => ("\u{2705}", "Passed".to_string()),
+            crate::checks::CheckStatus::Failed => ("\u{274c}", "Failed".to_string()),
+            crate::checks::CheckStatus::Warnings => ("\u{26a0}\u{fe0f}", "Warnings".to_string()),
+            crate::checks::CheckStatus::Error => ("\u{274c}", "Error".to_string()),
+            crate::checks::CheckStatus::Skipped => (
+                "\u{23ed}\u{fe0f}",
+                format!(
+                    "Not executed by this PrView run. Reason: {}. External CI status not included.",
+                    skip_reason_from_check(result).replace('|', "\\|")
+                ),
+            ),
+        }
+    };
+
+    let ran: HashMap<String, &CheckResult> = checks
         .iter()
-        .map(|check| (check.name.to_lowercase(), check))
+        .map(|c| (check_id_from_name(&c.name), c))
+        .collect();
+    let skipped_map: HashMap<String, &NormalizedSkippedCheck> = normalized_skipped
+        .iter()
+        .map(|check| (check.id.clone(), check))
         .collect();
     let all_profile_checks = crate::checks::get_checks_for_profile(config);
+    let mut rendered_ids = std::collections::BTreeSet::new();
 
     for check in &all_profile_checks {
         let name = check.name();
-        if let Some(result) = ran.get(&name.to_lowercase()) {
-            let (icon, text) = match result.status {
-                crate::checks::CheckStatus::Passed => ("\u{2705}", "Passed".to_string()),
-                crate::checks::CheckStatus::Failed => ("\u{274c}", "Failed".to_string()),
-                crate::checks::CheckStatus::Warnings => {
-                    ("\u{26a0}\u{fe0f}", "Warnings".to_string())
-                }
-                crate::checks::CheckStatus::Error => ("\u{274c}", "Error".to_string()),
-                crate::checks::CheckStatus::Skipped => (
-                    "\u{23ed}\u{fe0f}",
-                    format!(
-                        "Not executed by this PrView run. Reason: {}. External CI status not included.",
-                        result
-                            .output
-                            .lines()
-                            .find(|line| !line.trim().is_empty())
-                            .unwrap_or("reason unavailable")
-                            .replace('|', "\\|")
-                    ),
-                ),
-            };
+        let id = check_id_from_name(name);
+        if let Some(result) = ran.get(&id) {
+            rendered_ids.insert(id);
+            let (icon, text) = format_check_status(result);
             writeln!(md, "| {} | {} {} |", name, icon, text)?;
-        } else if let Some(skipped) = skipped.get(&name.to_lowercase()) {
+        } else if let Some(skipped) = skipped_map.get(&id) {
+            rendered_ids.insert(id);
             writeln!(
                 md,
                 "| {} | \u{23ed}\u{fe0f} Not executed by this PrView run. Reason: {}. External CI status not included. |",
                 name,
+                skipped.reason.replace('|', "\\|")
+            )?;
+        }
+    }
+
+    // Include every executed or runtime-skipped check not in the profile list
+    // (e.g. heuristics_loctree, security scanners, structural signal checks).
+    for result in checks {
+        let id = check_id_from_name(&result.name);
+        if rendered_ids.insert(id) {
+            let (icon, text) = format_check_status(result);
+            writeln!(md, "| {} | {} {} |", result.name, icon, text)?;
+        }
+    }
+
+    // Include every remaining skipped/not-run check so the table is complete.
+    for skipped in &normalized_skipped {
+        if rendered_ids.insert(skipped.id.clone()) {
+            writeln!(
+                md,
+                "| {} | \u{23ed}\u{fe0f} Not executed by this PrView run. Reason: {}. External CI status not included. |",
+                skipped.name,
                 skipped.reason.replace('|', "\\|")
             )?;
         }

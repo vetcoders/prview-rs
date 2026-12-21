@@ -16,6 +16,8 @@
   "badge.policyAllow": "Reguły: nie blokują",
   "badge.policyBlock": "Reguły: blokują",
   "badge.qualityFail": "Jakość zmiany: FAIL",
+  "badge.qualityIncomplete": "Jakość zmiany: NIEKOMPLETNA",
+  "badge.qualityNotEvaluated": "Jakość zmiany: NIEOCENIONA",
   "badge.qualityPass": "Jakość zmiany: PASS",
   "chip.artifactPackOk": "Pakiet artefaktów OK",
   "chip.artifactPackIntegrityOk": "Integralność paczki artefaktów: OK",
@@ -366,5 +368,6 @@
   "readout.dependencyAudit": "Audyt zależności Cargo",
   "readout.scope": "Jakość zmiany pomija potwierdzone wcześniejsze błędy; status wszystkich kontroli jest osobny. Semgrep skanuje wzorce w źródłach; Cargo audit sprawdza podatności zależności. Ich zapisane statusy są niezależne.",
   "readout.reviewRecommendation": "Rekomendacja review",
+  "readout.skippedChecks": "pominiętych",
   "readout.warningChecks": "z ostrzeżeniami"
 }
