@@ -7,7 +7,6 @@
 //! skipping line comments, doc comments, nested block comments, and all
 //! string/raw/byte/c-string literals.
 
-use super::patterns::contains_word_bounded;
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::HashSet;
 
@@ -17,8 +16,9 @@ use std::collections::HashSet;
 /// Comments (`//`, `///`, `//!`, nested `/* ... */`), doc attributes, and
 /// string/char/raw/byte/c-string literals are never matched. If the file is
 /// lexically malformed (for example truncated or with unmatched delimiters),
-/// falls back to a conservative line scanner that skips comment lines and
-/// string bodies and only looks for `as *const` / `as *mut`.
+/// falls back to a single-pass, UTF-8-safe stateful scanner that preserves
+/// multiline comment and string state across lines and only matches
+/// `as *const` / `as *mut` (with optional whitespace after `*`).
 pub(super) fn build_rust_type_cast_lines(content: &str) -> HashSet<usize> {
     match content.parse::<TokenStream>() {
         Ok(stream) => {
@@ -54,67 +54,318 @@ fn collect_cast_lines(stream: TokenStream, out: &mut HashSet<usize>) {
     }
 }
 
-/// Conservative fallback when `proc_macro2` cannot lex a broken/incomplete `.rs`
-/// file. Never fires on `//` / `///` / `//!` comment lines or `as any` prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackState {
+    Normal,
+    LineComment,
+    BlockComment { depth: usize },
+    String { escaped: bool },
+    RawString { hashes: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackToken<'a> {
+    Ident(&'a str),
+    Star,
+    Other,
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Single-pass, UTF-8-safe stateful fallback when `proc_macro2` cannot lex a
+/// broken/incomplete `.rs` file. Tracks nested `/* ... */` block comments,
+/// line comments (`//`), multiline strings (`"..."`, `b"..."`, `c"..."`),
+/// multiline raw strings (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`), and
+/// char/byte-char literals (`'"'`, `'\''`, `b'"'`) without confusing lifetimes.
 fn fallback_rust_type_cast_lines(content: &str) -> HashSet<usize> {
     let mut lines = HashSet::new();
-    for (idx, raw_line) in content.lines().enumerate() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("//") {
-            continue;
+    let bytes = content.as_bytes();
+    let mut state = FallbackState::Normal;
+    let mut line_no: usize = 1;
+    let mut line_code = String::new();
+    let mut i: usize = 0;
+
+    let flush_line = |line_no: usize, line_code: &mut String, out: &mut HashSet<usize>| {
+        if has_fallback_raw_ptr_cast(line_code) {
+            out.insert(line_no);
         }
-        let code_only = strip_line_strings_and_comment(raw_line);
-        if has_fallback_raw_ptr_cast(&code_only) {
-            lines.insert(idx + 1);
+        line_code.clear();
+    };
+
+    while i < bytes.len() {
+        match state {
+            FallbackState::LineComment => {
+                if bytes[i] == b'\n' {
+                    flush_line(line_no, &mut line_code, &mut lines);
+                    line_no += 1;
+                    state = FallbackState::Normal;
+                }
+                i += 1;
+            }
+            FallbackState::BlockComment { depth } => {
+                if bytes[i] == b'\n' {
+                    flush_line(line_no, &mut line_code, &mut lines);
+                    line_no += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = FallbackState::BlockComment { depth: depth + 1 };
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    if depth == 1 {
+                        state = FallbackState::Normal;
+                        line_code.push(' ');
+                    } else {
+                        state = FallbackState::BlockComment { depth: depth - 1 };
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            FallbackState::String { escaped } => {
+                if bytes[i] == b'\n' {
+                    flush_line(line_no, &mut line_code, &mut lines);
+                    line_no += 1;
+                    state = FallbackState::String { escaped: false };
+                    i += 1;
+                } else if escaped {
+                    state = FallbackState::String { escaped: false };
+                    i += 1;
+                } else if bytes[i] == b'\\' {
+                    state = FallbackState::String { escaped: true };
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    state = FallbackState::Normal;
+                    line_code.push(' ');
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            FallbackState::RawString { hashes } => {
+                if bytes[i] == b'\n' {
+                    flush_line(line_no, &mut line_code, &mut lines);
+                    line_no += 1;
+                    i += 1;
+                } else if matches_raw_string_end(bytes, i, hashes) {
+                    state = FallbackState::Normal;
+                    line_code.push(' ');
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+            FallbackState::Normal => {
+                let b = bytes[i];
+                if b == b'\n' {
+                    flush_line(line_no, &mut line_code, &mut lines);
+                    line_no += 1;
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    state = FallbackState::LineComment;
+                    i += 2;
+                    continue;
+                }
+                if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = FallbackState::BlockComment { depth: 1 };
+                    i += 2;
+                    continue;
+                }
+
+                let prev_is_ident = line_code.chars().next_back().is_some_and(is_ident_char);
+
+                if !prev_is_ident && let Some((consumed, hashes)) = match_raw_string_start(bytes, i)
+                {
+                    state = FallbackState::RawString { hashes };
+                    line_code.push(' ');
+                    i += consumed;
+                    continue;
+                }
+
+                if !prev_is_ident && (b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'"') {
+                    state = FallbackState::String { escaped: false };
+                    line_code.push(' ');
+                    i += 2;
+                    continue;
+                }
+
+                if b == b'"' {
+                    state = FallbackState::String { escaped: false };
+                    line_code.push(' ');
+                    i += 1;
+                    continue;
+                }
+
+                if (b == b'\'' || (b == b'b' && bytes.get(i + 1) == Some(&b'\'')))
+                    && let Some(consumed) = match_char_literal(content, i, prev_is_ident)
+                {
+                    line_code.push(' ');
+                    i += consumed;
+                    continue;
+                }
+
+                if b < 0x80 {
+                    line_code.push(b as char);
+                    i += 1;
+                } else if let Some(ch) = content[i..].chars().next() {
+                    line_code.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
         }
     }
+
+    if !line_code.is_empty() {
+        flush_line(line_no, &mut line_code, &mut lines);
+    }
+
     lines
 }
 
-/// Replace double-quoted string bodies with spaces and drop trailing `//`
-/// comments so the fallback path avoids string and comment false positives.
-fn strip_line_strings_and_comment(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    let mut in_string = false;
+fn match_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let prefix_len = match (bytes.get(i), bytes.get(i + 1)) {
+        (Some(b'r'), _) => 1,
+        (Some(b'b' | b'c'), Some(b'r')) => 2,
+        _ => return None,
+    };
+    let mut j = i + prefix_len;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some((j - i + 1, hashes))
+    } else {
+        None
+    }
+}
 
-    while let Some(ch) = chars.next() {
-        if in_string {
-            if ch == '\\' {
-                let _ = chars.next();
-            } else if ch == '"' {
-                in_string = false;
-            }
-            out.push(' ');
-            continue;
-        }
+fn matches_raw_string_end(bytes: &[u8], i: usize, hashes: usize) -> bool {
+    if bytes.get(i) != Some(&b'"') {
+        return false;
+    }
+    let Some(end) = i.checked_add(1).and_then(|s| s.checked_add(hashes)) else {
+        return false;
+    };
+    let Some(tail) = bytes.get(i + 1..end) else {
+        return false;
+    };
+    tail.iter().all(|&b| b == b'#')
+}
 
-        if ch == '/' && chars.peek() == Some(&'/') {
-            break;
-        }
-        if ch == '\'' {
-            // Skip char literal `'"'` so it does not toggle string state.
-            let mut lookahead = chars.clone();
-            if lookahead.next() == Some('"') && lookahead.next() == Some('\'') {
-                let _ = chars.next();
-                let _ = chars.next();
-                out.push_str("   ");
-                continue;
-            }
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(' ');
-            continue;
-        }
-        out.push(ch);
+/// Match a Rust char (`'...'`) or byte-char (`b'...'`) literal starting at byte
+/// index `start` (on a UTF-8 char boundary). Returns consumed byte length, or
+/// `None` for lifetimes like `'a` or `'static`.
+fn match_char_literal(content: &str, start: usize, prev_is_ident: bool) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let prefix_len = if bytes.get(start) == Some(&b'\'') {
+        1
+    } else if !prev_is_ident
+        && bytes.get(start) == Some(&b'b')
+        && bytes.get(start + 1) == Some(&b'\'')
+    {
+        2
+    } else {
+        return None;
+    };
+
+    let rest = content.get(start + prefix_len..)?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+
+    if first == '\'' || first == '\n' {
+        return None;
     }
 
-    out
+    if first == '\\' {
+        let esc = chars.next()?;
+        if esc == 'x' {
+            let h1 = chars.next()?;
+            let h2 = chars.next()?;
+            let close = chars.next()?;
+            if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() && close == '\'' {
+                return Some(prefix_len + 5);
+            }
+            return None;
+        }
+        if esc == 'u' && prefix_len == 1 {
+            if chars.next()? != '{' {
+                return None;
+            }
+            let mut len = prefix_len + 3;
+            let mut saw_hex = false;
+            for ch in chars.by_ref() {
+                len += ch.len_utf8();
+                if ch == '}' {
+                    return (saw_hex && chars.next() == Some('\'')).then_some(len + 1);
+                }
+                if ch.is_ascii_hexdigit() {
+                    saw_hex = true;
+                } else if ch != '_' {
+                    return None;
+                }
+            }
+            return None;
+        }
+        if esc.is_ascii() && chars.next() == Some('\'') {
+            return Some(prefix_len + 3);
+        }
+        return None;
+    }
+
+    if prefix_len == 2 && !first.is_ascii() {
+        return None;
+    }
+    if chars.next() == Some('\'') {
+        Some(prefix_len + first.len_utf8() + 1)
+    } else {
+        None
+    }
 }
 
 fn has_fallback_raw_ptr_cast(code: &str) -> bool {
-    contains_word_bounded(code, "as *const") || contains_word_bounded(code, "as *mut")
+    let mut tokens = Vec::new();
+    let mut chars = code.char_indices().peekable();
+
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if is_ident_char(ch) {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                if is_ident_char(next_ch) {
+                    end = next_idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(FallbackToken::Ident(&code[start..end]));
+        } else if ch == '*' {
+            tokens.push(FallbackToken::Star);
+        } else {
+            tokens.push(FallbackToken::Other);
+        }
+    }
+
+    tokens.windows(3).any(|w| {
+        matches!(
+            w,
+            [
+                FallbackToken::Ident("as"),
+                FallbackToken::Star,
+                FallbackToken::Ident("const" | "mut"),
+            ]
+        )
+    })
 }
 
 #[cfg(test)]
@@ -440,6 +691,113 @@ fn broken_with_real_cast(ptr: *const i32) {\n\
             HashSet::from([4]),
             "fallback must flag only the real raw pointer cast line"
         );
+    }
+
+    #[test]
+    fn malformed_rust_fallback_preserves_multiline_comments_and_strings() {
+        // Unclosed `fn broken( {` at the bottom forces the entire file into the
+        // stateful fallback scanner.
+        let broken_multiline_only = r###"// Założenie: żółć i gęślą jaźń
+/* single-line block comment: ptr as *const u8 */
+/* outer /* inner */
+ * ptr as *const u8
+ */
+fn multiline_literals<'a>(_s: &'a str) {
+    let _s1 = "line1
+ptr as *mut u8
+line3";
+    let _s2 = r#"
+ptr as *const u8
+"#;
+    let _s3 = r##"
+"# still inside raw string: ptr as *const u8
+"##;
+    let _s4 = b"byte line1
+ptr as *const u8
+";
+    let _s5 = br#"
+ptr as *mut u8
+"#;
+    let _s6 = c"cstr line1
+ptr as *const u8
+";
+    let _s7 = cr#"
+ptr as *mut u8
+"#;
+    let _q1 = '"';
+    let _q2 = '\'';
+    let _q3 = b'"';
+    let _q4 = b'\'';
+}
+fn broken( {
+"###;
+
+        assert!(
+            broken_multiline_only.parse::<TokenStream>().is_err(),
+            "fixture must exercise fallback path"
+        );
+        assert!(
+            build_rust_type_cast_lines(broken_multiline_only).is_empty(),
+            "multiline comments and strings in malformed file must produce zero hits"
+        );
+
+        let (parsed_clean, summary_clean) =
+            run_scan_and_summary(&[("src/broken_multiline.rs", "", broken_multiline_only)]);
+        assert!(
+            parsed_clean.is_none(),
+            "malformed file with only multiline comments/strings must not emit PATTERN_SCAN.json: {parsed_clean:?}"
+        );
+        assert!(!summary_clean.contains("30_context/PATTERN_SCAN.json"));
+
+        // Same malformed file structure, plus real raw pointer casts (both
+        // `as *const` and spaced `as * mut`) outside comments/strings, including
+        // after char quote literals and UTF-8 comments.
+        let broken_with_real_casts = concat!(
+            "// Założenie: żółć i gęślą jaźń\r\n",
+            "/* outer /* inner */\r\n",
+            " * ptr as *const u8\r\n",
+            " */\r\n",
+            "fn mixed<'a>(_s: &'a str, x: *mut i32) {\r\n",
+            "    let _s = \"line1\r\n",
+            "x as *mut u8\r\n",
+            "\";\r\n",
+            "    let _r = r#\"\r\n",
+            "x as *const u8\r\n",
+            "\"#;\r\n",
+            "    let _q = '\"'; let _e = '\\''; let _bq = b'\"';\r\n",
+            "    let p = x as *const u8;\r\n",
+            "    let q = x as * mut u8;\r\n",
+            "    let _ok = /* inline */ x as *const u8;\r\n",
+            "    let _not_cast = has *const;\r\n",
+            "    let _not_cast2 = x as *const_foo;\r\n",
+            "    let _utf8_ident = żas *const u8;\r\n",
+            "}\r\n",
+            "fn broken( {\r\n",
+        );
+
+        assert!(
+            broken_with_real_casts.parse::<TokenStream>().is_err(),
+            "fixture must exercise fallback path"
+        );
+        assert_eq!(
+            build_rust_type_cast_lines(broken_with_real_casts),
+            HashSet::from([13, 14, 15]),
+            "fallback must detect only the real raw pointer casts on lines 13, 14, and 15"
+        );
+
+        let (parsed_hits, summary_hits) =
+            run_scan_and_summary(&[("src/broken_mixed.rs", "", broken_with_real_casts)]);
+        let parsed_hits =
+            parsed_hits.expect("real raw casts inside malformed file must still be detected");
+        assert_eq!(parsed_hits["prod_hits"].as_u64(), Some(3));
+        let entry = parsed_hits["by_pattern"]
+            .as_array()
+            .expect("by_pattern array")
+            .iter()
+            .find(|e| e["pattern"] == "type-cast")
+            .expect("type-cast entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(3));
+        assert!(summary_hits.contains("- `30_context/PATTERN_SCAN.json` — pattern scan"));
     }
 
     #[test]

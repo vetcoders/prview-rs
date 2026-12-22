@@ -4729,8 +4729,9 @@ and string/raw/byte/c-string literals are ignored automatically (so English pros
 such as `well as any` and safe casts like `as usize` never trigger `type-cast`),
 while `todo`/`FIXME`/`HACK`/`XXX` scanning in Rust comments and TypeScript
 `as any` / `as unknown as` detection remain unchanged. Malformed `.rs` files fall
-back to a line scanner that skips comment lines and string bodies and only matches
-`as *const` / `as *mut`.
+back to a single-pass stateful scanner that preserves multiline/nested block
+comment and string/raw-string state across lines and only matches `as *const` /
+`as *mut`.
 
 #### signal/public_api.rs — hybrid public API artifact writer
 

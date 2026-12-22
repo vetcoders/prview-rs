@@ -78,7 +78,7 @@ fn is_word_char(c: char) -> bool {
 ///
 /// Prevents substring false positives like `XXX` matching inside
 /// `mktemp fooXXXXXX`, or `TODO` matching inside `TODOS`/`todos_list`.
-pub(super) fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
