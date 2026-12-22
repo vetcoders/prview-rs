@@ -14629,7 +14629,7 @@ fn deletion_only_code_pr_stays_consistent_without_false_coverage_alert() {
 }
 
 #[test]
-fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_pwsh_test_v8() {
+fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_ts_import_v9() {
     let publication_home = tempfile::tempdir().unwrap();
     let _home = crate::config::override_test_prview_home(publication_home.path().to_path_buf());
 
