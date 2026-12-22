@@ -57,7 +57,9 @@ cat >"$FIXTURE/CHANGELOG.md" <<'EOF'
 [0.8.0]: https://github.com/vetcoders/prview-rs/compare/v0.7.0...v0.8.0
 EOF
 
-git -C "$FIXTURE" init -q
+# Keep the fixture independent from a contributor's global init.defaultBranch:
+# the test explicitly creates its own `main` branch below.
+git -C "$FIXTURE" init -q --initial-branch=seed
 git -C "$FIXTURE" config user.name "Release Test"
 git -C "$FIXTURE" config user.email "release-test@example.invalid"
 git -C "$FIXTURE" add .
@@ -163,6 +165,13 @@ assert_contains "$RELEASE" "EXPECTED_BRANCH=\"release/v\$VERSION-\${BASE_SHA:0:1
 assert_contains "$RELEASE" 'tools/verify-crates-publication.sh'
 assert_contains "$RELEASE" 'Verify Published Release'
 assert_contains "$RELEASE" 'gh attestation verify'
+assert_contains "$RELEASE" 'aarch64-unknown-linux-musl'
+assert_contains "$RELEASE" 'ubuntu-24.04-arm'
+assert_contains "$RELEASE" 'musl-tools'
+assert_contains "$RELEASE" 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc'
+assert_contains "$RELEASE" 'Assert ARM64 musl binary is statically linked'
+assert_contains "$RELEASE" "readelf -l \"\$BIN\" | grep -q 'Requesting program interpreter'"
+assert_contains "$RELEASE" 'static musl link ok: AArch64 with no ELF interpreter or NEEDED entries'
 assert_contains "$PR_CHECK" 'pull_request_target:'
 assert_contains "$PR_CHECK" 'git ls-remote origin refs/heads/main'
 assert_contains "$PR_CHECK" "git show \"\$EXPECTED_MAIN_SHA:tools/release-contract.sh\""

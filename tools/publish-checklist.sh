@@ -87,7 +87,7 @@ echo "  Repo:    $REPO"
 echo "  Package: ${PACKAGE_NAME}"
 echo "  Version: ${TAG}"
 echo "  Topics:  cli, pr-review, rust, code-review, developer-tools, sarif, merge-gate, code-quality"
-echo "  Assets:  2 tar.gz archives + SHA256SUMS"
+echo "  Assets:  3 tar.gz archives (Linux x86_64, Linux ARM64 musl, macOS) + SHA256SUMS"
 echo
 echo "Next steps:"
 echo "  1. make release-plan"

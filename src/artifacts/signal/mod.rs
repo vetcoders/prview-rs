@@ -17,6 +17,7 @@ pub mod ghost_refs;
 mod i18n;
 mod patterns;
 mod patterns_pwsh;
+mod patterns_rust;
 pub mod public_api;
 pub mod revision_source;
 mod risk;

@@ -1,10 +1,16 @@
 //! Pattern scan — detect risky patterns in added lines.
 
-use super::common::parse_patch_new_start;
+use super::common::{is_js_ts_path, parse_patch_new_start};
 use crate::git::{Diff, Repository};
 use crate::owned_output::fs;
 use crate::regression::tests::is_test_file;
+use crate::rust_source::SourceScanner;
 use anyhow::Result;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Argument, CallExpression, CatchClause, ChainElement, Expression, Statement};
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -140,69 +146,179 @@ const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("type-cast", &["as unknown as", "as any"]),
 ];
 
-/// Build a set of 1-indexed line numbers that fall inside `#[cfg(test)]` blocks.
+/// Find the 1-indexed line of the macro name, even if `!` or the delimiter
+/// appears later. Work on the whole target so lexical state survives hunk gaps.
+fn rust_panic_lines(content: &str) -> HashSet<usize> {
+    let mut scanner = SourceScanner::default();
+    let mut code = String::with_capacity(content.len());
+    for line in content.lines() {
+        code.push_str(&scanner.code_for_tokens(line));
+        code.push('\n');
+    }
+
+    let mut hits = HashSet::new();
+    let mut line = 1;
+    let mut previous_hit = 0;
+    for (start, name) in code.match_indices("panic") {
+        if code[..start].chars().next_back().is_some_and(is_word_char) {
+            continue;
+        }
+        let Some(after_bang) = code[start + name.len()..].trim_start().strip_prefix('!') else {
+            continue;
+        };
+        if matches!(
+            after_bang.trim_start().as_bytes().first(),
+            Some(b'(' | b'[' | b'{')
+        ) {
+            line += code.as_bytes()[previous_hit..start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            hits.insert(line);
+            previous_hit = start;
+        }
+    }
+    hits
+}
+
+/// Strip leading outer attributes (`#[...]`) from `code`.
+fn strip_leading_attrs(mut code: &str) -> &str {
+    loop {
+        code = code.trim_start();
+        let Some(rest) = code.strip_prefix("#[") else {
+            return code;
+        };
+        let mut depth = 1usize;
+        let mut end = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            return code;
+        };
+        code = &rest[end..];
+    }
+}
+
+/// If `code` begins with `keyword` followed by whitespace, return the remaining
+/// trimmed tail.
+fn strip_keyword<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = code.strip_prefix(keyword)?;
+    rest.chars().next().filter(|ch| ch.is_whitespace())?;
+    Some(rest.trim_start())
+}
+
+/// Whether `code` begins a `#[cfg(test)]` item whose boundary is `;`, rather
+/// than a body-opening `{`. Braces in grouped imports and const expressions
+/// are syntax inside that item, not the start of a test block.
+fn is_cfg_test_semicolon_item(code: &str) -> bool {
+    let mut item = strip_leading_attrs(code);
+    if let Some(after_pub) = item.strip_prefix("pub")
+        && after_pub
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || ch == '(')
+    {
+        item = after_pub.trim_start();
+        if let Some(after_visibility) = item.strip_prefix('(').and_then(|rest| rest.split_once(')'))
+        {
+            item = after_visibility.1.trim_start();
+        }
+    }
+
+    strip_keyword(item, "use").is_some()
+        || strip_keyword(item, "static").is_some()
+        || strip_keyword(item, "type").is_some()
+        || strip_keyword(item, "const").is_some_and(|rest| {
+            strip_keyword(rest, "fn").is_none() && strip_keyword(rest, "unsafe").is_none()
+        })
+        || strip_keyword(item, "extern").is_some_and(|rest| strip_keyword(rest, "crate").is_some())
+}
+
+struct CfgTestSemicolonItem {
+    base_brace_depth: i32,
+    paren_depth: u32,
+    bracket_depth: u32,
+}
+
+/// Build a set of 1-indexed line numbers that fall inside Rust test items.
 ///
 /// Used by `generate_pattern_scan` to correctly classify additions inside
 /// pre-existing test modules, even when the `#[cfg(test)]` annotation is
 /// outside the patch hunk.
 fn build_test_line_set(content: &str) -> HashSet<usize> {
+    let mut scanner = SourceScanner::default();
     let mut test_lines = HashSet::new();
     let mut in_test_block = false;
     let mut in_test_fn = false;
     let mut pending_cfg_test = false;
+    let mut pending_cfg_test_semicolon: Option<CfgTestSemicolonItem> = None;
     let mut pending_test_fn = false;
     let mut brace_depth: i32 = 0;
     let mut test_block_start: i32 = 0;
     let mut test_fn_start: i32 = 0;
 
     for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
+        let code = scanner.code_for_tokens(line);
+        let trimmed = code.trim();
+        let mut is_test_line = in_test_block || in_test_fn || pending_cfg_test_semicolon.is_some();
 
-        // Detect #[cfg(test)] module blocks
-        if trimmed.contains("#[cfg(test)]") {
-            if trimmed.contains("mod ") && trimmed.ends_with(';') {
-                // Single-line test module declaration — body is in another file
-            } else {
-                pending_cfg_test = true;
-            }
+        if !is_test_line && trimmed.contains("#[cfg(test)]") {
+            pending_cfg_test = true;
         }
 
-        // Detect standalone #[test] / #[tokio::test] / #[rstest] / etc.
-        if !in_test_block
-            && (trimmed == "#[test]"
-                || trimmed.starts_with("#[test]")
-                || trimmed.contains("::test]"))
+        if !is_test_line
+            && (trimmed.starts_with("#[test]")
+                || trimmed.contains("::test]")
+                || trimmed.starts_with("#[should_panic]")
+                || trimmed.starts_with("#[should_panic(")
+                || trimmed.starts_with("#[should_panic ="))
         {
             pending_test_fn = true;
         }
 
-        // Count braces with basic string/comment awareness to avoid
-        // mistracking depth from braces inside literals.
-        let mut in_string = false;
-        let mut prev_ch = '\0';
+        if pending_cfg_test
+            && pending_cfg_test_semicolon.is_none()
+            && is_cfg_test_semicolon_item(trimmed)
+        {
+            // `#[cfg(test)] use std::{...};` and `const X: _ = {...};` can
+            // contain braces before their semicolon. They are test-only items,
+            // but they must not turn the next production body into a test block.
+            pending_cfg_test_semicolon = Some(CfgTestSemicolonItem {
+                base_brace_depth: brace_depth,
+                paren_depth: 0,
+                bracket_depth: 0,
+            });
+            pending_cfg_test = false;
+            is_test_line = true;
+        }
+
         for ch in trimmed.chars() {
-            if ch == '/' && prev_ch == '/' && !in_string {
-                break; // rest of line is comment
-            }
-            if ch == '"' && prev_ch != '\\' {
-                in_string = !in_string;
-            }
-            if in_string {
-                prev_ch = ch;
-                continue;
-            }
             match ch {
                 '{' => {
                     brace_depth += 1;
-                    if pending_cfg_test {
-                        in_test_block = true;
-                        test_block_start = brace_depth;
-                        pending_cfg_test = false;
-                    }
-                    if pending_test_fn {
-                        in_test_fn = true;
-                        test_fn_start = brace_depth;
-                        pending_test_fn = false;
+                    if pending_cfg_test_semicolon.is_none() {
+                        if pending_cfg_test {
+                            in_test_block = true;
+                            test_block_start = brace_depth;
+                            pending_cfg_test = false;
+                        }
+                        if pending_test_fn {
+                            in_test_fn = true;
+                            test_fn_start = brace_depth;
+                            pending_test_fn = false;
+                        }
+                        is_test_line |= in_test_block || in_test_fn;
                     }
                 }
                 '}' => {
@@ -214,17 +330,175 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
                         in_test_fn = false;
                     }
                 }
+                '(' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.paren_depth += 1;
+                    }
+                }
+                ')' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.paren_depth = item.paren_depth.saturating_sub(1);
+                    }
+                }
+                '[' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.bracket_depth += 1;
+                    }
+                }
+                ']' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.bracket_depth = item.bracket_depth.saturating_sub(1);
+                    }
+                }
+                ';' => {
+                    if let Some(item) = &pending_cfg_test_semicolon
+                        && brace_depth <= item.base_brace_depth
+                        && item.paren_depth == 0
+                        && item.bracket_depth == 0
+                    {
+                        pending_cfg_test_semicolon = None;
+                    }
+                }
                 _ => {}
             }
-            prev_ch = ch;
         }
 
-        if in_test_block || in_test_fn {
+        // A bodyless module declaration must not mark the next item as a test.
+        if pending_cfg_test && trimmed.ends_with(';') && trimmed.contains("mod ") {
+            pending_cfg_test = false;
+        }
+        if is_test_line {
             test_lines.insert(idx + 1); // 1-indexed to match hunk header line numbers
         }
     }
 
     test_lines
+}
+
+/// Fast byte-offset to 1-indexed Git diff line lookup (`\n`-delimited).
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    fn line_of(&self, byte_offset: u32) -> usize {
+        let offset = byte_offset as usize;
+        self.line_starts.partition_point(|&start| start <= offset)
+    }
+}
+
+fn js_ts_source_type(path: &str) -> SourceType {
+    let lower = path.to_ascii_lowercase();
+    match SourceType::from_path(&lower) {
+        Ok(source_type) if source_type.is_javascript() => source_type.with_jsx(true),
+        Ok(source_type) => source_type,
+        Err(_) => SourceType::tsx(),
+    }
+}
+
+fn statements_are_empty(statements: &[Statement<'_>]) -> bool {
+    statements.iter().all(|stmt| match stmt {
+        Statement::EmptyStatement(_) => true,
+        Statement::BlockStatement(block) => statements_are_empty(&block.body),
+        _ => false,
+    })
+}
+
+fn callee_catch_property_start(expr: &Expression<'_>) -> Option<u32> {
+    match expr.without_parentheses() {
+        Expression::StaticMemberExpression(member) if member.property.name == "catch" => {
+            Some(member.property.span.start)
+        }
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) if member.property.name == "catch" => {
+                Some(member.property.span.start)
+            }
+            ChainElement::TSNonNullExpression(non_null) => {
+                callee_catch_property_start(&non_null.expression)
+            }
+            _ => None,
+        },
+        Expression::TSNonNullExpression(non_null) => {
+            callee_catch_property_start(&non_null.expression)
+        }
+        _ => None,
+    }
+}
+
+fn is_empty_promise_catch_argument(arg: &Argument<'_>) -> bool {
+    let Some(expr) = arg.as_expression() else {
+        return false;
+    };
+    match expr.without_parentheses() {
+        Expression::ArrowFunctionExpression(arrow) => {
+            !arrow.expression
+                && arrow.body.directives.is_empty()
+                && statements_are_empty(&arrow.body.statements)
+        }
+        Expression::FunctionExpression(func) => func.body.as_ref().is_some_and(|body| {
+            body.directives.is_empty() && statements_are_empty(&body.statements)
+        }),
+        _ => false,
+    }
+}
+
+struct BareCatchVisitor {
+    lines: LineIndex,
+    bare_lines: HashSet<usize>,
+}
+
+impl<'a> Visit<'a> for BareCatchVisitor {
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        if statements_are_empty(&it.body.body) {
+            self.bare_lines.insert(self.lines.line_of(it.span.start));
+        }
+        walk::walk_catch_clause(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if it.arguments.len() == 1
+            && let Some(catch_start) = callee_catch_property_start(&it.callee)
+            && is_empty_promise_catch_argument(&it.arguments[0])
+        {
+            self.bare_lines.insert(self.lines.line_of(catch_start));
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+/// Build the set of 1-indexed line numbers where a JS/TS file contains a true
+/// bare (empty) catch handler using `oxc_parser` AST analysis:
+///
+/// 1. `try { ... } catch { ... }` with an empty block body
+/// 2. `try { ... } catch (param) { ... }` with an empty block body
+/// 3. `.catch(<arrow-or-function-with-empty-block>)`
+///
+/// Returns `None` if `oxc_parser` panics so the caller falls back to
+/// word-bounded needle matching.
+fn build_js_ts_bare_catch_lines(path: &str, content: &str) -> Option<HashSet<usize>> {
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(path);
+    let ret = Parser::new(&allocator, content, source_type).parse();
+    if ret.panicked {
+        return None;
+    }
+
+    let mut visitor = BareCatchVisitor {
+        lines: LineIndex::new(content),
+        bare_lines: HashSet::new(),
+    };
+    visitor.visit_program(&ret.program);
+    Some(visitor.bare_lines)
 }
 
 /// Scan diff patches for risky patterns in added lines.
@@ -264,15 +538,29 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             // modules, even when the #[cfg(test)] line itself is outside the hunk.
             let file_is_test = is_test_file(&file.path);
             let file_is_entry_point = is_cli_entry_point(&file.path);
-            let test_lines = if file.path.ends_with(".rs") && !file_is_test {
+            let is_rs = Path::new(&file.path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+            let rust_source = is_rs
+                .then(|| repo.file_at_commit(&diff.target_commit_id, &file.path).ok())
+                .flatten();
+            let test_lines = rust_source
+                .as_deref()
+                .filter(|_| !file_is_test)
+                .map(build_test_line_set)
+                .unwrap_or_default();
+            let panic_lines = rust_source
+                .as_deref()
+                .map(rust_panic_lines)
+                .unwrap_or_default();
+            let rust_type_cast_lines = rust_source
+                .as_deref()
+                .map(super::patterns_rust::build_rust_type_cast_lines);
+            let bare_catch_lines = if is_js_ts_path(&file.path) {
                 repo.file_at_commit(&diff.target_commit_id, &file.path)
                     .ok()
-                    .map(|content| build_test_line_set(&content))
-                    .unwrap_or_default()
-            } else {
-                HashSet::new()
-            };
-            let pwsh_bare_catch_lines = if super::patterns_pwsh::is_pwsh_path(&file.path) {
+                    .and_then(|content| build_js_ts_bare_catch_lines(&file.path, &content))
+            } else if super::patterns_pwsh::is_pwsh_path(&file.path) {
                 repo.file_at_commit(&diff.target_commit_id, &file.path)
                     .ok()
                     .map(|content| super::patterns_pwsh::build_pwsh_bare_catch_lines(&content))
@@ -316,26 +604,33 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let line_no = target_line.unwrap_or(0);
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
 
-                for &(pattern_name, needles) in SCAN_PATTERNS {
-                    let matched = match (pattern_name, &pwsh_bare_catch_lines) {
-                        ("bare-catch", Some(bare_lines)) => bare_lines.contains(&line_no),
-                        _ => needles.iter().any(|n| contains_word_bounded(content, n)),
+                let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
+                    let matched = match (name, &bare_catch_lines, &rust_type_cast_lines) {
+                        ("bare-catch", Some(bare_lines), _) => bare_lines.contains(&line_no),
+                        ("type-cast", _, Some(cast_lines)) => cast_lines.contains(&line_no),
+                        _ => needles
+                            .iter()
+                            .any(|needle| contains_word_bounded(content, needle)),
                     };
-                    if matched {
-                        // `println`/`print` hits in a CLI entry point are
-                        // intended output, not a debug leftover (P2-05).
-                        let cli_intended =
-                            pattern_name == "println" && file_is_entry_point && !is_test_code;
-                        hits.push(PatternHit {
-                            file: file.path.clone(),
-                            line: line_no,
-                            pattern: pattern_name,
-                            context: content.trim().chars().take(120).collect(),
-                            test_code: is_test_code,
-                            cli_intended,
-                        });
-                        break; // one hit per line
-                    }
+                    matched.then_some(name)
+                });
+                // Preserve one hit per line, with unwrap first and panic second.
+                let pattern = match raw_pattern {
+                    Some("unwrap") => raw_pattern,
+                    _ if panic_lines.contains(&line_no) => Some("panic"),
+                    _ => raw_pattern,
+                };
+                if let Some(pattern) = pattern {
+                    // Output macros in CLI entry points are user-facing (P2-05).
+                    let cli_intended = pattern == "println" && file_is_entry_point && !is_test_code;
+                    hits.push(PatternHit {
+                        file: file.path.clone(),
+                        line: line_no,
+                        pattern,
+                        context: content.trim().chars().take(120).collect(),
+                        test_code: is_test_code,
+                        cli_intended,
+                    });
                 }
             }
         }
@@ -532,6 +827,99 @@ mod tests {
     }
 
     #[test]
+    fn pattern_scan_detects_rust_panic_token_forms_and_context() {
+        let old = "pub fn stable() { panic!(\"unchanged\"); }\n";
+        let new = r##"pub fn stable() { panic!("unchanged"); }
+pub fn canonical() { panic!("production_marker"); }
+pub fn spaced() { std::panic ! ("spaced"); }
+pub fn braced() { panic!{"braced"}; }
+pub fn bracketed() { panic!["bracketed"]; }
+pub fn across_lines() {
+    panic!
+        ("across");
+}
+pub fn across_comments() {
+    panic /* separator */
+        ! // separator
+        ("across comments");
+}
+
+// panic!("comment_marker");
+/// panic!("doc_marker");
+pub const PANIC_EXAMPLE: &str = "panic!(\"string_marker\")";
+pub const RAW_EXAMPLE: &str = r#"
+panic !
+    ["raw_marker"]
+"#;
+
+pub fn token_boundaries() {
+    let _ = stringify!(pa/**/nic!());
+    let _ = stringify!(panic "literal in between" !());
+    let _ = stringify!(different_panic ! {});
+}
+
+#[cfg(test)]
+mod tests {
+    fn module_helper() { panic!("module_marker"); }
+}
+
+#[cfg(test)]
+fn standalone_helper() { panic!["standalone_marker"]; }
+
+#[test]
+#[should_panic(expected = "test_marker")]
+fn test_panic() { panic!{"test_marker"}; }
+
+pub fn production_unwrap(value: Option<()>) {
+    value.unwrap(); panic!("unwrap takes priority on this line");
+}
+"##;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            ("src/lib.rs", old, new),
+            (
+                "tests/example.rs",
+                "",
+                "#[test]\n#[should_panic]\nfn integration() { panic ! [\"integration\"]; }\n",
+            ),
+        ]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0),
+                mock_file_change("tests/example.rs", FileStatus::Added, 3, 0),
+            ],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        assert_eq!(parsed["prod_hits"], 7, "{parsed}");
+        assert_eq!(parsed["test_hits"], 4, "{parsed}");
+        assert_eq!(parsed["total_hits"], 11, "{parsed}");
+        let patterns = parsed["by_pattern"].as_array().unwrap();
+        let panic_entry = patterns
+            .iter()
+            .find(|entry| entry["pattern"] == "panic")
+            .expect("panic entry");
+        assert_eq!(panic_entry["count"], 10);
+        assert_eq!(panic_entry["prod_count"], 6);
+        assert_eq!(panic_entry["test_count"], 4);
+        assert_eq!(
+            panic_entry["files"],
+            serde_json::json!(["src/lib.rs", "tests/example.rs"])
+        );
+        assert_eq!(panic_entry["samples"][4]["context"], "panic!");
+        let unwrap_entry = patterns
+            .iter()
+            .find(|entry| entry["pattern"] == "unwrap")
+            .expect("unwrap entry");
+        assert_eq!(unwrap_entry["prod_count"], 1);
+    }
+
+    #[test]
     fn pattern_scan_classifies_additions_inside_preexisting_test_module() {
         // The #[cfg(test)] block exists in both base and target, but the unwrap()
         // is ADDED inside it. The hunk does NOT contain #[cfg(test)] — only the
@@ -641,6 +1029,193 @@ fn after() { x.unwrap(); }
         let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
         // unwrap() after `mod tests;` is production code
         assert!(parsed["prod_hits"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_semicolon_items_end_before_production_code() {
+        // A guarded semicolon item can contain braces, but its boundary is the
+        // semicolon. Its cfg marker must not leak into the later production fn.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+pub(crate) use std::{sync::atomic::AtomicUsize, sync::Arc};
+#[cfg(test)]
+const TEST_VALUE: () = { panic!("cfg_item_marker") };
+#[cfg(test)]
+type TestAlias = [u8; { 4 }];
+#[cfg(test)]
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+pub fn production() { panic!("production_marker"); }
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1);
+        assert_eq!(panic_entry["test_count"], 1);
+        assert_eq!(parsed["prod_hits"], 1);
+        assert_eq!(parsed["test_hits"], 1);
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_extern_block_and_fn_do_not_hide_production_panic() {
+        // `extern "C" { ... }`, empty `extern "C" {}`, and `pub extern "C" fn`
+        // are braced items, not semicolon items. They must close on their own
+        // `}` without leaking `#[cfg(test)]` into subsequent production code.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+extern "C" { fn f(); }
+#[cfg(test)]
+extern "C" {}
+#[cfg(test)]
+pub extern "C" fn helper() {
+    panic!("ok");
+}
+pub fn production() {
+    panic!("prod");
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(panic_entry["test_count"], 1, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
+        assert_eq!(parsed["test_hits"], 1, "{parsed}");
+        assert_eq!(panic_entry["samples"][0]["context"], "panic!(\"prod\");");
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_multiline_const_tracks_brace_depth_until_outer_semicolon() {
+        // Inner `;` lines inside a multiline `#[cfg(test)] const` block must not
+        // end the cfg-test item early or corrupt brace depth for later prod code.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+const VAL: usize = {
+    let x = 1;
+    panic!("in cfg test const");
+    x
+};
+#[cfg(test)]
+const ARR: [usize; 1] = [
+    {
+        let y = 2;
+        panic!("in cfg test array const");
+        y
+    };
+    1
+];
+pub fn production() {
+    panic!("prod");
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(panic_entry["test_count"], 2, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
+        assert_eq!(parsed["test_hits"], 2, "{parsed}");
+        assert_eq!(panic_entry["samples"][0]["context"], "panic!(\"prod\");");
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_extern_crate_ends_before_production_panic() {
+        // `#[cfg(test)] extern crate foo;` is a semicolon item in both one-line
+        // and two-line forms and must not swallow following production panics.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+extern crate foo;
+#[cfg(test)] extern crate bar;
+pub fn production() {
+    panic!("prod");
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(panic_entry["test_count"], 0, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
+        assert_eq!(parsed["test_hits"], 0, "{parsed}");
+    }
+
+    #[test]
+    fn pattern_scan_detects_rust_panic_with_uppercase_rs_extension() {
+        let old = "fn prod() {}\n";
+        let new = "fn prod() {}\npub fn added() { panic!(\"upper_ext\"); }\n";
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/UPPER.RS", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/UPPER.RS", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
     }
 
     #[test]
@@ -871,6 +1446,23 @@ fn still_prod() {}
         assert!(!set.contains(&3), "#[test] annotation not inside body yet");
         assert!(set.contains(&5), "assert! inside #[test] fn body");
         assert!(!set.contains(&8), "fn after test fn should be prod");
+    }
+
+    #[test]
+    fn build_test_line_set_should_panic_fn() {
+        let content = "\
+#[should_panic]
+fn expected_panic() {
+    panic!(\"test_marker\");
+}
+fn after() {}
+";
+        let set = build_test_line_set(content);
+        assert!(
+            set.contains(&3),
+            "panic body under #[should_panic] is test code"
+        );
+        assert!(!set.contains(&5), "fn after is production code");
     }
 
     #[test]
@@ -1248,5 +1840,576 @@ mod tests {
             .expect("console pattern entry");
         assert_eq!(console_entry["prod_count"].as_u64(), Some(1));
         assert_eq!(console_entry["test_count"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn pattern_scan_combined_rust_doc_comment_raw_cast_panic_and_cfg_test() {
+        let old = "pub fn existing() {}\n";
+        let new = r#"pub fn existing() {}
+
+/// foo as bar, well as any, ptr as *const u8, and panic!("doc")
+pub fn prod_mixed(ptr: *const i32, y: u64) -> (*const u8, u32) {
+    let safe = y as u32;
+    let raw = ptr as *const u8;
+    if safe == 0 {
+        panic!("boom");
+    }
+    (raw, safe)
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only(ptr: *mut i32) -> *mut u8 {
+        if ptr.is_null() {
+            panic!("test boom");
+        }
+        ptr as *mut u8
+    }
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/combined.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change(
+                "src/combined.rs",
+                FileStatus::Modified,
+                19,
+                0,
+            )],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2), "{parsed}");
+        assert_eq!(parsed["test_hits"].as_u64(), Some(2), "{parsed}");
+        assert_eq!(parsed["total_hits"].as_u64(), Some(4), "{parsed}");
+
+        let patterns = parsed["by_pattern"].as_array().unwrap();
+        let type_cast = patterns
+            .iter()
+            .find(|entry| entry["pattern"] == "type-cast")
+            .expect("type-cast entry");
+        assert_eq!(type_cast["prod_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(type_cast["test_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(
+            type_cast["samples"][0]["context"],
+            "let raw = ptr as *const u8;"
+        );
+
+        let panic_entry = patterns
+            .iter()
+            .find(|entry| entry["pattern"] == "panic")
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(panic_entry["test_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(panic_entry["samples"][0]["context"], "panic!(\"boom\");");
+    }
+
+    // ── JS/TS token-aware bare-catch detection ────────────────────────
+
+    fn run_pattern_scan_with_review_summary(
+        files: &[(&str, &str, &str)],
+    ) -> (Option<serde_json::Value>, String) {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(files);
+        let out = TempDir::new().unwrap();
+        let context_dir = out.path().join("30_context");
+        fs::create_dir_all(&context_dir).unwrap();
+        let changes: Vec<_> = files
+            .iter()
+            .map(|(path, _, _)| mock_file_change(path, FileStatus::Modified, 1, 0))
+            .collect();
+        let diff = make_diff_with_ids(base_id, target_id, changes);
+
+        generate_pattern_scan(&context_dir, &[diff], &repo).unwrap();
+        crate::artifacts::review_html::generate_review_summary(out.path(), &[]).unwrap();
+
+        let scan_path = context_dir.join("PATTERN_SCAN.json");
+        let scan_json = if scan_path.exists() {
+            Some(serde_json::from_str(&fs::read_to_string(&scan_path).unwrap()).unwrap())
+        } else {
+            None
+        };
+        let summary_md = fs::read_to_string(out.path().join("REVIEW_SUMMARY.md")).unwrap();
+        (scan_json, summary_md)
+    }
+
+    #[test]
+    fn pattern_scan_ts_handled_optional_catch_vista_next_62_reproducer() {
+        let old = "export function ProfilePanel() { return null; }\n";
+        let new = r#"const PROFILE_LOAD_ERROR = "Could not load profile";
+export function ProfilePanel({ setSnapshot }: { setSnapshot: (s: unknown) => void }) {
+  let error: string | null = null;
+  async function load() {
+    try {
+      await fetch("/api/profile");
+    } catch {
+      setSnapshot({ status: "error", error: "Profile request failed" });
+    }
+    try {
+      await fetch("/api/prefs");
+    } catch {
+      error = PROFILE_LOAD_ERROR;
+    }
+  }
+  void load;
+  return error ? <div role="alert">{error}</div> : <section>OK</section>;
+}
+"#;
+        let (scan_json, summary_md) =
+            run_pattern_scan_with_review_summary(&[("src/ProfilePanel.tsx", old, new)]);
+
+        assert!(
+            scan_json.is_none(),
+            "handled optional catch binding must not produce PATTERN_SCAN.json, got: {scan_json:?}"
+        );
+        assert!(
+            !summary_md.contains("30_context/PATTERN_SCAN.json"),
+            "REVIEW_SUMMARY.md must not list 30_context/PATTERN_SCAN.json when no bare-catch exists:\n{summary_md}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_empty_bare_catch_variants_hit_json_and_review_summary() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run() {
+  try { a(); } catch {}
+  try { b(); } catch{}
+  try { c(); } catch {
+  }
+  try { d(); } catch { ; }
+  try { e(); } catch { /* comment */ }
+  try { f(); } catch {
+    // ignore
+  }
+  try { g(); } catch { ; { ; } }
+}
+"#;
+        let (scan_json, summary_md) =
+            run_pattern_scan_with_review_summary(&[("src/EmptyCatches.tsx", old, new)]);
+
+        let parsed = scan_json.expect("PATTERN_SCAN.json must be produced for empty catches");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(7));
+        assert_eq!(parsed["test_hits"].as_u64(), Some(0));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(7));
+        assert_eq!(entry["test_count"].as_u64(), Some(0));
+        assert!(
+            summary_md.contains("- `30_context/PATTERN_SCAN.json` — pattern scan"),
+            "REVIEW_SUMMARY.md must list PATTERN_SCAN.json on real bare-catch:\n{summary_md}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_rethrow_catch_not_flagged_in_json_or_review_summary() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run() {
+  try {
+    stepOne();
+  } catch {
+    throw new Error("wrapped");
+  }
+  try {
+    stepTwo();
+  } catch (err) {
+    throw err;
+  }
+}
+"#;
+        let (scan_json, summary_md) =
+            run_pattern_scan_with_review_summary(&[("src/Rethrow.tsx", old, new)]);
+
+        assert!(
+            scan_json.is_none(),
+            "rethrowing catch blocks must not trigger bare-catch, got: {scan_json:?}"
+        );
+        assert!(
+            !summary_md.contains("30_context/PATTERN_SCAN.json"),
+            "REVIEW_SUMMARY.md must not list PATTERN_SCAN.json for rethrowing catches:\n{summary_md}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_parameterized_catch_empty_vs_handled() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(setError: (e: unknown) => void) {
+  try { a(); } catch (e) {}
+  try { b(); } catch (_e: unknown) { /* noop */ }
+  try { c(); } catch ({ message }: Error) { ; }
+  try { d(); } catch (e) { setError(e); }
+  try { f(); } catch (err: Error | null) { { setError(err); } }
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/ParamCatch.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("PATTERN_SCAN.json must exist for empty parameterized catches");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(3));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn pattern_scan_ts_promise_dot_catch_empty_vs_handled() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(p: Promise<void>, setError: (s: string) => void, handle: (e: unknown) => void) {
+  p.catch(() => {});
+  p.catch(() => { /* ignore */ });
+  p.catch((e) => {});
+  p.catch(e => { ; });
+  p.catch(function () {});
+  p.catch(async (_e: unknown): Promise<void> => {});
+  p?.catch(() => {});
+  p.catch(() => setError("x"));
+  p.catch(() => { setError("x"); });
+  p.catch(() => null);
+  p.catch(() => ({}));
+  p.catch(handle);
+}
+"#;
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/Promises.ts", old, new)]);
+
+        let parsed = scan_json.expect("PATTERN_SCAN.json must exist for empty .catch handlers");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(7));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(7));
+    }
+
+    #[test]
+    fn pattern_scan_ts_catch_body_outside_diff_hunk_uses_full_target_file() {
+        let old_handled = r#"export async function load(setError: (m: string) => void) {
+  try {
+    await fetch("/api");
+  } catch (e) {
+    // comment line 1
+    // comment line 2
+    // comment line 3
+    // comment line 4
+    // comment line 5
+    setError("failed");
+  }
+}
+"#;
+        let new_handled = old_handled.replace("} catch (e) {", "} catch {");
+        let (handled_scan, _) = run_pattern_scan_with_review_summary(&[(
+            "src/LongCatch.ts",
+            old_handled,
+            &new_handled,
+        )]);
+        assert!(
+            handled_scan.is_none(),
+            "handled catch whose statement sits outside diff hunk must not be flagged: {handled_scan:?}"
+        );
+
+        let old_empty = r#"export async function load() {
+  try {
+    await fetch("/api");
+  } catch (e) {
+    // comment line 1
+    // comment line 2
+    // comment line 3
+    // comment line 4
+    // comment line 5
+  }
+}
+"#;
+        let new_empty = old_empty.replace("} catch (e) {", "} catch {");
+        let (empty_scan, _) = run_pattern_scan_with_review_summary(&[(
+            "src/LongEmptyCatch.ts",
+            old_empty,
+            &new_empty,
+        )]);
+        let parsed =
+            empty_scan.expect("empty catch whose closing brace sits outside hunk must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_tsx_apostrophe_jsx_strings_comments_regex_then_real_empty_catch() {
+        let old = "export function View() { return <div />; }\n";
+        let new = r#"export function View() {
+  const s1 = "try { x(); } catch {}";
+  const s2 = 'catch {}';
+  // try { x(); } catch {}
+  /*
+    try { x(); } catch {}
+  */
+  const tpl = `try { x(); } catch {} ${"ok"}`;
+  const re = /catch {}/g;
+  class Fake {
+    try() {}
+    catch() {}
+  }
+  const obj = { catch: {} };
+  const el = (
+    <div>
+      <p>Couldn't load</p>
+      <span>{1}/{2}</span>
+    </div>
+  );
+  try { x(); } catch {}
+  return { s1, s2, tpl, re, Fake, obj, el };
+}
+"#;
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/View.tsx", old, new)]);
+
+        let parsed =
+            scan_json.expect("real empty catch after TSX/string/comment/regex noise must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_tsx_empty_catch_in_test_file_classified_as_test_only() {
+        let old = "export {};\n";
+        let new = "export function check() {\n  try { x(); } catch {}\n}\n";
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/Foo.test.tsx", old, new)]);
+
+        let parsed = scan_json.expect("PATTERN_SCAN.json must record test-only bare-catch");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(0));
+        assert_eq!(parsed["test_hits"].as_u64(), Some(1));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(0));
+        assert_eq!(entry["test_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_cs_keeps_legacy_word_bounded_bare_catch_behavior() {
+        // Non-JS/TS, non-PowerShell languages fall back to word-bounded bare-catch matching.
+        let old = "class Deploy { void Run() {} }\n";
+        let new = "class Deploy {\n    void Run() {\n        try {\n            InvokeStep();\n        } catch {\n            LogError(\"failed\");\n        }\n    }\n}\n";
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/Deploy.cs", old, new)]);
+
+        let parsed = scan_json.expect(".cs must keep legacy word-bounded bare-catch matching");
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry for .cs");
+        assert_eq!(entry["prod_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_py_keeps_legacy_behavior_without_regression() {
+        let old = "def run():\n    pass\n";
+        let new =
+            "def run():\n    try:\n        work()\n    except ValueError:\n        recover()\n";
+        let (clean_scan, _) = run_pattern_scan_with_review_summary(&[("app/worker.py", old, new)]);
+        assert!(clean_scan.is_none());
+
+        let new_with_needle = "def run():\n    # catch {\n    pass\n";
+        let (legacy_scan, _) =
+            run_pattern_scan_with_review_summary(&[("app/worker.py", old, new_with_needle)]);
+        let parsed = legacy_scan.expect(".py must keep legacy word-bounded matching");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_tsx_three_variant_comparison_json_and_review_summary() {
+        let base = "export function Demo() { return null; }\n";
+
+        let variant_handled = r#"const PROFILE_LOAD_ERROR = "Could not load profile";
+export function Demo({ setSnapshot }: { setSnapshot: (v: unknown) => void }) {
+  let error: string | null = null;
+  async function load() {
+    try { await fetch("/a"); } catch { setSnapshot({ ok: false, error: "failed" }); }
+    try { await fetch("/b"); } catch { error = PROFILE_LOAD_ERROR; }
+  }
+  void load;
+  return error ? <div role="alert">{error}</div> : <div />;
+}
+"#;
+        let variant_empty = r#"export function Demo() {
+  try { runA(); } catch {}
+  try { runB(); } catch {
+    // ignore
+  }
+  return <div />;
+}
+"#;
+        let variant_rethrow = r#"export function Demo() {
+  try { runA(); } catch { throw new Error("wrapped"); }
+  try { runB(); } catch (err) { throw err; }
+  return <div />;
+}
+"#;
+
+        let (handled_json, handled_md) =
+            run_pattern_scan_with_review_summary(&[("src/Demo.tsx", base, variant_handled)]);
+        let (empty_json, empty_md) =
+            run_pattern_scan_with_review_summary(&[("src/Demo.tsx", base, variant_empty)]);
+        let (rethrow_json, rethrow_md) =
+            run_pattern_scan_with_review_summary(&[("src/Demo.tsx", base, variant_rethrow)]);
+
+        assert!(handled_json.is_none());
+        assert!(!handled_md.contains("30_context/PATTERN_SCAN.json"));
+
+        let empty_parsed = empty_json
+            .as_ref()
+            .expect("empty variant must emit PATTERN_SCAN.json");
+        assert_eq!(empty_parsed["prod_hits"].as_u64(), Some(2));
+        assert!(empty_md.contains("- `30_context/PATTERN_SCAN.json` — pattern scan"));
+
+        assert!(rethrow_json.is_none());
+        assert!(!rethrow_md.contains("30_context/PATTERN_SCAN.json"));
+
+        println!(
+            "TSX_3_VARIANT_COMPARISON:\n\
+             - variant_1_handled_optional_catch: pattern_scan_json={}, review_summary_lists_pattern_scan={}\n\
+             - variant_2_empty_bare_catch: pattern_scan_json=present(prod_hits={}, bare_catch_prod_count={}), review_summary_lists_pattern_scan={}\n\
+             - variant_3_rethrow_catch: pattern_scan_json={}, review_summary_lists_pattern_scan={}",
+            if handled_json.is_some() {
+                "present"
+            } else {
+                "absent"
+            },
+            handled_md.contains("30_context/PATTERN_SCAN.json"),
+            empty_parsed["prod_hits"],
+            empty_parsed["by_pattern"][0]["prod_count"],
+            empty_md.contains("30_context/PATTERN_SCAN.json"),
+            if rethrow_json.is_some() {
+                "present"
+            } else {
+                "absent"
+            },
+            rethrow_md.contains("30_context/PATTERN_SCAN.json"),
+        );
+    }
+
+    #[test]
+    fn pattern_scan_tsx_backtick_and_same_line_apostrophe_in_jsx_still_detect_bare_catch() {
+        let old = "export function Help() { return null; }\n";
+        let new = r#"export function Help() {
+  const hint = <p>Press the ` key</p>;
+  try { work(); } catch {}
+  return hint;
+}
+
+export function View() { try { return <p>Couldn't load</p>; } catch {} }
+"#;
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/Help.tsx", old, new)]);
+
+        let parsed =
+            scan_json.expect("bare catches after JSX backtick and same-line apostrophe must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn pattern_scan_ts_regex_after_if_condition_and_of_division_keep_ast_sync() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(ready: boolean, value: string) {
+  try { if (ready) /}/.test(value); } catch {}
+  const of = 1;
+  const n = of / 2;
+  void n;
+  try { work(); } catch {} // comment
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/RegexAndDiv.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("both bare catches must be detected without regex/division desync");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn pattern_scan_ts_unicode_line_separators_in_line_comment_execute_handler() {
+        let old = "export function run() {}\n";
+        let new = "export function run(handle: (e: unknown) => void) {\n\
+  try {\n\
+    first();\n\
+  } catch (e) {\n\
+    // ignored\u{2028}handle(e);\n\
+  }\n\
+  try {\n\
+    second();\n\
+  } catch (e) {\n\
+    // ignored\u{2029}handle(e);\n\
+  }\n\
+}\n";
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/LineSeparators.ts", old, new)]);
+
+        assert!(
+            scan_json.is_none(),
+            "U+2028/U+2029 terminate JS `//` comments so `handle(e);` executes and catch is NOT empty: {scan_json:?}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_complex_return_types_generic_catch_and_utf8_polish_chars() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(p: Promise<void>) {
+  // Polski komentarz z diakrytykami: ąęćłńóśźż ĄĘĆŁŃÓŚŹŻ
+  const etykieta = "Błąd ładowania: ąęćłńóśźż";
+  void etykieta;
+  p.catch((): Promise<() => void> | void => {});
+  p.catch(function (): {} | void {});
+  p.catch<void>(() => {});
+  try {
+    zapisz("żółć");
+  } catch {}
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/ComplexTypes.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("all 4 empty catches with complex TS types and UTF-8 must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(4));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(4));
     }
 }

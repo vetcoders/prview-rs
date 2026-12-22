@@ -1652,6 +1652,9 @@ skip/error rather than scanning the live checkout. Put `PRVIEW_HOME`, explicit
 `--output-dir`, Cargo build cache and uv environment roots outside the caller.
 Internal write overrides are refused in remote mode; local ambient mode keeps
 its previous behavior. `00_summary/EXECUTION_ROOTS.json` shows the actual roots.
+Those absolute roots remain in the local run record for history and diagnostics;
+the copied `artifacts.zip` replaces them with portable roles and uses `.` only
+where the unpacked pack root is a truthful relative reference.
 When remote fetching is enabled, the workspace captures the origin and an
 allowlisted snapshot of the caller's Git transport settings together; retained
 sessions keep that snapshot, and enabling fetch after creating a workspace

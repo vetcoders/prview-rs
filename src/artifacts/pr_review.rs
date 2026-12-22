@@ -443,11 +443,17 @@ pub(crate) fn generate_pr_review(
         "- Hotspots: {} file(s) crossed the hotspot threshold (`>=80` changed lines).",
         hotspot_count
     )?;
-    if let Some(diff) = diffs.first() {
-        let top_hotspots: Vec<String> = diff
-            .files
+    {
+        let mut hotspots: Vec<_> = all_files
             .iter()
+            .copied()
             .filter(|file| file.additions + file.deletions >= 80)
+            .collect();
+        // Match the regression diff's stable descending-churn ranking before
+        // applying the review's shorter, human-facing limit.
+        hotspots.sort_by_key(|file| std::cmp::Reverse(file.additions + file.deletions));
+        let top_hotspots: Vec<String> = hotspots
+            .into_iter()
             .take(3)
             .map(|file| {
                 format!(
