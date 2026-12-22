@@ -2488,8 +2488,8 @@ mod tests {
     use super::*;
     use crate::artifacts::signal::api_surface::{RustModuleAlias, snapshot_rust_api};
     use crate::artifacts::signal::breaking::{
-        BreakingKind, analyze_all_breaking_changes, historical_scenarios,
-        write_breaking_changes_with_api,
+        BreakingFinding, BreakingKind, BreakingRisk, analyze_all_breaking_changes,
+        historical_scenarios, write_breaking_changes_with_api,
     };
     use crate::artifacts::signal::public_api::api_surface_corpus_contract::{
         ApiDeltaKind as ExpectedKind, CorpusExpectation, CorpusExpected, CorpusManifest,
@@ -10443,6 +10443,40 @@ mod tests {
         assert_eq!(breaking, serde_json::to_value(&breaking_view).unwrap());
         assert_eq!(public["rust_api_delta"]["findings"], breaking["findings"]);
         assert_eq!(public["rust_api_delta"]["counts"], breaking["counts"]);
+    }
+
+    #[test]
+    fn combined_rust_api_and_env_breaking_report_has_one_document_heading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let breaking_view = breaking_changes_view(&fixture_delta("function_removed"));
+        let env_requirement = BreakingFinding {
+            file: ".env.example".to_owned(),
+            kind: BreakingKind::NewEnvRequirement {
+                variable: "REQUIRED_TOKEN".to_owned(),
+            },
+            line: "+ REQUIRED_TOKEN=".to_owned(),
+            risk_level: BreakingRisk::Medium,
+        };
+
+        write_breaking_changes_with_api(tmp.path(), Some(&breaking_view), &[env_requirement])
+            .unwrap();
+
+        let markdown = fs::read_to_string(tmp.path().join("BREAKING_CHANGES.md")).unwrap();
+        assert_eq!(
+            markdown
+                .lines()
+                .filter(|line| line.starts_with("# "))
+                .count(),
+            1
+        );
+        assert!(markdown.contains("## Removed Public API"));
+        assert!(markdown.contains("## New Environment Requirements"));
+        assert!(markdown.contains("| .env.example | `REQUIRED_TOKEN` |"));
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(tmp.path().join("BREAKING_CHANGES.json")).unwrap())
+                .unwrap();
+        assert_eq!(json, serde_json::to_value(&breaking_view).unwrap());
     }
 
     #[test]
