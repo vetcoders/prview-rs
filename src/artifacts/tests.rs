@@ -14802,7 +14802,7 @@ fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_pws
     );
     assert_eq!(
         report["regression"]["tests"]["metric_fingerprint"],
-        "source_test_change_match/pwsh-test-v8",
+        "source_test_change_match/ts-import-v9",
         "{report}"
     );
     assert_eq!(

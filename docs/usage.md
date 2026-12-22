@@ -1637,10 +1637,14 @@ imports plus symbol or external `mod tests;` evidence (medium confidence), and
 same-crate integration tests pair only with both `Cargo.toml` crate identifier
 and declared symbol evidence (low confidence). Unrelated test names do not cover
 a source file merely by sharing the test directory. PowerShell `.ps1` test files (`*.Tests.ps1` and `test-*.ps1`, case-insensitive)
-count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. This
-definition uses fingerprint `source_test_change_match/pwsh-test-v8`; previous
-v2/v3/v4/v5/v6/v7 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`) metrics retain
-provenance and are not compared to v8.
+count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. JS/TS
+import recovery uses comment/string-aware multiline import, re-export, and mock
+resolution with NodeNext extension mapping, 1-hop barrel pass-through, sibling
+`__tests__` `Low`→`Medium` upgrades, readable false-`Low` stem vetoes, and
+strict 1-hop indirect matching at low confidence. This definition uses
+fingerprint `source_test_change_match/ts-import-v9`; previous
+v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
+`pwsh-test-v8`) metrics retain provenance and are not compared to v9.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

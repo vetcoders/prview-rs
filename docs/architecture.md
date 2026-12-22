@@ -4490,18 +4490,23 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/pwsh-test-v8` definition extends `rust-hunk-v7` (`.sh`
+`source_test_change_match/ts-import-v9` definition extends `pwsh-test-v8`
+(PowerShell `.ps1` test classification `*.Tests.ps1` Pester specs and
+`test-*.ps1` test scripts keeping `.ps1` outside `CODE_EXTENSIONS`, `.sh`
 scripts in source code classification, `-selftest`/`_selftest`/`.selftest` test
 stem suffixes and pairing, hunk-aware Rust inline `#[cfg(test)]` recovery where
 untouched pre-existing inline test modules no longer inflate coverage, Rust
 module-root pairing with internal `tests/*.rs` modules and same-crate
 integration tests via crate/symbol evidence, and Swift's case-insensitive
-extension classification and CamelCase `Tests` matching) with PowerShell `.ps1`
-test classification (`*.Tests.ps1` Pester specs and `test-*.ps1` test scripts,
-keeping `.ps1` outside `CODE_EXTENSIONS`). It preserves the existing confidence
-rules: a stem match across different modules remains low confidence. Previous
-v2/v3/v4/v5/v6/v7 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`) metrics retain
-their provenance but are not compared to v8. Otherwise
+extension classification and CamelCase `Tests` matching) with
+comment/string-aware JS/TS import, re-export, and mock resolution (multiline ES
+imports, NodeNext extension mapping, 1-hop barrel pass-through, sibling
+`__tests__` `Low`→`Medium` upgrades, readable false-`Low` stem vetoes, and
+strict 1-hop indirect JS/TS matching at `Low`). It preserves the existing
+confidence rules: a stem match across different modules remains low confidence
+when test content cannot be read to verify or veto it. Previous
+v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
+`pwsh-test-v8`) metrics retain their provenance but are not compared to v9. Otherwise
 `comparison_status` is `not_comparable` (fingerprint missing or different, the
 previous run recorded another or no `meta.repo.full_name`, or either side has
 no measured ratio: a count-only previous record or a current run without

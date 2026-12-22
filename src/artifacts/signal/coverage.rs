@@ -241,9 +241,12 @@ pub fn compute_coverage_signal_with_patches(
     let mut cached_file_patches: HashMap<String, String> = HashMap::new();
     let mut cached_src_contents: HashMap<String, String> = HashMap::new();
 
-    // Strategy 5 (import & Rust module/integration recovery):
-    // content-backed matching for still-uncovered files.
+    // Strategy 5 (import, JS/TS module resolution, & Rust module/integration recovery):
+    // content-backed matching for still-uncovered files and verification/upgrade of
+    // low-confidence JS/TS filename heuristics.
     let mut used_import_recovery = false;
+    let mut used_js_ts_import_recovery = false;
+    let mut used_js_ts_indirect_recovery = false;
     let mut used_rust_integration_recovery = false;
     if repo_root.is_some() || repo.is_some() {
         let mut test_contents: HashMap<String, String> = HashMap::new();
@@ -257,10 +260,63 @@ pub fn compute_coverage_signal_with_patches(
             }
         }
 
+        let mut js_ts_cache = JsTsAnalysisCache::from_test_contents(&test_contents);
+
+        if !test_contents.is_empty() {
+            // Re-evaluate low-confidence JS/TS pairs from Strategies 1-3:
+            // - upgrade to Medium when a changed JS/TS test directly (or via 1-hop barrel)
+            //   runtime-imports `src.path`,
+            // - otherwise, when the low-confidence matched test's content IS readable,
+            //   veto the unverified cross-module stem/keyword guess and move `src` to
+            //   `uncovered` so it can either qualify via strict 1-hop indirect matching
+            //   or stay accurately reported as `MODIFIED_NO_TEST_CHANGE`.
+            let mut updated_covered = Vec::with_capacity(covered.len());
+            for (src, matched_test, tier) in covered {
+                if is_js_ts_file(&src.path) && tier == CoverageMatchTier::Low {
+                    if let Some(best_test) = find_js_ts_direct_or_barrel_test(
+                        src,
+                        &test_files,
+                        &mut js_ts_cache,
+                        &read_file,
+                    ) {
+                        used_js_ts_import_recovery = true;
+                        updated_covered.push((src, best_test, CoverageMatchTier::Medium));
+                    } else if test_contents.contains_key(&matched_test.path) {
+                        uncovered.push(src);
+                    } else {
+                        updated_covered.push((src, matched_test, tier));
+                    }
+                } else {
+                    updated_covered.push((src, matched_test, tier));
+                }
+            }
+            covered = updated_covered;
+        }
+
         let mut cargo_crate_names: HashMap<String, Option<String>> = HashMap::new();
         let mut import_recovered: Vec<(&FileChange, &FileChange, CoverageMatchTier)> = Vec::new();
         for src in &uncovered {
+            if is_js_ts_file(&src.path) {
+                if !test_contents.is_empty() {
+                    if let Some(test) = find_js_ts_direct_or_barrel_test(
+                        src,
+                        &test_files,
+                        &mut js_ts_cache,
+                        &read_file,
+                    ) {
+                        used_js_ts_import_recovery = true;
+                        import_recovered.push((*src, test, CoverageMatchTier::Medium));
+                    } else if let Some(test) =
+                        find_js_ts_indirect_test(src, &test_files, &mut js_ts_cache, &read_file)
+                    {
+                        used_js_ts_indirect_recovery = true;
+                        import_recovered.push((*src, test, CoverageMatchTier::Low));
+                    }
+                }
+                continue;
+            }
             if let Some((test, tier)) = find_test_by_import(src, &test_files, &test_contents) {
+                used_import_recovery = true;
                 import_recovered.push((*src, test, tier));
                 continue;
             }
@@ -279,6 +335,7 @@ pub fn compute_coverage_signal_with_patches(
                     &read_file,
                     &mut cargo_crate_names,
                 ) {
+                    used_import_recovery = true;
                     if is_integration {
                         used_rust_integration_recovery = true;
                     }
@@ -287,7 +344,6 @@ pub fn compute_coverage_signal_with_patches(
             }
         }
         if !import_recovered.is_empty() {
-            used_import_recovery = true;
             for (src, test, tier) in &import_recovered {
                 covered.push((*src, *test, *tier));
             }
@@ -434,6 +490,16 @@ pub fn compute_coverage_signal_with_patches(
             "Import-based recovery uses word-boundary matching (may miss complex re-exports)",
         );
     }
+    if used_js_ts_import_recovery {
+        limitations.push(
+            "JS/TS import-based matching pairs changed modules via static import/re-export resolution and does not assert full runtime coverage",
+        );
+    }
+    if used_js_ts_indirect_recovery {
+        limitations.push(
+            "JS/TS 1-hop indirect matching only signals a plausible module link via an intermediate module and exported symbol reference without claiming execution coverage",
+        );
+    }
     if used_rust_integration_recovery {
         limitations.push(
             "Rust integration test pairing links crate/symbol references heuristically and does not prove full execution coverage",
@@ -441,11 +507,17 @@ pub fn compute_coverage_signal_with_patches(
     }
     if has_low {
         limitations.push(
-            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, or Rust integration crate/symbol reference; verify manually)",
+            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, 1-hop indirect JS/TS link, or Rust integration crate/symbol reference; verify manually)",
         );
     }
 
-    let confidence = if rust_uncovered > 0 || used_import_recovery || has_medium || has_low {
+    let confidence = if rust_uncovered > 0
+        || used_import_recovery
+        || used_js_ts_import_recovery
+        || used_js_ts_indirect_recovery
+        || has_medium
+        || has_low
+    {
         "medium"
     } else {
         "high"
@@ -1494,7 +1566,7 @@ pub fn generate_coverage_delta(dir: &Path, signal: &CoverageSignal) -> Result<()
 
     if !weak_matches.is_empty() {
         output.push_str(
-            "WEAK_TEST_MATCH (low confidence - heuristic match such as keyword overlap or Rust integration crate/symbol reference, verify manually):\n",
+            "WEAK_TEST_MATCH (low confidence - heuristic match such as keyword overlap, 1-hop indirect JS/TS link, or Rust integration crate/symbol reference, verify manually):\n",
         );
         for (src, test, _tier) in &weak_matches {
             let _ = writeln!(output, "  {}  <->  {}", src, test);
@@ -1529,6 +1601,32 @@ pub fn generate_coverage_delta(dir: &Path, signal: &CoverageSignal) -> Result<()
     Ok(())
 }
 
+fn stripped_test_stem(test_path: &str) -> &str {
+    let test_stem = Path::new(test_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    test_stem
+        .strip_suffix("_test")
+        .or_else(|| test_stem.strip_suffix("_tests"))
+        .or_else(|| test_stem.strip_suffix(".test"))
+        .or_else(|| test_stem.strip_suffix(".spec"))
+        .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, "-selftest"))
+        .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, "_selftest"))
+        .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, ".selftest"))
+        .or_else(|| test_stem.strip_prefix("test_"))
+        .or_else(|| {
+            test_stem.strip_suffix("Tests").filter(|_| {
+                Path::new(test_path)
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("swift"))
+            })
+        })
+        .unwrap_or(test_stem)
+}
+
 /// Find a test file that corresponds to a given source file.
 ///
 /// Matching strategies (in order):
@@ -1546,46 +1644,28 @@ fn find_matching_test<'a>(
         .and_then(|s| s.to_str())
         .unwrap_or("");
 
-    // Strategy 1: Exact stem match (strip test prefix/suffix)
+    let mut fallback_low: Option<&'a FileChange> = None;
+
+    // Strategy 1: Exact stem match (strip test prefix/suffix).
+    // Prefer a same-module (`High`) match over an earlier cross-module (`Low`) match.
     for test in test_files {
         if !compatible_test_language(&source.path, &test.path) {
             continue;
         }
-        let test_stem = Path::new(&test.path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-
-        let test_base = test_stem
-            .strip_suffix("_test")
-            .or_else(|| test_stem.strip_suffix("_tests"))
-            .or_else(|| test_stem.strip_suffix(".test"))
-            .or_else(|| test_stem.strip_suffix(".spec"))
-            .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, "-selftest"))
-            .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, "_selftest"))
-            .or_else(|| strip_ascii_case_insensitive_suffix(test_stem, ".selftest"))
-            .or_else(|| test_stem.strip_prefix("test_"))
-            .or_else(|| {
-                test_stem.strip_suffix("Tests").filter(|_| {
-                    Path::new(&test.path)
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("swift"))
-                })
-            })
-            .unwrap_or(test_stem);
+        let test_base = stripped_test_stem(&test.path);
 
         if test_base == src_stem {
-            let tier = if same_coverage_module(&source.path, &test.path) {
-                CoverageMatchTier::High
-            } else {
-                CoverageMatchTier::Low
-            };
-            return Some((test, tier));
+            if same_coverage_module(&source.path, &test.path) {
+                return Some((test, CoverageMatchTier::High));
+            }
+            if fallback_low.is_none() {
+                fallback_low = Some(test);
+            }
         }
     }
 
-    // Strategy 2: Path-mirrored (tests/foo/bar.rs <-> src/foo/bar.rs)
+    // Strategy 2: Path-mirrored (tests/foo/bar.rs <-> src/foo/bar.rs).
+    // Continue searching for a `High` match before falling back to `Low`.
     for test in test_files {
         if !compatible_test_language(&source.path, &test.path) {
             continue;
@@ -1596,14 +1676,18 @@ fn find_matching_test<'a>(
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             if test_filename == src_stem {
-                let tier = if same_coverage_module(&source.path, &test.path) {
-                    CoverageMatchTier::High
-                } else {
-                    CoverageMatchTier::Low
-                };
-                return Some((test, tier));
+                if same_coverage_module(&source.path, &test.path) {
+                    return Some((test, CoverageMatchTier::High));
+                }
+                if fallback_low.is_none() {
+                    fallback_low = Some(test);
+                }
             }
         }
+    }
+
+    if let Some(test) = fallback_low {
+        return Some((test, CoverageMatchTier::Low));
     }
 
     // Strategy 3: Keyword overlap — source path segments appear in test filename → Low
@@ -1639,8 +1723,12 @@ fn find_matching_test<'a>(
                         .or_else(|| seg_lower.strip_suffix(".sh"))
                         .or_else(|| seg_lower.strip_suffix(".ts"))
                         .or_else(|| seg_lower.strip_suffix(".tsx"))
+                        .or_else(|| seg_lower.strip_suffix(".mts"))
+                        .or_else(|| seg_lower.strip_suffix(".cts"))
                         .or_else(|| seg_lower.strip_suffix(".js"))
                         .or_else(|| seg_lower.strip_suffix(".jsx"))
+                        .or_else(|| seg_lower.strip_suffix(".mjs"))
+                        .or_else(|| seg_lower.strip_suffix(".cjs"))
                         .unwrap_or(&seg_lower);
                     seg_clean.len() >= 3 && test_lower.contains(seg_clean)
                 })
@@ -1821,6 +1909,1311 @@ fn parse_shell_word(input: &str) -> Option<(String, &str)> {
     Some((word, &input[end_idx..]))
 }
 
+// ── JS/TS comment/string-aware import, re-export, mock & symbol analysis ────
+
+const JS_TS_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+fn is_js_ts_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            JS_TS_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+fn strip_js_ts_extension(path: &str) -> Option<(&str, &str)> {
+    let dot = path.rfind('.')?;
+    if path[dot..].contains('/') {
+        return None;
+    }
+    let ext = &path[dot + 1..];
+    JS_TS_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+        .then_some((&path[..dot], ext))
+}
+
+fn is_js_ts_barrel_path(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    strip_js_ts_extension(file_name).is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("index"))
+}
+
+fn js_ts_extensions_match_nodenext(spec_ext: &str, target_ext: &str) -> bool {
+    let spec_lower = spec_ext.to_ascii_lowercase();
+    let target_lower = target_ext.to_ascii_lowercase();
+    if spec_lower == target_lower {
+        return true;
+    }
+    match spec_lower.as_str() {
+        "js" => matches!(target_lower.as_str(), "ts" | "tsx" | "js" | "jsx"),
+        "jsx" => matches!(target_lower.as_str(), "tsx" | "jsx"),
+        "mjs" => matches!(target_lower.as_str(), "mts" | "mjs"),
+        "cjs" => matches!(target_lower.as_str(), "cts" | "cjs"),
+        _ => false,
+    }
+}
+
+fn is_relative_js_ts_specifier(spec: &str) -> bool {
+    spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+}
+
+fn normalize_relative_js_ts_specifier(importer_path: &str, spec: &str) -> Option<String> {
+    if spec.is_empty() || spec.contains('?') || spec.contains('#') {
+        return None;
+    }
+    if !is_relative_js_ts_specifier(spec) {
+        return None;
+    }
+    let mut parts: Vec<&str> = importer_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+
+    Some(parts.join("/"))
+}
+
+fn resolve_relative_js_ts_file_candidates(importer_path: &str, spec: &str) -> Vec<String> {
+    let Some(normalized) = normalize_relative_js_ts_specifier(importer_path, spec) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    if let Some((stem, ext)) = strip_js_ts_extension(&normalized) {
+        let lower = ext.to_ascii_lowercase();
+        match lower.as_str() {
+            "js" => {
+                candidates.push(format!("{stem}.js"));
+                candidates.push(format!("{stem}.ts"));
+                candidates.push(format!("{stem}.tsx"));
+                candidates.push(format!("{stem}.jsx"));
+            }
+            "jsx" => {
+                candidates.push(format!("{stem}.jsx"));
+                candidates.push(format!("{stem}.tsx"));
+            }
+            "mjs" => {
+                candidates.push(format!("{stem}.mjs"));
+                candidates.push(format!("{stem}.mts"));
+            }
+            "cjs" => {
+                candidates.push(format!("{stem}.cjs"));
+                candidates.push(format!("{stem}.cts"));
+            }
+            _ => candidates.push(normalized),
+        }
+    } else {
+        if !normalized.is_empty() {
+            for ext in JS_TS_EXTENSIONS {
+                candidates.push(format!("{normalized}.{ext}"));
+            }
+        }
+        for ext in JS_TS_EXTENSIONS {
+            if normalized.is_empty() {
+                candidates.push(format!("index.{ext}"));
+            } else {
+                candidates.push(format!("{normalized}/index.{ext}"));
+            }
+        }
+    }
+    candidates
+}
+
+fn js_ts_alias_specifier_matches_target(
+    spec: &str,
+    target_without_ext: &str,
+    target_ext: &str,
+) -> bool {
+    if !spec.contains('/') || spec.contains("..") {
+        return false;
+    }
+
+    let (raw_subpath, scoped_pkg): (&str, Option<&str>) =
+        if let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) {
+            (rest, None)
+        } else if let Some(after_at) = spec.strip_prefix('@') {
+            let mut segments = after_at.splitn(3, '/');
+            let scope = segments.next().unwrap_or("");
+            let pkg = segments.next().unwrap_or("");
+            let subpath = segments.next().unwrap_or("");
+            if scope.is_empty() || pkg.is_empty() || subpath.is_empty() {
+                return false;
+            }
+            (subpath, Some(pkg))
+        } else {
+            (spec, None)
+        };
+
+    let raw_subpath = raw_subpath.trim_matches('/');
+    if raw_subpath.is_empty() {
+        return false;
+    }
+
+    let subpath_without_ext = if let Some((stem, spec_ext)) = strip_js_ts_extension(raw_subpath) {
+        if !js_ts_extensions_match_nodenext(spec_ext, target_ext) {
+            return false;
+        }
+        stem
+    } else {
+        raw_subpath
+    };
+
+    if subpath_without_ext.is_empty() {
+        return false;
+    }
+
+    let suffix_matches = target_without_ext == subpath_without_ext
+        || target_without_ext
+            .strip_suffix(subpath_without_ext)
+            .is_some_and(|prefix| prefix.ends_with('/'));
+    if !suffix_matches {
+        return false;
+    }
+
+    if !subpath_without_ext.contains('/') {
+        if let Some(pkg) = scoped_pkg {
+            return target_without_ext
+                .rsplit_once('/')
+                .is_some_and(|(dir, _)| dir.split('/').any(|seg| seg == pkg));
+        }
+        let prefix = target_without_ext
+            .strip_suffix(subpath_without_ext)
+            .unwrap_or("");
+        return prefix.is_empty() || prefix == "src/" || prefix.ends_with("/src/");
+    }
+
+    true
+}
+
+fn js_ts_specifier_matches_target(importer_path: &str, spec: &str, target_path: &str) -> bool {
+    if spec.is_empty() || spec.contains('?') || spec.contains('#') {
+        return false;
+    }
+    let Some((target_without_ext, target_ext)) = strip_js_ts_extension(target_path) else {
+        return false;
+    };
+
+    if is_relative_js_ts_specifier(spec) {
+        let Some(normalized) = normalize_relative_js_ts_specifier(importer_path, spec) else {
+            return false;
+        };
+        if normalized.is_empty() {
+            return false;
+        }
+        if let Some((norm_without_ext, norm_ext)) = strip_js_ts_extension(&normalized) {
+            norm_without_ext == target_without_ext
+                && js_ts_extensions_match_nodenext(norm_ext, target_ext)
+        } else {
+            normalized == target_without_ext
+        }
+    } else {
+        js_ts_alias_specifier_matches_target(spec, target_without_ext, target_ext)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsToken {
+    Ident(String),
+    Str(String),
+    Number,
+    Regex,
+    Punct(char),
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct JsTsModuleRefs {
+    runtime_imports: Vec<String>,
+    actual_imports: Vec<String>,
+    reexports: Vec<String>,
+    mocked_modules: Vec<String>,
+}
+
+struct JsTsAnalyzedFile {
+    refs: JsTsModuleRefs,
+    code_idents: HashSet<String>,
+    exported_symbols: Vec<String>,
+}
+
+struct JsTsAnalysisCache {
+    files: HashMap<String, Option<JsTsAnalyzedFile>>,
+}
+
+impl JsTsAnalysisCache {
+    fn from_test_contents(test_contents: &HashMap<String, String>) -> Self {
+        let mut files = HashMap::new();
+        for (path, content) in test_contents {
+            if is_js_ts_file(path) {
+                files.insert(path.clone(), Some(analyze_js_ts_source(content)));
+            }
+        }
+        Self { files }
+    }
+
+    fn ensure_loaded(&mut self, path: &str, read_file: &dyn Fn(&str) -> Option<String>) -> bool {
+        if !self.files.contains_key(path) {
+            let analyzed = read_file(path).map(|content| analyze_js_ts_source(&content));
+            self.files.insert(path.to_string(), analyzed);
+        }
+        self.files.get(path).is_some_and(Option::is_some)
+    }
+
+    fn get(&self, path: &str) -> Option<&JsTsAnalyzedFile> {
+        self.files.get(path).and_then(Option::as_ref)
+    }
+}
+
+fn token_allows_following_regex(tok: Option<&JsToken>) -> bool {
+    match tok {
+        None => true,
+        Some(JsToken::Ident(s)) => matches!(
+            s.as_str(),
+            "return"
+                | "case"
+                | "throw"
+                | "in"
+                | "instanceof"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "new"
+                | "yield"
+                | "await"
+                | "of"
+                | "do"
+                | "else"
+        ),
+        Some(JsToken::Str(_) | JsToken::Number | JsToken::Regex) => false,
+        Some(JsToken::Punct(ch)) => !matches!(ch, ')' | ']' | '}' | '<' | '>'),
+    }
+}
+
+fn scan_js_quoted_string(content: &str, start: usize, quote: char) -> (String, usize) {
+    let mut out = String::new();
+    let mut chars = content[start + quote.len_utf8()..].char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, escaped)) = chars.next() {
+                match escaped {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\n' | '\r' => {}
+                    other => out.push(other),
+                }
+            }
+        } else if ch == quote {
+            return (out, start + quote.len_utf8() + offset + ch.len_utf8());
+        } else if ch == '\n' || ch == '\r' {
+            return (out, start + quote.len_utf8() + offset);
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, content.len())
+}
+
+/// Scan template literal text starting at `pos` (right after opening `` ` `` or
+/// closing `}` of `${...}`). Returns `(Option<plain_text>, next_pos, entered_expr)`.
+/// `plain_text` is `Some` only when `capture_plain` is true and the template closes
+/// before any `${` interpolation.
+fn scan_js_template_segment(
+    content: &str,
+    pos: usize,
+    capture_plain: bool,
+) -> (Option<String>, usize, bool) {
+    let mut plain = if capture_plain {
+        Some(String::new())
+    } else {
+        None
+    };
+    let mut chars = content[pos..].char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, escaped)) = chars.next()
+                && let Some(buf) = plain.as_mut()
+            {
+                buf.push(escaped);
+            }
+        } else if ch == '`' {
+            return (plain, pos + offset + 1, false);
+        } else if ch == '$' && chars.peek().is_some_and(|(_, next)| *next == '{') {
+            chars.next();
+            return (None, pos + offset + 2, true);
+        } else if let Some(buf) = plain.as_mut() {
+            buf.push(ch);
+        }
+    }
+    (None, content.len(), false)
+}
+
+fn try_scan_js_regex(content: &str, slash_pos: usize) -> Option<usize> {
+    let mut in_class = false;
+    let mut chars = content[slash_pos + 1..].char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                if escaped == '\n' || escaped == '\r' {
+                    return None;
+                }
+            }
+            '\n' | '\r' => return None,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                let mut end = slash_pos + 1 + offset + 1;
+                while let Some(&(flag_off, flag_ch)) = chars.peek() {
+                    if flag_ch.is_ascii_alphabetic() {
+                        chars.next();
+                        end = slash_pos + 1 + flag_off + flag_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                return Some(end);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn tokenize_js_ts(content: &str) -> Vec<JsToken> {
+    let mut tokens = Vec::new();
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    let mut template_brace_stack: Vec<usize> = Vec::new();
+
+    while i < bytes.len() {
+        let ch = match content[i..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Single-line comment
+        if ch == '/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment
+        if ch == '/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+
+        // String literal
+        if ch == '\'' || ch == '"' {
+            let (text, next) = scan_js_quoted_string(content, i, ch);
+            tokens.push(JsToken::Str(text));
+            i = next;
+            continue;
+        }
+
+        // Template literal
+        if ch == '`' {
+            let (plain, next, entered_expr) = scan_js_template_segment(content, i + 1, true);
+            if let Some(text) = plain {
+                tokens.push(JsToken::Str(text));
+            } else if entered_expr {
+                template_brace_stack.push(0);
+            }
+            i = next;
+            continue;
+        }
+
+        // Track `{` / `}` inside template literal `${ ... }` interpolations
+        if ch == '{'
+            && let Some(depth) = template_brace_stack.last_mut()
+        {
+            *depth += 1;
+            tokens.push(JsToken::Punct('{'));
+            i += 1;
+            continue;
+        }
+        if ch == '}'
+            && let Some(depth) = template_brace_stack.last_mut()
+        {
+            if *depth > 0 {
+                *depth -= 1;
+                tokens.push(JsToken::Punct('}'));
+                i += 1;
+            } else {
+                template_brace_stack.pop();
+                let (_, next, entered_expr) = scan_js_template_segment(content, i + 1, false);
+                if entered_expr {
+                    template_brace_stack.push(0);
+                }
+                i = next;
+            }
+            continue;
+        }
+
+        // Regex literal (safe fallback to `/` punctuation if line ends before closing `/`)
+        if ch == '/' && token_allows_following_regex(tokens.last()) {
+            if let Some(next) = try_scan_js_regex(content, i) {
+                tokens.push(JsToken::Regex);
+                i = next;
+                continue;
+            }
+            tokens.push(JsToken::Punct('/'));
+            i += 1;
+            continue;
+        }
+
+        // Number literal
+        if ch.is_ascii_digit() {
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+            {
+                i += 1;
+            }
+            tokens.push(JsToken::Number);
+            continue;
+        }
+
+        // Identifier / keyword
+        if ch.is_ascii_alphabetic()
+            || ch == '_'
+            || ch == '$'
+            || (!ch.is_ascii() && ch.is_alphabetic())
+        {
+            let start = i;
+            i += ch.len_utf8();
+            while let Some(next_ch) = content[i..].chars().next() {
+                if next_ch.is_ascii_alphanumeric()
+                    || next_ch == '_'
+                    || next_ch == '$'
+                    || (!next_ch.is_ascii() && next_ch.is_alphanumeric())
+                {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(JsToken::Ident(content[start..i].to_string()));
+            continue;
+        }
+
+        tokens.push(JsToken::Punct(ch));
+        i += ch.len_utf8();
+    }
+
+    tokens
+}
+
+fn is_js_ident(tok: Option<&JsToken>, expected: &str) -> bool {
+    matches!(tok, Some(JsToken::Ident(s)) if s == expected)
+}
+
+fn skip_ts_type_arguments(tokens: &[JsToken], idx: usize) -> usize {
+    if tokens.get(idx) != Some(&JsToken::Punct('<')) {
+        return idx;
+    }
+    let mut depth = 0usize;
+    let mut j = idx;
+    while j < tokens.len() {
+        match tokens[j] {
+            JsToken::Punct('<') => depth += 1,
+            JsToken::Punct('>') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            JsToken::Punct(';') => return idx,
+            _ => {}
+        }
+        j += 1;
+    }
+    idx
+}
+
+/// Inspect comma-separated named specifiers inside `{ ... }` starting at `open_brace_idx`.
+/// Returns `(close_brace_idx, specifier_count, has_runtime_specifier)`.
+fn parse_js_named_specifiers(
+    tokens: &[JsToken],
+    open_brace_idx: usize,
+) -> Option<(usize, usize, bool)> {
+    if tokens.get(open_brace_idx) != Some(&JsToken::Punct('{')) {
+        return None;
+    }
+    let mut j = open_brace_idx + 1;
+    let mut item_start = j;
+    let mut specifier_count = 0usize;
+    let mut has_runtime = false;
+
+    while j < tokens.len() {
+        match tokens[j] {
+            JsToken::Punct(',') | JsToken::Punct('}') => {
+                let item = &tokens[item_start..j];
+                if !item.is_empty() {
+                    specifier_count += 1;
+                    let is_type_only_item = item.len() >= 2
+                        && is_js_ident(item.first(), "type")
+                        && !is_js_ident(item.get(1), "as");
+                    if !is_type_only_item {
+                        has_runtime = true;
+                    }
+                }
+                if tokens[j] == JsToken::Punct('}') {
+                    return Some((j, specifier_count, has_runtime));
+                }
+                item_start = j + 1;
+            }
+            JsToken::Punct('{') => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn extract_js_ts_module_refs_from_tokens(tokens: &[JsToken]) -> JsTsModuleRefs {
+    let mut refs = JsTsModuleRefs::default();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let prev_is_dot = i > 0 && tokens[i - 1] == JsToken::Punct('.');
+
+        if !prev_is_dot && is_js_ident(tokens.get(i), "import") {
+            match tokens.get(i + 1) {
+                Some(JsToken::Punct('.') | JsToken::Punct(':')) => {
+                    i += 1;
+                    continue;
+                }
+                Some(JsToken::Punct('(')) => {
+                    let preceded_by_typeof = i > 0 && is_js_ident(tokens.get(i - 1), "typeof");
+                    if let Some(JsToken::Str(spec)) = tokens.get(i + 2)
+                        && matches!(
+                            tokens.get(i + 3),
+                            Some(JsToken::Punct(')') | JsToken::Punct(','))
+                        )
+                    {
+                        let is_ts_import_type = tokens.get(i + 3) == Some(&JsToken::Punct(')'))
+                            && tokens.get(i + 4) == Some(&JsToken::Punct('.'))
+                            && !matches!(
+                                tokens.get(i + 5),
+                                Some(JsToken::Ident(prop))
+                                    if matches!(prop.as_str(), "then" | "catch" | "finally")
+                            );
+                        if !preceded_by_typeof && !is_ts_import_type {
+                            refs.runtime_imports.push(spec.clone());
+                        }
+                        i += 4;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                Some(JsToken::Str(spec)) => {
+                    refs.runtime_imports.push(spec.clone());
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    let mut j = i + 1;
+                    let import_level_type_only = is_js_ident(tokens.get(j), "type")
+                        && !is_js_ident(tokens.get(j + 1), "from")
+                        && !matches!(
+                            tokens.get(j + 1),
+                            Some(JsToken::Punct(',') | JsToken::Punct('='))
+                        );
+                    if import_level_type_only {
+                        j += 1;
+                    }
+
+                    // TypeScript `import [type] Foo = require("<spec>")`
+                    if matches!(tokens.get(j), Some(JsToken::Ident(_)))
+                        && tokens.get(j + 1) == Some(&JsToken::Punct('='))
+                        && is_js_ident(tokens.get(j + 2), "require")
+                        && tokens.get(j + 3) == Some(&JsToken::Punct('('))
+                        && let Some(JsToken::Str(spec)) = tokens.get(j + 4)
+                        && tokens.get(j + 5) == Some(&JsToken::Punct(')'))
+                    {
+                        if !import_level_type_only {
+                            refs.runtime_imports.push(spec.clone());
+                        }
+                        i = j + 6;
+                        continue;
+                    }
+
+                    let mut has_default_or_ns = false;
+                    let mut has_named_block = false;
+                    let mut named_specifier_count = 0usize;
+                    let mut named_has_runtime = false;
+
+                    if tokens.get(j) == Some(&JsToken::Punct('*')) {
+                        has_default_or_ns = true;
+                        j += 1;
+                        if is_js_ident(tokens.get(j), "as")
+                            && matches!(tokens.get(j + 1), Some(JsToken::Ident(_)))
+                        {
+                            j += 2;
+                        }
+                    } else if matches!(tokens.get(j), Some(JsToken::Ident(_)))
+                        && !is_js_ident(tokens.get(j), "from")
+                    {
+                        has_default_or_ns = true;
+                        j += 1;
+                        if tokens.get(j) == Some(&JsToken::Punct(',')) {
+                            j += 1;
+                        }
+                    }
+
+                    if tokens.get(j) == Some(&JsToken::Punct('*')) {
+                        has_default_or_ns = true;
+                        j += 1;
+                        if is_js_ident(tokens.get(j), "as")
+                            && matches!(tokens.get(j + 1), Some(JsToken::Ident(_)))
+                        {
+                            j += 2;
+                        }
+                    } else if tokens.get(j) == Some(&JsToken::Punct('{'))
+                        && let Some((close_idx, count, runtime)) =
+                            parse_js_named_specifiers(tokens, j)
+                    {
+                        has_named_block = true;
+                        named_specifier_count = count;
+                        named_has_runtime = runtime;
+                        j = close_idx + 1;
+                    }
+
+                    if is_js_ident(tokens.get(j), "from")
+                        && let Some(JsToken::Str(spec)) = tokens.get(j + 1)
+                    {
+                        let pure_type_only = import_level_type_only
+                            || (!has_default_or_ns
+                                && has_named_block
+                                && named_specifier_count > 0
+                                && !named_has_runtime);
+                        if !pure_type_only {
+                            refs.runtime_imports.push(spec.clone());
+                        }
+                        i = j + 2;
+                        continue;
+                    }
+                }
+            }
+        } else if !prev_is_dot && is_js_ident(tokens.get(i), "export") {
+            let mut j = i + 1;
+            let export_level_type_only = is_js_ident(tokens.get(j), "type")
+                && matches!(
+                    tokens.get(j + 1),
+                    Some(JsToken::Punct('*') | JsToken::Punct('{'))
+                );
+            if export_level_type_only {
+                j += 1;
+            }
+
+            if tokens.get(j) == Some(&JsToken::Punct('*')) {
+                j += 1;
+                if is_js_ident(tokens.get(j), "as")
+                    && matches!(tokens.get(j + 1), Some(JsToken::Ident(_)))
+                {
+                    j += 2;
+                }
+                if is_js_ident(tokens.get(j), "from")
+                    && let Some(JsToken::Str(spec)) = tokens.get(j + 1)
+                {
+                    if !export_level_type_only {
+                        refs.reexports.push(spec.clone());
+                    }
+                    i = j + 2;
+                    continue;
+                }
+            } else if tokens.get(j) == Some(&JsToken::Punct('{'))
+                && let Some((close_idx, count, runtime)) = parse_js_named_specifiers(tokens, j)
+                && is_js_ident(tokens.get(close_idx + 1), "from")
+                && let Some(JsToken::Str(spec)) = tokens.get(close_idx + 2)
+            {
+                let pure_type_only = export_level_type_only || (count > 0 && !runtime);
+                if !pure_type_only {
+                    refs.reexports.push(spec.clone());
+                }
+                i = close_idx + 3;
+                continue;
+            }
+        } else if !prev_is_dot
+            && is_js_ident(tokens.get(i), "require")
+            && tokens.get(i + 1) == Some(&JsToken::Punct('('))
+            && let Some(JsToken::Str(spec)) = tokens.get(i + 2)
+            && tokens.get(i + 3) == Some(&JsToken::Punct(')'))
+        {
+            refs.runtime_imports.push(spec.clone());
+            i += 4;
+            continue;
+        } else if !prev_is_dot
+            && (is_js_ident(tokens.get(i), "vi") || is_js_ident(tokens.get(i), "jest"))
+            && tokens.get(i + 1) == Some(&JsToken::Punct('.'))
+        {
+            if is_js_ident(tokens.get(i + 2), "mock") || is_js_ident(tokens.get(i + 2), "doMock") {
+                let call_idx = skip_ts_type_arguments(tokens, i + 3);
+                if tokens.get(call_idx) == Some(&JsToken::Punct('('))
+                    && let Some(JsToken::Str(spec)) = tokens.get(call_idx + 1)
+                {
+                    refs.mocked_modules.push(spec.clone());
+                    i = call_idx + 2;
+                    continue;
+                }
+            } else if is_js_ident(tokens.get(i + 2), "importActual")
+                || is_js_ident(tokens.get(i + 2), "requireActual")
+            {
+                let call_idx = skip_ts_type_arguments(tokens, i + 3);
+                if tokens.get(call_idx) == Some(&JsToken::Punct('('))
+                    && let Some(JsToken::Str(spec)) = tokens.get(call_idx + 1)
+                {
+                    refs.runtime_imports.push(spec.clone());
+                    refs.actual_imports.push(spec.clone());
+                    i = call_idx + 2;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    refs
+}
+
+fn extract_js_ts_module_refs(content: &str) -> JsTsModuleRefs {
+    let tokens = tokenize_js_ts(content);
+    extract_js_ts_module_refs_from_tokens(&tokens)
+}
+
+fn is_meaningful_js_ts_symbol(ident: &str) -> bool {
+    const GENERIC_JS_TS_SYMBOLS: &[&str] = &[
+        "default",
+        "index",
+        "types",
+        "type",
+        "props",
+        "state",
+        "data",
+        "item",
+        "items",
+        "value",
+        "values",
+        "test",
+        "tests",
+        "init",
+        "main",
+        "config",
+        "options",
+        "error",
+        "result",
+        "utils",
+        "helper",
+        "helpers",
+        "handler",
+        "render",
+        "format",
+        "parse",
+        "create",
+        "update",
+        "delete",
+        "fetch",
+        "load",
+        "save",
+        "open",
+        "close",
+        "start",
+        "stop",
+        "reset",
+        "clear",
+        "check",
+        "name",
+        "path",
+        "list",
+        "node",
+        "from",
+        "into",
+        "true",
+        "false",
+        "null",
+        "undefined",
+    ];
+    ident.len() >= 4 && !GENERIC_JS_TS_SYMBOLS.contains(&ident.to_ascii_lowercase().as_str())
+}
+
+fn extract_js_ts_exported_runtime_identifiers_from_tokens(tokens: &[JsToken]) -> Vec<String> {
+    let mut symbols = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_sym = |ident: &str| {
+        if is_meaningful_js_ts_symbol(ident) && seen.insert(ident.to_string()) {
+            symbols.push(ident.to_string());
+        }
+    };
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let prev_is_dot = i > 0 && tokens[i - 1] == JsToken::Punct('.');
+
+        if !prev_is_dot && is_js_ident(tokens.get(i), "export") {
+            let mut j = i + 1;
+            if is_js_ident(tokens.get(j), "type")
+                || is_js_ident(tokens.get(j), "interface")
+                || is_js_ident(tokens.get(j), "declare")
+            {
+                i += 2;
+                continue;
+            }
+            if is_js_ident(tokens.get(j), "default") {
+                j += 1;
+                if is_js_ident(tokens.get(j), "async") {
+                    j += 1;
+                }
+                if is_js_ident(tokens.get(j), "abstract") {
+                    j += 1;
+                }
+                if is_js_ident(tokens.get(j), "function") {
+                    j += 1;
+                    if tokens.get(j) == Some(&JsToken::Punct('*')) {
+                        j += 1;
+                    }
+                    if let Some(JsToken::Ident(name)) = tokens.get(j) {
+                        push_sym(name);
+                    }
+                } else if is_js_ident(tokens.get(j), "class") {
+                    if let Some(JsToken::Ident(name)) = tokens.get(j + 1) {
+                        push_sym(name);
+                    }
+                } else if let Some(JsToken::Ident(name)) = tokens.get(j)
+                    && matches!(tokens.get(j + 1), None | Some(JsToken::Punct(';')))
+                {
+                    push_sym(name);
+                }
+                i += 1;
+                continue;
+            }
+
+            if is_js_ident(tokens.get(j), "async") {
+                j += 1;
+            }
+            if is_js_ident(tokens.get(j), "abstract") {
+                j += 1;
+            }
+
+            if is_js_ident(tokens.get(j), "function") {
+                j += 1;
+                if tokens.get(j) == Some(&JsToken::Punct('*')) {
+                    j += 1;
+                }
+                if let Some(JsToken::Ident(name)) = tokens.get(j) {
+                    push_sym(name);
+                }
+            } else if is_js_ident(tokens.get(j), "class") || is_js_ident(tokens.get(j), "enum") {
+                if let Some(JsToken::Ident(name)) = tokens.get(j + 1) {
+                    push_sym(name);
+                }
+            } else if is_js_ident(tokens.get(j), "const")
+                || is_js_ident(tokens.get(j), "let")
+                || is_js_ident(tokens.get(j), "var")
+            {
+                if let Some(JsToken::Ident(name)) = tokens.get(j + 1)
+                    && name != "enum"
+                {
+                    push_sym(name);
+                } else if tokens.get(j + 1) == Some(&JsToken::Punct('{')) {
+                    // Destructured export: `export const { foo, bar: baz } = ...`
+                    let mut k = j + 2;
+                    let mut depth = 1usize;
+                    let mut item_start = k;
+                    while k < tokens.len() && depth > 0 {
+                        match tokens[k] {
+                            JsToken::Punct('{') => depth += 1,
+                            JsToken::Punct('}') => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    let item = &tokens[item_start..k];
+                                    if item.len() >= 3
+                                        && item.get(1) == Some(&JsToken::Punct(':'))
+                                        && let Some(JsToken::Ident(alias)) = item.get(2)
+                                    {
+                                        push_sym(alias);
+                                    } else if let Some(JsToken::Ident(name)) = item.first() {
+                                        push_sym(name);
+                                    }
+                                }
+                            }
+                            JsToken::Punct(',') if depth == 1 => {
+                                let item = &tokens[item_start..k];
+                                if item.len() >= 3
+                                    && item.get(1) == Some(&JsToken::Punct(':'))
+                                    && let Some(JsToken::Ident(alias)) = item.get(2)
+                                {
+                                    push_sym(alias);
+                                } else if let Some(JsToken::Ident(name)) = item.first() {
+                                    push_sym(name);
+                                }
+                                item_start = k + 1;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                }
+            } else if tokens.get(j) == Some(&JsToken::Punct('{')) {
+                let mut k = j + 1;
+                let mut item_start = k;
+                while k < tokens.len() {
+                    if matches!(tokens[k], JsToken::Punct(',') | JsToken::Punct('}')) {
+                        let item = &tokens[item_start..k];
+                        let is_type_only_item = item.len() >= 2
+                            && is_js_ident(item.first(), "type")
+                            && !is_js_ident(item.get(1), "as");
+                        if !is_type_only_item {
+                            if item.len() >= 3
+                                && is_js_ident(item.get(1), "as")
+                                && let Some(JsToken::Ident(alias)) = item.get(2)
+                            {
+                                push_sym(alias);
+                            } else if let Some(JsToken::Ident(name)) = item.first() {
+                                push_sym(name);
+                            }
+                        }
+                        if tokens[k] == JsToken::Punct('}') {
+                            break;
+                        }
+                        item_start = k + 1;
+                    }
+                    k += 1;
+                }
+            }
+        } else if !prev_is_dot
+            && is_js_ident(tokens.get(i), "exports")
+            && tokens.get(i + 1) == Some(&JsToken::Punct('.'))
+            && let Some(JsToken::Ident(name)) = tokens.get(i + 2)
+            && tokens.get(i + 3) == Some(&JsToken::Punct('='))
+        {
+            push_sym(name);
+        } else if !prev_is_dot
+            && is_js_ident(tokens.get(i), "module")
+            && tokens.get(i + 1) == Some(&JsToken::Punct('.'))
+            && is_js_ident(tokens.get(i + 2), "exports")
+            && tokens.get(i + 3) == Some(&JsToken::Punct('='))
+            && tokens.get(i + 4) == Some(&JsToken::Punct('{'))
+        {
+            let mut k = i + 5;
+            let mut depth = 1usize;
+            let mut item_start = k;
+            while k < tokens.len() && depth > 0 {
+                match tokens[k] {
+                    JsToken::Punct('{') => depth += 1,
+                    JsToken::Punct('}') => {
+                        depth -= 1;
+                        if depth == 0
+                            && let Some(JsToken::Ident(name)) = tokens[item_start..k].first()
+                        {
+                            push_sym(name);
+                        }
+                    }
+                    JsToken::Punct(',') if depth == 1 => {
+                        if let Some(JsToken::Ident(name)) = tokens[item_start..k].first() {
+                            push_sym(name);
+                        }
+                        item_start = k + 1;
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+        }
+
+        i += 1;
+    }
+
+    symbols
+}
+
+fn analyze_js_ts_source(content: &str) -> JsTsAnalyzedFile {
+    let tokens = tokenize_js_ts(content);
+    let refs = extract_js_ts_module_refs_from_tokens(&tokens);
+    let exported_symbols = extract_js_ts_exported_runtime_identifiers_from_tokens(&tokens);
+    let code_idents = tokens
+        .into_iter()
+        .filter_map(|tok| match tok {
+            JsToken::Ident(ident) => Some(ident),
+            _ => None,
+        })
+        .collect();
+    JsTsAnalyzedFile {
+        refs,
+        code_idents,
+        exported_symbols,
+    }
+}
+
+fn resolve_existing_relative_js_ts_file(
+    importer_path: &str,
+    spec: &str,
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if !is_relative_js_ts_specifier(spec) {
+        return None;
+    }
+    resolve_relative_js_ts_file_candidates(importer_path, spec)
+        .into_iter()
+        .find(|candidate| cache.ensure_loaded(candidate, read_file))
+}
+
+fn is_js_ts_target_mocked(
+    test_path: &str,
+    refs: &JsTsModuleRefs,
+    target_path: &str,
+    allow_actual_override: bool,
+) -> bool {
+    let mocked = refs
+        .mocked_modules
+        .iter()
+        .any(|spec| js_ts_specifier_matches_target(test_path, spec, target_path));
+    if !mocked {
+        return false;
+    }
+    if allow_actual_override
+        && refs
+            .actual_imports
+            .iter()
+            .any(|spec| js_ts_specifier_matches_target(test_path, spec, target_path))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_js_ts_target_mocked_directly_or_via_barrel(
+    test_path: &str,
+    refs: &JsTsModuleRefs,
+    target_path: &str,
+    allow_actual_override: bool,
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    if is_js_ts_target_mocked(test_path, refs, target_path, allow_actual_override) {
+        return true;
+    }
+    for mock_spec in &refs.mocked_modules {
+        if let Some(barrel_path) =
+            resolve_existing_relative_js_ts_file(test_path, mock_spec, cache, read_file)
+            && is_js_ts_barrel_path(&barrel_path)
+            && let Some(barrel) = cache.get(&barrel_path)
+            && barrel
+                .refs
+                .reexports
+                .iter()
+                .any(|re_spec| js_ts_specifier_matches_target(&barrel_path, re_spec, target_path))
+        {
+            if allow_actual_override
+                && refs.actual_imports.iter().any(|actual_spec| {
+                    js_ts_specifier_matches_target(test_path, actual_spec, target_path)
+                        || js_ts_specifier_matches_target(test_path, actual_spec, &barrel_path)
+                })
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Find a changed JS/TS test that directly runtime-imports `source.path` or
+/// imports it through a 1-hop barrel (`index.{ts,tsx,js,jsx,mts,cts,mjs,cjs}`).
+/// Prefers a test whose stem matches `source.path` over incidental importers.
+fn find_js_ts_direct_or_barrel_test<'a>(
+    source: &FileChange,
+    test_files: &[&'a FileChange],
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> Option<&'a FileChange> {
+    let src_stem = Path::new(&source.path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mut fallback: Option<&'a FileChange> = None;
+
+    for test in test_files {
+        if !is_js_ts_file(&test.path) {
+            continue;
+        }
+        let Some(test_refs) = cache.get(&test.path).map(|a| a.refs.clone()) else {
+            continue;
+        };
+
+        if is_js_ts_target_mocked_directly_or_via_barrel(
+            &test.path,
+            &test_refs,
+            &source.path,
+            true,
+            cache,
+            read_file,
+        ) {
+            continue;
+        }
+
+        let direct_match = test_refs
+            .runtime_imports
+            .iter()
+            .any(|spec| js_ts_specifier_matches_target(&test.path, spec, &source.path));
+
+        let barrel_match = if direct_match {
+            false
+        } else {
+            test_refs.runtime_imports.iter().any(|spec| {
+                let Some(barrel_path) =
+                    resolve_existing_relative_js_ts_file(&test.path, spec, cache, read_file)
+                else {
+                    return false;
+                };
+                if !is_js_ts_barrel_path(&barrel_path) {
+                    return false;
+                }
+                if is_js_ts_target_mocked(&test.path, &test_refs, &barrel_path, true) {
+                    return false;
+                }
+                cache.get(&barrel_path).is_some_and(|barrel| {
+                    barrel.refs.reexports.iter().any(|re_spec| {
+                        js_ts_specifier_matches_target(&barrel_path, re_spec, &source.path)
+                    })
+                })
+            })
+        };
+
+        if direct_match || barrel_match {
+            if !src_stem.is_empty() && stripped_test_stem(&test.path) == src_stem {
+                return Some(test);
+            }
+            if fallback.is_none() {
+                fallback = Some(test);
+            }
+        }
+    }
+
+    fallback
+}
+
+/// Strict, zero-fan-out 1-hop indirect JS/TS link (`CoverageMatchTier::Low`):
+/// matches ONLY when ALL of the following hold:
+/// (a) `test` directly runtime-imports `intermediate` (path-resolved, not mocked),
+/// (b) `intermediate` directly runtime-imports `source` (path-resolved),
+/// (c) `test` does NOT mock `source` (`vi.mock` / `jest.mock` resolved to `source`),
+/// (d) `test` references at least one non-generic exported runtime identifier from
+///     `source` (token match after stripping comments/strings, identifier len >= 4).
+fn find_js_ts_indirect_test<'a>(
+    source: &FileChange,
+    test_files: &[&'a FileChange],
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> Option<&'a FileChange> {
+    if !cache.ensure_loaded(&source.path, read_file) {
+        return None;
+    }
+    let exported_symbols = cache
+        .get(&source.path)
+        .map(|a| a.exported_symbols.clone())
+        .unwrap_or_default();
+    if exported_symbols.is_empty() {
+        return None;
+    }
+
+    let src_stem = Path::new(&source.path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mut fallback: Option<&'a FileChange> = None;
+
+    for test in test_files {
+        if !is_js_ts_file(&test.path) {
+            continue;
+        }
+        let Some((test_refs, references_exported_symbol)) = cache.get(&test.path).map(|a| {
+            let has_sym = exported_symbols
+                .iter()
+                .any(|sym| a.code_idents.contains(sym));
+            (a.refs.clone(), has_sym)
+        }) else {
+            continue;
+        };
+
+        // (d) test must reference a non-generic exported runtime identifier from `source`
+        if !references_exported_symbol {
+            continue;
+        }
+
+        // (c) test must NOT mock `source`
+        if is_js_ts_target_mocked_directly_or_via_barrel(
+            &test.path,
+            &test_refs,
+            &source.path,
+            false,
+            cache,
+            read_file,
+        ) {
+            continue;
+        }
+
+        // (a) & (b) test -> intermediate -> source (strictly 1 hop, path-resolved, not mocked)
+        let links_via_intermediate = test_refs.runtime_imports.iter().any(|spec| {
+            let Some(intermediate_path) =
+                resolve_existing_relative_js_ts_file(&test.path, spec, cache, read_file)
+            else {
+                return false;
+            };
+            if intermediate_path == source.path {
+                return false;
+            }
+            if is_js_ts_target_mocked(&test.path, &test_refs, &intermediate_path, true) {
+                return false;
+            }
+            cache.get(&intermediate_path).is_some_and(|intermediate| {
+                intermediate.refs.runtime_imports.iter().any(|int_spec| {
+                    js_ts_specifier_matches_target(&intermediate_path, int_spec, &source.path)
+                })
+            })
+        });
+
+        if links_via_intermediate {
+            if !src_stem.is_empty() && stripped_test_stem(&test.path) == src_stem {
+                return Some(test);
+            }
+            if fallback.is_none() {
+                fallback = Some(test);
+            }
+        }
+    }
+
+    fallback
+}
+
 /// Import recovery: find a test file that imports the source module.
 ///
 /// Only called for source files that had no filename-heuristic match.
@@ -1830,6 +3223,39 @@ fn find_test_by_import<'a>(
     test_files: &[&'a FileChange],
     test_contents: &HashMap<String, String>,
 ) -> Option<(&'a FileChange, CoverageMatchTier)> {
+    if is_js_ts_file(&source.path) {
+        let src_stem = Path::new(&source.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let mut fallback: Option<&'a FileChange> = None;
+        for test in test_files {
+            if !is_js_ts_file(&test.path) {
+                continue;
+            }
+            let Some(content) = test_contents.get(&test.path) else {
+                continue;
+            };
+            let refs = extract_js_ts_module_refs(content);
+            if is_js_ts_target_mocked(&test.path, &refs, &source.path, true) {
+                continue;
+            }
+            if refs
+                .runtime_imports
+                .iter()
+                .any(|spec| js_ts_specifier_matches_target(&test.path, spec, &source.path))
+            {
+                if !src_stem.is_empty() && stripped_test_stem(&test.path) == src_stem {
+                    return Some((test, CoverageMatchTier::Medium));
+                }
+                if fallback.is_none() {
+                    fallback = Some(test);
+                }
+            }
+        }
+        return fallback.map(|test| (test, CoverageMatchTier::Medium));
+    }
+
     let src_stem = Path::new(&source.path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1845,10 +3271,6 @@ fn find_test_by_import<'a>(
     let module_path = p
         .strip_suffix(".py")
         .or_else(|| p.strip_suffix(".sh"))
-        .or_else(|| p.strip_suffix(".ts"))
-        .or_else(|| p.strip_suffix(".tsx"))
-        .or_else(|| p.strip_suffix(".js"))
-        .or_else(|| p.strip_suffix(".jsx"))
         .or_else(|| p.strip_suffix(".rs"))
         .unwrap_or(p);
     let module_dot = module_path.replace('/', ".");
@@ -4028,5 +5450,641 @@ diff --git a/src/prod.rs b/src/prod.rs
             "empty patch slice without repo must leave inline_tests_checked = false"
         );
         assert_eq!(signal_without_repo.inline_tested_count, 0);
+    }
+
+    #[test]
+    fn find_matching_test_prefers_later_high_over_earlier_low() {
+        let src = mock_file_change(
+            "apps/desktop/src/vista-calendar/time.ts",
+            FileStatus::Modified,
+            5,
+            1,
+        );
+        let foreign_test = mock_file_change(
+            "apps/desktop/src/other-module/__tests__/time.test.ts",
+            FileStatus::Modified,
+            5,
+            1,
+        );
+        let local_test = mock_file_change(
+            "apps/desktop/src/vista-calendar/__tests__/time.test.ts",
+            FileStatus::Modified,
+            5,
+            1,
+        );
+
+        let matched = find_matching_test(&src, &[&foreign_test, &local_test]);
+        assert_eq!(
+            matched.map(|(fc, tier)| (fc.path.as_str(), tier)),
+            Some((
+                "apps/desktop/src/vista-calendar/__tests__/time.test.ts",
+                CoverageMatchTier::High,
+            ))
+        );
+    }
+
+    #[test]
+    fn ts_extractor_handles_require_dynamic_import_import_actual_side_effect_and_tsx() {
+        let content = r#"
+// import { commentedOut } from "../commented";
+/*
+  import { blockCommented } from "../block";
+*/
+import "./side-effect";
+import {
+  formatDate,
+  type DateOptions,
+} from "../time";
+import type { OnlyType } from "../only-type";
+import { type OnlyA, type OnlyB } from "../inline-types";
+const cjs = require("../cjs-mod");
+const dyn = await import("../dyn-mod");
+const actual = await vi.importActual<typeof import("../actual-mod")>("../actual-mod");
+const jestActual = jest.requireActual("../jest-actual");
+vi.mock("../mocked-vi", () => ({ ok: true }));
+jest.mock("../mocked-jest");
+export * from "./reexported";
+export type { IgnoredType } from "./type-reexport";
+const re = /"from '../fake-regex'"/;
+const tpl = `import { x } from "../fake-template"`;
+export function View() {
+  return <div>hello</div><span>world</span>;
+}
+"#;
+        let refs = extract_js_ts_module_refs(content);
+        assert_eq!(
+            refs.runtime_imports,
+            vec![
+                "./side-effect",
+                "../time",
+                "../cjs-mod",
+                "../dyn-mod",
+                "../actual-mod",
+                "../jest-actual",
+            ]
+        );
+        assert_eq!(refs.reexports, vec!["./reexported"]);
+        assert_eq!(refs.mocked_modules, vec!["../mocked-vi", "../mocked-jest"]);
+    }
+
+    #[test]
+    fn ts_multiline_es_import_pairs_with_sibling_tests_dir() {
+        let tmp = TempDir::new().unwrap();
+        let src_rel = "apps/desktop/src/vista-calendar/time.ts";
+        let test_rel = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__")).unwrap();
+        fs::write(
+            tmp.path().join(src_rel),
+            "export function formatCalendarTime(iso: string) { return iso; }\n\
+             export function parseCalendarDate(iso: string) { return new Date(iso); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(test_rel),
+            "import {\n  formatCalendarTime,\n  parseCalendarDate,\n} from \"../time\";\n\
+             test('formats', () => { expect(formatCalendarTime('2026-01-01')).toBeTruthy(); });\n",
+        )
+        .unwrap();
+
+        let diff = mock_diff(vec![
+            mock_file_change(src_rel, FileStatus::Modified, 8, 2),
+            mock_file_change(test_rel, FileStatus::Modified, 12, 1),
+        ]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+
+        assert_eq!(signal.total_source_files, 1);
+        assert_eq!(signal.covered_count, 1);
+        assert!(signal.uncovered_files.is_empty());
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                src_rel.to_string(),
+                test_rel.to_string(),
+                CoverageMatchTier::Medium,
+            )]
+        );
+        assert!(
+            signal
+                .limitations
+                .iter()
+                .any(|lim| lim.contains("does not assert full runtime coverage")),
+            "expected explicit import limitation: {:?}",
+            signal.limitations
+        );
+    }
+
+    #[test]
+    fn ts_sibling_tests_dir_upgrades_low_stem_match_for_logic_subdir() {
+        let tmp = TempDir::new().unwrap();
+        let src_rel = "apps/desktop/src/vista-workspace/logic/tasksModel.ts";
+        let incidental_test_rel =
+            "apps/desktop/src/vista-workspace/__tests__/workspacePanel.test.tsx";
+        let stem_test_rel = "apps/desktop/src/vista-workspace/__tests__/tasksModel.test.ts";
+
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-workspace/logic")).unwrap();
+        fs::create_dir_all(
+            tmp.path()
+                .join("apps/desktop/src/vista-workspace/__tests__"),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(src_rel),
+            "export function buildTasksModel() { return []; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(incidental_test_rel),
+            "import { buildTasksModel } from \"../logic/tasksModel\";\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(stem_test_rel),
+            "import { buildTasksModel } from \"../logic/tasksModel\";\n",
+        )
+        .unwrap();
+
+        let diff = mock_diff(vec![
+            mock_file_change(src_rel, FileStatus::Modified, 10, 3),
+            mock_file_change(incidental_test_rel, FileStatus::Modified, 6, 1),
+            mock_file_change(stem_test_rel, FileStatus::Modified, 14, 2),
+        ]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+        let delta = CoverageDelta::from_signal(&signal);
+        let weak_match_count = delta
+            .covered
+            .iter()
+            .filter(|pair| pair.tier == CoverageMatchTier::Low)
+            .count();
+
+        assert_eq!(signal.covered_count, 1);
+        assert!(signal.uncovered_files.is_empty());
+        assert_eq!(weak_match_count, 0);
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                src_rel.to_string(),
+                stem_test_rel.to_string(),
+                CoverageMatchTier::Medium,
+            )]
+        );
+    }
+
+    #[test]
+    fn ts_negative_controls_reject_foreign_modules_and_veto_false_low_stem_match() {
+        // Negative control 1: foreign `other-module/time.ts` vs `vista-calendar/__tests__/localeDateTime.test.tsx`
+        // (both single-line and multiline `"../time"`, plus bare `"time"` package specifier).
+        for import_snippet in [
+            "import { formatDate } from \"../time\";\n",
+            "import {\n  formatDate,\n  parseDate,\n} from \"../time\";\n",
+            "import { formatDate } from \"time\";\n",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let foreign_src = "apps/desktop/src/other-module/time.ts";
+            let test_rel = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
+            fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module")).unwrap();
+            fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__"))
+                .unwrap();
+            fs::write(
+                tmp.path().join(foreign_src),
+                "export function formatDate() { return 'x'; }\n",
+            )
+            .unwrap();
+            fs::write(tmp.path().join(test_rel), import_snippet).unwrap();
+
+            let diff = mock_diff(vec![
+                mock_file_change(foreign_src, FileStatus::Modified, 5, 1),
+                mock_file_change(test_rel, FileStatus::Modified, 5, 1),
+            ]);
+            let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+            assert_eq!(
+                signal.covered_count, 0,
+                "foreign module must not match for: {import_snippet}"
+            );
+            assert_eq!(signal.uncovered_files, vec![foreign_src]);
+        }
+
+        // Negative control 2: foreign `other-module/logic/tasksModel.ts` vs
+        // `vista-workspace/__tests__/tasksModel.test.ts` importing `"../logic/tasksModel"`.
+        // The readable test proves it imports `vista-workspace/logic/tasksModel`, so the
+        // `Low` stem guess MUST be vetoed -> `MODIFIED_NO_TEST_CHANGE` (NOT `WEAK_TEST_MATCH`).
+        let tmp = TempDir::new().unwrap();
+        let foreign_src = "apps/desktop/src/other-module/logic/tasksModel.ts";
+        let test_rel = "apps/desktop/src/vista-workspace/__tests__/tasksModel.test.ts";
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module/logic")).unwrap();
+        fs::create_dir_all(
+            tmp.path()
+                .join("apps/desktop/src/vista-workspace/__tests__"),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(foreign_src),
+            "export function buildTasksModel() { return []; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(test_rel),
+            "import { buildTasksModel } from \"../logic/tasksModel\";\n",
+        )
+        .unwrap();
+
+        let diff = mock_diff(vec![
+            mock_file_change(foreign_src, FileStatus::Modified, 5, 1),
+            mock_file_change(test_rel, FileStatus::Modified, 5, 1),
+        ]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+        assert_eq!(
+            signal.covered_count, 0,
+            "false Low stem match must be vetoed when test content proves another module is imported"
+        );
+        assert!(signal.covered_files.is_empty());
+        assert_eq!(signal.uncovered_files, vec![foreign_src]);
+    }
+
+    #[test]
+    fn ts_type_only_imports_comments_strings_and_queries_do_not_match() {
+        let src_rel = "apps/desktop/src/vista-calendar/time.ts";
+        let test_rel = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
+
+        for non_runtime in [
+            "import type { CalendarWindow } from \"../time\";\n",
+            "import { type CalendarWindow, type TimeRange } from \"../time\";\n",
+            "// import { formatCalendarTime } from \"../time\";\n",
+            "/* import { formatCalendarTime } from \"../time\"; */\n",
+            "const sample = 'import { formatCalendarTime } from \"../time\";';\n",
+            "import rawText from \"../time?raw\";\n",
+            "import assetUrl from \"../time?url\";\n",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__"))
+                .unwrap();
+            fs::write(
+                tmp.path().join(src_rel),
+                "export interface CalendarWindow { start: string; }\n\
+                 export function formatCalendarTime() { return ''; }\n",
+            )
+            .unwrap();
+            fs::write(tmp.path().join(test_rel), non_runtime).unwrap();
+
+            let diff = mock_diff(vec![
+                mock_file_change(src_rel, FileStatus::Modified, 4, 1),
+                mock_file_change(test_rel, FileStatus::Modified, 4, 1),
+            ]);
+            let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+            assert_eq!(
+                signal.covered_count, 0,
+                "non-runtime import must not match: {non_runtime}"
+            );
+            assert_eq!(signal.uncovered_files, vec![src_rel]);
+        }
+
+        // Mixed `import { type Foo, runtimeFn }` DOES match at Medium.
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__")).unwrap();
+        fs::write(
+            tmp.path().join(src_rel),
+            "export interface CalendarWindow { start: string; }\n\
+             export function formatCalendarTime() { return ''; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(test_rel),
+            "import { type CalendarWindow, formatCalendarTime } from \"../time\";\n",
+        )
+        .unwrap();
+        let diff = mock_diff(vec![
+            mock_file_change(src_rel, FileStatus::Modified, 4, 1),
+            mock_file_change(test_rel, FileStatus::Modified, 4, 1),
+        ]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+        assert_eq!(signal.covered_count, 1);
+        assert_eq!(signal.covered_files[0].2, CoverageMatchTier::Medium);
+    }
+
+    #[test]
+    fn ts_barrel_reexport_and_nodenext_js_extension_resolve_to_medium() {
+        // 1. Barrel re-export: test imports `../vista-calendar` -> `index.ts` -> `./time`
+        let tmp = TempDir::new().unwrap();
+        let src_rel = "apps/desktop/src/vista-calendar/time.ts";
+        let barrel_rel = "apps/desktop/src/vista-calendar/index.ts";
+        let test_rel = "apps/desktop/src/vista-calendar-ui/calendarConsumer.test.tsx";
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar-ui")).unwrap();
+        fs::write(
+            tmp.path().join(src_rel),
+            "export function formatCalendarTime() { return 'now'; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(barrel_rel),
+            "export { formatCalendarTime } from \"./time\";\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(test_rel),
+            "import { formatCalendarTime } from \"../vista-calendar\";\n",
+        )
+        .unwrap();
+
+        let diff = mock_diff(vec![
+            mock_file_change(src_rel, FileStatus::Modified, 5, 1),
+            mock_file_change(test_rel, FileStatus::Modified, 5, 1),
+        ]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+        assert_eq!(signal.covered_count, 1);
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                src_rel.to_string(),
+                test_rel.to_string(),
+                CoverageMatchTier::Medium,
+            )]
+        );
+
+        // Type-only barrel re-export must NOT match
+        fs::write(
+            tmp.path().join(barrel_rel),
+            "export type { CalendarWindow } from \"./time\";\n",
+        )
+        .unwrap();
+        let diff_type_barrel = mock_diff(vec![
+            mock_file_change(src_rel, FileStatus::Modified, 5, 1),
+            mock_file_change(test_rel, FileStatus::Modified, 5, 1),
+        ]);
+        let signal_type_barrel =
+            compute_coverage_signal(&[diff_type_barrel], Some(tmp.path()), None);
+        assert_eq!(signal_type_barrel.covered_count, 0);
+
+        // 2. NodeNext `.js` -> `.ts`, `.mjs` -> `.mts`, `.cjs` -> `.cts`, `.jsx` -> `.tsx`
+        for (src_file, import_spec) in [
+            ("apps/desktop/src/vista-calendar/time.ts", "../time.js"),
+            ("apps/desktop/src/vista-calendar/view.tsx", "../view.jsx"),
+            ("apps/desktop/src/vista-calendar/esm.mts", "../esm.mjs"),
+            ("apps/desktop/src/vista-calendar/cjs.cts", "../cjs.cjs"),
+        ] {
+            let tmp_nn = TempDir::new().unwrap();
+            let nn_test = "apps/desktop/src/vista-calendar/__tests__/nodenext.test.ts";
+            fs::create_dir_all(
+                tmp_nn
+                    .path()
+                    .join("apps/desktop/src/vista-calendar/__tests__"),
+            )
+            .unwrap();
+            fs::write(tmp_nn.path().join(src_file), "export const ok = true;\n").unwrap();
+            fs::write(
+                tmp_nn.path().join(nn_test),
+                format!("import {{ ok }} from \"{import_spec}\";\n"),
+            )
+            .unwrap();
+            let diff_nn = mock_diff(vec![
+                mock_file_change(src_file, FileStatus::Modified, 2, 1),
+                mock_file_change(nn_test, FileStatus::Modified, 2, 1),
+            ]);
+            let signal_nn = compute_coverage_signal(&[diff_nn], Some(tmp_nn.path()), None);
+            assert_eq!(
+                signal_nn.covered_files,
+                vec![(
+                    src_file.to_string(),
+                    nn_test.to_string(),
+                    CoverageMatchTier::Medium,
+                )],
+                "NodeNext import {import_spec} should resolve to {src_file}"
+            );
+        }
+
+        // 3. Alias import `@/vista-calendar/time` matches `vista-calendar/time.ts`, NOT `other-module/time.ts`
+        let tmp_alias = TempDir::new().unwrap();
+        let target_src = "apps/desktop/src/vista-calendar/time.ts";
+        let foreign_src = "apps/desktop/src/other-module/time.ts";
+        let alias_test = "apps/desktop/src/vista-calendar/__tests__/alias.test.ts";
+        fs::create_dir_all(
+            tmp_alias
+                .path()
+                .join("apps/desktop/src/vista-calendar/__tests__"),
+        )
+        .unwrap();
+        fs::create_dir_all(tmp_alias.path().join("apps/desktop/src/other-module")).unwrap();
+        fs::write(tmp_alias.path().join(target_src), "export const x = 1;\n").unwrap();
+        fs::write(tmp_alias.path().join(foreign_src), "export const x = 2;\n").unwrap();
+        fs::write(
+            tmp_alias.path().join(alias_test),
+            "import { x } from \"@/vista-calendar/time\";\n",
+        )
+        .unwrap();
+        let diff_alias = mock_diff(vec![
+            mock_file_change(target_src, FileStatus::Modified, 2, 1),
+            mock_file_change(foreign_src, FileStatus::Modified, 2, 1),
+            mock_file_change(alias_test, FileStatus::Modified, 2, 1),
+        ]);
+        let signal_alias = compute_coverage_signal(&[diff_alias], Some(tmp_alias.path()), None);
+        assert_eq!(
+            signal_alias.covered_files,
+            vec![(
+                target_src.to_string(),
+                alias_test.to_string(),
+                CoverageMatchTier::Medium,
+            )]
+        );
+        assert_eq!(signal_alias.uncovered_files, vec![foreign_src]);
+    }
+
+    #[test]
+    fn ts_strict_one_hop_indirect_links_ipc_and_blocks_mocked_and_foreign() {
+        let tmp = TempDir::new().unwrap();
+        let rodo_ipc = "apps/desktop/src/vista-rodo/ipc.ts";
+        let auth_ipc = "apps/desktop/src/vista-auth/ipc.ts";
+        let review_component = "apps/desktop/src/vista-review/Review.tsx";
+        let review_test = "apps/desktop/src/vista-review/Review.vnq08.test.tsx";
+
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-rodo")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-auth")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-review")).unwrap();
+
+        fs::write(
+            tmp.path().join(rodo_ipc),
+            "export async function submitRodoConsent(caseId: string) { return caseId; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(auth_ipc),
+            "export async function submitRodoConsent(caseId: string) { return caseId; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(review_component),
+            "import { submitRodoConsent } from \"../vista-rodo/ipc\";\n\
+             export function Review() { return submitRodoConsent; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(review_test),
+            "import { Review } from \"./Review\";\n\
+             test('handles consent', () => {\n\
+               const fnRef = submitRodoConsent;\n\
+               expect(Review).toBeDefined();\n\
+               expect(fnRef).toBeDefined();\n\
+             });\n",
+        )
+        .unwrap();
+
+        let diff = mock_diff(vec![
+            mock_file_change(rodo_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(auth_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(review_test, FileStatus::Modified, 10, 2),
+        ]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+
+        assert_eq!(signal.covered_count, 1);
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                rodo_ipc.to_string(),
+                review_test.to_string(),
+                CoverageMatchTier::Low,
+            )]
+        );
+        assert_eq!(signal.uncovered_files, vec![auth_ipc]);
+        assert!(
+            signal
+                .limitations
+                .iter()
+                .any(|lim| lim.contains("1-hop indirect")
+                    && lim.contains("without claiming execution coverage")),
+            "1-hop indirect match must include explicit limitation: {:?}",
+            signal.limitations
+        );
+
+        // When `vi.mock("../vista-rodo/ipc", ...)` is present, 1-hop MUST NOT match `vista-rodo/ipc.ts`.
+        fs::write(
+            tmp.path().join(review_test),
+            "import { vi } from \"vitest\";\n\
+             vi.mock(\"../vista-rodo/ipc\", () => ({ submitRodoConsent: vi.fn() }));\n\
+             import { Review } from \"./Review\";\n\
+             test('mocked', () => {\n\
+               const fnRef = submitRodoConsent;\n\
+               expect(Review).toBeDefined();\n\
+               expect(fnRef).toBeDefined();\n\
+             });\n",
+        )
+        .unwrap();
+        let diff_mocked = mock_diff(vec![
+            mock_file_change(rodo_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(auth_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(review_test, FileStatus::Modified, 10, 2),
+        ]);
+        let signal_mocked = compute_coverage_signal(&[diff_mocked], Some(tmp.path()), None);
+        assert_eq!(
+            signal_mocked.covered_count, 0,
+            "vi.mock targeting src must suppress 1-hop indirect match"
+        );
+        assert_eq!(signal_mocked.uncovered_files, vec![auth_ipc, rodo_ipc]);
+
+        // When the exported identifier only appears in comments/strings, 1-hop MUST NOT match.
+        fs::write(
+            tmp.path().join(review_test),
+            "import { Review } from \"./Review\";\n\
+             // submitRodoConsent\n\
+             test('comment and string only', () => {\n\
+               expect(\"submitRodoConsent\").toBeTruthy();\n\
+               expect(Review).toBeDefined();\n\
+             });\n",
+        )
+        .unwrap();
+        let diff_comment_only = mock_diff(vec![
+            mock_file_change(rodo_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(review_test, FileStatus::Modified, 8, 1),
+        ]);
+        let signal_comment_only =
+            compute_coverage_signal(&[diff_comment_only], Some(tmp.path()), None);
+        assert_eq!(
+            signal_comment_only.covered_count, 0,
+            "comment/string-only identifier mentions must not satisfy 1-hop symbol check"
+        );
+        assert_eq!(signal_comment_only.uncovered_files, vec![rodo_ipc]);
+    }
+
+    #[test]
+    fn ts_coverage_delta_text_distinguishes_strong_weak_and_uncovered_tiers() {
+        let tmp = TempDir::new().unwrap();
+        let cal_time = "apps/desktop/src/vista-calendar/time.ts";
+        let cal_test = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
+        let rodo_ipc = "apps/desktop/src/vista-rodo/ipc.ts";
+        let review_comp = "apps/desktop/src/vista-review/Review.tsx";
+        let review_test = "apps/desktop/src/vista-review/Review.vnq08.test.tsx";
+        let foreign_time = "apps/desktop/src/other-module/time.ts";
+
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-rodo")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-review")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module")).unwrap();
+
+        fs::write(
+            tmp.path().join(cal_time),
+            "export function formatCalendarTime() { return ''; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(cal_test),
+            "import {\n  formatCalendarTime,\n} from \"../time\";\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(rodo_ipc),
+            "export async function submitRodoConsent() { return true; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(review_comp),
+            "import { submitRodoConsent } from \"../vista-rodo/ipc\";\n\
+             export function Review() { return submitRodoConsent; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(review_test),
+            "import { Review } from \"./Review\";\n\
+             test('indirect', () => { expect(Review).toBeDefined(); expect(submitRodoConsent).toBeDefined(); });\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(foreign_time),
+            "export function formatCalendarTime() { return 'other'; }\n",
+        )
+        .unwrap();
+
+        let diff = mock_diff(vec![
+            mock_file_change(cal_time, FileStatus::Modified, 4, 1),
+            mock_file_change(cal_test, FileStatus::Modified, 6, 1),
+            mock_file_change(rodo_ipc, FileStatus::Modified, 4, 1),
+            mock_file_change(review_test, FileStatus::Modified, 6, 1),
+            mock_file_change(foreign_time, FileStatus::Modified, 4, 1),
+        ]);
+        let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
+        let out_dir = TempDir::new().unwrap();
+        generate_coverage_delta(out_dir.path(), &signal).unwrap();
+        let text = fs::read_to_string(out_dir.path().join("coverage-delta.txt")).unwrap();
+
+        assert!(
+            text.contains("MODIFIED_NO_TEST_CHANGE")
+                && text.contains(&format!("  {foreign_time}\n")),
+            "expected uncovered section with foreign_time:\n{text}"
+        );
+        assert!(
+            text.contains("HAS_TEST_CHANGE")
+                && text.contains(&format!("  {cal_time}  <->  {cal_test}\n")),
+            "expected strong section with cal_time <-> cal_test:\n{text}"
+        );
+        assert!(
+            text.contains("WEAK_TEST_MATCH")
+                && text.contains(&format!("  {rodo_ipc}  <->  {review_test}\n")),
+            "expected weak section with rodo_ipc <-> review_test:\n{text}"
+        );
+        assert!(
+            text.contains("does not assert full runtime coverage")
+                && text.contains("without claiming execution coverage"),
+            "expected explicit coverage-scope caveats:\n{text}"
+        );
+        assert!(
+            text.contains("Summary: 2/3 changed code files have matching test changes (66%)"),
+            "expected 2/3 summary:\n{text}"
+        );
     }
 }
