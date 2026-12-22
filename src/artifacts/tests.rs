@@ -1391,6 +1391,404 @@ fn portable_zip_redacts_host_metadata_and_rehashes_its_export_manifest() {
 }
 
 #[test]
+fn portable_zip_redacts_real_dashboard_truncated_coverage_summary_without_corrupting_dom() {
+    use std::io::Read;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path();
+    let summary = out.join("00_summary");
+    fs::create_dir_all(&summary).expect("summary");
+
+    let host_prefix = "/private/var/folders/prview-secret";
+    let previous_report =
+        format!("{host_prefix}/workspace/team-alpha/previous-run-archive/report.json");
+
+    fs::write(
+        summary.join("RUN.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "repo": {"root": format!("{host_prefix}/repo")},
+            "artifacts_root": format!("{host_prefix}/out"),
+            "regression": {"tests": {"coverage_comparison": {"source": {"report_path": previous_report}}}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        out.join("report.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "regression": {"tests": {"coverage_comparison": {"source": {"report_path": previous_report}}}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        out.join("PR_REVIEW.md"),
+        format!(
+            "# PR Review\n\nCoverage trend: previous run `2026-12-21_231000` (`{previous_report}`) was found but is not comparable (stale); no trend or historical regression is derived.\n"
+        ),
+    )
+    .unwrap();
+
+    let mut config = test_config_builder()
+        .repo_root(out.to_path_buf())
+        .profile(test_rust_profile(true))
+        .build();
+    config.target = Some("feature/portable-zip".to_string());
+    config.bases = vec!["main".to_string()];
+
+    let diffs = vec![Diff {
+        base: "main".into(),
+        target: "feature/portable-zip".into(),
+        base_commit_id: "1111111111111111111111111111111111111111".into(),
+        target_commit_id: "2222222222222222222222222222222222222222".into(),
+        stats: DiffStats {
+            files_changed: 1,
+            additions: 10,
+            deletions: 2,
+            copied: 0,
+        },
+        files: vec![FileChange {
+            path: "src/lib.rs".into(),
+            status: FileStatus::Modified,
+            additions: 10,
+            deletions: 2,
+        }],
+        commits: vec![CommitInfo {
+            id: "2222222222222222222222222222222222222222".into(),
+            short_id: "2222222".into(),
+            message: "feat: harden zip redaction (verified)".into(),
+            author: "dev".into(),
+            email: "dev@example.com".into(),
+            date: "2026-12-22".into(),
+        }],
+    }];
+    let inline = InlineFindingsSummary {
+        cargo_audit: None,
+        status: "passed".to_string(),
+        findings_count: 0,
+        dashboard_findings: vec![],
+    };
+    let ctx = build_dashboard_context(DashboardContextInput {
+        review_range: &ReviewRange::default(),
+        config: &config,
+        scope: None,
+        checks: &[],
+        heuristics: None,
+        inline: &inline,
+        breaking: Vec::new(),
+        rust_api_delta: None,
+        coverage: CoverageDelta {
+            total_source: 1,
+            covered_count: 1,
+            pct: Some(100),
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        },
+        diff_dir: out,
+        skipped_checks: Vec::new(),
+        out_dir: out,
+        diffs: &diffs,
+        ownership_map: Vec::new(),
+        clean_comparison: CleanComparison::for_test(true, true),
+        snapshot_integrity: None,
+        provenance: &ProvenanceConsistency::default(),
+    });
+
+    dashboard::generate(out, &config, &diffs, &[], None, &ctx, None)
+        .expect("generate real dashboard");
+
+    let local_dashboard = fs::read_to_string(out.join("dashboard.html")).expect("local dashboard");
+    assert!(
+        local_dashboard.contains(&format!(
+            "Coverage trend: previous run 2026-12-21_231000 ({host_prefix}"
+        )),
+        "precondition: real dashboard must contain truncated coverage summary prefix"
+    );
+    assert!(
+        local_dashboard.contains("… | 1 commits | 1 files</span>"),
+        "precondition: real dashboard summary must truncate with ellipsis and no closing ')'"
+    );
+
+    generate_manifest(out).expect("manifest");
+    fs::write(summary.join("SANITY.json"), b"{\"valid\":true}").unwrap();
+    create_zip(out, false).expect("portable zip");
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(out.join("artifacts.zip")).unwrap())
+        .expect("open portable zip");
+    let mut exported_dashboard = String::new();
+    archive
+        .by_name("dashboard.html")
+        .expect("dashboard.html in zip")
+        .read_to_string(&mut exported_dashboard)
+        .unwrap();
+
+    assert!(
+        !exported_dashboard.contains(host_prefix),
+        "portable dashboard.html must not leak the host prefix"
+    );
+    assert!(
+        exported_dashboard.contains(
+            "Coverage trend: previous run 2026-12-21_231000 (local-registry previous-run report (not included))… | 1 commits | 1 files</span>"
+        ),
+        "truncated coverage summary must redact locator cleanly while keeping summary suffix and closing span"
+    );
+    assert!(
+        exported_dashboard.contains(r#"<div id="section-narrative__body" class="section-body">"#),
+        "narrative body container immediately after summary span must remain intact"
+    );
+    assert!(
+        exported_dashboard.contains(r#"data-section-id="section-commits""#),
+        "downstream commits section must not be deleted by coverage summary redaction"
+    );
+    assert!(
+        exported_dashboard.contains("</html>"),
+        "document tail must remain intact"
+    );
+}
+
+#[test]
+fn redact_dashboard_coverage_summary_handles_comparable_windows_unc_and_multiple_occurrences() {
+    let html = concat!(
+        r#"<span class="section-summary">Coverage trend: previous run r0 (local-registry previous-run report (not included)) | 1 commits | 1 files</span>"#,
+        r#"<span class="section-summary">Coverage trend compares source/test-change matching with previous run r1 (/private/var/folders/deep/path… | 2 commits | 3 files</span>"#,
+        r#"<div id="section-narrative__body">(must stay intact)</div>"#,
+        r#"<span class="section-summary">Coverage trend: previous run r2 (C:\Users\alice\AppData\Local\prview\prev… | 1 commits | 2 files</span>"#,
+        r#"<span class="section-summary">Coverage trend compares source/test-change matching with previous run r3 (D:/work/team/runs/prev… | 3 commits | 4 files</span>"#,
+        r#"<span class="section-summary">Coverage trend: previous run r4 (\\fileserver\share\prview\runs\prev… | 1 commits | 1 files</span>"#,
+        r#"<span class="section-summary">Coverage trend: previous run r5 (/short/report.json) was found but is not comparable (stale)… | 1 commits | 1 files</span>"#,
+        r#"<span class="section-summary">Coverage trend: previous run r6 (/Users/alice/Project (v2)/prev… | 1 commits | 1 files</span>"#,
+    );
+
+    let redacted = redact_dashboard_coverage_summary(html);
+
+    assert!(
+        redacted.contains(
+            r#"<span class="section-summary">Coverage trend: previous run r0 (local-registry previous-run report (not included)) | 1 commits | 1 files</span>"#
+        ),
+        "non-host first occurrence must stay intact and not abort subsequent scanning"
+    );
+    assert!(
+        redacted.contains(
+            r#"<span class="section-summary">Coverage trend compares source/test-change matching with previous run r1 (local-registry previous-run report (not included))… | 2 commits | 3 files</span><div id="section-narrative__body">(must stay intact)</div>"#
+        ),
+        "Comparable prefix with truncated Unix path must redact without crossing </span>"
+    );
+    assert!(
+        redacted.contains(
+            r#"<span class="section-summary">Coverage trend: previous run r2 (local-registry previous-run report (not included))… | 1 commits | 2 files</span>"#
+        ),
+        "Windows drive backslash path must be redacted"
+    );
+    assert!(
+        redacted.contains(
+            r#"<span class="section-summary">Coverage trend compares source/test-change matching with previous run r3 (local-registry previous-run report (not included))… | 3 commits | 4 files</span>"#
+        ),
+        "Comparable prefix with Windows drive forward-slash path must be redacted"
+    );
+    assert!(
+        redacted.contains(
+            r#"<span class="section-summary">Coverage trend: previous run r4 (local-registry previous-run report (not included))… | 1 commits | 1 files</span>"#
+        ),
+        "Windows UNC path must be redacted"
+    );
+    assert!(
+        redacted.contains(
+            r#"<span class="section-summary">Coverage trend: previous run r5 (local-registry previous-run report (not included)) was found but is not comparable (stale)… | 1 commits | 1 files</span>"#
+        ),
+        "closed parenthesized host path before ellipsis must strip only the locator"
+    );
+    assert!(
+        redacted.contains(
+            r#"<span class="section-summary">Coverage trend: previous run r6 (local-registry previous-run report (not included))… | 1 commits | 1 files</span>"#
+        ),
+        "nested parentheses inside truncated path must be fully redacted"
+    );
+    for forbidden in [
+        "/private/var/folders",
+        r"C:\Users\alice",
+        "D:/work/team",
+        r"\\fileserver\share",
+        "/short/report.json",
+        "/Users/alice/Project",
+    ] {
+        assert!(
+            !redacted.contains(forbidden),
+            "redacted summary must not leak {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn rewrite_portable_manifest_normalizes_windows_backslash_paths() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let run_bytes = br#"{"repo":{"root":"reviewed-repository (local; not included)"}}"#.to_vec();
+    let result_bytes = br#"{"cwd":"reviewed-repository (local; not included)"}"#.to_vec();
+    let manifest_json = serde_json::json!({
+        "schema_version": "1.0",
+        "file_count": 3,
+        "files": [
+            {
+                "path": r"00_summary\RUN.json",
+                "sha256": "stale-run-hash",
+                "size": 999
+            },
+            {
+                "path": r"20_quality\cargo.result.json",
+                "sha256": "stale-result-hash",
+                "size": 888
+            },
+            {
+                "path": r"10_diff\full.patch",
+                "sha256": "unchanged-patch-hash",
+                "size": 42
+            }
+        ]
+    });
+
+    let mut entries = BTreeMap::new();
+    entries.insert("00_summary/RUN.json".to_owned(), run_bytes.clone());
+    entries.insert(
+        "20_quality/cargo.result.json".to_owned(),
+        result_bytes.clone(),
+    );
+    entries.insert(
+        "00_summary/MANIFEST.json".to_owned(),
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    );
+
+    rewrite_portable_manifest(&mut entries).expect("rewrite manifest");
+
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&entries["00_summary/MANIFEST.json"]).unwrap();
+    let files = rewritten["files"].as_array().unwrap();
+
+    let run_entry = files
+        .iter()
+        .find(|entry| entry["path"] == "00_summary/RUN.json")
+        .expect("normalized RUN.json entry");
+    assert_eq!(
+        run_entry["sha256"],
+        format!("{:x}", Sha256::digest(&run_bytes))
+    );
+    assert_eq!(run_entry["size"], run_bytes.len());
+
+    let result_entry = files
+        .iter()
+        .find(|entry| entry["path"] == "20_quality/cargo.result.json")
+        .expect("normalized cargo.result.json entry");
+    assert_eq!(
+        result_entry["sha256"],
+        format!("{:x}", Sha256::digest(&result_bytes))
+    );
+    assert_eq!(result_entry["size"], result_bytes.len());
+
+    let patch_entry = files
+        .iter()
+        .find(|entry| entry["path"] == "10_diff/full.patch")
+        .expect("normalized full.patch entry");
+    assert_eq!(patch_entry["sha256"], "unchanged-patch-hash");
+    assert_eq!(patch_entry["size"], 42);
+}
+
+#[test]
+fn portable_zip_redacts_html_and_json_escaped_host_paths() {
+    use std::collections::BTreeMap;
+
+    let unix_special = r#"/private/O'Connor & Sons/<team>"repo""#;
+    let win_special = r"C:\Users\O'Connor & Sons\repo";
+
+    let run_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "repo": {"root": unix_special},
+        "artifacts_root": win_special,
+        "notes": format!("checked {win_special} and {unix_special}"),
+    }))
+    .unwrap();
+    let report_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "checks": [{
+            "cwd": win_special,
+            "output": format!("failed in {win_special}\\src and {unix_special}/lib"),
+        }],
+    }))
+    .unwrap();
+    let result_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "cwd": unix_special,
+        "detail": format!("dir={win_special}"),
+    }))
+    .unwrap();
+
+    // Mimic dashboard.html with hex HTML escaping, literal-apos markdown HTML,
+    // embedded JSON <script>, and double-JSON + HTML-escaped <template>.
+    let raw_run_text = String::from_utf8(run_json.clone()).unwrap();
+    let template_encoded_run =
+        escape_html_with_apos(&serde_json::to_string(&raw_run_text).unwrap(), "&#x27;");
+    let embedded_report_script = String::from_utf8(report_json.clone())
+        .unwrap()
+        .replace("</", "<\\/");
+    let dashboard_html = format!(
+        concat!(
+            "<p>{hex_unix}</p>",
+            "<p>{text_unix}</p>",
+            "<p>{hex_win}</p>",
+            "<template data-evidence-content=\"00_summary/RUN.json\"><pre>{template_run}</pre></template>",
+            "<script id=\"report-data\" type=\"application/json\">{report_script}</script>",
+        ),
+        hex_unix = escape_html_with_apos(unix_special, "&#x27;"),
+        text_unix = escape_html_with_apos(unix_special, "'"),
+        hex_win = escape_html_with_apos(win_special, "&#x27;"),
+        template_run = template_encoded_run,
+        report_script = embedded_report_script,
+    );
+    let review_html = format!(
+        "<p>{dec_unix}</p><p>{dec_win}</p>",
+        dec_unix = escape_html_with_apos(unix_special, "&#39;"),
+        dec_win = escape_html_with_apos(win_special, "&#39;"),
+    );
+
+    let mut entries = BTreeMap::new();
+    entries.insert("00_summary/RUN.json".to_owned(), run_json);
+    entries.insert("report.json".to_owned(), report_json);
+    entries.insert("20_quality/cargo.result.json".to_owned(), result_json);
+    entries.insert("dashboard.html".to_owned(), dashboard_html.into_bytes());
+    entries.insert("review.html".to_owned(), review_html.into_bytes());
+
+    redact_portable_zip_entries(&mut entries).expect("redact escaped variants");
+
+    for json_surface in [
+        "00_summary/RUN.json",
+        "report.json",
+        "20_quality/cargo.result.json",
+    ] {
+        let parsed: serde_json::Value = serde_json::from_slice(&entries[json_surface])
+            .unwrap_or_else(|err| panic!("{json_surface} must remain valid JSON: {err}"));
+        assert!(parsed.is_object(), "{json_surface} must stay a JSON object");
+    }
+
+    let forbidden_tokens = [
+        "O'Connor",
+        "O&#39;Connor",
+        "O&#x27;Connor",
+        "&amp; Sons",
+        r"C:\Users",
+        r"C:\\Users",
+        r"C:\\\\Users",
+        "/private/",
+    ];
+    for (surface, bytes) in &entries {
+        let text = String::from_utf8_lossy(bytes);
+        for token in forbidden_tokens {
+            assert!(
+                !text.contains(token),
+                "{surface} leaked escaped host token `{token}`:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn create_zip_preserves_unicode_names_and_binary_payloads() {
     use std::io::Read;
 
