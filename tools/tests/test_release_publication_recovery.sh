@@ -252,6 +252,7 @@ run_crates_case() {
   : >"$case_dir/summary"
   : >"$case_dir/user-agents.log"
   (
+    unset PRVIEW_CRATES_USER_AGENT
     cd "$case_dir"
     env PATH="$MOCK_BIN:$PATH" \
       MOCK_CRATE_MODE="$mode" \
@@ -339,6 +340,7 @@ mkdir -p "$NEVER"
 : >"$NEVER/state"
 : >"$NEVER/summary"
 if (
+  unset PRVIEW_CRATES_USER_AGENT
   cd "$NEVER"
   env PATH="$MOCK_BIN:$PATH" \
     MOCK_CRATE_MODE=metadata_fail \
