@@ -656,4 +656,59 @@ mod tests {
             "pub struct Config {"
         );
     }
+
+    #[test]
+    fn code_for_tokens_masks_literals_and_comments_without_gluing_tokens() {
+        let mut scanner = SourceScanner::default();
+        // Block comments leave a separating space so identifiers on either side
+        // never fuse into a false token (`pa/**/nic!()` -> `pa nic!()`).
+        assert_eq!(scanner.code_for_tokens("pa/**/nic!();"), "pa nic!();");
+        assert_eq!(
+            scanner.code_for_tokens("a/* outer /* inner */ tail */b"),
+            "a b"
+        );
+        // Line comments are dropped while preceding code tokens remain intact.
+        assert_eq!(
+            scanner.code_for_tokens("let x = 1; // panic!(\"comment\")"),
+            "let x = 1; "
+        );
+        // Normal strings, raw strings, and char literals are replaced by an
+        // opaque `"` marker so contents are hidden and adjacent tokens stay split.
+        assert_eq!(
+            scanner.code_for_tokens("panic \"between\" !();"),
+            "panic \" !();"
+        );
+        assert_eq!(
+            scanner.code_for_tokens("let s = r#\"panic!(\"raw\")\"#; let c = '!';"),
+            "let s = \"; let c = \";"
+        );
+        // Lifetimes are not char literals and survive untouched.
+        assert_eq!(
+            scanner.code_for_tokens("fn f<'a>(x: &'a str) { panic!(\"boom\"); }"),
+            "fn f<'a>(x: &'a str) { panic!(\"); }"
+        );
+    }
+
+    #[test]
+    fn code_for_tokens_preserves_line_numbers_across_multiline_constructs() {
+        let source = "\
+let a = \"line 1 panic!()
+still inside string panic!()
+\"; /* start comment
+panic!() inside block comment
+*/ panic!(\"real\");
+";
+        let mut scanner = SourceScanner::default();
+        let masked_lines: Vec<String> = source
+            .lines()
+            .map(|line| scanner.code_for_tokens(line).into_owned())
+            .collect();
+
+        assert_eq!(masked_lines.len(), 5);
+        assert_eq!(masked_lines[0], "let a = \"");
+        assert_eq!(masked_lines[1], "\"");
+        assert_eq!(masked_lines[2], "\";  ");
+        assert_eq!(masked_lines[3], "");
+        assert_eq!(masked_lines[4], " panic!(\");");
+    }
 }

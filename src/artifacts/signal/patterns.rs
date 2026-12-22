@@ -176,11 +176,48 @@ fn rust_panic_lines(content: &str) -> HashSet<usize> {
     hits
 }
 
+/// Strip leading outer attributes (`#[...]`) from `code`.
+fn strip_leading_attrs(mut code: &str) -> &str {
+    loop {
+        code = code.trim_start();
+        let Some(rest) = code.strip_prefix("#[") else {
+            return code;
+        };
+        let mut depth = 1usize;
+        let mut end = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            return code;
+        };
+        code = &rest[end..];
+    }
+}
+
+/// If `code` begins with `keyword` followed by whitespace, return the remaining
+/// trimmed tail.
+fn strip_keyword<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = code.strip_prefix(keyword)?;
+    rest.chars().next().filter(|ch| ch.is_whitespace())?;
+    Some(rest.trim_start())
+}
+
 /// Whether `code` begins a `#[cfg(test)]` item whose boundary is `;`, rather
 /// than a body-opening `{`. Braces in grouped imports and const expressions
 /// are syntax inside that item, not the start of a test block.
 fn is_cfg_test_semicolon_item(code: &str) -> bool {
-    let mut item = code.trim_start();
+    let mut item = strip_leading_attrs(code);
     if let Some(after_pub) = item.strip_prefix("pub")
         && after_pub
             .chars()
@@ -194,13 +231,19 @@ fn is_cfg_test_semicolon_item(code: &str) -> bool {
         }
     }
 
-    ["use", "const", "static", "type", "extern"]
-        .iter()
-        .any(|keyword| {
-            item.strip_prefix(keyword)
-                .and_then(|after| after.chars().next())
-                .is_some_and(|ch| ch.is_whitespace())
+    strip_keyword(item, "use").is_some()
+        || strip_keyword(item, "static").is_some()
+        || strip_keyword(item, "type").is_some()
+        || strip_keyword(item, "const").is_some_and(|rest| {
+            strip_keyword(rest, "fn").is_none() && strip_keyword(rest, "unsafe").is_none()
         })
+        || strip_keyword(item, "extern").is_some_and(|rest| strip_keyword(rest, "crate").is_some())
+}
+
+struct CfgTestSemicolonItem {
+    base_brace_depth: i32,
+    paren_depth: u32,
+    bracket_depth: u32,
 }
 
 /// Build a set of 1-indexed line numbers that fall inside Rust test items.
@@ -214,7 +257,7 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
     let mut in_test_block = false;
     let mut in_test_fn = false;
     let mut pending_cfg_test = false;
-    let mut pending_cfg_test_semicolon_item = false;
+    let mut pending_cfg_test_semicolon: Option<CfgTestSemicolonItem> = None;
     let mut pending_test_fn = false;
     let mut brace_depth: i32 = 0;
     let mut test_block_start: i32 = 0;
@@ -223,7 +266,7 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
     for (idx, line) in content.lines().enumerate() {
         let code = scanner.code_for_tokens(line);
         let trimmed = code.trim();
-        let mut is_test_line = in_test_block || in_test_fn;
+        let mut is_test_line = in_test_block || in_test_fn || pending_cfg_test_semicolon.is_some();
 
         if !is_test_line && trimmed.contains("#[cfg(test)]") {
             pending_cfg_test = true;
@@ -239,24 +282,27 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
             pending_test_fn = true;
         }
 
-        if pending_cfg_test && is_cfg_test_semicolon_item(trimmed) {
+        if pending_cfg_test
+            && pending_cfg_test_semicolon.is_none()
+            && is_cfg_test_semicolon_item(trimmed)
+        {
             // `#[cfg(test)] use std::{...};` and `const X: _ = {...};` can
             // contain braces before their semicolon. They are test-only items,
             // but they must not turn the next production body into a test block.
-            pending_cfg_test_semicolon_item = true;
+            pending_cfg_test_semicolon = Some(CfgTestSemicolonItem {
+                base_brace_depth: brace_depth,
+                paren_depth: 0,
+                bracket_depth: 0,
+            });
+            pending_cfg_test = false;
+            is_test_line = true;
         }
 
-        if pending_cfg_test_semicolon_item {
-            is_test_line = true;
-            if trimmed.ends_with(';') {
-                pending_cfg_test = false;
-                pending_cfg_test_semicolon_item = false;
-            }
-        } else {
-            for ch in trimmed.chars() {
-                match ch {
-                    '{' => {
-                        brace_depth += 1;
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => {
+                    brace_depth += 1;
+                    if pending_cfg_test_semicolon.is_none() {
                         if pending_cfg_test {
                             in_test_block = true;
                             test_block_start = brace_depth;
@@ -269,17 +315,46 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
                         }
                         is_test_line |= in_test_block || in_test_fn;
                     }
-                    '}' => {
-                        brace_depth -= 1;
-                        if in_test_block && brace_depth < test_block_start {
-                            in_test_block = false;
-                        }
-                        if in_test_fn && brace_depth < test_fn_start {
-                            in_test_fn = false;
-                        }
-                    }
-                    _ => {}
                 }
+                '}' => {
+                    brace_depth -= 1;
+                    if in_test_block && brace_depth < test_block_start {
+                        in_test_block = false;
+                    }
+                    if in_test_fn && brace_depth < test_fn_start {
+                        in_test_fn = false;
+                    }
+                }
+                '(' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.paren_depth += 1;
+                    }
+                }
+                ')' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.paren_depth = item.paren_depth.saturating_sub(1);
+                    }
+                }
+                '[' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.bracket_depth += 1;
+                    }
+                }
+                ']' => {
+                    if let Some(item) = pending_cfg_test_semicolon.as_mut() {
+                        item.bracket_depth = item.bracket_depth.saturating_sub(1);
+                    }
+                }
+                ';' => {
+                    if let Some(item) = &pending_cfg_test_semicolon
+                        && brace_depth <= item.base_brace_depth
+                        && item.paren_depth == 0
+                        && item.bracket_depth == 0
+                    {
+                        pending_cfg_test_semicolon = None;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -332,9 +407,9 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             // modules, even when the #[cfg(test)] line itself is outside the hunk.
             let file_is_test = is_test_file(&file.path);
             let file_is_entry_point = is_cli_entry_point(&file.path);
-            let rust_content = file
-                .path
-                .ends_with(".rs")
+            let rust_content = Path::new(&file.path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
                 .then(|| repo.file_at_commit(&diff.target_commit_id, &file.path).ok())
                 .flatten();
             let test_lines = rust_content
@@ -842,6 +917,155 @@ pub fn production() { panic!("production_marker"); }
         assert_eq!(panic_entry["test_count"], 1);
         assert_eq!(parsed["prod_hits"], 1);
         assert_eq!(parsed["test_hits"], 1);
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_extern_block_and_fn_do_not_hide_production_panic() {
+        // `extern "C" { ... }`, empty `extern "C" {}`, and `pub extern "C" fn`
+        // are braced items, not semicolon items. They must close on their own
+        // `}` without leaking `#[cfg(test)]` into subsequent production code.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+extern "C" { fn f(); }
+#[cfg(test)]
+extern "C" {}
+#[cfg(test)]
+pub extern "C" fn helper() {
+    panic!("ok");
+}
+pub fn production() {
+    panic!("prod");
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(panic_entry["test_count"], 1, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
+        assert_eq!(parsed["test_hits"], 1, "{parsed}");
+        assert_eq!(panic_entry["samples"][0]["context"], "panic!(\"prod\");");
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_multiline_const_tracks_brace_depth_until_outer_semicolon() {
+        // Inner `;` lines inside a multiline `#[cfg(test)] const` block must not
+        // end the cfg-test item early or corrupt brace depth for later prod code.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+const VAL: usize = {
+    let x = 1;
+    panic!("in cfg test const");
+    x
+};
+#[cfg(test)]
+const ARR: [usize; 1] = [
+    {
+        let y = 2;
+        panic!("in cfg test array const");
+        y
+    };
+    1
+];
+pub fn production() {
+    panic!("prod");
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(panic_entry["test_count"], 2, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
+        assert_eq!(parsed["test_hits"], 2, "{parsed}");
+        assert_eq!(panic_entry["samples"][0]["context"], "panic!(\"prod\");");
+    }
+
+    #[test]
+    fn pattern_scan_cfg_test_extern_crate_ends_before_production_panic() {
+        // `#[cfg(test)] extern crate foo;` is a semicolon item in both one-line
+        // and two-line forms and must not swallow following production panics.
+        let old = "fn prod() {}\n";
+        let new = r#"fn prod() {}
+#[cfg(test)]
+extern crate foo;
+#[cfg(test)] extern crate bar;
+pub fn production() {
+    panic!("prod");
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/lib.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(panic_entry["test_count"], 0, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
+        assert_eq!(parsed["test_hits"], 0, "{parsed}");
+    }
+
+    #[test]
+    fn pattern_scan_detects_rust_panic_with_uppercase_rs_extension() {
+        let old = "fn prod() {}\n";
+        let new = "fn prod() {}\npub fn added() { panic!(\"upper_ext\"); }\n";
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/UPPER.RS", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/UPPER.RS", FileStatus::Modified, 1, 0)],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let panic_entry = parsed["by_pattern"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["pattern"] == "panic"))
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"], 1, "{parsed}");
+        assert_eq!(parsed["prod_hits"], 1, "{parsed}");
     }
 
     #[test]
