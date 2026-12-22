@@ -573,6 +573,7 @@ done
 case "${HOST_OS}/${HOST_ARCH}" in
 	Darwin/arm64 | Darwin/aarch64) host_target="${DARWIN_TARGET}" ;;
 	Linux/x86_64 | Linux/amd64) host_target="${LINUX_TARGET}" ;;
+	Linux/arm64 | Linux/aarch64) host_target="${ARM_LINUX_TARGET}" ;;
 	*) host_target="" ;;
 esac
 

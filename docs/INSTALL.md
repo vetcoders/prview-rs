@@ -150,8 +150,7 @@ mkdir -p "$HOME/.local/bin"
 cd "$(mktemp -d)"
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/prview-aarch64-apple-darwin.tar.gz
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
-shasum -a 256 --ignore-missing -c SHA256SUMS
-tar xzf prview-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin"
+shasum -a 256 --ignore-missing -c SHA256SUMS && tar xzf prview-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin"
 prview --version
 ```
 
@@ -161,8 +160,7 @@ mkdir -p "$HOME/.local/bin"
 cd "$(mktemp -d)"
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/prview-x86_64-unknown-linux-gnu.tar.gz
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
-sha256sum --ignore-missing -c SHA256SUMS
-tar xzf prview-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/bin"
+grep '  prview-x86_64-unknown-linux-gnu.tar.gz$' SHA256SUMS | sha256sum -c - && tar xzf prview-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/bin"
 prview --version
 ```
 
@@ -172,8 +170,7 @@ mkdir -p "$HOME/.local/bin"
 cd "$(mktemp -d)"
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/prview-aarch64-unknown-linux-musl.tar.gz
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
-sha256sum --ignore-missing -c SHA256SUMS
-tar xzf prview-aarch64-unknown-linux-musl.tar.gz -C "$HOME/.local/bin"
+grep '  prview-aarch64-unknown-linux-musl.tar.gz$' SHA256SUMS | sha256sum -c - && tar xzf prview-aarch64-unknown-linux-musl.tar.gz -C "$HOME/.local/bin"
 prview --version
 prview --build-source-sha
 ```
@@ -236,8 +233,8 @@ line per archive:
 
 ```bash
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
-# Linux
-sha256sum --ignore-missing -c SHA256SUMS
+# Linux (portable across GNU coreutils and BusyBox/Alpine)
+grep '  prview-<target>.tar.gz$' SHA256SUMS | sha256sum -c -
 # macOS
 shasum -a 256 --ignore-missing -c SHA256SUMS
 ```
