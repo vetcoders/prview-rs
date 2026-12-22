@@ -4721,17 +4721,17 @@ target commit and builds a set of line numbers inside test blocks, using string/
 brace counting. This correctly classifies additions inside pre-existing test modules
 even when the `#[cfg(test)]` annotation is outside the patch hunk.
 
-JS/TS `bare-catch` token-aware analysis: for JavaScript and TypeScript files
-(`is_js_ts_path`), reads the complete file at the target commit once per file and runs a
-multi-line JS/TS/JSX-aware tokenizer (`tokenize_js_ts`) to distinguish genuinely empty
-swallowed catches from handled exception blocks before recording `bare-catch` hits. It
-flags only empty blocks (containing solely whitespace, comments, `;`, or nested empty
-`{}`) on `try { ... } catch { ... }` (optional catch binding),
-`try { ... } catch (param) { ... }`, and single-handler Promise `.catch(...)` arrow or
-function callbacks, while leaving non-empty handlers (state updates, rethrows, expression
-bodies) unflagged. Non-JS/TS files (such as `.ps1` and `.py`) stay on the existing
-word-bounded needle path, and unreadable target revisions fall back safely to word-bounded
-matching.
+JS/TS `bare-catch` AST-aware analysis: for JavaScript and TypeScript files
+(`is_js_ts_path`), reads the complete file at the target commit once per file and parses
+it with `oxc_parser` (`SourceType::from_path`, with JSX enabled for `.js`/`.jsx`/`.tsx`)
+to distinguish genuinely empty swallowed catches from handled exception blocks before
+recording `bare-catch` hits. An `oxc_ast_visit` visitor flags only empty blocks (only
+`EmptyStatement` or nested empty `BlockStatement` nodes) on `CatchClause` (optional catch
+binding and parameterized catch) and single-argument Promise `.catch(...)` / `?.catch(...)`
+arrow or function expression callbacks, while leaving non-empty handlers (state updates,
+rethrows, expression bodies) unflagged. Non-JS/TS files (such as `.ps1` and `.py`) stay on
+the existing word-bounded needle path, and unreadable target revisions or parser panics
+fall back safely to word-bounded matching.
 
 #### signal/public_api.rs — hybrid public API artifact writer
 

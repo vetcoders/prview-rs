@@ -63,6 +63,14 @@ unicode-normalization = "0.1"
 # Cargo's own version parser, already in the dependency graph.
 semver = "1"
 
+# JS/TS/JSX AST parsing for token-accurate signal detection.
+# Already in the dependency graph via loctree.
+oxc_allocator = "0.128"
+oxc_ast = "0.128"
+oxc_ast_visit = "0.128"
+oxc_parser = "0.128"
+oxc_span = "0.128"
+
 # Terminal UI
 colored = "3"
 unicode-segmentation = "1"

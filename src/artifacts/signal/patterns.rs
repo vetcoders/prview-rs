@@ -5,6 +5,11 @@ use crate::git::{Diff, Repository};
 use crate::owned_output::fs;
 use crate::regression::tests::is_test_file;
 use anyhow::Result;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Argument, CallExpression, CatchClause, ChainElement, Expression, Statement};
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -227,654 +232,130 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
     test_lines
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JsTsTokenKind<'a> {
-    Ident(&'a str),
-    Punct(char),
-    Literal,
+/// Fast byte-offset to 1-indexed Git diff line lookup (`\n`-delimited).
+struct LineIndex {
+    line_starts: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct JsTsToken<'a> {
-    kind: JsTsTokenKind<'a>,
-    line: usize,
-}
-
-fn is_js_ident_start(ch: char) -> bool {
-    ch == '_' || ch == '$' || ch.is_alphabetic()
-}
-
-fn is_js_ident_continue(ch: char) -> bool {
-    ch == '_' || ch == '$' || ch.is_alphanumeric()
-}
-
-/// True when a `/` following `prev` may start a regex literal rather than a
-/// division operator or a JSX closing tag (`</div>`).
-///
-/// `<` and `>` are deliberately excluded so JSX tags (`</div>`, `<div>/a</div>`)
-/// never open a regex literal.
-fn can_precede_regex(prev: Option<JsTsTokenKind<'_>>) -> bool {
-    match prev {
-        None => true,
-        Some(JsTsTokenKind::Punct(ch)) => matches!(
-            ch,
-            '(' | '['
-                | '{'
-                | ','
-                | ';'
-                | ':'
-                | '?'
-                | '='
-                | '!'
-                | '&'
-                | '|'
-                | '^'
-                | '~'
-                | '+'
-                | '-'
-                | '*'
-                | '%'
-        ),
-        Some(JsTsTokenKind::Ident(kw)) => matches!(
-            kw,
-            "return"
-                | "case"
-                | "throw"
-                | "in"
-                | "instanceof"
-                | "typeof"
-                | "void"
-                | "delete"
-                | "new"
-                | "yield"
-                | "await"
-                | "of"
-                | "else"
-                | "do"
-        ),
-        Some(JsTsTokenKind::Literal) => false,
-    }
-}
-
-/// Scan a template literal text chunk starting immediately after `` ` `` or `}`.
-///
-/// Returns `true` when the chunk ended at `${` (entering an interpolation),
-/// or `false` when it ended at the closing `` ` `` or EOF.
-fn scan_template_chunk(content: &str, bytes: &[u8], i: &mut usize, line: &mut usize) -> bool {
-    while *i < bytes.len() {
-        match bytes[*i] {
-            b'\\' => {
-                *i += 1;
-                if *i < bytes.len() {
-                    if bytes[*i] == b'\r' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\n' {
-                        *line += 1;
-                        *i += 2;
-                    } else if bytes[*i] == b'\n' {
-                        *line += 1;
-                        *i += 1;
-                    } else if let Some(ch) = content[*i..].chars().next() {
-                        *i += ch.len_utf8();
-                    }
-                }
-            }
-            b'\n' => {
-                *line += 1;
-                *i += 1;
-            }
-            b'`' => {
-                *i += 1;
-                return false;
-            }
-            b'$' if *i + 1 < bytes.len() && bytes[*i + 1] == b'{' => {
-                *i += 2;
-                return true;
-            }
-            b if b < 0x80 => {
-                *i += 1;
-            }
-            _ => {
-                if let Some(ch) = content[*i..].chars().next() {
-                    *i += ch.len_utf8();
-                } else {
-                    break;
-                }
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(idx + 1);
             }
         }
+        Self { line_starts }
     }
-    false
+
+    fn line_of(&self, byte_offset: u32) -> usize {
+        let offset = byte_offset as usize;
+        self.line_starts.partition_point(|&start| start <= offset)
+    }
 }
 
-/// Speculatively scan a single-line regex literal starting at `start_slash`.
-///
-/// Respects `\.` escapes and `[...]` character classes (where `/` does not close
-/// the literal) and terminates at most at `\n`/`\r`. Returns `None` if no closing
-/// `/` is found on the same line, allowing the caller to fall back to `Punct('/')`.
-fn scan_regex_literal(content: &str, bytes: &[u8], start_slash: usize) -> Option<usize> {
-    let mut j = start_slash + 1;
-    let mut in_class = false;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'\n' | b'\r' => return None,
-            b'\\' => {
-                j += 1;
-                if j >= bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
-                    return None;
-                }
-                let ch = content[j..].chars().next()?;
-                j += ch.len_utf8();
-            }
-            b'[' if !in_class => {
-                in_class = true;
-                j += 1;
-            }
-            b']' if in_class => {
-                in_class = false;
-                j += 1;
-            }
-            b'/' if !in_class => {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                    j += 1;
-                }
-                return Some(j);
-            }
-            b if b < 0x80 => {
-                j += 1;
-            }
-            _ => {
-                let ch = content[j..].chars().next()?;
-                j += ch.len_utf8();
-            }
+fn js_ts_source_type(path: &str) -> SourceType {
+    let lower = path.to_ascii_lowercase();
+    match SourceType::from_path(&lower) {
+        Ok(source_type) if source_type.is_javascript() => source_type.with_jsx(true),
+        Ok(source_type) => source_type,
+        Err(_) => SourceType::tsx(),
+    }
+}
+
+fn statements_are_empty(statements: &[Statement<'_>]) -> bool {
+    statements.iter().all(|stmt| match stmt {
+        Statement::EmptyStatement(_) => true,
+        Statement::BlockStatement(block) => statements_are_empty(&block.body),
+        _ => false,
+    })
+}
+
+fn callee_catch_property_start(expr: &Expression<'_>) -> Option<u32> {
+    match expr.without_parentheses() {
+        Expression::StaticMemberExpression(member) if member.property.name == "catch" => {
+            Some(member.property.span.start)
         }
-    }
-    None
-}
-
-/// Multi-line JS/TS/JSX tokenizer tracking 1-indexed line numbers.
-///
-/// Strips whitespace and both `//` and `/* ... */` comments, handles string
-/// literals (terminating unclosed quotes at unescaped newlines so JSX text
-/// apostrophes like `<p>Couldn't save</p>` cannot swallow later lines),
-/// nested template literals with `${ ... }` interpolations, and regex literals
-/// in operand positions.
-fn tokenize_js_ts(content: &str) -> Vec<JsTsToken<'_>> {
-    let bytes = content.as_bytes();
-    let mut tokens = Vec::new();
-    let mut template_brace_depths: Vec<usize> = Vec::new();
-    let mut line: usize = 1;
-    let mut i: usize = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                line += 1;
-                i += 1;
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) if member.property.name == "catch" => {
+                Some(member.property.span.start)
             }
-            b' ' | b'\t' | b'\r' => {
-                i += 1;
+            ChainElement::TSNonNullExpression(non_null) => {
+                callee_catch_property_start(&non_null.expression)
             }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                        i += 1;
-                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        i += 2;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'/' => {
-                if can_precede_regex(tokens.last().map(|t: &JsTsToken<'_>| t.kind))
-                    && let Some(end) = scan_regex_literal(content, bytes, i)
-                {
-                    tokens.push(JsTsToken {
-                        kind: JsTsTokenKind::Literal,
-                        line,
-                    });
-                    i = end;
-                } else {
-                    tokens.push(JsTsToken {
-                        kind: JsTsTokenKind::Punct('/'),
-                        line,
-                    });
-                    i += 1;
-                }
-            }
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                let start_line = line;
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => {
-                            i += 1;
-                            if i < bytes.len() {
-                                if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n'
-                                {
-                                    line += 1;
-                                    i += 2;
-                                } else if bytes[i] == b'\n' {
-                                    line += 1;
-                                    i += 1;
-                                } else if let Some(ch) = content[i..].chars().next() {
-                                    i += ch.len_utf8();
-                                }
-                            }
-                        }
-                        b'\n' => {
-                            // End at unescaped newline to stay resilient against
-                            // apostrophes in JSX prose (`<p>Couldn't save</p>`).
-                            break;
-                        }
-                        b if b == quote => {
-                            i += 1;
-                            break;
-                        }
-                        b if b < 0x80 => {
-                            i += 1;
-                        }
-                        _ => {
-                            if let Some(ch) = content[i..].chars().next() {
-                                i += ch.len_utf8();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                tokens.push(JsTsToken {
-                    kind: JsTsTokenKind::Literal,
-                    line: start_line,
-                });
-            }
-            b'`' => {
-                let start_line = line;
-                i += 1;
-                let entered_expr = scan_template_chunk(content, bytes, &mut i, &mut line);
-                tokens.push(JsTsToken {
-                    kind: JsTsTokenKind::Literal,
-                    line: start_line,
-                });
-                if entered_expr {
-                    template_brace_depths.push(0);
-                }
-            }
-            b'{' => {
-                if let Some(depth) = template_brace_depths.last_mut() {
-                    *depth += 1;
-                }
-                tokens.push(JsTsToken {
-                    kind: JsTsTokenKind::Punct('{'),
-                    line,
-                });
-                i += 1;
-            }
-            b'}' => {
-                if let Some(depth) = template_brace_depths.last_mut() {
-                    if *depth == 0 {
-                        template_brace_depths.pop();
-                        let start_line = line;
-                        i += 1;
-                        let entered_expr = scan_template_chunk(content, bytes, &mut i, &mut line);
-                        tokens.push(JsTsToken {
-                            kind: JsTsTokenKind::Literal,
-                            line: start_line,
-                        });
-                        if entered_expr {
-                            template_brace_depths.push(0);
-                        }
-                        continue;
-                    }
-                    *depth -= 1;
-                }
-                tokens.push(JsTsToken {
-                    kind: JsTsTokenKind::Punct('}'),
-                    line,
-                });
-                i += 1;
-            }
-            b'0'..=b'9' => {
-                let start_line = line;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                tokens.push(JsTsToken {
-                    kind: JsTsTokenKind::Literal,
-                    line: start_line,
-                });
-            }
-            _ => {
-                let Some(ch) = content[i..].chars().next() else {
-                    break;
-                };
-                if ch.is_whitespace() {
-                    i += ch.len_utf8();
-                } else if is_js_ident_start(ch) {
-                    let start = i;
-                    let start_line = line;
-                    i += ch.len_utf8();
-                    while let Some(next_ch) = content[i..].chars().next() {
-                        if is_js_ident_continue(next_ch) {
-                            i += next_ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    tokens.push(JsTsToken {
-                        kind: JsTsTokenKind::Ident(&content[start..i]),
-                        line: start_line,
-                    });
-                } else {
-                    tokens.push(JsTsToken {
-                        kind: JsTsTokenKind::Punct(ch),
-                        line,
-                    });
-                    i += ch.len_utf8();
-                }
-            }
+            _ => None,
+        },
+        Expression::TSNonNullExpression(non_null) => {
+            callee_catch_property_start(&non_null.expression)
         }
+        _ => None,
     }
-
-    tokens
 }
 
-/// Return `Some(close_brace_idx)` when `tokens[open_brace_idx]` is `{` and the
-/// balanced block up to its matching `}` contains no tokens other than `;` or
-/// nested empty `{}` blocks (comments are already stripped by [`tokenize_js_ts`]).
-fn empty_block_close_idx(tokens: &[JsTsToken<'_>], open_brace_idx: usize) -> Option<usize> {
-    if tokens.get(open_brace_idx).map(|t| t.kind) != Some(JsTsTokenKind::Punct('{')) {
-        return None;
-    }
-    let mut depth: usize = 1;
-    let mut idx = open_brace_idx + 1;
-    while idx < tokens.len() {
-        match tokens[idx].kind {
-            JsTsTokenKind::Punct('{') => depth += 1,
-            JsTsTokenKind::Punct('}') => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            JsTsTokenKind::Punct(';') => {}
-            _ => return None,
-        }
-        idx += 1;
-    }
-    None
-}
-
-fn is_empty_block(tokens: &[JsTsToken<'_>], open_brace_idx: usize) -> bool {
-    empty_block_close_idx(tokens, open_brace_idx).is_some()
-}
-
-fn find_matching_open_brace(tokens: &[JsTsToken<'_>], close_brace_idx: usize) -> Option<usize> {
-    if tokens.get(close_brace_idx).map(|t| t.kind) != Some(JsTsTokenKind::Punct('}')) {
-        return None;
-    }
-    let mut depth: usize = 1;
-    let mut idx = close_brace_idx;
-    while idx > 0 {
-        idx -= 1;
-        match tokens[idx].kind {
-            JsTsTokenKind::Punct('}') => depth += 1,
-            JsTsTokenKind::Punct('{') => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn find_matching_close_paren(tokens: &[JsTsToken<'_>], open_paren_idx: usize) -> Option<usize> {
-    if tokens.get(open_paren_idx).map(|t| t.kind) != Some(JsTsTokenKind::Punct('(')) {
-        return None;
-    }
-    let mut depth: usize = 1;
-    let mut idx = open_paren_idx + 1;
-    while idx < tokens.len() {
-        match tokens[idx].kind {
-            JsTsTokenKind::Punct('(') => depth += 1,
-            JsTsTokenKind::Punct(')') => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    None
-}
-
-/// True when `tokens[catch_idx]` is immediately preceded by a `try { ... }`
-/// block (ECMA-262 §14.15), ruling out class methods, object keys, and JSX text.
-fn is_preceded_by_try_block(tokens: &[JsTsToken<'_>], catch_idx: usize) -> bool {
-    if catch_idx < 3 || tokens[catch_idx - 1].kind != JsTsTokenKind::Punct('}') {
-        return false;
-    }
-    let Some(try_open) = find_matching_open_brace(tokens, catch_idx - 1) else {
+fn is_empty_promise_catch_argument(arg: &Argument<'_>) -> bool {
+    let Some(expr) = arg.as_expression() else {
         return false;
     };
-    try_open >= 1
-        && tokens[try_open - 1].kind == JsTsTokenKind::Ident("try")
-        && (try_open < 2 || tokens[try_open - 2].kind != JsTsTokenKind::Punct('.'))
+    match expr.without_parentheses() {
+        Expression::ArrowFunctionExpression(arrow) => {
+            !arrow.expression
+                && arrow.body.directives.is_empty()
+                && statements_are_empty(&arrow.body.statements)
+        }
+        Expression::FunctionExpression(func) => func.body.as_ref().is_some_and(|body| {
+            body.directives.is_empty() && statements_are_empty(&body.statements)
+        }),
+        _ => false,
+    }
 }
 
-fn skip_return_type_until_arrow(
-    tokens: &[JsTsToken<'_>],
-    mut idx: usize,
-    end: usize,
-) -> Option<usize> {
-    let mut paren: usize = 0;
-    let mut brace: usize = 0;
-    let mut bracket: usize = 0;
-    while idx + 1 < end {
-        if paren == 0
-            && brace == 0
-            && bracket == 0
-            && tokens[idx].kind == JsTsTokenKind::Punct('=')
-            && tokens[idx + 1].kind == JsTsTokenKind::Punct('>')
+struct BareCatchVisitor {
+    lines: LineIndex,
+    bare_lines: HashSet<usize>,
+}
+
+impl<'a> Visit<'a> for BareCatchVisitor {
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        if statements_are_empty(&it.body.body) {
+            self.bare_lines.insert(self.lines.line_of(it.span.start));
+        }
+        walk::walk_catch_clause(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if it.arguments.len() == 1
+            && let Some(catch_start) = callee_catch_property_start(&it.callee)
+            && is_empty_promise_catch_argument(&it.arguments[0])
         {
-            return Some(idx);
+            self.bare_lines.insert(self.lines.line_of(catch_start));
         }
-        match tokens[idx].kind {
-            JsTsTokenKind::Punct('(') => paren += 1,
-            JsTsTokenKind::Punct(')') => paren = paren.saturating_sub(1),
-            JsTsTokenKind::Punct('{') => brace += 1,
-            JsTsTokenKind::Punct('}') => brace = brace.saturating_sub(1),
-            JsTsTokenKind::Punct('[') => bracket += 1,
-            JsTsTokenKind::Punct(']') => bracket = bracket.saturating_sub(1),
-            _ => {}
-        }
-        idx += 1;
+        walk::walk_call_expression(self, it);
     }
-    None
-}
-
-fn skip_return_type_until_brace(
-    tokens: &[JsTsToken<'_>],
-    mut idx: usize,
-    end: usize,
-) -> Option<usize> {
-    let mut paren: usize = 0;
-    let mut bracket: usize = 0;
-    while idx < end {
-        if paren == 0 && bracket == 0 && tokens[idx].kind == JsTsTokenKind::Punct('{') {
-            return Some(idx);
-        }
-        match tokens[idx].kind {
-            JsTsTokenKind::Punct('(') => paren += 1,
-            JsTsTokenKind::Punct(')') => paren = paren.saturating_sub(1),
-            JsTsTokenKind::Punct('[') => bracket += 1,
-            JsTsTokenKind::Punct(']') => bracket = bracket.saturating_sub(1),
-            _ => {}
-        }
-        idx += 1;
-    }
-    None
-}
-
-/// True when `tokens[start..end]` is a single Promise `.catch(...)` handler
-/// written as an arrow function or `function (...)` expression whose block body
-/// is empty.
-fn is_empty_promise_catch_handler(
-    tokens: &[JsTsToken<'_>],
-    mut start: usize,
-    mut end: usize,
-) -> bool {
-    if end > start && tokens[end - 1].kind == JsTsTokenKind::Punct(',') {
-        end -= 1;
-    }
-    while start + 1 < end
-        && tokens[start].kind == JsTsTokenKind::Punct('(')
-        && find_matching_close_paren(tokens, start) == Some(end - 1)
-    {
-        start += 1;
-        end -= 1;
-    }
-    if start >= end {
-        return false;
-    }
-
-    let mut pos = start;
-    let async_is_arrow_param = pos + 2 < end
-        && tokens[pos].kind == JsTsTokenKind::Ident("async")
-        && tokens[pos + 1].kind == JsTsTokenKind::Punct('=')
-        && tokens[pos + 2].kind == JsTsTokenKind::Punct('>');
-    if tokens[pos].kind == JsTsTokenKind::Ident("async") && !async_is_arrow_param {
-        pos += 1;
-        if pos >= end {
-            return false;
-        }
-    }
-
-    let body_start = match tokens[pos].kind {
-        JsTsTokenKind::Ident("function") => {
-            pos += 1;
-            if pos < end && matches!(tokens[pos].kind, JsTsTokenKind::Ident(_)) {
-                pos += 1;
-            }
-            if pos >= end || tokens[pos].kind != JsTsTokenKind::Punct('(') {
-                return false;
-            }
-            let Some(param_close) = find_matching_close_paren(tokens, pos) else {
-                return false;
-            };
-            if param_close >= end {
-                return false;
-            }
-            let mut after = param_close + 1;
-            if after < end && tokens[after].kind == JsTsTokenKind::Punct(':') {
-                let Some(brace_pos) = skip_return_type_until_brace(tokens, after + 1, end) else {
-                    return false;
-                };
-                after = brace_pos;
-            }
-            after
-        }
-        JsTsTokenKind::Ident(_) => {
-            if pos + 2 >= end
-                || tokens[pos + 1].kind != JsTsTokenKind::Punct('=')
-                || tokens[pos + 2].kind != JsTsTokenKind::Punct('>')
-            {
-                return false;
-            }
-            pos + 3
-        }
-        JsTsTokenKind::Punct('(') => {
-            let Some(param_close) = find_matching_close_paren(tokens, pos) else {
-                return false;
-            };
-            if param_close >= end {
-                return false;
-            }
-            let mut after = param_close + 1;
-            if after < end && tokens[after].kind == JsTsTokenKind::Punct(':') {
-                let Some(arrow_pos) = skip_return_type_until_arrow(tokens, after + 1, end) else {
-                    return false;
-                };
-                after = arrow_pos;
-            }
-            if after + 1 >= end
-                || tokens[after].kind != JsTsTokenKind::Punct('=')
-                || tokens[after + 1].kind != JsTsTokenKind::Punct('>')
-            {
-                return false;
-            }
-            after + 2
-        }
-        _ => return false,
-    };
-
-    body_start < end && empty_block_close_idx(tokens, body_start) == Some(end - 1)
 }
 
 /// Build the set of 1-indexed line numbers where a JS/TS file contains a true
-/// bare (empty) catch handler:
+/// bare (empty) catch handler using `oxc_parser` AST analysis:
 ///
 /// 1. `try { ... } catch { ... }` with an empty block body
 /// 2. `try { ... } catch (param) { ... }` with an empty block body
 /// 3. `.catch(<arrow-or-function-with-empty-block>)`
-fn build_js_ts_bare_catch_lines(content: &str) -> HashSet<usize> {
-    let tokens = tokenize_js_ts(content);
-    let mut bare_lines = HashSet::new();
-
-    for (i, token) in tokens.iter().enumerate() {
-        if token.kind != JsTsTokenKind::Ident("catch") {
-            continue;
-        }
-
-        if i > 0
-            && tokens[i - 1].kind == JsTsTokenKind::Punct('.')
-            && tokens.get(i + 1).map(|t| t.kind) == Some(JsTsTokenKind::Punct('('))
-        {
-            if let Some(close_paren) = find_matching_close_paren(&tokens, i + 1)
-                && is_empty_promise_catch_handler(&tokens, i + 2, close_paren)
-            {
-                bare_lines.insert(token.line);
-            }
-            continue;
-        }
-
-        if !is_preceded_by_try_block(&tokens, i) {
-            continue;
-        }
-
-        match tokens.get(i + 1).map(|t| t.kind) {
-            Some(JsTsTokenKind::Punct('{')) => {
-                if is_empty_block(&tokens, i + 1) {
-                    bare_lines.insert(token.line);
-                }
-            }
-            Some(JsTsTokenKind::Punct('(')) => {
-                if let Some(close_paren) = find_matching_close_paren(&tokens, i + 1)
-                    && is_empty_block(&tokens, close_paren + 1)
-                {
-                    bare_lines.insert(token.line);
-                }
-            }
-            _ => {}
-        }
+///
+/// Returns `None` if `oxc_parser` panics so the caller falls back to
+/// word-bounded needle matching.
+fn build_js_ts_bare_catch_lines(path: &str, content: &str) -> Option<HashSet<usize>> {
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(path);
+    let ret = Parser::new(&allocator, content, source_type).parse();
+    if ret.panicked {
+        return None;
     }
 
-    bare_lines
+    let mut visitor = BareCatchVisitor {
+        lines: LineIndex::new(content),
+        bare_lines: HashSet::new(),
+    };
+    visitor.visit_program(&ret.program);
+    Some(visitor.bare_lines)
 }
 
 /// Scan diff patches for risky patterns in added lines.
@@ -925,7 +406,7 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             let js_ts_bare_catch_lines = if is_js_ts_path(&file.path) {
                 repo.file_at_commit(&diff.target_commit_id, &file.path)
                     .ok()
-                    .map(|content| build_js_ts_bare_catch_lines(&content))
+                    .and_then(|content| build_js_ts_bare_catch_lines(&file.path, &content))
             } else {
                 None
             };
@@ -2298,5 +1779,110 @@ export function Demo({ setSnapshot }: { setSnapshot: (v: unknown) => void }) {
             },
             rethrow_md.contains("30_context/PATTERN_SCAN.json"),
         );
+    }
+
+    #[test]
+    fn pattern_scan_tsx_backtick_and_same_line_apostrophe_in_jsx_still_detect_bare_catch() {
+        let old = "export function Help() { return null; }\n";
+        let new = r#"export function Help() {
+  const hint = <p>Press the ` key</p>;
+  try { work(); } catch {}
+  return hint;
+}
+
+export function View() { try { return <p>Couldn't load</p>; } catch {} }
+"#;
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/Help.tsx", old, new)]);
+
+        let parsed =
+            scan_json.expect("bare catches after JSX backtick and same-line apostrophe must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn pattern_scan_ts_regex_after_if_condition_and_of_division_keep_ast_sync() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(ready: boolean, value: string) {
+  try { if (ready) /}/.test(value); } catch {}
+  const of = 1;
+  const n = of / 2;
+  void n;
+  try { work(); } catch {} // comment
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/RegexAndDiv.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("both bare catches must be detected without regex/division desync");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn pattern_scan_ts_unicode_line_separators_in_line_comment_execute_handler() {
+        let old = "export function run() {}\n";
+        let new = "export function run(handle: (e: unknown) => void) {\n\
+  try {\n\
+    first();\n\
+  } catch (e) {\n\
+    // ignored\u{2028}handle(e);\n\
+  }\n\
+  try {\n\
+    second();\n\
+  } catch (e) {\n\
+    // ignored\u{2029}handle(e);\n\
+  }\n\
+}\n";
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/LineSeparators.ts", old, new)]);
+
+        assert!(
+            scan_json.is_none(),
+            "U+2028/U+2029 terminate JS `//` comments so `handle(e);` executes and catch is NOT empty: {scan_json:?}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_complex_return_types_generic_catch_and_utf8_polish_chars() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(p: Promise<void>) {
+  // Polski komentarz z diakrytykami: ąęćłńóśźż ĄĘĆŁŃÓŚŹŻ
+  const etykieta = "Błąd ładowania: ąęćłńóśźż";
+  void etykieta;
+  p.catch((): Promise<() => void> | void => {});
+  p.catch(function (): {} | void {});
+  p.catch<void>(() => {});
+  try {
+    zapisz("żółć");
+  } catch {}
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/ComplexTypes.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("all 4 empty catches with complex TS types and UTF-8 must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(4));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(4));
     }
 }
