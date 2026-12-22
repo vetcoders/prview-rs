@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Native Linux ARM64 musl release artifact (`aarch64-unknown-linux-musl`) (#106).**
+  Static musl binary built natively on `ubuntu-24.04-arm`, published alongside
+  Linux x86_64 and macOS archives in `SHA256SUMS`, and supported by `install.sh`
+  and `docs/INSTALL.md` with portable `sha256sum` verification.
+- **Rust `panic!` call detection in pattern scans (#107).** Detects production
+  `panic!` macro calls in Rust files using `SourceScanner::code_for_tokens`
+  (ignoring string literals, comments, and `#[cfg(test)]` regions including
+  `extern crate`, `extern "C"` blocks/functions, and multiline semicolon items)
+  with `unwrap > panic > raw_pattern` precedence.
+
 - Explicit per-invocation project execution consent: CLI
   `--allow-project-execution` and MCP `allow_project_execution` (default false).
   Default reviews suppress project tools, presync, scope metadata and context
@@ -331,6 +341,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BREAKING_CHANGES.json` and `PUBLIC_API_DIFF.json`.
 
 ### Fixed
+
+- **PowerShell empty `bare-catch` detection and `.ps1` test classification (#116).**
+  PowerShell scripts (`.ps1`, `.psm1`) parse `catch` blocks through a dedicated
+  lexer (`patterns_pwsh`) that distinguishes empty/comment-only catch blocks from
+  handled catches, and `.ps1` test files (`*.Tests.ps1`, `test-*.ps1`) are
+  classified as tests, advancing the test-change matching fingerprint to
+  `source_test_change_match/pwsh-test-v8`.
+- **Rust `type-cast` pattern scans inspect code tokens only (#115).** Raw pointer
+  casts (`as *const`, `as *mut`) in `.rs` files are scanned via `proc_macro2`
+  token spans (`patterns_rust`) with a comment/string-aware fallback scanner,
+  preventing false positives from doc comments, literals, and safe casts.
+- **AST-aware JS/TS `bare-catch` scanning (#114).** JavaScript and TypeScript
+  files use `oxc_parser` AST analysis to flag genuinely empty `catch` blocks
+  while ignoring handled catches, comments, and literals; non-JS/TS,
+  non-PowerShell languages retain the word-bounded fallback.
+- **Host locators redacted from portable ZIP exports (#113).** Portable ZIP
+  bundles rewrite host paths to portable roles across JSON, Markdown, and HTML
+  artifacts (including HTML/JSON-escaped paths and ellipsis-truncated dashboard
+  coverage summaries without corrupting DOM markup) and normalize Windows
+  backslash paths when rehashing `00_summary/MANIFEST.json`.
+- **Single H1 heading in combined breaking-change reports (#112).** Combined
+  breaking-change markdown output preserves one top-level H1 heading.
+- **Diagnostic build signals scoped to Tauri checks (#111).** Tauri diagnostic
+  build signals remain scoped to their owning build target.
+- **Pinned generated patch prefixes in git diffs (#110).** Generated patch output
+  pins `a/` and `b/` prefixes deterministically regardless of user
+  `diff.noprefix` or `diff.mnemonicPrefix` git config.
+- **Structural TypeScript API changes in entry points and overload preservation
+  (#109).** Reports structural TypeScript entry-point API changes while
+  preserving `ChangedSignature` reporting when modifying TypeScript overload or
+  ambient declarations.
+- **Review hotspots ranked by churn (#108).** Hotspot ranking orders files by
+  change churn rather than unweighted order.
 
 - **Unified check execution counts, quality status, and base SHA metadata (#101).**
   `MERGE_GATE.json`, `report.json`, `RUN.json`, `PROVENANCE.json`, `AI_INDEX.md`,
