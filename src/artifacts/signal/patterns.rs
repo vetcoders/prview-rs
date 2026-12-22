@@ -78,7 +78,7 @@ fn is_word_char(c: char) -> bool {
 ///
 /// Prevents substring false positives like `XXX` matching inside
 /// `mktemp fooXXXXXX`, or `TODO` matching inside `TODOS`/`todos_list`.
-fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+pub(super) fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
@@ -264,14 +264,22 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             // modules, even when the #[cfg(test)] line itself is outside the hunk.
             let file_is_test = is_test_file(&file.path);
             let file_is_entry_point = is_cli_entry_point(&file.path);
-            let test_lines = if file.path.ends_with(".rs") && !file_is_test {
-                repo.file_at_commit(&diff.target_commit_id, &file.path)
-                    .ok()
-                    .map(|content| build_test_line_set(&content))
+            let rust_source = if path_lower.ends_with(".rs") {
+                repo.file_at_commit(&diff.target_commit_id, &file.path).ok()
+            } else {
+                None
+            };
+            let test_lines = if !file_is_test {
+                rust_source
+                    .as_deref()
+                    .map(build_test_line_set)
                     .unwrap_or_default()
             } else {
                 HashSet::new()
             };
+            let rust_type_cast_lines = rust_source
+                .as_deref()
+                .map(super::patterns_rust::build_rust_type_cast_lines);
             let mut target_line: Option<usize> = None;
 
             for line in patch.lines() {
@@ -310,7 +318,10 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
 
                 for &(pattern_name, needles) in SCAN_PATTERNS {
-                    let matched = needles.iter().any(|n| contains_word_bounded(content, n));
+                    let matched = match (pattern_name, &rust_type_cast_lines) {
+                        ("type-cast", Some(cast_lines)) => cast_lines.contains(&line_no),
+                        _ => needles.iter().any(|n| contains_word_bounded(content, n)),
+                    };
                     if matched {
                         // `println`/`print` hits in a CLI entry point are
                         // intended output, not a debug leftover (P2-05).
