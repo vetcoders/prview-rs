@@ -129,6 +129,7 @@ MERGED="$ROOT/.github/workflows/release-pr-merged.yml"
 RELEASE="$ROOT/.github/workflows/release.yml"
 PR_CHECK="$ROOT/.github/workflows/release-pr-contract.yml"
 CI="$ROOT/.github/workflows/ci.yml"
+VERIFY_CRATES="$ROOT/tools/verify-crates-publication.sh"
 RECOVERY_TEST="$ROOT/tools/tests/test_release_publication_recovery.sh"
 
 assert_contains "$PREP" 'expected_main_sha:'
@@ -163,6 +164,10 @@ assert_contains "$RELEASE" "if: steps.existing_release.outputs.exists != 'true'"
 assert_contains "$RELEASE" 'tools/verify-existing-release.sh'
 assert_contains "$RELEASE" "EXPECTED_BRANCH=\"release/v\$VERSION-\${BASE_SHA:0:12}\""
 assert_contains "$RELEASE" 'tools/verify-crates-publication.sh'
+assert_contains "$RELEASE" "curl -fsSL -A \"prview-release-verify (https://github.com/vetcoders/prview-rs)\" \"\$VERSION_URL\""
+assert_contains "$VERIFY_CRATES" "USER_AGENT=\"\${PRVIEW_CRATES_USER_AGENT:-prview-release-verify (https://github.com/vetcoders/prview-rs)}\""
+assert_contains "$VERIFY_CRATES" "curl -fsSL -A \"\$USER_AGENT\" \"\$VERSION_URL\""
+assert_contains "$VERIFY_CRATES" "curl -fsSL -A \"\$USER_AGENT\" \"\$VERSION_URL/download\" -o \"prview-\$VERSION.crate\""
 assert_contains "$RELEASE" 'Verify Published Release'
 assert_contains "$RELEASE" 'gh attestation verify'
 assert_contains "$RELEASE" 'aarch64-unknown-linux-musl'

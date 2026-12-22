@@ -54,17 +54,41 @@ cat >"$MOCK_BIN/curl" <<'EOF'
 set -euo pipefail
 OUTPUT=
 URL=
+USER_AGENT=
 while (($#)); do
   case "$1" in
-    -o)
+    -o|--output)
       shift
       OUTPUT=$1
+      ;;
+    -A|--user-agent)
+      shift
+      USER_AGENT=$1
+      ;;
+    -H|--header)
+      shift
+      HEADER_LOWER=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+      case "$HEADER_LOWER" in
+        user-agent:*)
+          USER_AGENT=${1#*:}
+          USER_AGENT=${USER_AGENT#"${USER_AGENT%%[![:space:]]*}"}
+          ;;
+      esac
       ;;
     http*) URL=$1 ;;
   esac
   shift
 done
 : "${URL:?mock curl did not receive a URL}"
+
+USER_AGENT_LOWER=$(printf '%s' "$USER_AGENT" | tr '[:upper:]' '[:lower:]')
+if [[ -z "${USER_AGENT//[[:space:]]/}" || "$USER_AGENT_LOWER" == curl* ]]; then
+  echo "curl: (22) The requested URL returned error: 403" >&2
+  exit 22
+fi
+if [[ -n "${MOCK_CRATE_UA_LOG:-}" ]]; then
+  printf '%s\t%s\n' "$URL" "$USER_AGENT" >>"$MOCK_CRATE_UA_LOG"
+fi
 
 ATTEMPT=$(cat "$MOCK_CRATE_STATE" 2>/dev/null || echo 0)
 if [[ "$URL" != */download ]]; then
@@ -217,6 +241,8 @@ GOOD_CHECKSUM=$(sha256sum "$CRATES/good.crate" | awk '{print $1}')
 BAD_SOURCE_CHECKSUM=$(sha256sum "$CRATES/bad-source.crate" | awk '{print $1}')
 NOT_TAR_CHECKSUM=$(sha256sum "$CRATES/not-tar.crate" | awk '{print $1}')
 
+EXPECTED_CRATES_UA='prview-release-verify (https://github.com/vetcoders/prview-rs)'
+
 run_crates_case() {
   local mode=$1
   local expected_attempts=$2
@@ -224,11 +250,13 @@ run_crates_case() {
   mkdir -p "$case_dir"
   : >"$case_dir/state"
   : >"$case_dir/summary"
+  : >"$case_dir/user-agents.log"
   (
     cd "$case_dir"
     env PATH="$MOCK_BIN:$PATH" \
       MOCK_CRATE_MODE="$mode" \
       MOCK_CRATE_STATE="$case_dir/state" \
+      MOCK_CRATE_UA_LOG="$case_dir/user-agents.log" \
       MOCK_GOOD_CRATE="$CRATES/good.crate" \
       MOCK_BAD_SOURCE_CRATE="$CRATES/bad-source.crate" \
       MOCK_NOT_TAR="$CRATES/not-tar.crate" \
@@ -246,12 +274,65 @@ run_crates_case() {
     || fail "$mode did not use $expected_attempts attempts"
   grep -Fq 'crates.io v0.8.1: verified' "$case_dir/summary" \
     || fail "$mode did not finish with a verified crate"
+  grep -Fxq "$(printf 'https://crates.io/api/v1/crates/prview/0.8.1\t%s' "$EXPECTED_CRATES_UA")" \
+    "$case_dir/user-agents.log" \
+    || fail "$mode did not send the explicit User-Agent on metadata fetch"
+  grep -Fxq "$(printf 'https://crates.io/api/v1/crates/prview/0.8.1/download\t%s' "$EXPECTED_CRATES_UA")" \
+    "$case_dir/user-agents.log" \
+    || fail "$mode did not send the explicit User-Agent on crate download"
 }
 
 run_crates_case download_fail 2
 run_crates_case checksum_fail 2
 run_crates_case source_fail 2
 run_crates_case tar_fail 2
+
+CURL_UA="$TMP/crates-curl-ua"
+mkdir -p "$CURL_UA"
+: >"$CURL_UA/state"
+: >"$CURL_UA/summary"
+if CURL_UA_OUT=$(
+  cd "$CURL_UA"
+  env PATH="$MOCK_BIN:$PATH" \
+    MOCK_CRATE_MODE=ok \
+    MOCK_CRATE_STATE="$CURL_UA/state" \
+    MOCK_GOOD_CRATE="$CRATES/good.crate" \
+    MOCK_BAD_SOURCE_CRATE="$CRATES/bad-source.crate" \
+    MOCK_NOT_TAR="$CRATES/not-tar.crate" \
+    MOCK_GOOD_CHECKSUM="$GOOD_CHECKSUM" \
+    MOCK_BAD_SOURCE_CHECKSUM="$BAD_SOURCE_CHECKSUM" \
+    MOCK_NOT_TAR_CHECKSUM="$NOT_TAR_CHECKSUM" \
+    VERSION=v0.8.1 \
+    PRVIEW_RELEASE_SHA="$GOOD_SHA" \
+    PRVIEW_CRATES_USER_AGENT="curl/8.7.1" \
+    PRVIEW_CRATES_VERIFY_ATTEMPTS=1 \
+    PRVIEW_CRATES_VERIFY_DELAY_SECONDS=0 \
+    GITHUB_STEP_SUMMARY="$CURL_UA/summary" \
+    "$ROOT/tools/verify-crates-publication.sh" 2>&1
+); then
+  fail "a default-style curl User-Agent was not rejected with HTTP 403"
+fi
+grep -Fq 'The requested URL returned error: 403' <<<"$CURL_UA_OUT" \
+  || fail "curl User-Agent rejection did not simulate HTTP 403"
+
+BLANK_UA="$TMP/crates-blank-ua"
+mkdir -p "$BLANK_UA"
+: >"$BLANK_UA/summary"
+if BLANK_UA_OUT=$(
+  cd "$BLANK_UA"
+  env PATH="$MOCK_BIN:$PATH" \
+    VERSION=v0.8.1 \
+    PRVIEW_RELEASE_SHA="$GOOD_SHA" \
+    PRVIEW_CRATES_USER_AGENT="   " \
+    PRVIEW_CRATES_VERIFY_ATTEMPTS=1 \
+    PRVIEW_CRATES_VERIFY_DELAY_SECONDS=0 \
+    GITHUB_STEP_SUMMARY="$BLANK_UA/summary" \
+    "$ROOT/tools/verify-crates-publication.sh" 2>&1
+); then
+  fail "a blank PRVIEW_CRATES_USER_AGENT was accepted"
+fi
+grep -Fq 'PRVIEW_CRATES_USER_AGENT must not be blank' <<<"$BLANK_UA_OUT" \
+  || fail "blank PRVIEW_CRATES_USER_AGENT did not report a clear error"
 
 NEVER="$TMP/crates-never"
 mkdir -p "$NEVER"

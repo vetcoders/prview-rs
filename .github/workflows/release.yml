@@ -796,7 +796,7 @@ jobs:
 
           verify_registry_copy() {
             local json registry_checksum
-            json=$(curl -fsSL "$VERSION_URL" 2>/dev/null) || return 1
+            json=$(curl -fsSL -A "prview-release-verify (https://github.com/vetcoders/prview-rs)" "$VERSION_URL" 2>/dev/null) || return 1
             registry_checksum=$(jq -r '.version.checksum // empty' <<<"$json")
             [[ -n "$registry_checksum" ]] || return 1
             [[ "$registry_checksum" == "$EXPECTED_CHECKSUM" ]] || {
