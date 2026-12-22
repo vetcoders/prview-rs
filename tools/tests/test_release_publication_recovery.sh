@@ -91,12 +91,13 @@ esac
 EOF
 chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/curl"
 
-TARGETS='x86_64-unknown-linux-gnu aarch64-apple-darwin'
+TARGETS='x86_64-unknown-linux-gnu aarch64-apple-darwin aarch64-unknown-linux-musl'
 make_release_assets() {
   local dir=$1
   mkdir -p "$dir"
   printf linux >"$dir/prview-x86_64-unknown-linux-gnu.tar.gz"
   printf macos >"$dir/prview-aarch64-apple-darwin.tar.gz"
+  printf arm64-musl >"$dir/prview-aarch64-unknown-linux-musl.tar.gz"
   (
     cd "$dir"
     sha256sum prview-*.tar.gz >SHA256SUMS
