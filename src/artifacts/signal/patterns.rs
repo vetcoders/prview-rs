@@ -407,20 +407,24 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             // modules, even when the #[cfg(test)] line itself is outside the hunk.
             let file_is_test = is_test_file(&file.path);
             let file_is_entry_point = is_cli_entry_point(&file.path);
-            let rust_content = Path::new(&file.path)
+            let is_rs = Path::new(&file.path)
                 .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+            let rust_source = is_rs
                 .then(|| repo.file_at_commit(&diff.target_commit_id, &file.path).ok())
                 .flatten();
-            let test_lines = rust_content
+            let test_lines = rust_source
                 .as_deref()
                 .filter(|_| !file_is_test)
                 .map(build_test_line_set)
                 .unwrap_or_default();
-            let panic_lines = rust_content
+            let panic_lines = rust_source
                 .as_deref()
                 .map(rust_panic_lines)
                 .unwrap_or_default();
+            let rust_type_cast_lines = rust_source
+                .as_deref()
+                .map(super::patterns_rust::build_rust_type_cast_lines);
             let mut target_line: Option<usize> = None;
 
             for line in patch.lines() {
@@ -459,10 +463,13 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
-                    needles
-                        .iter()
-                        .any(|needle| contains_word_bounded(content, needle))
-                        .then_some(name)
+                    let matched = match (name, &rust_type_cast_lines) {
+                        ("type-cast", Some(cast_lines)) => cast_lines.contains(&line_no),
+                        _ => needles
+                            .iter()
+                            .any(|needle| contains_word_bounded(content, needle)),
+                    };
+                    matched.then_some(name)
                 });
                 // Preserve one hit per line, with unwrap first and panic second.
                 let pattern = match raw_pattern {
@@ -1690,5 +1697,72 @@ mod tests {
             .expect("console pattern entry");
         assert_eq!(console_entry["prod_count"].as_u64(), Some(1));
         assert_eq!(console_entry["test_count"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn pattern_scan_combined_rust_doc_comment_raw_cast_panic_and_cfg_test() {
+        let old = "pub fn existing() {}\n";
+        let new = r#"pub fn existing() {}
+
+/// foo as bar, well as any, ptr as *const u8, and panic!("doc")
+pub fn prod_mixed(ptr: *const i32, y: u64) -> (*const u8, u32) {
+    let safe = y as u32;
+    let raw = ptr as *const u8;
+    if safe == 0 {
+        panic!("boom");
+    }
+    (raw, safe)
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only(ptr: *mut i32) -> *mut u8 {
+        if ptr.is_null() {
+            panic!("test boom");
+        }
+        ptr as *mut u8
+    }
+}
+"#;
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[("src/combined.rs", old, new)]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change(
+                "src/combined.rs",
+                FileStatus::Modified,
+                19,
+                0,
+            )],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2), "{parsed}");
+        assert_eq!(parsed["test_hits"].as_u64(), Some(2), "{parsed}");
+        assert_eq!(parsed["total_hits"].as_u64(), Some(4), "{parsed}");
+
+        let patterns = parsed["by_pattern"].as_array().unwrap();
+        let type_cast = patterns
+            .iter()
+            .find(|entry| entry["pattern"] == "type-cast")
+            .expect("type-cast entry");
+        assert_eq!(type_cast["prod_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(type_cast["test_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(
+            type_cast["samples"][0]["context"],
+            "let raw = ptr as *const u8;"
+        );
+
+        let panic_entry = patterns
+            .iter()
+            .find(|entry| entry["pattern"] == "panic")
+            .expect("panic entry");
+        assert_eq!(panic_entry["prod_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(panic_entry["test_count"].as_u64(), Some(1), "{parsed}");
+        assert_eq!(panic_entry["samples"][0]["context"], "panic!(\"boom\");");
     }
 }

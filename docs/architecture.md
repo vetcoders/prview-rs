@@ -4721,6 +4721,18 @@ target commit and builds a set of line numbers inside test blocks, using string/
 brace counting. This correctly classifies additions inside pre-existing test modules
 even when the `#[cfg(test)]` annotation is outside the patch hunk.
 
+Lexical Rust `type-cast` scanning (`signal/patterns_rust.rs`): for `.rs` files,
+the already-loaded target-commit source is tokenized with `proc_macro2`
+(`span-locations`) to detect raw pointer casts (`as *const` / `as *mut`) strictly
+in code tokens. Line comments, doc comments (`///`, `//!`), nested block comments,
+and string/raw/byte/c-string literals are ignored automatically (so English prose
+such as `well as any` and safe casts like `as usize` never trigger `type-cast`),
+while `todo`/`FIXME`/`HACK`/`XXX` scanning in Rust comments and TypeScript
+`as any` / `as unknown as` detection remain unchanged. Malformed `.rs` files fall
+back to a single-pass stateful scanner that preserves multiline/nested block
+comment and string/raw-string state across lines and only matches `as *const` /
+`as *mut`.
+
 #### signal/public_api.rs — hybrid public API artifact writer
 
 The writer preserves the legacy top-level JSON fields while embedding the full

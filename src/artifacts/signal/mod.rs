@@ -16,6 +16,7 @@ mod env_requirements;
 pub mod ghost_refs;
 mod i18n;
 mod patterns;
+mod patterns_rust;
 pub mod public_api;
 pub mod revision_source;
 mod risk;
