@@ -27,7 +27,7 @@ env:
   # manifest unless the downloaded archives match this list exactly, so a
   # dropped matrix leg goes red instead of shipping a partial release. Keep it
   # in step with the `build` matrix below.
-  PRVIEW_RELEASE_TARGETS: "aarch64-apple-darwin x86_64-unknown-linux-gnu"
+  PRVIEW_RELEASE_TARGETS: "aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-musl"
   PRVIEW_RELEASE_SHA: ${{ github.event.client_payload.release_commit || github.sha }}
   PRVIEW_RELEASE_TAG: ${{ github.event.client_payload.release_tag || github.ref_name }}
 
@@ -182,6 +182,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          # This is an ARM64 host, not a cross-build: the smoke checks below
+          # execute the exact musl binary that is later archived.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - os: macos-latest
             target: aarch64-apple-darwin
     steps:
@@ -194,6 +198,13 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Install native ARM64 musl build prerequisites
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential binutils musl-tools
       - name: Build release binary
         env:
           # build.rs bakes this into PRVIEW_BUILD_SOURCE_SHA. Without it the
@@ -203,6 +214,11 @@ jobs:
           # metadata. The workflow's general tag/ref also exists during branch
           # dry runs and cargo package, where it is not an attested build input.
           PRVIEW_GENERATOR_RELEASE_TAG: ${{ github.event_name == 'repository_dispatch' && env.PRVIEW_RELEASE_TAG || '' }}
+          # Do not let Cargo discover the host glibc compiler: this artifact is
+          # a static musl executable and its C dependencies (vendored libgit2)
+          # must use the native musl wrapper too.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Strip binary
         shell: bash
@@ -215,7 +231,7 @@ jobs:
             strip "$BIN"
           fi
 
-      - name: Assert embedded provenance
+      - name: Native smoke and assert embedded provenance
         shell: bash
         env:
           EXPECTED_SHA: ${{ env.PRVIEW_RELEASE_SHA }}
@@ -238,6 +254,34 @@ jobs:
           fi
 
           echo "provenance ok: ${ACTUAL_VERSION} built from ${ACTUAL_SHA}"
+
+      - name: Assert ARM64 musl binary is statically linked
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN="target/${{ matrix.target }}/release/prview"
+          file "$BIN"
+          if ! readelf -h "$BIN" | grep -q 'Machine:.*AArch64'; then
+            echo "::error::${BIN} is not an AArch64 ELF executable"
+            exit 1
+          fi
+
+          # `file` can describe a valid static PIE as `static-pie linked`, so
+          # its output above is diagnostic. The ELF program and dynamic tables
+          # are the portability contract: no interpreter and no NEEDED entries.
+          if readelf -l "$BIN" | grep -q 'Requesting program interpreter'; then
+            echo "::error::${BIN} has an ELF program interpreter"
+            exit 1
+          fi
+          readelf -d "$BIN"
+          if readelf -d "$BIN" | grep -q '(NEEDED)'; then
+            echo "::error::${BIN} has dynamic ELF dependencies"
+            exit 1
+          fi
+
+          echo "static musl link ok: AArch64 with no ELF interpreter or NEEDED entries"
 
       - name: Assert binary is self-contained
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -807,6 +851,8 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - os: macos-latest
             target: aarch64-apple-darwin
     steps:

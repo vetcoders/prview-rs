@@ -586,7 +586,14 @@ pub fn write_breaking_changes_with_api(
 
     if !js_ts_findings.is_empty() {
         md.push_str("## JavaScript / TypeScript legacy diff signal\n\n");
-        md.push_str(&format_breaking_changes(js_ts_findings));
+        // `format_breaking_changes` is also the standalone legacy document
+        // renderer, so its first line is an H1. This API-backed document
+        // already owns that title; append only the legacy sections here.
+        let legacy_md = format_breaking_changes(js_ts_findings);
+        let legacy_sections = legacy_md
+            .strip_prefix("# Breaking Changes (auto-detected)\n\n")
+            .unwrap_or(&legacy_md);
+        md.push_str(legacy_sections);
     }
     fs::write(dir.join("BREAKING_CHANGES.md"), md)?;
     Ok(())
