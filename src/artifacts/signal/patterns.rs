@@ -1,11 +1,16 @@
 //! Pattern scan — detect risky patterns in added lines.
 
-use super::common::parse_patch_new_start;
+use super::common::{is_js_ts_path, parse_patch_new_start};
 use crate::git::{Diff, Repository};
 use crate::owned_output::fs;
 use crate::regression::tests::is_test_file;
 use crate::rust_source::SourceScanner;
 use anyhow::Result;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Argument, CallExpression, CatchClause, ChainElement, Expression, Statement};
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -370,6 +375,132 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
     test_lines
 }
 
+/// Fast byte-offset to 1-indexed Git diff line lookup (`\n`-delimited).
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    fn line_of(&self, byte_offset: u32) -> usize {
+        let offset = byte_offset as usize;
+        self.line_starts.partition_point(|&start| start <= offset)
+    }
+}
+
+fn js_ts_source_type(path: &str) -> SourceType {
+    let lower = path.to_ascii_lowercase();
+    match SourceType::from_path(&lower) {
+        Ok(source_type) if source_type.is_javascript() => source_type.with_jsx(true),
+        Ok(source_type) => source_type,
+        Err(_) => SourceType::tsx(),
+    }
+}
+
+fn statements_are_empty(statements: &[Statement<'_>]) -> bool {
+    statements.iter().all(|stmt| match stmt {
+        Statement::EmptyStatement(_) => true,
+        Statement::BlockStatement(block) => statements_are_empty(&block.body),
+        _ => false,
+    })
+}
+
+fn callee_catch_property_start(expr: &Expression<'_>) -> Option<u32> {
+    match expr.without_parentheses() {
+        Expression::StaticMemberExpression(member) if member.property.name == "catch" => {
+            Some(member.property.span.start)
+        }
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) if member.property.name == "catch" => {
+                Some(member.property.span.start)
+            }
+            ChainElement::TSNonNullExpression(non_null) => {
+                callee_catch_property_start(&non_null.expression)
+            }
+            _ => None,
+        },
+        Expression::TSNonNullExpression(non_null) => {
+            callee_catch_property_start(&non_null.expression)
+        }
+        _ => None,
+    }
+}
+
+fn is_empty_promise_catch_argument(arg: &Argument<'_>) -> bool {
+    let Some(expr) = arg.as_expression() else {
+        return false;
+    };
+    match expr.without_parentheses() {
+        Expression::ArrowFunctionExpression(arrow) => {
+            !arrow.expression
+                && arrow.body.directives.is_empty()
+                && statements_are_empty(&arrow.body.statements)
+        }
+        Expression::FunctionExpression(func) => func.body.as_ref().is_some_and(|body| {
+            body.directives.is_empty() && statements_are_empty(&body.statements)
+        }),
+        _ => false,
+    }
+}
+
+struct BareCatchVisitor {
+    lines: LineIndex,
+    bare_lines: HashSet<usize>,
+}
+
+impl<'a> Visit<'a> for BareCatchVisitor {
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        if statements_are_empty(&it.body.body) {
+            self.bare_lines.insert(self.lines.line_of(it.span.start));
+        }
+        walk::walk_catch_clause(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if it.arguments.len() == 1
+            && let Some(catch_start) = callee_catch_property_start(&it.callee)
+            && is_empty_promise_catch_argument(&it.arguments[0])
+        {
+            self.bare_lines.insert(self.lines.line_of(catch_start));
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+/// Build the set of 1-indexed line numbers where a JS/TS file contains a true
+/// bare (empty) catch handler using `oxc_parser` AST analysis:
+///
+/// 1. `try { ... } catch { ... }` with an empty block body
+/// 2. `try { ... } catch (param) { ... }` with an empty block body
+/// 3. `.catch(<arrow-or-function-with-empty-block>)`
+///
+/// Returns `None` if `oxc_parser` panics so the caller falls back to
+/// word-bounded needle matching.
+fn build_js_ts_bare_catch_lines(path: &str, content: &str) -> Option<HashSet<usize>> {
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(path);
+    let ret = Parser::new(&allocator, content, source_type).parse();
+    if ret.panicked {
+        return None;
+    }
+
+    let mut visitor = BareCatchVisitor {
+        lines: LineIndex::new(content),
+        bare_lines: HashSet::new(),
+    };
+    visitor.visit_program(&ret.program);
+    Some(visitor.bare_lines)
+}
+
 /// Scan diff patches for risky patterns in added lines.
 /// Returns hits grouped by pattern type.
 pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> Result<()> {
@@ -425,6 +556,13 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             let rust_type_cast_lines = rust_source
                 .as_deref()
                 .map(super::patterns_rust::build_rust_type_cast_lines);
+            let js_ts_bare_catch_lines = if is_js_ts_path(&file.path) {
+                repo.file_at_commit(&diff.target_commit_id, &file.path)
+                    .ok()
+                    .and_then(|content| build_js_ts_bare_catch_lines(&file.path, &content))
+            } else {
+                None
+            };
             let mut target_line: Option<usize> = None;
 
             for line in patch.lines() {
@@ -463,8 +601,9 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
-                    let matched = match (name, &rust_type_cast_lines) {
-                        ("type-cast", Some(cast_lines)) => cast_lines.contains(&line_no),
+                    let matched = match (name, &js_ts_bare_catch_lines, &rust_type_cast_lines) {
+                        ("bare-catch", Some(bare_lines), _) => bare_lines.contains(&line_no),
+                        ("type-cast", _, Some(cast_lines)) => cast_lines.contains(&line_no),
                         _ => needles
                             .iter()
                             .any(|needle| contains_word_bounded(content, needle)),
@@ -1764,5 +1903,510 @@ mod tests {
         assert_eq!(panic_entry["prod_count"].as_u64(), Some(1), "{parsed}");
         assert_eq!(panic_entry["test_count"].as_u64(), Some(1), "{parsed}");
         assert_eq!(panic_entry["samples"][0]["context"], "panic!(\"boom\");");
+    }
+
+    // ── JS/TS token-aware bare-catch detection ────────────────────────
+
+    fn run_pattern_scan_with_review_summary(
+        files: &[(&str, &str, &str)],
+    ) -> (Option<serde_json::Value>, String) {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(files);
+        let out = TempDir::new().unwrap();
+        let context_dir = out.path().join("30_context");
+        fs::create_dir_all(&context_dir).unwrap();
+        let changes: Vec<_> = files
+            .iter()
+            .map(|(path, _, _)| mock_file_change(path, FileStatus::Modified, 1, 0))
+            .collect();
+        let diff = make_diff_with_ids(base_id, target_id, changes);
+
+        generate_pattern_scan(&context_dir, &[diff], &repo).unwrap();
+        crate::artifacts::review_html::generate_review_summary(out.path(), &[]).unwrap();
+
+        let scan_path = context_dir.join("PATTERN_SCAN.json");
+        let scan_json = if scan_path.exists() {
+            Some(serde_json::from_str(&fs::read_to_string(&scan_path).unwrap()).unwrap())
+        } else {
+            None
+        };
+        let summary_md = fs::read_to_string(out.path().join("REVIEW_SUMMARY.md")).unwrap();
+        (scan_json, summary_md)
+    }
+
+    #[test]
+    fn pattern_scan_ts_handled_optional_catch_vista_next_62_reproducer() {
+        let old = "export function ProfilePanel() { return null; }\n";
+        let new = r#"const PROFILE_LOAD_ERROR = "Could not load profile";
+export function ProfilePanel({ setSnapshot }: { setSnapshot: (s: unknown) => void }) {
+  let error: string | null = null;
+  async function load() {
+    try {
+      await fetch("/api/profile");
+    } catch {
+      setSnapshot({ status: "error", error: "Profile request failed" });
+    }
+    try {
+      await fetch("/api/prefs");
+    } catch {
+      error = PROFILE_LOAD_ERROR;
+    }
+  }
+  void load;
+  return error ? <div role="alert">{error}</div> : <section>OK</section>;
+}
+"#;
+        let (scan_json, summary_md) =
+            run_pattern_scan_with_review_summary(&[("src/ProfilePanel.tsx", old, new)]);
+
+        assert!(
+            scan_json.is_none(),
+            "handled optional catch binding must not produce PATTERN_SCAN.json, got: {scan_json:?}"
+        );
+        assert!(
+            !summary_md.contains("30_context/PATTERN_SCAN.json"),
+            "REVIEW_SUMMARY.md must not list 30_context/PATTERN_SCAN.json when no bare-catch exists:\n{summary_md}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_empty_bare_catch_variants_hit_json_and_review_summary() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run() {
+  try { a(); } catch {}
+  try { b(); } catch{}
+  try { c(); } catch {
+  }
+  try { d(); } catch { ; }
+  try { e(); } catch { /* comment */ }
+  try { f(); } catch {
+    // ignore
+  }
+  try { g(); } catch { ; { ; } }
+}
+"#;
+        let (scan_json, summary_md) =
+            run_pattern_scan_with_review_summary(&[("src/EmptyCatches.tsx", old, new)]);
+
+        let parsed = scan_json.expect("PATTERN_SCAN.json must be produced for empty catches");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(7));
+        assert_eq!(parsed["test_hits"].as_u64(), Some(0));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(7));
+        assert_eq!(entry["test_count"].as_u64(), Some(0));
+        assert!(
+            summary_md.contains("- `30_context/PATTERN_SCAN.json` — pattern scan"),
+            "REVIEW_SUMMARY.md must list PATTERN_SCAN.json on real bare-catch:\n{summary_md}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_rethrow_catch_not_flagged_in_json_or_review_summary() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run() {
+  try {
+    stepOne();
+  } catch {
+    throw new Error("wrapped");
+  }
+  try {
+    stepTwo();
+  } catch (err) {
+    throw err;
+  }
+}
+"#;
+        let (scan_json, summary_md) =
+            run_pattern_scan_with_review_summary(&[("src/Rethrow.tsx", old, new)]);
+
+        assert!(
+            scan_json.is_none(),
+            "rethrowing catch blocks must not trigger bare-catch, got: {scan_json:?}"
+        );
+        assert!(
+            !summary_md.contains("30_context/PATTERN_SCAN.json"),
+            "REVIEW_SUMMARY.md must not list PATTERN_SCAN.json for rethrowing catches:\n{summary_md}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_parameterized_catch_empty_vs_handled() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(setError: (e: unknown) => void) {
+  try { a(); } catch (e) {}
+  try { b(); } catch (_e: unknown) { /* noop */ }
+  try { c(); } catch ({ message }: Error) { ; }
+  try { d(); } catch (e) { setError(e); }
+  try { f(); } catch (err: Error | null) { { setError(err); } }
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/ParamCatch.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("PATTERN_SCAN.json must exist for empty parameterized catches");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(3));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn pattern_scan_ts_promise_dot_catch_empty_vs_handled() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(p: Promise<void>, setError: (s: string) => void, handle: (e: unknown) => void) {
+  p.catch(() => {});
+  p.catch(() => { /* ignore */ });
+  p.catch((e) => {});
+  p.catch(e => { ; });
+  p.catch(function () {});
+  p.catch(async (_e: unknown): Promise<void> => {});
+  p?.catch(() => {});
+  p.catch(() => setError("x"));
+  p.catch(() => { setError("x"); });
+  p.catch(() => null);
+  p.catch(() => ({}));
+  p.catch(handle);
+}
+"#;
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/Promises.ts", old, new)]);
+
+        let parsed = scan_json.expect("PATTERN_SCAN.json must exist for empty .catch handlers");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(7));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(7));
+    }
+
+    #[test]
+    fn pattern_scan_ts_catch_body_outside_diff_hunk_uses_full_target_file() {
+        let old_handled = r#"export async function load(setError: (m: string) => void) {
+  try {
+    await fetch("/api");
+  } catch (e) {
+    // comment line 1
+    // comment line 2
+    // comment line 3
+    // comment line 4
+    // comment line 5
+    setError("failed");
+  }
+}
+"#;
+        let new_handled = old_handled.replace("} catch (e) {", "} catch {");
+        let (handled_scan, _) = run_pattern_scan_with_review_summary(&[(
+            "src/LongCatch.ts",
+            old_handled,
+            &new_handled,
+        )]);
+        assert!(
+            handled_scan.is_none(),
+            "handled catch whose statement sits outside diff hunk must not be flagged: {handled_scan:?}"
+        );
+
+        let old_empty = r#"export async function load() {
+  try {
+    await fetch("/api");
+  } catch (e) {
+    // comment line 1
+    // comment line 2
+    // comment line 3
+    // comment line 4
+    // comment line 5
+  }
+}
+"#;
+        let new_empty = old_empty.replace("} catch (e) {", "} catch {");
+        let (empty_scan, _) = run_pattern_scan_with_review_summary(&[(
+            "src/LongEmptyCatch.ts",
+            old_empty,
+            &new_empty,
+        )]);
+        let parsed =
+            empty_scan.expect("empty catch whose closing brace sits outside hunk must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_tsx_apostrophe_jsx_strings_comments_regex_then_real_empty_catch() {
+        let old = "export function View() { return <div />; }\n";
+        let new = r#"export function View() {
+  const s1 = "try { x(); } catch {}";
+  const s2 = 'catch {}';
+  // try { x(); } catch {}
+  /*
+    try { x(); } catch {}
+  */
+  const tpl = `try { x(); } catch {} ${"ok"}`;
+  const re = /catch {}/g;
+  class Fake {
+    try() {}
+    catch() {}
+  }
+  const obj = { catch: {} };
+  const el = (
+    <div>
+      <p>Couldn't load</p>
+      <span>{1}/{2}</span>
+    </div>
+  );
+  try { x(); } catch {}
+  return { s1, s2, tpl, re, Fake, obj, el };
+}
+"#;
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/View.tsx", old, new)]);
+
+        let parsed =
+            scan_json.expect("real empty catch after TSX/string/comment/regex noise must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_tsx_empty_catch_in_test_file_classified_as_test_only() {
+        let old = "export {};\n";
+        let new = "export function check() {\n  try { x(); } catch {}\n}\n";
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/Foo.test.tsx", old, new)]);
+
+        let parsed = scan_json.expect("PATTERN_SCAN.json must record test-only bare-catch");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(0));
+        assert_eq!(parsed["test_hits"].as_u64(), Some(1));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(0));
+        assert_eq!(entry["test_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_ps1_keeps_legacy_word_bounded_bare_catch_behavior() {
+        // Backlog #96 boundary: PowerShell files must NOT route through the JS/TS parser.
+        let old = "Write-Output 'start'\n";
+        let new = "try {\n  Invoke-Step\n} catch {\n  Write-Error 'failed'\n}\n";
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("scripts/deploy.ps1", old, new)]);
+
+        let parsed = scan_json.expect(".ps1 must keep pre-change word-bounded bare-catch matching");
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry for .ps1");
+        assert_eq!(entry["prod_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_py_keeps_legacy_behavior_without_regression() {
+        let old = "def run():\n    pass\n";
+        let new =
+            "def run():\n    try:\n        work()\n    except ValueError:\n        recover()\n";
+        let (clean_scan, _) = run_pattern_scan_with_review_summary(&[("app/worker.py", old, new)]);
+        assert!(clean_scan.is_none());
+
+        let new_with_needle = "def run():\n    # catch {\n    pass\n";
+        let (legacy_scan, _) =
+            run_pattern_scan_with_review_summary(&[("app/worker.py", old, new_with_needle)]);
+        let parsed = legacy_scan.expect(".py must keep legacy word-bounded matching");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn pattern_scan_tsx_three_variant_comparison_json_and_review_summary() {
+        let base = "export function Demo() { return null; }\n";
+
+        let variant_handled = r#"const PROFILE_LOAD_ERROR = "Could not load profile";
+export function Demo({ setSnapshot }: { setSnapshot: (v: unknown) => void }) {
+  let error: string | null = null;
+  async function load() {
+    try { await fetch("/a"); } catch { setSnapshot({ ok: false, error: "failed" }); }
+    try { await fetch("/b"); } catch { error = PROFILE_LOAD_ERROR; }
+  }
+  void load;
+  return error ? <div role="alert">{error}</div> : <div />;
+}
+"#;
+        let variant_empty = r#"export function Demo() {
+  try { runA(); } catch {}
+  try { runB(); } catch {
+    // ignore
+  }
+  return <div />;
+}
+"#;
+        let variant_rethrow = r#"export function Demo() {
+  try { runA(); } catch { throw new Error("wrapped"); }
+  try { runB(); } catch (err) { throw err; }
+  return <div />;
+}
+"#;
+
+        let (handled_json, handled_md) =
+            run_pattern_scan_with_review_summary(&[("src/Demo.tsx", base, variant_handled)]);
+        let (empty_json, empty_md) =
+            run_pattern_scan_with_review_summary(&[("src/Demo.tsx", base, variant_empty)]);
+        let (rethrow_json, rethrow_md) =
+            run_pattern_scan_with_review_summary(&[("src/Demo.tsx", base, variant_rethrow)]);
+
+        assert!(handled_json.is_none());
+        assert!(!handled_md.contains("30_context/PATTERN_SCAN.json"));
+
+        let empty_parsed = empty_json
+            .as_ref()
+            .expect("empty variant must emit PATTERN_SCAN.json");
+        assert_eq!(empty_parsed["prod_hits"].as_u64(), Some(2));
+        assert!(empty_md.contains("- `30_context/PATTERN_SCAN.json` — pattern scan"));
+
+        assert!(rethrow_json.is_none());
+        assert!(!rethrow_md.contains("30_context/PATTERN_SCAN.json"));
+
+        println!(
+            "TSX_3_VARIANT_COMPARISON:\n\
+             - variant_1_handled_optional_catch: pattern_scan_json={}, review_summary_lists_pattern_scan={}\n\
+             - variant_2_empty_bare_catch: pattern_scan_json=present(prod_hits={}, bare_catch_prod_count={}), review_summary_lists_pattern_scan={}\n\
+             - variant_3_rethrow_catch: pattern_scan_json={}, review_summary_lists_pattern_scan={}",
+            if handled_json.is_some() {
+                "present"
+            } else {
+                "absent"
+            },
+            handled_md.contains("30_context/PATTERN_SCAN.json"),
+            empty_parsed["prod_hits"],
+            empty_parsed["by_pattern"][0]["prod_count"],
+            empty_md.contains("30_context/PATTERN_SCAN.json"),
+            if rethrow_json.is_some() {
+                "present"
+            } else {
+                "absent"
+            },
+            rethrow_md.contains("30_context/PATTERN_SCAN.json"),
+        );
+    }
+
+    #[test]
+    fn pattern_scan_tsx_backtick_and_same_line_apostrophe_in_jsx_still_detect_bare_catch() {
+        let old = "export function Help() { return null; }\n";
+        let new = r#"export function Help() {
+  const hint = <p>Press the ` key</p>;
+  try { work(); } catch {}
+  return hint;
+}
+
+export function View() { try { return <p>Couldn't load</p>; } catch {} }
+"#;
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/Help.tsx", old, new)]);
+
+        let parsed =
+            scan_json.expect("bare catches after JSX backtick and same-line apostrophe must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn pattern_scan_ts_regex_after_if_condition_and_of_division_keep_ast_sync() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(ready: boolean, value: string) {
+  try { if (ready) /}/.test(value); } catch {}
+  const of = 1;
+  const n = of / 2;
+  void n;
+  try { work(); } catch {} // comment
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/RegexAndDiv.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("both bare catches must be detected without regex/division desync");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(2));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn pattern_scan_ts_unicode_line_separators_in_line_comment_execute_handler() {
+        let old = "export function run() {}\n";
+        let new = "export function run(handle: (e: unknown) => void) {\n\
+  try {\n\
+    first();\n\
+  } catch (e) {\n\
+    // ignored\u{2028}handle(e);\n\
+  }\n\
+  try {\n\
+    second();\n\
+  } catch (e) {\n\
+    // ignored\u{2029}handle(e);\n\
+  }\n\
+}\n";
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/LineSeparators.ts", old, new)]);
+
+        assert!(
+            scan_json.is_none(),
+            "U+2028/U+2029 terminate JS `//` comments so `handle(e);` executes and catch is NOT empty: {scan_json:?}"
+        );
+    }
+
+    #[test]
+    fn pattern_scan_ts_complex_return_types_generic_catch_and_utf8_polish_chars() {
+        let old = "export function run() {}\n";
+        let new = r#"export function run(p: Promise<void>) {
+  // Polski komentarz z diakrytykami: ąęćłńóśźż ĄĘĆŁŃÓŚŹŻ
+  const etykieta = "Błąd ładowania: ąęćłńóśźż";
+  void etykieta;
+  p.catch((): Promise<() => void> | void => {});
+  p.catch(function (): {} | void {});
+  p.catch<void>(() => {});
+  try {
+    zapisz("żółć");
+  } catch {}
+}
+"#;
+        let (scan_json, _) =
+            run_pattern_scan_with_review_summary(&[("src/ComplexTypes.ts", old, new)]);
+
+        let parsed =
+            scan_json.expect("all 4 empty catches with complex TS types and UTF-8 must hit");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(4));
+        let entry = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["pattern"] == "bare-catch")
+            .expect("bare-catch entry");
+        assert_eq!(entry["prod_count"].as_u64(), Some(4));
     }
 }

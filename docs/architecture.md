@@ -4733,6 +4733,18 @@ back to a single-pass stateful scanner that preserves multiline/nested block
 comment and string/raw-string state across lines and only matches `as *const` /
 `as *mut`.
 
+JS/TS `bare-catch` AST-aware analysis: for JavaScript and TypeScript files
+(`is_js_ts_path`), reads the complete file at the target commit once per file and parses
+it with `oxc_parser` (`SourceType::from_path`, with JSX enabled for `.js`/`.jsx`/`.tsx`)
+to distinguish genuinely empty swallowed catches from handled exception blocks before
+recording `bare-catch` hits. An `oxc_ast_visit` visitor flags only empty blocks (only
+`EmptyStatement` or nested empty `BlockStatement` nodes) on `CatchClause` (optional catch
+binding and parameterized catch) and single-argument Promise `.catch(...)` / `?.catch(...)`
+arrow or function expression callbacks, while leaving non-empty handlers (state updates,
+rethrows, expression bodies) unflagged. Non-JS/TS files (such as `.ps1` and `.py`) stay on
+the existing word-bounded needle path, and unreadable target revisions or parser panics
+fall back safely to word-bounded matching.
+
 #### signal/public_api.rs — hybrid public API artifact writer
 
 The writer preserves the legacy top-level JSON fields while embedding the full
