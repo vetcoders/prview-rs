@@ -56,7 +56,7 @@ Then:
    if `main` changed in the final race window.
 6. Watch **Tag Merged Release PR**, then the separately dispatched **Release**
    run. The final jobs
-   cold-install both public artifacts and verify version, source SHA, checksum,
+   cold-install all three public artifacts and verify version, source SHA, checksum,
    GitHub provenance, macOS signature/notarization, and the crates.io version.
 
 `make release-plan` prints the short form. `make version TYPE=patch` remains
@@ -111,8 +111,9 @@ For a validated tag on `main`, `.github/workflows/release.yml`:
 1. verifies the tag resolves to the event commit, that commit is on `main`,
    and Cargo/changelog versions match;
 2. fails if any signing/notarization secret is missing;
-3. builds the two documented targets with the exact source SHA embedded;
-4. proves the Linux binary is self-contained;
+3. builds the three documented targets with the exact source SHA embedded;
+4. builds and smoke-tests the ARM64 musl binary on a native ARM64 runner, then
+   proves it has no ELF interpreter or dynamic dependencies;
 5. signs the macOS binary with Team ID `MW223P3NPX`, re-runs the hardened
    binary, notarizes it, requires Gatekeeper
    `source=Notarized Developer ID`, and proves the archived code directory

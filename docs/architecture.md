@@ -4721,6 +4721,18 @@ target commit and builds a set of line numbers inside test blocks, using string/
 brace counting. This correctly classifies additions inside pre-existing test modules
 even when the `#[cfg(test)]` annotation is outside the patch hunk.
 
+Lexical Rust `type-cast` scanning (`signal/patterns_rust.rs`): for `.rs` files,
+the already-loaded target-commit source is tokenized with `proc_macro2`
+(`span-locations`) to detect raw pointer casts (`as *const` / `as *mut`) strictly
+in code tokens. Line comments, doc comments (`///`, `//!`), nested block comments,
+and string/raw/byte/c-string literals are ignored automatically (so English prose
+such as `well as any` and safe casts like `as usize` never trigger `type-cast`),
+while `todo`/`FIXME`/`HACK`/`XXX` scanning in Rust comments and TypeScript
+`as any` / `as unknown as` detection remain unchanged. Malformed `.rs` files fall
+back to a single-pass stateful scanner that preserves multiline/nested block
+comment and string/raw-string state across lines and only matches `as *const` /
+`as *mut`.
+
 JS/TS `bare-catch` AST-aware analysis: for JavaScript and TypeScript files
 (`is_js_ts_path`), reads the complete file at the target commit once per file and parses
 it with `oxc_parser` (`SourceType::from_path`, with JSX enabled for `.js`/`.jsx`/`.tsx`)
@@ -5270,6 +5282,10 @@ effective roots and descendant links for late redirects before tool commands.
 output separately. Its `path_encoding: utf8_lossy_display` marks these strings
 as display paths, including on Unix paths containing non-UTF-8 bytes. It
 explicitly reports `host_write_confinement: false`.
+The live pack preserves those local operational locators. The ZIP is a portable
+projection: it replaces them with non-resolvable roles (`path_encoding:
+portable_roles`) and rewrites its own manifest for the projected bytes; source
+and diff evidence are not rewritten.
 This is separation of Git ownership and ordinary execution paths, not OS access
 control: arbitrary tests/plugins may still address absolute host paths. Default
 host home/tool caches and target-owned external links are not made into a sandbox

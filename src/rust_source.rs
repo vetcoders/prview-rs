@@ -33,6 +33,12 @@ impl SourceScanner {
         scan(line, &mut self.state, Literals::Drop)
     }
 
+    /// Hide literal contents while retaining a marker for each literal fragment.
+    /// Block comments leave a space so identifiers on either side stay separate.
+    pub(crate) fn code_for_tokens<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
+        scan(line, &mut self.state, Literals::Mask)
+    }
+
     /// The same, with string and char literals kept verbatim.
     ///
     /// For callers that compare source rather than count delimiters. Dropping a
@@ -87,20 +93,22 @@ impl SourceScanner {
 enum Literals {
     /// Emit nothing for a literal: it is text, and its delimiters are not syntax.
     Drop,
+    /// Emit an opaque, non-whitespace marker in place of each literal fragment.
+    Mask,
     /// Emit the literal verbatim, opening and closing delimiters included.
     Keep,
     /// The same, and drop whitespace everywhere else.
     ///
-    /// The only mode that changes what is emitted for NON-literal code, and it
-    /// changes only spacing. It exists so a caller normalizing formatting cannot
-    /// reach inside a value while doing it.
+    /// This changes only spacing outside literal values.
     KeepDense,
 }
 
 impl Literals {
     fn emit(self, out: &mut String, literal: &str) {
-        if matches!(self, Literals::Keep | Literals::KeepDense) {
-            out.push_str(literal);
+        match self {
+            Literals::Drop => {}
+            Literals::Mask => out.push('"'),
+            Literals::Keep | Literals::KeepDense => out.push_str(literal),
         }
     }
 
@@ -225,6 +233,9 @@ fn scan<'a>(line: &'a str, state: &mut ScanState, literals: Literals) -> Cow<'a,
             // The rest of the line is a `//` comment: nothing after it is code.
             b'/' if bytes.get(i + 1) == Some(&b'/') => return Cow::Owned(out),
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                if matches!(literals, Literals::Mask) {
+                    out.push(' ');
+                }
                 state.block_comment_depth += 1;
                 i += 2;
             }
@@ -644,5 +655,60 @@ mod tests {
             scanner.code_only("pub struct Config {"),
             "pub struct Config {"
         );
+    }
+
+    #[test]
+    fn code_for_tokens_masks_literals_and_comments_without_gluing_tokens() {
+        let mut scanner = SourceScanner::default();
+        // Block comments leave a separating space so identifiers on either side
+        // never fuse into a false token (`pa/**/nic!()` -> `pa nic!()`).
+        assert_eq!(scanner.code_for_tokens("pa/**/nic!();"), "pa nic!();");
+        assert_eq!(
+            scanner.code_for_tokens("a/* outer /* inner */ tail */b"),
+            "a b"
+        );
+        // Line comments are dropped while preceding code tokens remain intact.
+        assert_eq!(
+            scanner.code_for_tokens("let x = 1; // panic!(\"comment\")"),
+            "let x = 1; "
+        );
+        // Normal strings, raw strings, and char literals are replaced by an
+        // opaque `"` marker so contents are hidden and adjacent tokens stay split.
+        assert_eq!(
+            scanner.code_for_tokens("panic \"between\" !();"),
+            "panic \" !();"
+        );
+        assert_eq!(
+            scanner.code_for_tokens("let s = r#\"panic!(\"raw\")\"#; let c = '!';"),
+            "let s = \"; let c = \";"
+        );
+        // Lifetimes are not char literals and survive untouched.
+        assert_eq!(
+            scanner.code_for_tokens("fn f<'a>(x: &'a str) { panic!(\"boom\"); }"),
+            "fn f<'a>(x: &'a str) { panic!(\"); }"
+        );
+    }
+
+    #[test]
+    fn code_for_tokens_preserves_line_numbers_across_multiline_constructs() {
+        let source = "\
+let a = \"line 1 panic!()
+still inside string panic!()
+\"; /* start comment
+panic!() inside block comment
+*/ panic!(\"real\");
+";
+        let mut scanner = SourceScanner::default();
+        let masked_lines: Vec<String> = source
+            .lines()
+            .map(|line| scanner.code_for_tokens(line).into_owned())
+            .collect();
+
+        assert_eq!(masked_lines.len(), 5);
+        assert_eq!(masked_lines[0], "let a = \"");
+        assert_eq!(masked_lines[1], "\"");
+        assert_eq!(masked_lines[2], "\";  ");
+        assert_eq!(masked_lines[3], "");
+        assert_eq!(masked_lines[4], " panic!(\");");
     }
 }
