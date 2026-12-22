@@ -2,7 +2,7 @@
 
 use super::api_delta::{ApiArtifactView, ApiDeltaConfidence, ApiDeltaKind};
 use super::common::{
-    LegacyPatchHeader, LegacyPatchSides, is_js_ts_export_line, is_public_api_candidate,
+    JsTsExport, LegacyPatchHeader, LegacyPatchSides, is_js_ts_export_line, is_public_api_candidate,
     js_ts_added_simple_optional_trailing_parameter, js_ts_export, js_ts_export_is_nested,
     js_ts_patch_sections,
 };
@@ -925,6 +925,20 @@ fn pair_js_ts_exports(
     let added_ids: Vec<_> = added.iter().map(identity).collect();
     let mut removed_paired = vec![false; removed.len()];
     let mut added_used = vec![false; added.len()];
+    let has_multiple_declarations = |target_file: &str, target_export: &JsTsExport| {
+        let count_matching = |ids: &[Option<(String, JsTsExport)>]| {
+            ids.iter()
+                .filter(|id| {
+                    id.as_ref().is_some_and(|(file, export)| {
+                        file == target_file
+                            && export.name == target_export.name
+                            && export.type_only == target_export.type_only
+                    })
+                })
+                .count()
+        };
+        count_matching(&removed_ids) > 1 || count_matching(&added_ids) > 1
+    };
 
     for require_equal_contract in [true, false] {
         for (r_index, r_id) in removed_ids.iter().enumerate() {
@@ -946,10 +960,11 @@ fn pair_js_ts_exports(
             removed_paired[r_index] = true;
             added_used[a_index] = true;
             if !require_equal_contract
-                && !js_ts_added_simple_optional_trailing_parameter(
-                    &removed[r_index].1,
-                    &added[a_index].1,
-                )
+                && (has_multiple_declarations(r_file, r_export)
+                    || !js_ts_added_simple_optional_trailing_parameter(
+                        &removed[r_index].1,
+                        &added[a_index].1,
+                    ))
             {
                 findings.push(BreakingFinding {
                     file: r_file.clone(),
@@ -4956,5 +4971,113 @@ mod api_surface_corpus_tests {
                 mapping.cell
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ts_overload_breaking_tests {
+    use super::{BreakingKind, analyze_js_ts_breaking_changes};
+
+    #[test]
+    fn typescript_overload_optional_trailing_parameter_reports_changed_signature() {
+        let overload_patch = "diff --git a/src/index.ts b/src/index.ts\n\
+--- a/src/index.ts\n\
++++ b/src/index.ts\n\
+@@ -1,5 +1,5 @@\n\
+-export function f(value: string): string;\n\
++export function f(value: string, extra?: number): string;\n\
+ export function f(value: string, extra: number): number;\n\
+ export function f(value: string, extra?: number): string | number {\n\
+   return extra ?? value;\n\
+ }\n";
+
+        let findings = analyze_js_ts_breaking_changes(&[overload_patch.to_owned()]);
+        assert!(
+            findings.iter().any(|finding| matches!(
+                &finding.kind,
+                BreakingKind::ChangedSignature { before, after }
+                    if before == "export function f(value: string): string;"
+                        && after == "export function f(value: string, extra?: number): string;"
+            )),
+            "adding an optional trailing parameter to an overload must report ChangedSignature: {findings:#?}"
+        );
+
+        let asi_overload_patch = "diff --git a/src/index.ts b/src/index.ts\n\
+--- a/src/index.ts\n\
++++ b/src/index.ts\n\
+@@ -1,5 +1,5 @@\n\
+-export function f(value: string): string\n\
++export function f(value: string, extra?: number): string\n\
+ export function f(value: string, extra: number): number\n\
+ export function f(value: string, extra?: number): string | number {\n\
+   return extra ?? value;\n\
+ }\n";
+        assert!(
+            analyze_js_ts_breaking_changes(&[asi_overload_patch.to_owned()])
+                .iter()
+                .any(|finding| matches!(finding.kind, BreakingKind::ChangedSignature { .. })),
+            "ASI overload signature must also report ChangedSignature"
+        );
+
+        let object_return_overload_patch = "diff --git a/src/index.ts b/src/index.ts\n\
+--- a/src/index.ts\n\
++++ b/src/index.ts\n\
+@@ -1,3 +1,3 @@\n\
+-export function f(value: string): { ok: true };\n\
++export function f(value: string, extra?: number): { ok: true };\n\
+ export function f(value: string, extra: number): { ok: false };\n";
+        assert!(
+            analyze_js_ts_breaking_changes(&[object_return_overload_patch.to_owned()])
+                .iter()
+                .any(|finding| matches!(finding.kind, BreakingKind::ChangedSignature { .. })),
+            "overload with object-literal return type must not be mistaken for a bodyful function"
+        );
+
+        let ambient_patch = "diff --git a/src/index.ts b/src/index.ts\n\
+--- a/src/index.ts\n\
++++ b/src/index.ts\n\
+@@ -1,2 +1,2 @@\n\
+-export declare function f(value: string): string;\n\
++export declare function f(value: string, extra?: number): string;\n\
+ export declare function f(value: string, extra: number): number;\n";
+        assert!(
+            analyze_js_ts_breaking_changes(&[ambient_patch.to_owned()])
+                .iter()
+                .any(|finding| matches!(finding.kind, BreakingKind::ChangedSignature { .. })),
+            "ambient declare function signature must report ChangedSignature"
+        );
+
+        let multi_decl_impl_patch = "diff --git a/src/index.ts b/src/index.ts\n\
+--- a/src/index.ts\n\
++++ b/src/index.ts\n\
+@@ -1,4 +1,4 @@\n\
+-export function f(value: string): string;\n\
++export function f(value: string): string;\n\
+-export function f(value: string): string {\n\
++export function f(value: string, extra?: number): string {\n\
+   return value;\n\
+ }\n";
+        assert!(
+            analyze_js_ts_breaking_changes(&[multi_decl_impl_patch.to_owned()])
+                .iter()
+                .any(|finding| matches!(finding.kind, BreakingKind::ChangedSignature { .. })),
+            "implementation changed alongside same-named overload declarations must report ChangedSignature"
+        );
+
+        let single_impl_patch = "diff --git a/src/index.ts b/src/index.ts\n\
+--- a/src/index.ts\n\
++++ b/src/index.ts\n\
+@@ -1,3 +1,3 @@\n\
+-export function sample(value: string): string {\n\
++export function sample(value: string, extra?: number): string {\n\
+   return value;\n\
+ }\n";
+        let single_findings = analyze_js_ts_breaking_changes(&[single_impl_patch.to_owned()]);
+        assert!(
+            !single_findings
+                .iter()
+                .any(|finding| matches!(finding.kind, BreakingKind::ChangedSignature { .. })),
+            "single bodyful function implementation keeps the optional trailing parameter exemption: {single_findings:#?}"
+        );
     }
 }

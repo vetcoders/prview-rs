@@ -757,12 +757,14 @@ pub(crate) fn is_js_ts_export_line(file: &str, trimmed: &str) -> bool {
 }
 
 /// Returns true only for the narrow TypeScript form where one simple optional
-/// parameter is appended to an otherwise identical named export function.
+/// parameter is appended to an otherwise identical named export function
+/// implementation (with a function body on the line).
 ///
 /// This is a call-compatible extension for existing callers, but it does not
 /// prove semantic compatibility. Any nested type syntax, default value,
-/// rest parameter, overload, or reordering stays outside this helper and
-/// therefore keeps the existing conservative changed-signature observation.
+/// rest parameter, bodyless overload or ambient `declare function` signature,
+/// or reordering stays outside this helper and therefore keeps the existing
+/// conservative changed-signature observation.
 pub(crate) fn js_ts_added_simple_optional_trailing_parameter(before: &str, after: &str) -> bool {
     let Some(before) = simple_named_js_ts_function_parameters(before) else {
         return false;
@@ -812,9 +814,9 @@ struct SimpleNamedJsTsFunction<'a> {
 
 fn simple_named_js_ts_function_parameters(line: &str) -> Option<SimpleNamedJsTsFunction<'_>> {
     let declaration = strip_js_keyword(line.trim(), "export")?;
-    let declaration = strip_js_modifiers(declaration, &["declare", "async"]);
+    let declaration = strip_js_modifiers(declaration, &["async"]);
     let rest = strip_js_keyword(declaration, "function")?;
-    if rest.starts_with('*') {
+    if rest.starts_with('*') || !js_function_has_body(line) {
         return None;
     }
     let name: String = rest
@@ -843,6 +845,19 @@ fn simple_named_js_ts_function_parameters(line: &str) -> Option<SimpleNamedJsTsF
         head: &line[..open],
         tail: &params[close + 1..],
     })
+}
+
+/// Whether a single-line JS/TS `function` declaration opens or contains a
+/// function body rather than being a bodyless overload or ambient signature.
+///
+/// Reuses [`strip_js_function_body`] so a return-type literal on an overload
+/// (`export function f(): { a: string };`) is not mistaken for a body.
+fn js_function_has_body(line: &str) -> bool {
+    let text = strip_js_trailing_comments(line).trim_end();
+    let text = text
+        .strip_suffix(';')
+        .map_or(text, |text| strip_js_trailing_comments(text).trim_end());
+    strip_js_function_body(text).len() < text.len()
 }
 
 /// Whether a JS/TS file may write JSX: any JavaScript file, and TypeScript as
@@ -3430,5 +3445,60 @@ mod tests {
             .as_deref(),
             Some("src/a b/widget.rs")
         );
+    }
+
+    #[test]
+    fn js_ts_optional_trailing_parameter_excludes_overloads_and_ambient_declarations() {
+        for (before, after) in [
+            (
+                "export function f(value: string): string;",
+                "export function f(value: string, extra?: number): string;",
+            ),
+            (
+                "export function f(value: string): string",
+                "export function f(value: string, extra?: number): string",
+            ),
+            (
+                "export function f(value: string): { ok: true };",
+                "export function f(value: string, extra?: number): { ok: true };",
+            ),
+            (
+                "export declare function f(value: string): string;",
+                "export declare function f(value: string, extra?: number): string;",
+            ),
+            (
+                "export function f(value: string): string;",
+                "export function f(value: string, extra?: number): string {",
+            ),
+        ] {
+            assert!(
+                !js_ts_added_simple_optional_trailing_parameter(before, after),
+                "overload or ambient signature must not be exempted: {before} -> {after}"
+            );
+        }
+
+        for (before, after) in [
+            (
+                "export function f(value: string): string {",
+                "export function f(value: string, extra?: number): string {",
+            ),
+            (
+                "export async function f(value: string): Promise<string> {",
+                "export async function f(value: string, extra?: number): Promise<string> {",
+            ),
+            (
+                "export function f(value: string): string { return value; }",
+                "export function f(value: string, extra?: number): string { return value; }",
+            ),
+            (
+                "export function f(value: string): { ok: true } {",
+                "export function f(value: string, extra?: number): { ok: true } {",
+            ),
+        ] {
+            assert!(
+                js_ts_added_simple_optional_trailing_parameter(before, after),
+                "bodyful function implementation should keep optional trailing parameter exemption: {before} -> {after}"
+            );
+        }
     }
 }
