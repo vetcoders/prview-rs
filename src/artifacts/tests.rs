@@ -7294,6 +7294,124 @@ fn pr_review_counts_code_test_and_non_code_separately() {
 }
 
 #[test]
+fn pr_review_top_hotspots_follow_churn_ranking_in_markdown_and_json() {
+    use crate::git::{DiffStats, FileChange, FileStatus};
+    use crate::regression::RegressionContext;
+
+    let diffs = vec![
+        Diff {
+            base: "main".to_string(),
+            target: "feature".to_string(),
+            base_commit_id: "aaa".to_string(),
+            target_commit_id: "bbb".to_string(),
+            files: vec![
+                FileChange {
+                    path: "src/aa.rs".to_string(),
+                    status: FileStatus::Modified,
+                    additions: 81,
+                    deletions: 0,
+                },
+                FileChange {
+                    path: "src/logging.rs".to_string(),
+                    status: FileStatus::Modified,
+                    additions: 96,
+                    deletions: 0,
+                },
+                FileChange {
+                    path: "src/note.rs".to_string(),
+                    status: FileStatus::Modified,
+                    additions: 85,
+                    deletions: 0,
+                },
+            ],
+            stats: DiffStats {
+                files_changed: 3,
+                additions: 262,
+                deletions: 0,
+                copied: 0,
+            },
+            commits: vec![],
+        },
+        Diff {
+            base: "release".to_string(),
+            target: "feature".to_string(),
+            base_commit_id: "ccc".to_string(),
+            target_commit_id: "bbb".to_string(),
+            files: vec![FileChange {
+                path: "src/storage.rs".to_string(),
+                status: FileStatus::Modified,
+                additions: 106,
+                deletions: 0,
+            }],
+            stats: DiffStats {
+                files_changed: 1,
+                additions: 106,
+                deletions: 0,
+                copied: 0,
+            },
+            commits: vec![],
+        },
+    ];
+    let expected_markdown =
+        "Top hotspots: `src/storage.rs` (106), `src/logging.rs` (96), `src/note.rs` (85)";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = create_test_config(PolicyConfig::default());
+    generate_pr_review(
+        tmp.path(),
+        &config,
+        &diffs,
+        &[],
+        &[],
+        &CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        },
+        None,
+    )
+    .expect("pr review");
+    super::review_html::generate_review_summary(tmp.path(), &[]).expect("review summary");
+    for artifact in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
+        let content = std::fs::read_to_string(tmp.path().join(artifact)).expect("read markdown");
+        assert!(content.contains(expected_markdown), "{artifact}: {content}");
+        assert!(
+            !content.contains("`src/aa.rs` (81)"),
+            "{artifact}: {content}"
+        );
+    }
+
+    let regression = crate::regression::diff::analyze(&RegressionContext {
+        files_changed: 4,
+        insertions: 368,
+        file_stats: diffs
+            .iter()
+            .flat_map(|diff| &diff.files)
+            .map(|file| (file.path.clone(), 'M', file.additions, file.deletions))
+            .collect(),
+        ..Default::default()
+    });
+    let json = serde_json::to_value(regression).expect("serialize diff regression");
+    let json_hotspots = json["top_hotspots"].as_array().expect("top hotspots");
+    assert_eq!(
+        json_hotspots
+            .iter()
+            .map(|entry| entry["file"].as_str().expect("file"))
+            .collect::<Vec<_>>(),
+        [
+            "src/storage.rs",
+            "src/logging.rs",
+            "src/note.rs",
+            "src/aa.rs",
+        ]
+    );
+}
+
+#[test]
 fn pr_review_uses_coverage_delta_for_warning_summary() {
     let diffs = vec![Diff {
         target: "feature".to_string(),

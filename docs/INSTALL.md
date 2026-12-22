@@ -30,9 +30,10 @@ stapled to a bare binary, so the assessment is an online lookup.
 
 ### What it verifies
 
-1. **Platform** — only `aarch64-apple-darwin` (macOS arm64) and
-   `x86_64-unknown-linux-gnu` (glibc Linux x86_64) have official binaries.
-   Anything else, musl Linux included, is a hard failure.
+1. **Platform** — official binaries exist for `aarch64-apple-darwin` (macOS
+   arm64), `x86_64-unknown-linux-gnu` (glibc Linux x86_64), and
+   `aarch64-unknown-linux-musl` (static Linux arm64). Anything else is a hard
+   failure.
 2. **Version** — `latest` is resolved to a concrete release tag *before*
    downloading, so the run knows which version it is installing.
 3. **Download** — the archive and `SHA256SUMS` must both download from the
@@ -149,8 +150,7 @@ mkdir -p "$HOME/.local/bin"
 cd "$(mktemp -d)"
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/prview-aarch64-apple-darwin.tar.gz
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
-shasum -a 256 --ignore-missing -c SHA256SUMS
-tar xzf prview-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin"
+shasum -a 256 --ignore-missing -c SHA256SUMS && tar xzf prview-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin"
 prview --version
 ```
 
@@ -160,9 +160,19 @@ mkdir -p "$HOME/.local/bin"
 cd "$(mktemp -d)"
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/prview-x86_64-unknown-linux-gnu.tar.gz
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
-sha256sum --ignore-missing -c SHA256SUMS
-tar xzf prview-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/bin"
+grep '  prview-x86_64-unknown-linux-gnu.tar.gz$' SHA256SUMS | sha256sum -c - && tar xzf prview-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/bin"
 prview --version
+```
+
+```bash
+# Linux (arm64, static musl binary)
+mkdir -p "$HOME/.local/bin"
+cd "$(mktemp -d)"
+curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/prview-aarch64-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
+grep '  prview-aarch64-unknown-linux-musl.tar.gz$' SHA256SUMS | sha256sum -c - && tar xzf prview-aarch64-unknown-linux-musl.tar.gz -C "$HOME/.local/bin"
+prview --version
+prview --build-source-sha
 ```
 
 SHA-256 checksums are published alongside each release as `SHA256SUMS`.
@@ -199,8 +209,9 @@ already adds to `PATH`.
 |-------------------------------|-----------|----------------|
 | `aarch64-apple-darwin`        | yes       | yes            |
 | `x86_64-unknown-linux-gnu`    | yes       | yes            |
+| `aarch64-unknown-linux-musl`  | yes       | yes            |
 
-These two targets are the whole release contract. The curl installer refuses
+These three targets are the whole release contract. The curl installer refuses
 everything else (exit 2) rather than building a binary for you. Other platforms
 may build the CLI from source themselves via
 `cargo install prview --locked --force`; this is a build path, not a promise
@@ -222,8 +233,8 @@ line per archive:
 
 ```bash
 curl -fsSLO https://github.com/vetcoders/prview-rs/releases/latest/download/SHA256SUMS
-# Linux
-sha256sum --ignore-missing -c SHA256SUMS
+# Linux (portable across GNU coreutils and BusyBox/Alpine)
+grep '  prview-<target>.tar.gz$' SHA256SUMS | sha256sum -c -
 # macOS
 shasum -a 256 --ignore-missing -c SHA256SUMS
 ```
@@ -259,7 +270,9 @@ passes for bundled applications and rejects every standalone executable
 (including Apple's own `/bin/ls`) with "the code is valid but does not seem to
 be an app".
 
-The Linux binary is not code-signed — verify it with `SHA256SUMS`.
+The Linux binaries are not code-signed — verify them with `SHA256SUMS`. The
+ARM64 archive is built and smoke-tested on a native ARM64 runner, and its musl
+binary must have no ELF interpreter or `NEEDED` entries before it is packaged.
 
 ### Provenance
 
@@ -271,7 +284,7 @@ prview --build-source-sha
 ```
 
 A release binary that prints `unknown` did not come from the release workflow.
-The workflow asserts on both runners that the built binary reports exactly the
+The workflow asserts on all three target runners that the built binary reports exactly the
 commit being released before anything is packaged.
 
 Each published archive and `SHA256SUMS` also carries a signed GitHub build
@@ -294,8 +307,8 @@ make release-gate
 The install contract for automated consumption:
 
 - **Binary**: `prview`
-- **Supported targets**: `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` —
-  no others
+- **Supported targets**: `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-musl` — no others
 - **Archive naming**: `prview-{target}.tar.gz`, containing exactly one regular
   file `prview`
 - **Checksum**: `SHA256SUMS` in the same release, `sha256sum -c` compatible

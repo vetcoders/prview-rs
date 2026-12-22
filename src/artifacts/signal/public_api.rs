@@ -4,8 +4,8 @@ use super::api_delta::{
     ApiArtifactView, ApiDeltaConfidence, ApiDeltaFinding, ApiDeltaKind, REPO_BACKED_RUST_API_SOURCE,
 };
 use super::common::{
-    LegacyPatchHeader, LegacyPatchSides, ReviewFileCategory, RustLexState, classify_review_file,
-    is_js_ts_export_line, js_ts_export, js_ts_export_is_nested, js_ts_patch_sections,
+    LegacyPatchHeader, LegacyPatchSides, RustLexState, is_js_ts_export_line,
+    is_public_api_candidate, js_ts_export, js_ts_export_is_nested, js_ts_patch_sections,
     strip_rust_non_code,
 };
 use crate::checks::{CheckResult, CheckStatus};
@@ -428,7 +428,7 @@ fn analyze_patch_for_api_diff(
     let mut raw_added = Vec::new(); // (file, type, sig, nested)
     let mut raw_removed = Vec::new();
 
-    let scanned = |path: &str| matches!(classify_review_file(path), ReviewFileCategory::Code);
+    let scanned = is_public_api_candidate;
     for line in patch.lines() {
         if let Some(header) = sides.read(line) {
             if header == LegacyPatchHeader::Section {
@@ -1226,6 +1226,174 @@ mod tests {
         assert!(
             cr.output.contains("1 new"),
             "exact duplicates collapse to a single entry"
+        );
+    }
+
+    #[test]
+    fn typescript_function_parameter_changes_reach_legacy_artifacts() {
+        for (path, expected) in [
+            ("src/index.ts", true),
+            ("tests/index.ts", false),
+            ("src/__tests__/index.ts", false),
+            ("src/__mocks__/index.ts", false),
+            ("src/api.config.ts", false),
+            // `index.mjs` is Code, not one of `is_config_like`'s four barrel
+            // names, so it remains admitted through the ordinary Code path.
+            ("src/index.mjs", true),
+        ] {
+            assert_eq!(
+                super::super::common::is_public_api_candidate(path),
+                expected,
+                "unexpected API-candidate classification for {path}"
+            );
+        }
+
+        let patch = "diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1,3 +1,3 @@\n-export function sample(value: string): string {\n+export function sample(value: string, extra: string): string {\n   return value;\n }\n";
+
+        let diff = analyze_js_ts_public_api_diff(&[patch.to_owned()]);
+        assert_eq!(diff.changed.len(), 1, "{diff:#?}");
+        assert_eq!(diff.changed[0].symbol_type, "export");
+        assert_eq!(
+            diff.changed[0].before,
+            "export function sample(value: string): string {"
+        );
+        assert_eq!(
+            diff.changed[0].after,
+            "export function sample(value: string, extra: string): string {"
+        );
+        let mnemonic_patch = patch
+            .replace(
+                "a/src/index.ts b/src/index.ts",
+                "c/src/index.ts c/src/index.ts",
+            )
+            .replace("--- a/src/index.ts", "--- c/src/index.ts")
+            .replace("+++ b/src/index.ts", "+++ c/src/index.ts");
+        assert_eq!(
+            analyze_js_ts_public_api_diff(&[mnemonic_patch])
+                .changed
+                .len(),
+            1,
+            "mnemonic-prefix diffs must preserve the same TypeScript observation"
+        );
+
+        let findings = super::super::breaking::analyze_js_ts_breaking_changes(&[patch.to_owned()]);
+        assert!(findings.iter().any(|finding| matches!(
+            &finding.kind,
+            super::super::breaking::BreakingKind::ChangedSignature { before, after }
+                if before.contains("sample(value: string)")
+                    && after.contains("sample(value: string, extra: string)")
+        )));
+
+        let out = TempDir::new().unwrap();
+        write_public_api_diff(out.path(), diff, None)
+            .unwrap()
+            .unwrap();
+        let public_api_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out.path().join("PUBLIC_API_DIFF.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(public_api_json["changed"].as_array().unwrap().len(), 1);
+        assert!(
+            fs::read_to_string(out.path().join("PUBLIC_API_DIFF.md"))
+                .unwrap()
+                .contains("extra: string")
+        );
+
+        let optional_patch = patch.replace("extra: string", "extra?: string");
+        let optional_diff = analyze_js_ts_public_api_diff(std::slice::from_ref(&optional_patch));
+        assert_eq!(optional_diff.changed.len(), 1, "{optional_diff:#?}");
+        let optional_findings = super::super::breaking::analyze_js_ts_breaking_changes(
+            std::slice::from_ref(&optional_patch),
+        );
+        assert!(
+            !optional_findings.iter().any(|finding| matches!(
+                finding.kind,
+                super::super::breaking::BreakingKind::ChangedSignature { .. }
+            )),
+            "a simple optional trailing parameter is not an incompatible call signature: {optional_findings:#?}"
+        );
+
+        let async_optional_patch =
+            optional_patch.replace("export function", "export async function");
+        assert!(
+            !super::super::breaking::analyze_js_ts_breaking_changes(&[async_optional_patch])
+                .iter()
+                .any(|finding| matches!(
+                    finding.kind,
+                    super::super::breaking::BreakingKind::ChangedSignature { .. }
+                )),
+            "unchanged async modifier and return type keep the simple optional extension non-breaking"
+        );
+
+        for changed_optional_patch in [
+            optional_patch.replace(
+                "+export function sample(value: string, extra?: string): string {",
+                "+export function sample(value: string, extra?: string): number {",
+            ),
+            optional_patch.replace("+export function", "+export async function"),
+            optional_patch.replace("extra?: string", "extra?: string, another?: string"),
+        ] {
+            assert!(
+                super::super::breaking::analyze_js_ts_breaking_changes(&[changed_optional_patch,])
+                    .iter()
+                    .any(|finding| matches!(
+                        finding.kind,
+                        super::super::breaking::BreakingKind::ChangedSignature { .. }
+                    )),
+                "a return type, modifier, or second appended parameter must remain conservative"
+            );
+        }
+
+        for uncertain_optional_patch in [
+            optional_patch.replace("value: string", "value: \"literal\""),
+            optional_patch.replace(
+                "value: string, extra?: string",
+                "value: string /* uncertain */, extra?: string",
+            ),
+        ] {
+            assert!(
+                super::super::breaking::analyze_js_ts_breaking_changes(
+                    &[uncertain_optional_patch,]
+                )
+                .iter()
+                .any(|finding| matches!(
+                    finding.kind,
+                    super::super::breaking::BreakingKind::ChangedSignature { .. }
+                )),
+                "quoted or commented parameter text must stay conservative"
+            );
+        }
+
+        let empty_parameter_patch = patch.replace("sample(value: string)", "sample()").replace(
+            "sample(value: string, extra: string)",
+            "sample(extra?: string)",
+        );
+        assert!(
+            !super::super::breaking::analyze_js_ts_breaking_changes(&[empty_parameter_patch])
+                .iter()
+                .any(|finding| matches!(
+                    finding.kind,
+                    super::super::breaking::BreakingKind::ChangedSignature { .. }
+                )),
+            "one simple optional parameter may extend an empty parameter list"
+        );
+
+        let implementation_only_patch = patch.replace(
+            "+export function sample(value: string, extra: string): string {\n   return value;",
+            "+export function sample(value: string): string {\n   return value.trim();",
+        );
+        assert!(
+            analyze_js_ts_public_api_diff(std::slice::from_ref(&implementation_only_patch))
+                .changed
+                .is_empty()
+        );
+        assert!(
+            super::super::breaking::analyze_js_ts_breaking_changes(&[implementation_only_patch,])
+                .iter()
+                .all(|finding| !matches!(
+                    finding.kind,
+                    super::super::breaking::BreakingKind::ChangedSignature { .. }
+                ))
         );
     }
 }
