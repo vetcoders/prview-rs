@@ -44,6 +44,14 @@ const RENAME_SIMILARITY_THRESHOLD: u16 = 50;
 fn canonical_diff_options() -> DiffOptions {
     let mut opts = DiffOptions::new();
     opts.context_lines(3);
+    // Review-pack patches are a machine contract, not a reflection of a
+    // repository's display preference. libgit2 otherwise consults
+    // diff.mnemonicPrefix and diff.noprefix when it constructs a diff, which
+    // lets local configuration change the path identities consumers parse.
+    // Keep the conventional Git prefixes at this producer boundary; readers
+    // still accept externally supplied patches with other header shapes.
+    opts.old_prefix("a/");
+    opts.new_prefix("b/");
     opts
 }
 
@@ -935,9 +943,12 @@ impl Repository {
         let parent_tree = parent.as_ref().map(|p| p.tree()).transpose()?;
         let commit_tree = commit.tree()?;
 
-        let diff = self
-            .inner
-            .diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), None)?;
+        let mut opts = canonical_diff_options();
+        let diff = self.inner.diff_tree_to_tree(
+            parent_tree.as_ref(),
+            Some(&commit_tree),
+            Some(&mut opts),
+        )?;
 
         Ok(Self::diff_to_patch(&diff))
     }
@@ -985,7 +996,7 @@ impl Repository {
         let parent_tree = parent.as_ref().map(|p| p.tree()).transpose()?;
         let commit_tree = commit.tree()?;
 
-        let mut opts = DiffOptions::new();
+        let mut opts = canonical_diff_options();
         for path in paths {
             opts.pathspec(path);
         }
@@ -1033,7 +1044,7 @@ impl Repository {
     pub fn wip_diff_scoped(&self, paths: &[&str]) -> Result<String> {
         let head = self.inner.head()?.peel_to_tree()?;
 
-        let mut opts = DiffOptions::new();
+        let mut opts = canonical_diff_options();
         for path in paths {
             opts.pathspec(path);
         }
@@ -1046,7 +1057,7 @@ impl Repository {
         // index → workdir (unstaged changes). Include untracked files — and
         // their content — so a brand-new, never-added file shows up under --wip
         // with its full added lines, not just a bare header.
-        let mut opts2 = DiffOptions::new();
+        let mut opts2 = canonical_diff_options();
         opts2.include_untracked(true);
         opts2.recurse_untracked_dirs(true);
         opts2.show_untracked_content(true);
@@ -2068,6 +2079,47 @@ mod tests {
         let base = write_commit(tmp.path(), "f.txt", NUMSTAT_FIXTURE_BEFORE);
         let head = write_commit(tmp.path(), "f.txt", NUMSTAT_FIXTURE_AFTER);
         (tmp, base, head)
+    }
+
+    fn assert_standard_prefixes(patch: &str, path: &str) {
+        assert!(
+            patch.contains(&format!("diff --git a/{path} b/{path}\n")),
+            "missing canonical diff header in:\n{patch}"
+        );
+        assert!(
+            patch.contains(&format!("--- a/{path}\n+++ b/{path}\n")),
+            "missing canonical hunk headers in:\n{patch}"
+        );
+    }
+
+    /// Patch artifacts are a prview contract, so display-only repository Git
+    /// configuration cannot change the path-prefix format their consumers see.
+    #[test]
+    fn patch_generators_ignore_mnemonic_and_no_prefix_configuration() {
+        for config in [None, Some("diff.mnemonicPrefix"), Some("diff.noprefix")] {
+            let (tmp, base, head) = init_numstat_fixture_repo();
+            if let Some(config) = config {
+                run_git(tmp.path(), &["config", config, "true"]);
+            }
+            let repo = Repository::open(tmp.path()).expect("repo");
+
+            for patch in [
+                repo.full_diff(&base, &head).expect("full diff"),
+                repo.file_diff(&base, &head, "f.txt").expect("file diff"),
+                repo.scoped_full_diff(&base, &head, &["f.txt"])
+                    .expect("scoped full diff"),
+                repo.commit_patch(&head).expect("commit patch"),
+                repo.commit_patch_scoped(&head, &["f.txt"])
+                    .expect("scoped commit patch"),
+            ] {
+                assert_standard_prefixes(&patch, "f.txt");
+            }
+
+            fs::write(tmp.path().join("f.txt"), "working tree change\n")
+                .expect("write working tree change");
+            let wip = repo.wip_diff_scoped(&["f.txt"]).expect("wip diff");
+            assert_standard_prefixes(&wip, "f.txt");
+        }
     }
 
     /// Per-file counts and totals come from the same hunks as every patch the
