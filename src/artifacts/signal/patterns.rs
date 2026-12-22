@@ -556,10 +556,14 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             let rust_type_cast_lines = rust_source
                 .as_deref()
                 .map(super::patterns_rust::build_rust_type_cast_lines);
-            let js_ts_bare_catch_lines = if is_js_ts_path(&file.path) {
+            let bare_catch_lines = if is_js_ts_path(&file.path) {
                 repo.file_at_commit(&diff.target_commit_id, &file.path)
                     .ok()
                     .and_then(|content| build_js_ts_bare_catch_lines(&file.path, &content))
+            } else if super::patterns_pwsh::is_pwsh_path(&file.path) {
+                repo.file_at_commit(&diff.target_commit_id, &file.path)
+                    .ok()
+                    .map(|content| super::patterns_pwsh::build_pwsh_bare_catch_lines(&content))
             } else {
                 None
             };
@@ -601,7 +605,7 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
-                    let matched = match (name, &js_ts_bare_catch_lines, &rust_type_cast_lines) {
+                    let matched = match (name, &bare_catch_lines, &rust_type_cast_lines) {
                         ("bare-catch", Some(bare_lines), _) => bare_lines.contains(&line_no),
                         ("type-cast", _, Some(cast_lines)) => cast_lines.contains(&line_no),
                         _ => needles
@@ -2201,20 +2205,19 @@ export function ProfilePanel({ setSnapshot }: { setSnapshot: (s: unknown) => voi
     }
 
     #[test]
-    fn pattern_scan_ps1_keeps_legacy_word_bounded_bare_catch_behavior() {
-        // Backlog #96 boundary: PowerShell files must NOT route through the JS/TS parser.
-        let old = "Write-Output 'start'\n";
-        let new = "try {\n  Invoke-Step\n} catch {\n  Write-Error 'failed'\n}\n";
-        let (scan_json, _) =
-            run_pattern_scan_with_review_summary(&[("scripts/deploy.ps1", old, new)]);
+    fn pattern_scan_cs_keeps_legacy_word_bounded_bare_catch_behavior() {
+        // Non-JS/TS, non-PowerShell languages fall back to word-bounded bare-catch matching.
+        let old = "class Deploy { void Run() {} }\n";
+        let new = "class Deploy {\n    void Run() {\n        try {\n            InvokeStep();\n        } catch {\n            LogError(\"failed\");\n        }\n    }\n}\n";
+        let (scan_json, _) = run_pattern_scan_with_review_summary(&[("src/Deploy.cs", old, new)]);
 
-        let parsed = scan_json.expect(".ps1 must keep pre-change word-bounded bare-catch matching");
+        let parsed = scan_json.expect(".cs must keep legacy word-bounded bare-catch matching");
         let entry = parsed["by_pattern"]
             .as_array()
             .unwrap()
             .iter()
             .find(|e| e["pattern"] == "bare-catch")
-            .expect("bare-catch entry for .ps1");
+            .expect("bare-catch entry for .cs");
         assert_eq!(entry["prod_count"].as_u64(), Some(1));
     }
 

@@ -1500,7 +1500,7 @@ base commit.
 
 `regression.tests` additionally carries `metric_fingerprint` (the current
 definition of the test-file classifier and matching,
-`source_test_change_match/rust-hunk-v7`), `comparison_status` (`comparable`,
+`source_test_change_match/pwsh-test-v8`), `comparison_status` (`comparable`,
 `not_comparable`, `unavailable`), `comparison_reason` (present only when the
 status is not `comparable`) and `low_test_match_detected`. A comparison is
 `comparable` only when both runs record the same repository
@@ -1510,13 +1510,15 @@ repositories, and a repository without a GitHub `origin` is `not_comparable`
 because its identity is not recorded), both carry a
 measured ratio in `0..=1` (a count-only or 0/0 record of a run without changed
 source files is provenance, not a measurement) and the previous run carries
-the identical fingerprint. The v7 definition classifies `.sh` scripts as code,
-recognizes `-selftest`/`_selftest`/`.selftest` test stem suffixes, requires
-changed Rust inline test hunks for inline `#[cfg(test)]` recovery, adds Rust
-internal test-module and same-crate integration test pairing via crate/symbol
-evidence, and preserves case-insensitive Swift source and XCTest pair matching;
-v2/v3/v4/v5/v6 (`selftest-v6`, `rust-hunk-v6`) previous runs retain their source
-and raw ratio but are not comparable to v7. A different review range alone does
+the identical fingerprint. The v8 definition extends v7 (`.sh` scripts as code,
+`-selftest`/`_selftest`/`.selftest` test stem suffixes, changed Rust inline test
+hunks for inline `#[cfg(test)]` recovery, Rust internal test-module and
+same-crate integration test pairing via crate/symbol evidence, and
+case-insensitive Swift source and XCTest pair matching) with PowerShell `.ps1`
+test classification (`*.Tests.ps1` and `test-*.ps1`, case-insensitive, without
+adding `.ps1` to `CODE_EXTENSIONS`); v2/v3/v4/v5/v6/v7 (`selftest-v6`,
+`rust-hunk-v6`, `rust-hunk-v7`) previous runs retain their source and raw ratio
+but are not comparable to v8. A different review range alone does
 not break
 comparability. `coverage_comparison` repeats the current fingerprint as
 `current_metric_fingerprint`, the status as `comparison_status`, and the
