@@ -35,6 +35,31 @@ pub(super) fn build_pwsh_bare_catch_lines(content: &str) -> HashSet<usize> {
     find_empty_catch_lines(&tokens)
 }
 
+/// PowerShell §2.3.5.2 single-quote delimiter family.
+fn is_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+/// PowerShell §2.3.5.2 double-quote delimiter family.
+fn is_double_quote(ch: char) -> bool {
+    matches!(ch, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteFamily {
+    Single,
+    Double,
+}
+
+impl QuoteFamily {
+    fn matches(self, ch: char) -> bool {
+        match self {
+            Self::Single => is_single_quote(ch),
+            Self::Double => is_double_quote(ch),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LexMode {
     Code { paren_depth: usize },
@@ -59,6 +84,11 @@ enum TokenKind<'a> {
 struct Token<'a> {
     kind: TokenKind<'a>,
     line: usize,
+    /// True if this token starts a new statement (start of input, after a
+    /// non-continued newline, or after `;`, `{`, `(`, `$(`, `|`, `&`).
+    at_statement_start: bool,
+    /// True if a non-continued newline occurred immediately before this token.
+    preceded_by_newline: bool,
 }
 
 struct PwshLexer<'a> {
@@ -66,7 +96,9 @@ struct PwshLexer<'a> {
     pos: usize,
     line: usize,
     at_line_start: bool,
-    prev_allows_line_comment: bool,
+    prev_allows_comment: bool,
+    at_statement_start: bool,
+    preceded_by_newline: bool,
     modes: Vec<LexMode>,
 }
 
@@ -77,7 +109,9 @@ impl<'a> PwshLexer<'a> {
             pos: 0,
             line: 1,
             at_line_start: true,
-            prev_allows_line_comment: true,
+            prev_allows_comment: true,
+            at_statement_start: true,
+            preceded_by_newline: false,
             modes: vec![LexMode::Code { paren_depth: 0 }],
         }
     }
@@ -113,6 +147,17 @@ impl<'a> PwshLexer<'a> {
         self.at_line_start = false;
     }
 
+    fn push_token(&mut self, tokens: &mut Vec<Token<'a>>, kind: TokenKind<'a>, line: usize) {
+        tokens.push(Token {
+            kind,
+            line,
+            at_statement_start: self.at_statement_start,
+            preceded_by_newline: self.preceded_by_newline,
+        });
+        self.at_statement_start = matches!(kind, TokenKind::Semicolon | TokenKind::LBrace);
+        self.preceded_by_newline = false;
+    }
+
     fn consume_newline(&mut self) -> bool {
         if self.rest().starts_with("\r\n") {
             self.pos += 2;
@@ -129,12 +174,18 @@ impl<'a> PwshLexer<'a> {
         }
     }
 
-    fn here_string_open_len(&self, quote: u8) -> Option<usize> {
-        let bytes = self.rest().as_bytes();
-        if bytes.len() < 3 || bytes[0] != b'@' || bytes[1] != quote {
+    /// Matches PowerShell §2.3.5.2 here-string opener `@<quote>[ \t]*\r?\n`
+    /// (supporting both ASCII and Unicode smart quotes) and returns the total
+    /// UTF-8 byte length to advance past the newline.
+    fn here_string_open_len(&self, family: QuoteFamily) -> Option<usize> {
+        let rest = self.rest();
+        let after_at = rest.strip_prefix('@')?;
+        let quote_ch = after_at.chars().next()?;
+        if !family.matches(quote_ch) {
             return None;
         }
-        let mut idx = 2;
+        let mut idx = 1 + quote_ch.len_utf8();
+        let bytes = rest.as_bytes();
         while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
             idx += 1;
         }
@@ -142,6 +193,22 @@ impl<'a> PwshLexer<'a> {
             Some(idx + 2)
         } else if bytes.get(idx) == Some(&b'\n') {
             Some(idx + 1)
+        } else {
+            None
+        }
+    }
+
+    /// Matches PowerShell §2.3.5.2 column-0 here-string closer `<quote>@` for
+    /// any delimiter in `family` and returns its UTF-8 byte length.
+    fn here_string_close_len(&self, family: QuoteFamily) -> Option<usize> {
+        let rest = self.rest();
+        let quote_ch = rest.chars().next()?;
+        if !family.matches(quote_ch) {
+            return None;
+        }
+        let qlen = quote_ch.len_utf8();
+        if rest[qlen..].starts_with('@') {
+            Some(qlen + 1)
         } else {
             None
         }
@@ -162,45 +229,41 @@ impl<'a> PwshLexer<'a> {
 
     fn lex_double_quoted(&mut self, tokens: &mut Vec<Token<'a>>) {
         while let Some(ch) = self.peek() {
-            match ch {
-                '`' => {
+            if ch == '`' {
+                self.advance_char();
+                let _ = self.advance_char();
+            } else if is_double_quote(ch) {
+                self.advance_char();
+                if self.peek().is_some_and(is_double_quote) {
                     self.advance_char();
-                    let _ = self.advance_char();
-                }
-                '"' => {
-                    if self.peek_second() == Some('"') {
-                        self.advance_ascii(2);
-                    } else {
-                        self.advance_ascii(1);
-                        self.modes.pop();
-                        self.prev_allows_line_comment = false;
-                        return;
-                    }
-                }
-                '$' if self.peek_second() == Some('(') => {
-                    let line = self.line;
-                    self.advance_ascii(2);
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
-                    self.modes.push(LexMode::Code { paren_depth: 1 });
-                    self.prev_allows_line_comment = true;
+                } else {
+                    self.modes.pop();
+                    self.prev_allows_comment = false;
                     return;
                 }
-                _ => {
-                    self.advance_char();
-                }
+            } else if ch == '$' && self.peek_second() == Some('(') {
+                let line = self.line;
+                self.advance_ascii(2);
+                self.push_token(tokens, TokenKind::Other, line);
+                self.at_statement_start = true;
+                self.modes.push(LexMode::Code { paren_depth: 1 });
+                self.prev_allows_comment = true;
+                return;
+            } else {
+                self.advance_char();
             }
         }
     }
 
     fn lex_here_double_quoted(&mut self, tokens: &mut Vec<Token<'a>>) {
         while self.pos < self.src.len() {
-            if self.at_line_start && self.rest().starts_with("\"@") {
-                self.advance_ascii(2);
+            if self.at_line_start
+                && let Some(close_len) = self.here_string_close_len(QuoteFamily::Double)
+            {
+                self.pos += close_len;
+                self.at_line_start = false;
                 self.modes.pop();
-                self.prev_allows_line_comment = false;
+                self.prev_allows_comment = false;
                 return;
             }
             let Some(ch) = self.peek() else {
@@ -214,12 +277,10 @@ impl<'a> PwshLexer<'a> {
                 '$' if self.peek_second() == Some('(') => {
                     let line = self.line;
                     self.advance_ascii(2);
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
+                    self.push_token(tokens, TokenKind::Other, line);
+                    self.at_statement_start = true;
                     self.modes.push(LexMode::Code { paren_depth: 1 });
-                    self.prev_allows_line_comment = true;
+                    self.prev_allows_comment = true;
                     return;
                 }
                 _ => {
@@ -233,12 +294,17 @@ impl<'a> PwshLexer<'a> {
         while let Some(ch) = self.peek() {
             if ch.is_whitespace() {
                 self.advance_char();
-                self.prev_allows_line_comment = true;
+                if ch == '\n' {
+                    self.at_statement_start = true;
+                    self.preceded_by_newline = true;
+                }
+                self.prev_allows_comment = true;
                 continue;
             }
 
-            // Block comment `<# ... #>` (non-nesting in PowerShell).
-            if self.rest().starts_with("<#") {
+            // Block comment `<# ... #>` (non-nesting in PowerShell; only starts on a token
+            // boundary, not glued inside a bareword/argument like `Write-Output foo<#`).
+            if self.prev_allows_comment && self.rest().starts_with("<#") {
                 self.advance_ascii(2);
                 while self.pos < self.src.len() {
                     if self.rest().starts_with("#>") {
@@ -247,12 +313,12 @@ impl<'a> PwshLexer<'a> {
                     }
                     self.advance_char();
                 }
-                self.prev_allows_line_comment = true;
+                self.prev_allows_comment = true;
                 continue;
             }
 
             // Line comment `# ...` (only on a token boundary, not inside barewords/URLs).
-            if ch == '#' && self.prev_allows_line_comment {
+            if ch == '#' && self.prev_allows_comment {
                 while let Some(c) = self.peek() {
                     if c == '\n' {
                         break;
@@ -262,74 +328,65 @@ impl<'a> PwshLexer<'a> {
                 continue;
             }
 
-            // Here-strings `@'[ \t]*\r?\n...\n'@` and `@"[ \t]*\r?\n...\n"@`
-            // (PowerShell Language Specification §2.3.5.2).
+            // Here-strings `@<sq>[ \t]*\r?\n...\n<sq>@` and `@<dq>[ \t]*\r?\n...\n<dq>@`
+            // (PowerShell Language Specification §2.3.5.2, ASCII and smart quotes).
             if ch == '@' {
-                if let Some(open_len) = self.here_string_open_len(b'\'') {
+                if let Some(open_len) = self.here_string_open_len(QuoteFamily::Single) {
                     let line = self.line;
                     self.pos += open_len;
                     self.line += 1;
                     self.at_line_start = true;
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
+                    self.push_token(tokens, TokenKind::Other, line);
                     while self.pos < self.src.len() {
-                        if self.at_line_start && self.rest().starts_with("'@") {
-                            self.advance_ascii(2);
+                        if self.at_line_start
+                            && let Some(close_len) = self.here_string_close_len(QuoteFamily::Single)
+                        {
+                            self.pos += close_len;
+                            self.at_line_start = false;
                             break;
                         }
                         self.advance_char();
                     }
-                    self.prev_allows_line_comment = false;
+                    self.prev_allows_comment = false;
                     continue;
                 }
-                if let Some(open_len) = self.here_string_open_len(b'"') {
+                if let Some(open_len) = self.here_string_open_len(QuoteFamily::Double) {
                     let line = self.line;
                     self.pos += open_len;
                     self.line += 1;
                     self.at_line_start = true;
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
+                    self.push_token(tokens, TokenKind::Other, line);
                     self.modes.push(LexMode::HereDoubleQuoted);
                     return;
                 }
             }
 
-            // Single-quoted string `'...'` (multiline; only `''` escapes).
-            if ch == '\'' {
+            // Single-quoted string (ASCII `'` or Unicode smart single quotes; only doubled quote escapes).
+            if is_single_quote(ch) {
                 let line = self.line;
-                self.advance_ascii(1);
-                tokens.push(Token {
-                    kind: TokenKind::Other,
-                    line,
-                });
+                self.advance_char();
+                self.push_token(tokens, TokenKind::Other, line);
                 while let Some(c) = self.peek() {
-                    if c == '\'' {
-                        if self.peek_second() == Some('\'') {
-                            self.advance_ascii(2);
+                    if is_single_quote(c) {
+                        self.advance_char();
+                        if self.peek().is_some_and(is_single_quote) {
+                            self.advance_char();
                         } else {
-                            self.advance_ascii(1);
                             break;
                         }
                     } else {
                         self.advance_char();
                     }
                 }
-                self.prev_allows_line_comment = false;
+                self.prev_allows_comment = false;
                 continue;
             }
 
-            // Double-quoted string `"..."`.
-            if ch == '"' {
+            // Double-quoted string (ASCII `"` or Unicode smart double quotes).
+            if is_double_quote(ch) {
                 let line = self.line;
-                self.advance_ascii(1);
-                tokens.push(Token {
-                    kind: TokenKind::Other,
-                    line,
-                });
+                self.advance_char();
+                self.push_token(tokens, TokenKind::Other, line);
                 self.modes.push(LexMode::DoubleQuoted);
                 return;
             }
@@ -339,14 +396,11 @@ impl<'a> PwshLexer<'a> {
                 let line = self.line;
                 self.advance_ascii(1);
                 if self.consume_newline() {
-                    self.prev_allows_line_comment = true;
+                    self.prev_allows_comment = true;
                 } else {
                     let _ = self.advance_char();
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
-                    self.prev_allows_line_comment = false;
+                    self.push_token(tokens, TokenKind::Other, line);
+                    self.prev_allows_comment = false;
                 }
                 continue;
             }
@@ -360,21 +414,16 @@ impl<'a> PwshLexer<'a> {
                 {
                     *paren_depth += 1;
                 }
-                tokens.push(Token {
-                    kind: TokenKind::Other,
-                    line,
-                });
-                self.prev_allows_line_comment = true;
+                self.push_token(tokens, TokenKind::Other, line);
+                self.at_statement_start = true;
+                self.prev_allows_comment = true;
                 continue;
             }
             if ch == ')' {
                 let line = self.line;
                 self.advance_ascii(1);
-                tokens.push(Token {
-                    kind: TokenKind::Other,
-                    line,
-                });
-                self.prev_allows_line_comment = true;
+                self.push_token(tokens, TokenKind::Other, line);
+                self.prev_allows_comment = true;
                 if let Some(LexMode::Code { paren_depth }) = self.modes.last_mut()
                     && *paren_depth > 0
                 {
@@ -403,11 +452,8 @@ impl<'a> PwshLexer<'a> {
                             self.advance_char();
                         }
                     }
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
-                    self.prev_allows_line_comment = false;
+                    self.push_token(tokens, TokenKind::Other, line);
+                    self.prev_allows_comment = false;
                     continue;
                 }
                 if self
@@ -421,19 +467,36 @@ impl<'a> PwshLexer<'a> {
                     {
                         self.advance_char();
                     }
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
-                    self.prev_allows_line_comment = false;
+                    self.push_token(tokens, TokenKind::Other, line);
+                    self.prev_allows_comment = false;
                     continue;
                 }
                 self.advance_ascii(1);
-                tokens.push(Token {
-                    kind: TokenKind::Other,
-                    line,
-                });
-                self.prev_allows_line_comment = false;
+                self.push_token(tokens, TokenKind::Other, line);
+                self.prev_allows_comment = false;
+                continue;
+            }
+
+            // Stop-parsing marker `--%` on a token boundary: consumes the rest of the line
+            // verbatim up to (without consuming) `\r` / `\n`, preventing unclosed quotes or
+            // comment markers on that line from corrupting subsequent lines.
+            if self.prev_allows_comment
+                && self.rest().starts_with("--%")
+                && self.rest()[3..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            {
+                let line = self.line;
+                self.advance_ascii(3);
+                while let Some(c) = self.peek() {
+                    if matches!(c, '\r' | '\n') {
+                        break;
+                    }
+                    self.advance_char();
+                }
+                self.push_token(tokens, TokenKind::Other, line);
+                self.prev_allows_comment = false;
                 continue;
             }
 
@@ -451,11 +514,8 @@ impl<'a> PwshLexer<'a> {
                 {
                     self.advance_char();
                 }
-                tokens.push(Token {
-                    kind: TokenKind::Other,
-                    line,
-                });
-                self.prev_allows_line_comment = false;
+                self.push_token(tokens, TokenKind::Other, line);
+                self.prev_allows_comment = false;
                 continue;
             }
 
@@ -463,21 +523,15 @@ impl<'a> PwshLexer<'a> {
             if ch == ':' && self.peek_second() == Some(':') {
                 let line = self.line;
                 self.advance_ascii(2);
-                tokens.push(Token {
-                    kind: TokenKind::MemberAccess,
-                    line,
-                });
-                self.prev_allows_line_comment = false;
+                self.push_token(tokens, TokenKind::MemberAccess, line);
+                self.prev_allows_comment = false;
                 continue;
             }
             if ch == '.' {
                 let line = self.line;
                 self.advance_ascii(1);
-                tokens.push(Token {
-                    kind: TokenKind::MemberAccess,
-                    line,
-                });
-                self.prev_allows_line_comment = false;
+                self.push_token(tokens, TokenKind::MemberAccess, line);
+                self.prev_allows_comment = false;
                 continue;
             }
 
@@ -485,65 +539,51 @@ impl<'a> PwshLexer<'a> {
             match ch {
                 '{' => {
                     self.advance_ascii(1);
-                    tokens.push(Token {
-                        kind: TokenKind::LBrace,
-                        line,
-                    });
-                    self.prev_allows_line_comment = true;
+                    self.push_token(tokens, TokenKind::LBrace, line);
+                    self.prev_allows_comment = true;
                     continue;
                 }
                 '}' => {
                     self.advance_ascii(1);
-                    tokens.push(Token {
-                        kind: TokenKind::RBrace,
-                        line,
-                    });
-                    self.prev_allows_line_comment = true;
+                    self.push_token(tokens, TokenKind::RBrace, line);
+                    self.prev_allows_comment = true;
                     continue;
                 }
                 '[' => {
                     self.advance_ascii(1);
-                    tokens.push(Token {
-                        kind: TokenKind::LBracket,
-                        line,
-                    });
-                    self.prev_allows_line_comment = true;
+                    self.push_token(tokens, TokenKind::LBracket, line);
+                    self.prev_allows_comment = true;
                     continue;
                 }
                 ']' => {
                     self.advance_ascii(1);
-                    tokens.push(Token {
-                        kind: TokenKind::RBracket,
-                        line,
-                    });
-                    self.prev_allows_line_comment = true;
+                    self.push_token(tokens, TokenKind::RBracket, line);
+                    self.prev_allows_comment = true;
                     continue;
                 }
                 ',' => {
                     self.advance_ascii(1);
-                    tokens.push(Token {
-                        kind: TokenKind::Comma,
-                        line,
-                    });
-                    self.prev_allows_line_comment = true;
+                    self.push_token(tokens, TokenKind::Comma, line);
+                    self.prev_allows_comment = true;
                     continue;
                 }
                 ';' => {
                     self.advance_ascii(1);
-                    tokens.push(Token {
-                        kind: TokenKind::Semicolon,
-                        line,
-                    });
-                    self.prev_allows_line_comment = true;
+                    self.push_token(tokens, TokenKind::Semicolon, line);
+                    self.prev_allows_comment = true;
                     continue;
                 }
-                '|' | '&' | '=' => {
+                '|' | '&' => {
                     self.advance_ascii(1);
-                    tokens.push(Token {
-                        kind: TokenKind::Other,
-                        line,
-                    });
-                    self.prev_allows_line_comment = true;
+                    self.push_token(tokens, TokenKind::Other, line);
+                    self.at_statement_start = true;
+                    self.prev_allows_comment = true;
+                    continue;
+                }
+                '=' => {
+                    self.advance_ascii(1);
+                    self.push_token(tokens, TokenKind::Other, line);
+                    self.prev_allows_comment = true;
                     continue;
                 }
                 _ => {}
@@ -559,20 +599,14 @@ impl<'a> PwshLexer<'a> {
                 {
                     self.advance_char();
                 }
-                tokens.push(Token {
-                    kind: TokenKind::Word(&self.src[start..self.pos]),
-                    line,
-                });
-                self.prev_allows_line_comment = false;
+                self.push_token(tokens, TokenKind::Word(&self.src[start..self.pos]), line);
+                self.prev_allows_comment = false;
                 continue;
             }
 
             self.advance_char();
-            tokens.push(Token {
-                kind: TokenKind::Other,
-                line,
-            });
-            self.prev_allows_line_comment = false;
+            self.push_token(tokens, TokenKind::Other, line);
+            self.prev_allows_comment = false;
         }
     }
 }
@@ -603,10 +637,17 @@ fn build_matching_closes(tokens: &[Token<'_>]) -> Vec<Option<usize>> {
     matching
 }
 
-fn is_non_statement_try_prefix(prev: Option<TokenKind<'_>>) -> bool {
+fn is_non_statement_try_prefix(prev: Option<&Token<'_>>, try_tok: &Token<'_>) -> bool {
     match prev {
-        Some(TokenKind::MemberAccess) => true,
-        Some(TokenKind::Word(w)) => {
+        Some(Token {
+            kind: TokenKind::MemberAccess,
+            ..
+        }) => true,
+        Some(Token {
+            kind: TokenKind::Word(w),
+            at_statement_start: true,
+            ..
+        }) if !try_tok.preceded_by_newline => {
             w.eq_ignore_ascii_case("function")
                 || w.eq_ignore_ascii_case("filter")
                 || w.eq_ignore_ascii_case("workflow")
@@ -653,14 +694,14 @@ fn find_empty_catch_lines(tokens: &[Token<'_>]) -> HashSet<usize> {
                 tokens[i].kind,
                 TokenKind::Word(w) if w.eq_ignore_ascii_case("try")
             );
-            let prev_kind = if i > start {
-                Some(tokens[i - 1].kind)
+            let prev_tok = if i > start {
+                Some(&tokens[i - 1])
             } else {
                 None
             };
 
             if is_try_word
-                && !is_non_statement_try_prefix(prev_kind)
+                && !is_non_statement_try_prefix(prev_tok, &tokens[i])
                 && i + 1 < end
                 && tokens[i + 1].kind == TokenKind::LBrace
                 && let Some(try_close) = matching[i + 1]
@@ -855,13 +896,102 @@ try { Do-E } catch { "fallback" }
     }
 
     #[test]
-    fn block_comment_is_non_nesting_and_mid_word_hash_is_not_comment() {
+    fn block_comment_is_non_nesting_boundary_aware_and_mid_word_hash_is_not_comment() {
         let script = concat!(
             "<# outer <# inner #> try { A } catch {}\n", // line 1 -> hit
             "Write-Host https://example.com#frag; try { B } catch {}\n", // line 2 -> hit
             "try { C } catch {#tight comment\n}\n",      // line 3 -> hit
+            "Write-Output foo<#\n", // line 5: `<#` glued inside bareword is NOT a comment
+            "try { D } catch {}\n", // line 6 -> hit
+            "try { E }<# inline block comment #>catch {}\n", // line 7 -> hit (boundary after `}`)
         );
-        assert_eq!(lines(script), vec![1, 2, 3]);
+        assert_eq!(lines(script), vec![1, 2, 3, 6, 7]);
+    }
+
+    #[test]
+    fn unicode_smart_quote_delimiters_in_ordinary_and_here_strings() {
+        // Smart double quotes containing an ASCII apostrophe must not swallow following code.
+        let smart_double = "$msg = \u{201C}can't connect\u{201D}\ntry { A } catch {}\n";
+        assert_eq!(lines(smart_double), vec![2]);
+
+        // Doubled smart double quotes and backtick-escaped smart quotes stay inside the string.
+        let smart_double_escaped = concat!(
+            "$a = \u{201C}say \u{201C}\u{201C}try { fake } catch {}\u{201D}\u{201D} `\u{201D}ok\u{201D}\n",
+            "$b = \u{201E}sub $(try { sub } catch {})\u{201D}\n", // line 2 -> hit
+            "try { real } catch {}\n",                            // line 3 -> hit
+        );
+        assert_eq!(lines(smart_double_escaped), vec![2, 3]);
+
+        // Smart single quotes with doubled smart single quote escape.
+        let smart_single = concat!(
+            "$s = \u{2018}don\u{2019}\u{2019}t try { fake } catch {}\u{2019}\n",
+            "$t = \u{201A}other \u{201B}\u{201B} try { fake2 } catch {}\u{201B}\n",
+            "try { after } catch {}\n", // line 3 -> hit
+        );
+        assert_eq!(lines(smart_single), vec![3]);
+
+        // Smart here-strings (single and double) with mixed family closers.
+        let smart_here = concat!(
+            "$hs = @\u{2018} \n",            // 1
+            "can't try { fake } catch {}\n", // 2
+            "\u{2019}@\n",                   // 3
+            "$hd = @\u{201C}\t\n",           // 4
+            "unpaired \" quote\n",           // 5
+            "$(try { inner } catch {})\n",   // 6 -> hit
+            "\u{201D}@\n",                   // 7
+            "try { final } catch {}\n",      // 8 -> hit
+        );
+        assert_eq!(lines(smart_here), vec![6, 8]);
+    }
+
+    #[test]
+    fn stop_parsing_marker_consumes_only_rest_of_line_on_token_boundary() {
+        // Unclosed `"` after `--%` must not hide `try { A } catch {}` on the next line.
+        let unclosed_quote = "cmd /c --% echo \"\ntry { A } catch {}\n";
+        assert_eq!(lines(unclosed_quote), vec![2]);
+
+        // CRLF variant and verbatim `try/catch` after `--%` on the same line.
+        let crlf_and_verbatim = "cmd /c --% try { fake } catch {}\r\ntry { real } catch {}\r\n";
+        assert_eq!(lines(crlf_and_verbatim), vec![2]);
+
+        // `--%` glued inside a word (`foo--%`) is NOT a stop-parsing marker.
+        let glued_in_word = "Write-Output foo--%; try { B } catch {}\n";
+        assert_eq!(lines(glued_in_word), vec![1]);
+
+        // `--%` inside a try block with an unclosed quote still leaves closing `}` intact.
+        let in_try_block = "try {\n    cmd /c --% echo \"\n} catch {}\n";
+        assert_eq!(lines(in_try_block), vec![3]);
+
+        // `--%` inside a catch body still counts as executable code (not empty).
+        let in_catch = "try { Do-Work } catch { cmd /c --% echo err }\n";
+        assert!(lines(in_catch).is_empty());
+    }
+
+    #[test]
+    fn function_filter_workflow_declaration_context_vs_arguments() {
+        // `function`/`filter`/`workflow` used as command arguments must NOT suppress a following `try`.
+        let arg_newline = "Write-Output function\ntry { A } catch {}\n";
+        assert_eq!(lines(arg_newline), vec![2]);
+
+        let arg_semicolon = "Write-Output function; try { B } catch {}\n";
+        assert_eq!(lines(arg_semicolon), vec![1]);
+
+        let filter_arg = "Write-Output filter\ntry { C } catch {}\n";
+        assert_eq!(lines(filter_arg), vec![2]);
+
+        let workflow_arg = "Write-Output workflow\ntry { D } catch {}\n";
+        assert_eq!(lines(workflow_arg), vec![2]);
+
+        // True declaration contexts remain excluded (including after `;`, `{`, and line continuation).
+        let declarations = concat!(
+            "function try { A } catch {}\n",
+            "filter try {} catch {}\n",
+            "workflow try {} catch {}\n",
+            "Write-Host ok; function try { A } catch {}\n",
+            "if ($true) {\n    function try { A } catch {}\n}\n",
+            "function `\n    try { A } catch {}\n",
+        );
+        assert!(lines(declarations).is_empty());
     }
 
     #[test]
@@ -904,12 +1034,17 @@ try { Do-E } catch { "fallback" }
             "}}}",
             "[[[",
             "\"unterminated",
+            "\u{201C}unterminated",
             "'unterminated",
+            "\u{2018}unterminated",
             "<# unterminated",
             "@\"\nunterminated",
             "@'\nunterminated",
+            "@\u{201C}\nunterminated",
+            "@\u{2018}\nunterminated",
             "${unterminated",
             "\"$( unclosed",
+            "cmd --%",
             "`",
         ] {
             assert!(
