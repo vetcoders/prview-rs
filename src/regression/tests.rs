@@ -48,12 +48,13 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// definition stay comparable, and a different review range alone does not
 /// break comparability either (the trend is previous-run, never PR-base).
 ///
-/// `rust-hunk-v7`: combines `.sh` source classification and `-selftest`/`_selftest`/`.selftest`
-/// test stem recognition with hunk-aware Rust inline-test recovery (added code inside an inline
-/// test hunk required; untouched `#[cfg(test)]` modules no longer count) and Rust internal
-/// `src/tests/*.rs` / same-crate integration test pairing via crate/symbol evidence. Earlier
-/// `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/rust-hunk-v7";
+/// `pwsh-test-v8`: extends `rust-hunk-v7` (`.sh` source classification, `-selftest`/
+/// `_selftest`/`.selftest` test stem recognition, hunk-aware Rust inline-test recovery, and
+/// Rust internal `src/tests/*.rs` / same-crate integration test pairing) with PowerShell `.ps1`
+/// test classification (`*.Tests.ps1` Pester specs and `test-*.ps1` test scripts; `.ps1` stays
+/// outside `CODE_EXTENSIONS`). Earlier `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`,
+/// `xctest-v5`, and `xctest-v4` runs are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/pwsh-test-v8";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -131,6 +132,8 @@ pub fn is_config_like(path: &str) -> bool {
 /// - `test_` prefix checked only on the basename (no `src/contest_handler.rs` match)
 /// - Swift XCTest targets (`<Target>Tests/` directory, `SomethingTests.swift`)
 ///   count only for `.swift` files; see [`is_xctest_file`]
+/// - PowerShell test files (`*.Tests.ps1`, `test-*.ps1`, case-insensitive)
+///   count only for `.ps1` files; see [`is_pwsh_test_file`]
 pub fn is_test_file(path: &str) -> bool {
     let lower = path.to_lowercase();
 
@@ -170,6 +173,11 @@ pub fn is_test_file(path: &str) -> bool {
         return true;
     }
 
+    // 7. PowerShell test convention (`.ps1` files only)
+    if is_pwsh_test_file(path) {
+        return true;
+    }
+
     false
 }
 
@@ -201,6 +209,31 @@ fn is_xctest_file(path: &str) -> bool {
         .and_then(|stem| stem.to_str())
         .unwrap_or("");
     stem.ends_with("Tests") || dirs.split('/').any(|dir| dir.ends_with("Tests"))
+}
+
+/// PowerShell test file conventions (`.ps1` files only, case-insensitive):
+/// - Pester test specs: `<Name>.Tests.ps1` (`stem_lower.ends_with(".tests")`)
+/// - Test runner scripts: `test-*.ps1` (`basename_lower.starts_with("test-")`)
+///
+/// Scoped strictly to `.ps1` so shell scripts like `scripts/test-swift.sh`,
+/// PowerShell modules (`.psm1`), and other languages remain unaffected.
+fn is_pwsh_test_file(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let basename_path = Path::new(basename);
+    let is_ps1 = basename_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"));
+    if !is_ps1 {
+        return false;
+    }
+    let basename_lower = basename.to_ascii_lowercase();
+    let stem_lower = basename_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    stem_lower.ends_with(".tests") || basename_lower.starts_with("test-")
 }
 
 // ---------------------------------------------------------------------------
@@ -644,6 +677,32 @@ mod tests_unit {
         assert!(!is_test_file("packages/CodescribeTests/index.ts"));
     }
 
+    #[test]
+    fn test_is_test_file_pwsh_convention() {
+        assert!(is_test_file("scripts/ci/test-windows-store-lane.ps1"));
+        assert!(is_test_file("Test-WindowsStoreLane.ps1"));
+        assert!(is_test_file("scripts/WindowsStoreLane.Tests.ps1"));
+        assert!(is_test_file("Foo.Tests.ps1"));
+        assert!(is_test_file("foo.tests.ps1"));
+        assert!(is_test_file("Module.Tests.PS1"));
+    }
+
+    #[test]
+    fn test_is_not_test_file_pwsh_lookalikes() {
+        assert!(!is_test_file("scripts/windows-release.ps1"));
+        assert!(!is_test_file("scripts/lib/helper.psm1"));
+        assert!(!is_test_file("scripts/test-helper.psm1"));
+        assert!(!is_test_file("scripts/Helper.Tests.psm1"));
+        assert!(!is_test_file("scripts/contest-runner.ps1"));
+        assert!(!is_test_file("scripts/protests.ps1"));
+        assert!(!is_test_file("scripts/test-swift.sh"));
+        assert!(!is_test_file("scripts/test-build-system.sh"));
+        assert!(!is_test_file("src/test-helper.rs"));
+        // `.ps1` must remain outside CODE_EXTENSIONS
+        assert!(!is_code_file("scripts/windows-release.ps1"));
+        assert!(!is_code_file("scripts/ci/test-windows-store-lane.ps1"));
+    }
+
     // -- Analyze: classification --
 
     #[test]
@@ -890,12 +949,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn rust_hunk_v7_rejects_v6_v5_and_v4_history() {
+    fn pwsh_test_v8_rejects_v7_v6_v5_and_v4_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/rust-hunk-v7"
+            "source_test_change_match/pwsh-test-v8"
         );
         for prior in [
+            "source_test_change_match/rust-hunk-v7",
             "source_test_change_match/rust-hunk-v6",
             "source_test_change_match/selftest-v6",
             "source_test_change_match/xctest-v5",

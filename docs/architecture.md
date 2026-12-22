@@ -4490,17 +4490,18 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/rust-hunk-v7` definition adds `.sh` scripts to source
-code classification, recognizes `-selftest`/`_selftest`/`.selftest` test stem
-suffixes (and pairs `*-selftest.*`/`*_selftest.*`/`*.selftest.*` with their source files),
-requires changed Rust inline test hunks for inline `#[cfg(test)]` recovery
-(untouched pre-existing inline test modules no longer inflate coverage), pairs
-Rust module roots (`lib.rs`, `main.rs`, `mod.rs`) with internal `tests/*.rs`
-modules and same-crate integration tests via crate/symbol evidence, and
-preserves Swift's case-insensitive extension classification and CamelCase `Tests`
-matching. It preserves the existing confidence rules: a stem match across
-different modules remains low confidence. Previous v2/v3/v4/v5/v6 (`selftest-v6`,
-`rust-hunk-v6`) metrics retain their provenance but are not compared to v7. Otherwise
+`source_test_change_match/pwsh-test-v8` definition extends `rust-hunk-v7` (`.sh`
+scripts in source code classification, `-selftest`/`_selftest`/`.selftest` test
+stem suffixes and pairing, hunk-aware Rust inline `#[cfg(test)]` recovery where
+untouched pre-existing inline test modules no longer inflate coverage, Rust
+module-root pairing with internal `tests/*.rs` modules and same-crate
+integration tests via crate/symbol evidence, and Swift's case-insensitive
+extension classification and CamelCase `Tests` matching) with PowerShell `.ps1`
+test classification (`*.Tests.ps1` Pester specs and `test-*.ps1` test scripts,
+keeping `.ps1` outside `CODE_EXTENSIONS`). It preserves the existing confidence
+rules: a stem match across different modules remains low confidence. Previous
+v2/v3/v4/v5/v6/v7 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`) metrics retain
+their provenance but are not compared to v8. Otherwise
 `comparison_status` is `not_comparable` (fingerprint missing or different, the
 previous run recorded another or no `meta.repo.full_name`, or either side has
 no measured ratio: a count-only previous record or a current run without
@@ -4720,6 +4721,20 @@ Full-file `#[cfg(test)]` / `#[test]` context seeding: reads the complete file at
 target commit and builds a set of line numbers inside test blocks, using string/comment-aware
 brace counting. This correctly classifies additions inside pre-existing test modules
 even when the `#[cfg(test)]` annotation is outside the patch hunk.
+
+PowerShell lexical/structural `bare-catch` scanning (`signal/patterns_pwsh.rs`):
+for `.ps1` and `.psm1` files, `generate_pattern_scan` reads the full file at the
+target commit once and runs a UTF-8-safe PowerShell lexer and `try` → `catch+`
+structural parser (handling single/double-quoted strings, here-strings, `$(...)`
+subexpressions, `#` and `<# ... #>` comments, backtick escapes, `${...}`/`$ident`
+variables, `-Param` flags, and typed/generic catch lists). Only `catch` clauses
+whose `{ ... }` body contains zero executable tokens (whitespace, comments, and
+bare `;` only) are flagged as `bare-catch`; idiomatic handled blocks such as
+`catch { throw }` or `catch { Write-Error ...; exit 1 }` are not flagged. Other
+patterns (such as `todo`) keep the standard line matcher, and `is_pwsh_test_file`
+in `regression::tests` classifies `.ps1` test files (`*.Tests.ps1`, `test-*.ps1`,
+case-insensitive) as test code so empty catches in PowerShell test suites land in
+`test_hits` rather than `prod_hits`.
 
 #### signal/public_api.rs — hybrid public API artifact writer
 

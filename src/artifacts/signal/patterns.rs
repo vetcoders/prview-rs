@@ -272,6 +272,13 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             } else {
                 HashSet::new()
             };
+            let pwsh_bare_catch_lines = if super::patterns_pwsh::is_pwsh_path(&file.path) {
+                repo.file_at_commit(&diff.target_commit_id, &file.path)
+                    .ok()
+                    .map(|content| super::patterns_pwsh::build_pwsh_bare_catch_lines(&content))
+            } else {
+                None
+            };
             let mut target_line: Option<usize> = None;
 
             for line in patch.lines() {
@@ -310,7 +317,10 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
 
                 for &(pattern_name, needles) in SCAN_PATTERNS {
-                    let matched = needles.iter().any(|n| contains_word_bounded(content, n));
+                    let matched = match (pattern_name, &pwsh_bare_catch_lines) {
+                        ("bare-catch", Some(bare_lines)) => bare_lines.contains(&line_no),
+                        _ => needles.iter().any(|n| contains_word_bounded(content, n)),
+                    };
                     if matched {
                         // `println`/`print` hits in a CLI entry point are
                         // intended output, not a debug leftover (P2-05).
