@@ -1,0 +1,2727 @@
+//! AST-backed TypeScript / TSX / JavaScript public-API header reconstruction
+//! and call-compatibility analysis.
+//!
+//! Uses `oxc_parser` (already in the dependency graph) to parse reconstructed
+//! single-line and multi-line exported JS/TS declarations, distinguish
+//! backwards-compatible extensions (optional trailing parameters, defaulted or
+//! optional destructured component props, equivalent arrow ↔ `async function`
+//! refactors) from breaking API changes, and track same-file / same-patch
+//! `Props` interface/type definitions.
+
+use super::common::{
+    JsLexKind, LegacyPatchHeader, LegacyPatchSides, ReviewFileCategory, classify_review_file,
+    compact_js, is_js_identifier_char, is_js_ts_export_line, is_js_ts_path, js_arrow_end,
+    js_function_has_body, js_initializers, js_lex, js_next_declarator, js_ts_export_is_nested,
+    strip_js_function_body, strip_js_keyword, strip_js_modifiers, strip_js_trailing_comments,
+};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameter,
+    FormalParameters, Function, ObjectPattern, PropertyKey, Statement, TSInterfaceBody,
+    TSSignature, TSType, TSTypeName,
+};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType, Span};
+use std::collections::{BTreeMap, HashMap};
+
+/// Maximum continuation lines a single JS/TS export header or Props type block
+/// may absorb within one diff hunk.
+const MAX_JS_TS_CONTINUATION_LINES: usize = 48;
+
+/// One exported JS/TS declaration collected from one side of a unified diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct JsTsCollectedExport {
+    pub(super) file: String,
+    /// Human-readable single-line display form (trimmed line for single-line
+    /// exports; trimmed continuation lines joined with spaces for multi-line
+    /// headers).
+    pub(super) display_text: String,
+    /// Raw lines joined with `'\n'` so `//` comments remain terminated at
+    /// physical line breaks when parsed by `oxc_parser` or `js_lex`.
+    pub(super) raw_source: String,
+    pub(super) nested: bool,
+}
+
+/// Property or method member extracted from a TS interface / object type literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ObjectTypeMember {
+    pub(super) name: String,
+    pub(super) optional: bool,
+    pub(super) readonly: bool,
+    pub(super) canonical_type: String,
+}
+
+/// Before/after property snapshot for a named `interface` or `type = { ... }`
+/// observed in the reviewed patch.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PropsTypeDelta {
+    pub(super) before_members: BTreeMap<String, ObjectTypeMember>,
+    pub(super) after_members: BTreeMap<String, ObjectTypeMember>,
+    pub(super) before_has_non_property: bool,
+    pub(super) after_has_non_property: bool,
+    pub(super) modified: bool,
+}
+
+impl PropsTypeDelta {
+    fn merge(&mut self, other: PropsTypeDelta) {
+        self.before_members.extend(other.before_members);
+        self.after_members.extend(other.after_members);
+        self.before_has_non_property |= other.before_has_non_property;
+        self.after_has_non_property |= other.after_has_non_property;
+        self.modified |= other.modified;
+    }
+
+    /// True if all observed changes to this Props type are backwards-compatible
+    /// for callers passing an object of this type (no existing property removed,
+    /// mutated incompatibly, or tightened from optional to required; every
+    /// newly added property is optional).
+    fn is_compatible_for_callers(&self) -> bool {
+        if !self.modified {
+            return true;
+        }
+        if self.before_has_non_property || self.after_has_non_property {
+            return false;
+        }
+        for (name, before) in &self.before_members {
+            let Some(after) = self.after_members.get(name) else {
+                return false;
+            };
+            if before.canonical_type != after.canonical_type
+                || before.readonly != after.readonly
+                || (before.optional && !after.optional)
+            {
+                return false;
+            }
+        }
+        for (name, after) in &self.after_members {
+            if !self.before_members.contains_key(name) && !after.optional {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Collected `interface` / object `type` definitions across files in a patch.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PropsTypeContext {
+    by_file: HashMap<(String, String), PropsTypeDelta>,
+}
+
+impl PropsTypeContext {
+    pub(super) fn merge(&mut self, other: PropsTypeContext) {
+        for (key, delta) in other.by_file {
+            self.by_file
+                .entry(key)
+                .and_modify(|existing| existing.merge(delta.clone()))
+                .or_insert(delta);
+        }
+    }
+
+    fn record(&mut self, file: &str, name: &str, delta: PropsTypeDelta) {
+        let key = (file.to_owned(), name.to_owned());
+        self.by_file
+            .entry(key)
+            .and_modify(|existing| existing.merge(delta.clone()))
+            .or_insert(delta);
+    }
+
+    /// Look up `type_name` in `file`, falling back to a unique match across
+    /// other files in the same patch (e.g., `types.ts` imported by `Comp.tsx`).
+    fn get(&self, file: &str, type_name: &str) -> Option<&PropsTypeDelta> {
+        if let Some(local) = self.by_file.get(&(file.to_owned(), type_name.to_owned())) {
+            return Some(local);
+        }
+        let mut cross_file = self
+            .by_file
+            .iter()
+            .filter(|((_, name), _)| name == type_name)
+            .map(|(_, delta)| delta);
+        let first = cross_file.next()?;
+        if cross_file.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+}
+
+/// Result of scanning a unified diff patch for JS/TS exports and Props context.
+#[derive(Debug, Default)]
+pub(super) struct JsTsPatchData {
+    pub(super) removed_exports: Vec<JsTsCollectedExport>,
+    pub(super) added_exports: Vec<JsTsCollectedExport>,
+    pub(super) props_context: PropsTypeContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportAccumKind {
+    Function,
+    ArrowBinding,
+    ObjectType,
+}
+
+#[derive(Debug, Clone)]
+struct PendingJsExport {
+    file: String,
+    kind: ExportAccumKind,
+    is_binding_arrow: bool,
+    display_text: String,
+    raw_source: String,
+    lines: usize,
+    completed: bool,
+    awaiting_optional_tail: bool,
+}
+
+impl PendingJsExport {
+    fn new(file: &str, kind: ExportAccumKind, is_binding_arrow: bool, first_line: &str) -> Self {
+        let trimmed = first_line.trim();
+        let mut pending = Self {
+            file: file.to_owned(),
+            kind,
+            is_binding_arrow,
+            display_text: trimmed.to_owned(),
+            raw_source: first_line.to_owned(),
+            lines: 1,
+            completed: false,
+            awaiting_optional_tail: false,
+        };
+        pending.update_completion();
+        pending
+    }
+
+    fn push_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if !self.display_text.ends_with('(') && !trimmed.starts_with(')') {
+                self.display_text.push(' ');
+            }
+            self.display_text.push_str(trimmed);
+        }
+        self.raw_source.push('\n');
+        self.raw_source.push_str(line);
+        self.lines += 1;
+        self.update_completion();
+    }
+
+    /// True if `next_line` should NOT be absorbed by this pending declaration
+    /// and instead should force this declaration to finalize first.
+    fn should_finalize_before(&self, next_trimmed: &str) -> bool {
+        if self.completed {
+            return true;
+        }
+        if self.awaiting_optional_tail {
+            // After a balanced `export function f(...)` without `{` or `;`,
+            // only a return-type continuation (`:`) or opening `{` belongs to
+            // this header; anything else (such as the next ASI overload line)
+            // starts a new statement.
+            return !next_trimmed.starts_with('{') && !next_trimmed.starts_with(':');
+        }
+        // A top-level `export ` inside an unclosed object-type or header means
+        // the hunk truncated the earlier declaration before its closing token.
+        is_js_ts_export_line(&self.file, next_trimmed)
+    }
+
+    fn update_completion(&mut self) {
+        if self.lines >= MAX_JS_TS_CONTINUATION_LINES {
+            self.completed = true;
+            self.awaiting_optional_tail = false;
+            return;
+        }
+        match self.kind {
+            ExportAccumKind::Function => {
+                let balance = delimiter_balance(&self.raw_source);
+                let balanced = balance.paren == 0
+                    && balance.brace == 0
+                    && balance.bracket == 0
+                    && balance.angle == 0;
+                if js_function_has_body(&self.raw_source) {
+                    self.completed = true;
+                    self.awaiting_optional_tail = false;
+                    return;
+                }
+                let clean = strip_js_trailing_comments(&self.raw_source).trim_end();
+                if balanced && clean.ends_with(';') {
+                    self.completed = true;
+                    self.awaiting_optional_tail = false;
+                    return;
+                }
+                self.awaiting_optional_tail = balance.seen_paren && balanced;
+            }
+            ExportAccumKind::ArrowBinding => {
+                if js_arrow_end(&self.raw_source, self.is_binding_arrow).is_some() {
+                    self.completed = true;
+                    self.awaiting_optional_tail = false;
+                    return;
+                }
+                let clean = strip_js_trailing_comments(&self.raw_source).trim_end();
+                let balance = delimiter_balance(&self.raw_source);
+                if clean.ends_with(';')
+                    && balance.paren == 0
+                    && balance.brace == 0
+                    && balance.bracket == 0
+                {
+                    self.completed = true;
+                    self.awaiting_optional_tail = false;
+                }
+            }
+            ExportAccumKind::ObjectType => {
+                let balance = delimiter_balance(&self.raw_source);
+                if balance.seen_brace && balance.brace == 0 {
+                    self.completed = true;
+                    self.awaiting_optional_tail = false;
+                }
+            }
+        }
+    }
+
+    fn into_collected(self) -> JsTsCollectedExport {
+        JsTsCollectedExport {
+            file: self.file,
+            display_text: self.display_text,
+            raw_source: self.raw_source,
+            nested: false,
+        }
+    }
+}
+
+/// Paired before/after accumulators for a multi-line export whose opening line
+/// appeared as diff context (` `). Emitted only if at least one `-` or `+`
+/// line modified the header.
+struct PendingContextExportPair {
+    before: PendingJsExport,
+    after: PendingJsExport,
+    had_diff: bool,
+}
+
+impl PendingContextExportPair {
+    fn is_done(&self) -> bool {
+        self.before.completed && self.after.completed
+    }
+
+    fn finalize(
+        self,
+        removed: &mut Vec<JsTsCollectedExport>,
+        added: &mut Vec<JsTsCollectedExport>,
+    ) {
+        if self.had_diff {
+            removed.push(self.before.into_collected());
+            added.push(self.after.into_collected());
+        }
+    }
+}
+
+/// Stateful per-side tracker for a `interface Name { ... }` or `type Name = { ... }`
+/// block within one diff hunk (exported or non-exported). Keeping one tracker per
+/// side ensures interleaved `-`/`+` edits inside a replaced interface never drop
+/// lines from either side.
+struct SidePropsBlock {
+    file: String,
+    name: String,
+    lines: Vec<String>,
+    depth: i32,
+    modified: bool,
+    is_after: bool,
+}
+
+impl SidePropsBlock {
+    fn from_opener(file: &str, name: String, line: &str, modified: bool, is_after: bool) -> Self {
+        let mut block = Self {
+            file: file.to_owned(),
+            name,
+            lines: Vec::new(),
+            depth: 0,
+            modified,
+            is_after,
+        };
+        block.feed(line, modified);
+        block
+    }
+
+    fn from_hunk_header(file: &str, name: String, is_after: bool) -> Self {
+        Self {
+            file: file.to_owned(),
+            name,
+            lines: Vec::new(),
+            depth: 1,
+            modified: false,
+            is_after,
+        }
+    }
+
+    fn feed(&mut self, line: &str, is_diff_line: bool) -> bool {
+        if is_diff_line {
+            self.modified = true;
+        }
+        self.lines.push(line.to_owned());
+        self.depth += brace_delta(line);
+        self.depth <= 0 || self.lines.len() >= MAX_JS_TS_CONTINUATION_LINES * 2
+    }
+
+    fn finalize(self, ctx: &mut PropsTypeContext) {
+        let (members, has_non_prop) = parse_props_block_side(&self.file, &self.lines);
+        if members.is_empty() && !has_non_prop {
+            return;
+        }
+        let delta = if self.is_after {
+            PropsTypeDelta {
+                before_members: BTreeMap::new(),
+                after_members: members,
+                before_has_non_property: false,
+                after_has_non_property: has_non_prop,
+                modified: self.modified,
+            }
+        } else {
+            PropsTypeDelta {
+                before_members: members,
+                after_members: BTreeMap::new(),
+                before_has_non_property: has_non_prop,
+                after_has_non_property: false,
+                modified: self.modified,
+            }
+        };
+        ctx.record(&self.file, &self.name, delta);
+    }
+}
+
+/// Extract all JS/TS export declarations (including multi-line headers and
+/// context-started headers modified inside their parameter list) and same-file
+/// `interface`/`type` Props context from a unified Git patch.
+pub(super) fn extract_js_ts_patch_data(
+    patch: &str,
+    scan_predicate: fn(&str) -> bool,
+) -> JsTsPatchData {
+    let mut data = JsTsPatchData::default();
+    let mut sides = LegacyPatchSides::default();
+    let mut scan_old = false;
+    let mut scan_new = false;
+    let mut collect_props_old = false;
+    let mut collect_props_new = false;
+
+    let mut pending_removed: Option<PendingJsExport> = None;
+    let mut pending_added: Option<PendingJsExport> = None;
+    let mut pending_ctx: Option<PendingContextExportPair> = None;
+    let mut props_before: Option<SidePropsBlock> = None;
+    let mut props_after: Option<SidePropsBlock> = None;
+
+    let flush_all = |pending_removed: &mut Option<PendingJsExport>,
+                     pending_added: &mut Option<PendingJsExport>,
+                     pending_ctx: &mut Option<PendingContextExportPair>,
+                     props_before: &mut Option<SidePropsBlock>,
+                     props_after: &mut Option<SidePropsBlock>,
+                     data: &mut JsTsPatchData| {
+        if let Some(p) = pending_removed.take() {
+            data.removed_exports.push(p.into_collected());
+        }
+        if let Some(p) = pending_added.take() {
+            data.added_exports.push(p.into_collected());
+        }
+        if let Some(ctx_pair) = pending_ctx.take() {
+            ctx_pair.finalize(&mut data.removed_exports, &mut data.added_exports);
+        }
+        if let Some(props) = props_before.take() {
+            props.finalize(&mut data.props_context);
+        }
+        if let Some(props) = props_after.take() {
+            props.finalize(&mut data.props_context);
+        }
+    };
+
+    for line in patch.lines() {
+        if let Some(header) = sides.read(line) {
+            if header == LegacyPatchHeader::Section {
+                flush_all(
+                    &mut pending_removed,
+                    &mut pending_added,
+                    &mut pending_ctx,
+                    &mut props_before,
+                    &mut props_after,
+                    &mut data,
+                );
+            }
+            scan_old = !sides.copy && is_js_ts_path(&sides.old) && scan_predicate(&sides.old);
+            scan_new = is_js_ts_path(&sides.new) && scan_predicate(&sides.new);
+            collect_props_old = !sides.copy
+                && is_js_ts_path(&sides.old)
+                && classify_review_file(&sides.old) != ReviewFileCategory::Test;
+            collect_props_new = is_js_ts_path(&sides.new)
+                && classify_review_file(&sides.new) != ReviewFileCategory::Test;
+            continue;
+        }
+
+        if !scan_old && !scan_new && !collect_props_old && !collect_props_new {
+            continue;
+        }
+
+        if line.starts_with("@@") {
+            flush_all(
+                &mut pending_removed,
+                &mut pending_added,
+                &mut pending_ctx,
+                &mut props_before,
+                &mut props_after,
+                &mut data,
+            );
+            // Seed Props block from hunk section header when a hunk edits inside
+            // a long `interface FooProps {` or `type FooProps = {`.
+            if collect_props_old
+                && collect_props_new
+                && sides.old == sides.new
+                && let Some(section_tail) = hunk_section_header(line)
+                && let Some(props_name) = parse_props_type_opener(section_tail)
+            {
+                props_before = Some(SidePropsBlock::from_hunk_header(
+                    &sides.old,
+                    props_name.clone(),
+                    false,
+                ));
+                props_after = Some(SidePropsBlock::from_hunk_header(
+                    &sides.new, props_name, true,
+                ));
+            }
+            continue;
+        }
+
+        if line == "\\ No newline at end of file" {
+            continue;
+        }
+
+        let removed_content = if line.starts_with("---") {
+            None
+        } else {
+            line.strip_prefix('-')
+        };
+        let added_content = if line.starts_with("+++") {
+            None
+        } else {
+            line.strip_prefix('+')
+        };
+
+        if let Some(content) = removed_content {
+            let trimmed = content.trim();
+
+            // Feed or start Props tracker on before-side (even for `types.ts`).
+            if collect_props_old {
+                if let Some(props) = props_before.as_mut() {
+                    if props.feed(content, true) {
+                        props_before
+                            .take()
+                            .expect("props before")
+                            .finalize(&mut data.props_context);
+                    }
+                } else if let Some(name) = parse_props_type_opener(trimmed) {
+                    let block = SidePropsBlock::from_opener(&sides.old, name, content, true, false);
+                    if block.depth <= 0 {
+                        block.finalize(&mut data.props_context);
+                    } else {
+                        props_before = Some(block);
+                    }
+                }
+            }
+
+            if !scan_old {
+                continue;
+            }
+
+            // Feed context-started export before-side if active.
+            if let Some(ctx_pair) = pending_ctx.as_mut() {
+                if ctx_pair.before.should_finalize_before(trimmed) {
+                    pending_ctx
+                        .take()
+                        .expect("pending ctx")
+                        .finalize(&mut data.removed_exports, &mut data.added_exports);
+                } else {
+                    ctx_pair.had_diff = true;
+                    ctx_pair.before.push_line(content);
+                    if ctx_pair.is_done() {
+                        pending_ctx
+                            .take()
+                            .expect("pending ctx")
+                            .finalize(&mut data.removed_exports, &mut data.added_exports);
+                    }
+                    continue;
+                }
+            }
+
+            // Feed pending removed export if active.
+            if let Some(open) = pending_removed.as_mut() {
+                if open.should_finalize_before(trimmed) {
+                    data.removed_exports.push(
+                        pending_removed
+                            .take()
+                            .expect("pending removed")
+                            .into_collected(),
+                    );
+                } else {
+                    open.push_line(content);
+                    if open.completed {
+                        data.removed_exports.push(
+                            pending_removed
+                                .take()
+                                .expect("pending removed")
+                                .into_collected(),
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            if is_js_ts_export_line(&sides.old, trimmed) {
+                let nested = js_ts_export_is_nested(content);
+                if nested {
+                    data.removed_exports.push(JsTsCollectedExport {
+                        file: sides.old.clone(),
+                        display_text: trimmed.to_owned(),
+                        raw_source: trimmed.to_owned(),
+                        nested: true,
+                    });
+                } else if let Some((kind, is_binding_arrow)) =
+                    classify_multiline_export_opener(trimmed)
+                {
+                    let pending = PendingJsExport::new(&sides.old, kind, is_binding_arrow, content);
+                    if pending.completed {
+                        data.removed_exports.push(pending.into_collected());
+                    } else {
+                        pending_removed = Some(pending);
+                    }
+                } else {
+                    data.removed_exports.push(JsTsCollectedExport {
+                        file: sides.old.clone(),
+                        display_text: trimmed.to_owned(),
+                        raw_source: trimmed.to_owned(),
+                        nested: false,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if let Some(content) = added_content {
+            let trimmed = content.trim();
+
+            // Feed or start Props tracker on after-side (even for `types.ts`).
+            if collect_props_new {
+                if let Some(props) = props_after.as_mut() {
+                    if props.feed(content, true) {
+                        props_after
+                            .take()
+                            .expect("props after")
+                            .finalize(&mut data.props_context);
+                    }
+                } else if let Some(name) = parse_props_type_opener(trimmed) {
+                    let block = SidePropsBlock::from_opener(&sides.new, name, content, true, true);
+                    if block.depth <= 0 {
+                        block.finalize(&mut data.props_context);
+                    } else {
+                        props_after = Some(block);
+                    }
+                }
+            }
+
+            if !scan_new {
+                continue;
+            }
+
+            // Feed context-started export after-side if active.
+            if let Some(ctx_pair) = pending_ctx.as_mut() {
+                if ctx_pair.after.should_finalize_before(trimmed) {
+                    pending_ctx
+                        .take()
+                        .expect("pending ctx")
+                        .finalize(&mut data.removed_exports, &mut data.added_exports);
+                } else {
+                    ctx_pair.had_diff = true;
+                    ctx_pair.after.push_line(content);
+                    if ctx_pair.is_done() {
+                        pending_ctx
+                            .take()
+                            .expect("pending ctx")
+                            .finalize(&mut data.removed_exports, &mut data.added_exports);
+                    }
+                    continue;
+                }
+            }
+
+            // Feed pending added export if active.
+            if let Some(open) = pending_added.as_mut() {
+                if open.should_finalize_before(trimmed) {
+                    data.added_exports.push(
+                        pending_added
+                            .take()
+                            .expect("pending added")
+                            .into_collected(),
+                    );
+                } else {
+                    open.push_line(content);
+                    if open.completed {
+                        data.added_exports.push(
+                            pending_added
+                                .take()
+                                .expect("pending added")
+                                .into_collected(),
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            if is_js_ts_export_line(&sides.new, trimmed) {
+                let nested = js_ts_export_is_nested(content);
+                if nested {
+                    data.added_exports.push(JsTsCollectedExport {
+                        file: sides.new.clone(),
+                        display_text: trimmed.to_owned(),
+                        raw_source: trimmed.to_owned(),
+                        nested: true,
+                    });
+                } else if let Some((kind, is_binding_arrow)) =
+                    classify_multiline_export_opener(trimmed)
+                {
+                    let pending = PendingJsExport::new(&sides.new, kind, is_binding_arrow, content);
+                    if pending.completed {
+                        data.added_exports.push(pending.into_collected());
+                    } else {
+                        pending_added = Some(pending);
+                    }
+                } else {
+                    data.added_exports.push(JsTsCollectedExport {
+                        file: sides.new.clone(),
+                        display_text: trimmed.to_owned(),
+                        raw_source: trimmed.to_owned(),
+                        nested: false,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Context line: belongs to both sides.
+        let content = line.strip_prefix(' ').unwrap_or(line);
+        let trimmed = content.trim();
+
+        // Feed or start Props trackers on both sides.
+        if collect_props_old {
+            if let Some(props) = props_before.as_mut() {
+                if props.feed(content, false) {
+                    props_before
+                        .take()
+                        .expect("props before")
+                        .finalize(&mut data.props_context);
+                }
+            } else if collect_props_new
+                && sides.old == sides.new
+                && let Some(name) = parse_props_type_opener(trimmed)
+            {
+                let block = SidePropsBlock::from_opener(&sides.old, name, content, false, false);
+                if block.depth <= 0 {
+                    block.finalize(&mut data.props_context);
+                } else {
+                    props_before = Some(block);
+                }
+            }
+        }
+        if collect_props_new {
+            if let Some(props) = props_after.as_mut() {
+                if props.feed(content, false) {
+                    props_after
+                        .take()
+                        .expect("props after")
+                        .finalize(&mut data.props_context);
+                }
+            } else if collect_props_old
+                && sides.old == sides.new
+                && let Some(name) = parse_props_type_opener(trimmed)
+            {
+                let block = SidePropsBlock::from_opener(&sides.new, name, content, false, true);
+                if block.depth <= 0 {
+                    block.finalize(&mut data.props_context);
+                } else {
+                    props_after = Some(block);
+                }
+            }
+        }
+
+        if !scan_old && !scan_new {
+            continue;
+        }
+
+        // Feed any pending removed/added exports from `-`/`+` lines.
+        let mut fed_side_pending = false;
+        if let Some(open) = pending_removed.as_mut() {
+            if open.should_finalize_before(trimmed) {
+                data.removed_exports.push(
+                    pending_removed
+                        .take()
+                        .expect("pending removed")
+                        .into_collected(),
+                );
+            } else {
+                open.push_line(content);
+                fed_side_pending = true;
+                if open.completed {
+                    data.removed_exports.push(
+                        pending_removed
+                            .take()
+                            .expect("pending removed")
+                            .into_collected(),
+                    );
+                }
+            }
+        }
+        if let Some(open) = pending_added.as_mut() {
+            if open.should_finalize_before(trimmed) {
+                data.added_exports.push(
+                    pending_added
+                        .take()
+                        .expect("pending added")
+                        .into_collected(),
+                );
+            } else {
+                open.push_line(content);
+                fed_side_pending = true;
+                if open.completed {
+                    data.added_exports.push(
+                        pending_added
+                            .take()
+                            .expect("pending added")
+                            .into_collected(),
+                    );
+                }
+            }
+        }
+
+        if let Some(ctx_pair) = pending_ctx.as_mut() {
+            let stop_before = ctx_pair.before.should_finalize_before(trimmed);
+            let stop_after = ctx_pair.after.should_finalize_before(trimmed);
+            if stop_before && stop_after {
+                pending_ctx
+                    .take()
+                    .expect("pending ctx")
+                    .finalize(&mut data.removed_exports, &mut data.added_exports);
+            } else {
+                if !stop_before {
+                    ctx_pair.before.push_line(content);
+                } else {
+                    ctx_pair.before.completed = true;
+                }
+                if !stop_after {
+                    ctx_pair.after.push_line(content);
+                } else {
+                    ctx_pair.after.completed = true;
+                }
+                if ctx_pair.is_done() {
+                    pending_ctx
+                        .take()
+                        .expect("pending ctx")
+                        .finalize(&mut data.removed_exports, &mut data.added_exports);
+                }
+                continue;
+            }
+        }
+
+        // Start a context-based multi-line export pair when an incomplete
+        // export header starts on a context line (e.g. `export function useTaskCounts(`
+        // or `export function CompanionRecord({`).
+        if !fed_side_pending
+            && scan_old
+            && scan_new
+            && sides.old == sides.new
+            && !js_ts_export_is_nested(content)
+            && is_js_ts_export_line(&sides.new, trimmed)
+            && let Some((kind, is_binding_arrow)) = classify_multiline_export_opener(trimmed)
+        {
+            let before = PendingJsExport::new(&sides.old, kind, is_binding_arrow, content);
+            if !before.completed && !before.awaiting_optional_tail {
+                let after = before.clone();
+                pending_ctx = Some(PendingContextExportPair {
+                    before,
+                    after,
+                    had_diff: false,
+                });
+            }
+        }
+    }
+
+    flush_all(
+        &mut pending_removed,
+        &mut pending_added,
+        &mut pending_ctx,
+        &mut props_before,
+        &mut props_after,
+        &mut data,
+    );
+
+    data
+}
+
+/// Classify whether an export opening line can legitimately span multiple lines
+/// as a callable signature or exported interface/object-type header.
+///
+/// Returns `Some((kind, is_binding_arrow))` or `None` for non-callable single
+/// exports (e.g., `export default\n createStore();`, `export const ITEMS = [`,
+/// `export * from ...`).
+fn classify_multiline_export_opener(trimmed: &str) -> Option<(ExportAccumKind, bool)> {
+    let decl = strip_js_keyword(trimmed, "export")?;
+    if let Some(after_default) = strip_js_keyword(decl, "default") {
+        let rest = strip_js_modifiers(after_default, &["async"]);
+        if strip_js_keyword(rest, "function").is_some() {
+            return Some((ExportAccumKind::Function, false));
+        }
+        if rest.starts_with('(') || rest.starts_with('<') {
+            return Some((ExportAccumKind::ArrowBinding, false));
+        }
+        return None;
+    }
+
+    let rest = strip_js_modifiers(decl, &["declare", "async"]);
+    if strip_js_keyword(rest, "function").is_some() {
+        return Some((ExportAccumKind::Function, false));
+    }
+    if strip_js_keyword(rest, "interface").is_some() {
+        let bal = delimiter_balance(trimmed);
+        if bal.seen_brace {
+            return Some((ExportAccumKind::ObjectType, false));
+        }
+        return None;
+    }
+    if let Some(after_type) = strip_js_keyword(rest, "type") {
+        if after_type.contains('=') && delimiter_balance(trimmed).seen_brace {
+            return Some((ExportAccumKind::ObjectType, false));
+        }
+        return None;
+    }
+    if strip_js_keyword(rest, "const")
+        .or_else(|| strip_js_keyword(rest, "let"))
+        .or_else(|| strip_js_keyword(rest, "var"))
+        .is_some()
+    {
+        if strip_js_keyword(rest, "const")
+            .and_then(|after| strip_js_keyword(after, "enum"))
+            .is_some()
+        {
+            return None;
+        }
+        if looks_like_callable_binding_opener(trimmed) {
+            return Some((ExportAccumKind::ArrowBinding, true));
+        }
+    }
+    None
+}
+
+/// True if an `export const/let/var ...` line opens an arrow function or
+/// function-expression binding (either already containing `=>` in its
+/// initializer, or starting its initializer with `(`, `<`, `async`, or
+/// `function`). Excludes plain data objects/arrays and ordinary calls.
+fn looks_like_callable_binding_opener(trimmed: &str) -> bool {
+    if js_arrow_end(trimmed, true).is_some() {
+        return true;
+    }
+    let lexemes = js_lex(trimmed);
+    let initializers = js_initializers(trimmed, &lexemes);
+    let Some(init) = initializers.first() else {
+        return false;
+    };
+    let mut tokens = lexemes[init.clone()].iter().filter(|l| !l.is_gap());
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    match first.kind {
+        JsLexKind::Code('(' | '<') => true,
+        JsLexKind::Code(ch) if is_js_identifier_char(ch) => {
+            let tail = &trimmed[first.start..];
+            if let Some(after_async) = strip_js_keyword(tail, "async") {
+                return after_async.starts_with('(')
+                    || after_async.starts_with('<')
+                    || strip_js_keyword(after_async, "function").is_some();
+            }
+            strip_js_keyword(tail, "function").is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Parse `[export] [declare] interface Name ... {` or `[export] type Name = {`
+/// and return `Name` if this line opens a named object-like Props type.
+fn parse_props_type_opener(trimmed: &str) -> Option<String> {
+    let mut rest = trimmed.trim();
+    if let Some(after) = strip_js_keyword(rest, "export") {
+        rest = after;
+    }
+    rest = strip_js_modifiers(rest, &["declare"]);
+    if let Some(after_iface) = strip_js_keyword(rest, "interface") {
+        let name: String = after_iface
+            .chars()
+            .take_while(|c| is_js_identifier_char(*c))
+            .collect();
+        if !name.is_empty()
+            && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && delimiter_balance(rest).seen_brace
+        {
+            return Some(name);
+        }
+        return None;
+    }
+    if let Some(after_type) = strip_js_keyword(rest, "type") {
+        let name: String = after_type
+            .chars()
+            .take_while(|c| is_js_identifier_char(*c))
+            .collect();
+        if name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let after_name = after_type[name.len()..].trim_start();
+        // Skip optional generic type parameters `<...>`, then expect `= {`.
+        let after_eq = after_name
+            .find('=')
+            .map(|idx| after_name[idx + 1..].trim_start())?;
+        if after_eq.starts_with('{') {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn hunk_section_header(hunk_line: &str) -> Option<&str> {
+    let rest = hunk_line.strip_prefix("@@")?;
+    let end = rest.find("@@")?;
+    let tail = rest[end + 2..].trim();
+    (!tail.is_empty()).then_some(tail)
+}
+
+#[derive(Default)]
+struct DelimiterBalance {
+    paren: usize,
+    brace: usize,
+    bracket: usize,
+    angle: usize,
+    seen_paren: bool,
+    seen_brace: bool,
+}
+
+fn delimiter_balance(text: &str) -> DelimiterBalance {
+    let mut bal = DelimiterBalance::default();
+    let bytes = text.as_bytes();
+    for lexeme in js_lex(text) {
+        let JsLexKind::Code(ch) = lexeme.kind else {
+            continue;
+        };
+        match ch {
+            '(' => {
+                bal.paren += 1;
+                bal.seen_paren = true;
+            }
+            ')' => bal.paren = bal.paren.saturating_sub(1),
+            '{' => {
+                bal.brace += 1;
+                bal.seen_brace = true;
+            }
+            '}' => bal.brace = bal.brace.saturating_sub(1),
+            '[' => bal.bracket += 1,
+            ']' => bal.bracket = bal.bracket.saturating_sub(1),
+            '<' => bal.angle += 1,
+            '>' => {
+                // Ignore `=>` arrow token when counting type parameter angles.
+                let is_arrow = lexeme.start > 0 && bytes[lexeme.start - 1] == b'=';
+                if !is_arrow {
+                    bal.angle = bal.angle.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    bal
+}
+
+fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0_i32;
+    for lexeme in js_lex(line) {
+        match lexeme.kind {
+            JsLexKind::Code('{') => delta += 1,
+            JsLexKind::Code('}') => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn parse_props_block_side(
+    file: &str,
+    lines: &[String],
+) -> (BTreeMap<String, ObjectTypeMember>, bool) {
+    if lines.is_empty() {
+        return (BTreeMap::new(), false);
+    }
+    let joined = lines.join("\n");
+    if let Some((members, has_non_prop)) = parse_object_members_from_snippet(file, &joined) {
+        return (members, has_non_prop);
+    }
+    // Partial hunk lines inside an interface/type body: wrap in a synthetic
+    // interface declaration and parse with `oxc_parser`.
+    let body_only = strip_outer_type_wrapper_lines(lines);
+    if !body_only.is_empty() {
+        let wrapped = format!("interface __Props {{\n{}\n}}", body_only.join("\n"));
+        if let Some((members, has_non_prop)) = parse_object_members_from_snippet(file, &wrapped) {
+            return (members, has_non_prop);
+        }
+        // Fallback: parse each intact property line individually so a partial
+        // multi-line member at a hunk edge cannot discard sibling properties.
+        let mut combined = BTreeMap::new();
+        let mut any_non_prop = false;
+        for line in &body_only {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "}" || trimmed == "};" {
+                continue;
+            }
+            let one = format!("interface __Props {{\n{trimmed}\n}}");
+            if let Some((members, non_prop)) = parse_object_members_from_snippet(file, &one) {
+                combined.extend(members);
+                any_non_prop |= non_prop;
+            }
+        }
+        return (combined, any_non_prop);
+    }
+    (BTreeMap::new(), false)
+}
+
+fn strip_outer_type_wrapper_lines(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if idx == 0 && parse_props_type_opener(trimmed).is_some() {
+            if let Some(open) = trimmed.find('{') {
+                let after = trimmed[open + 1..].trim();
+                let after = after.trim_end_matches(';').trim_end_matches('}').trim();
+                if !after.is_empty() {
+                    out.push(after.to_owned());
+                }
+            }
+            continue;
+        }
+        if trimmed == "}" || trimmed == "};" {
+            continue;
+        }
+        out.push(line.clone());
+    }
+    out
+}
+
+fn parse_object_members_from_snippet(
+    file: &str,
+    snippet: &str,
+) -> Option<(BTreeMap<String, ObjectTypeMember>, bool)> {
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(file);
+    let mut candidate = snippet.to_owned();
+    let mut ret = Parser::new(&allocator, &candidate, source_type).parse();
+    if ret.panicked || !ret.errors.is_empty() {
+        // Close an unclosed `{` from a truncated hunk.
+        let bal = delimiter_balance(&candidate);
+        if bal.brace > 0 {
+            candidate.push('\n');
+            for _ in 0..bal.brace {
+                candidate.push('}');
+            }
+            ret = Parser::new(&allocator, &candidate, source_type).parse();
+        }
+    }
+    if ret.panicked || !ret.errors.is_empty() {
+        return None;
+    }
+    let stmt = ret.program.body.first()?;
+    match stmt {
+        Statement::TSInterfaceDeclaration(iface) => {
+            Some(extract_interface_body_members(&iface.body, &candidate))
+        }
+        Statement::TSTypeAliasDeclaration(alias) => match &alias.type_annotation {
+            TSType::TSTypeLiteral(lit) => {
+                Some(extract_signatures_members(&lit.members, &candidate))
+            }
+            _ => None,
+        },
+        Statement::ExportNamedDeclaration(export) => match export.declaration.as_ref()? {
+            Declaration::TSInterfaceDeclaration(iface) => {
+                Some(extract_interface_body_members(&iface.body, &candidate))
+            }
+            Declaration::TSTypeAliasDeclaration(alias) => match &alias.type_annotation {
+                TSType::TSTypeLiteral(lit) => {
+                    Some(extract_signatures_members(&lit.members, &candidate))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_interface_body_members(
+    body: &TSInterfaceBody<'_>,
+    source: &str,
+) -> (BTreeMap<String, ObjectTypeMember>, bool) {
+    extract_signatures_members(&body.body, source)
+}
+
+fn extract_signatures_members(
+    members: &[TSSignature<'_>],
+    source: &str,
+) -> (BTreeMap<String, ObjectTypeMember>, bool) {
+    let mut map = BTreeMap::new();
+    let mut has_non_property = false;
+    for sig in members {
+        match sig {
+            TSSignature::TSPropertySignature(prop) if !prop.computed => {
+                let Some(name) = property_key_name(&prop.key) else {
+                    has_non_property = true;
+                    continue;
+                };
+                let canonical_type = prop
+                    .type_annotation
+                    .as_ref()
+                    .map(|ann| compact_span(source, ann.type_annotation.span()))
+                    .unwrap_or_default();
+                map.insert(
+                    name.clone(),
+                    ObjectTypeMember {
+                        name,
+                        optional: prop.optional,
+                        readonly: prop.readonly,
+                        canonical_type,
+                    },
+                );
+            }
+            TSSignature::TSMethodSignature(method) if !method.computed => {
+                let Some(name) = property_key_name(&method.key) else {
+                    has_non_property = true;
+                    continue;
+                };
+                let canonical_type = compact_span(source, method.span);
+                map.insert(
+                    name.clone(),
+                    ObjectTypeMember {
+                        name,
+                        optional: method.optional,
+                        readonly: false,
+                        canonical_type,
+                    },
+                );
+            }
+            _ => {
+                has_non_property = true;
+            }
+        }
+    }
+    (map, has_non_property)
+}
+
+fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+        PropertyKey::StringLiteral(lit) => Some(lit.value.to_string()),
+        PropertyKey::NumericLiteral(lit) => Some(lit.raw.as_ref()?.to_string()),
+        _ => None,
+    }
+}
+
+fn js_ts_source_type(path: &str) -> SourceType {
+    let lower = path.to_ascii_lowercase();
+    match SourceType::from_path(&lower) {
+        Ok(source_type) if source_type.is_javascript() => source_type.with_jsx(true),
+        Ok(source_type) => source_type,
+        Err(_) => SourceType::tsx(),
+    }
+}
+
+fn compact_span(source: &str, span: Span) -> String {
+    let start = span.start as usize;
+    let end = span.end as usize;
+    source.get(start..end).map(compact_js).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// AST Callable & Object-Type Signature Models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReturnTypeInfo {
+    canonical: String,
+    is_promise: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParamType {
+    Named(String),
+    InlineObject {
+        members: BTreeMap<String, ObjectTypeMember>,
+        has_non_property: bool,
+    },
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DestructuredProp {
+    key: String,
+    has_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParamPatternKind {
+    Identifier(String),
+    Object {
+        props: BTreeMap<String, DestructuredProp>,
+        has_rest: bool,
+        has_computed: bool,
+    },
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TsParam {
+    kind: ParamPatternKind,
+    optional: bool,
+    has_default: bool,
+    type_ann: Option<ParamType>,
+}
+
+#[derive(Debug, Clone)]
+struct CallableSig {
+    name: String,
+    is_async: bool,
+    is_generator: bool,
+    type_params: Option<String>,
+    this_param: Option<String>,
+    binding_type_ann: Option<String>,
+    fc_props_type: Option<ParamType>,
+    params: Vec<TsParam>,
+    rest: Option<String>,
+    return_type: Option<ReturnTypeInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct ExportedObjectType {
+    name: String,
+    type_params: Option<String>,
+    extends: Option<String>,
+    members: BTreeMap<String, ObjectTypeMember>,
+    has_non_property: bool,
+}
+
+/// True when two paired JS/TS export declarations have an **identical** external
+/// callable contract (e.g., refactoring `export const portalLogout = (): Promise<PortalStatus> => ...`
+/// to `export async function portalLogout(): Promise<PortalStatus> {` or
+/// adding default values to destructured bindings of an unmodified named `Props`
+/// parameter).
+///
+/// Used by both `PUBLIC_API_DIFF` and `BREAKING_CHANGES` so pure internal
+/// refactors produce zero API-change noise.
+pub(super) fn js_ts_export_contracts_equivalent(
+    file: &str,
+    before_raw: &str,
+    after_raw: &str,
+    props_ctx: &PropsTypeContext,
+) -> bool {
+    let (Some(before), Some(after)) = (
+        parse_exported_callable(file, before_raw),
+        parse_exported_callable(file, after_raw),
+    ) else {
+        return false;
+    };
+    is_callable_contract_identical(file, &before, &after, props_ctx)
+}
+
+/// True when changing a single JS/TS export from `before_raw` to `after_raw`
+/// is proven backwards-compatible for existing callers (AST-verified via
+/// `oxc_parser`).
+///
+/// Covers:
+/// - Appending one or more optional (`?:`) or defaulted (`= value`) trailing
+///   parameters (single-line or multi-line).
+/// - Loosening an existing parameter from required to optional/defaulted.
+/// - Adding default values (`limitReached = false`, `uiLanguage = 'pl'`) or
+///   optional properties (`onDeleteWeight?: ...`) in destructured component
+///   props (named `Props` interface/type or inline object type literal).
+/// - Refactoring exported arrow expression ↔ async arrow block ↔
+///   `export async function` when parameter & `Promise<...>` return contract
+///   remain compatible.
+/// - Adding optional (`?:`) properties to an exported `interface` or object
+///   `type` alias.
+///
+/// Overloads, ambient `declare function`, multi-declarator `export const a, b`,
+/// return-type changes, sync↔async without `Promise<...>`, required parameter
+/// or property additions, parameter removals/reorderings, and unparseable
+/// snippets all return `false` (conservative).
+pub(super) fn js_ts_export_change_is_compatible(
+    file: &str,
+    before_raw: &str,
+    after_raw: &str,
+    props_ctx: &PropsTypeContext,
+) -> bool {
+    if let (Some(before), Some(after)) = (
+        parse_exported_callable(file, before_raw),
+        parse_exported_callable(file, after_raw),
+    ) {
+        return is_callable_compatible(file, &before, &after, props_ctx);
+    }
+    if let (Some(before), Some(after)) = (
+        parse_exported_object_type(file, before_raw),
+        parse_exported_object_type(file, after_raw),
+    ) {
+        return is_exported_object_type_compatible(&before, &after);
+    }
+    false
+}
+
+fn prepare_callable_parse_snippet(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let decl = strip_js_keyword(trimmed, "export")?;
+    let (is_default, after_export) = match strip_js_keyword(decl, "default") {
+        Some(rest) => (true, rest),
+        None => (false, decl),
+    };
+
+    // Ambient `declare` declarations are never bodyful implementations.
+    if strip_js_keyword(after_export, "declare").is_some() {
+        return None;
+    }
+
+    let after_async = strip_js_modifiers(after_export, &["async"]);
+    if strip_js_keyword(after_async, "function").is_some() {
+        // Must have a real function body — bodyless TypeScript overloads must
+        // stay conservative.
+        if !js_function_has_body(trimmed) {
+            return None;
+        }
+        let no_comment = strip_js_trailing_comments(trimmed).trim_end();
+        let no_semi = no_comment
+            .strip_suffix(';')
+            .map_or(no_comment, |s| strip_js_trailing_comments(s).trim_end());
+        let header = strip_js_function_body(no_semi);
+        return Some(format!("{header} {{}}"));
+    }
+
+    let is_binding = !is_default
+        && strip_js_keyword(after_export, "const")
+            .or_else(|| strip_js_keyword(after_export, "let"))
+            .or_else(|| strip_js_keyword(after_export, "var"))
+            .is_some();
+
+    if is_binding || is_default {
+        if let Some(arrow_end) = js_arrow_end(trimmed, is_binding) {
+            // Multiple declarators (`export const a = () => x, legacy = 1;`)
+            // must not be reduced to a single callable.
+            if is_binding && js_next_declarator(trimmed, arrow_end).is_some() {
+                return None;
+            }
+            return Some(format!("{} {{}};", &trimmed[..arrow_end]));
+        }
+        // Handle `export const f = function(...) {` or `export default function...`
+        let clean = strip_js_trailing_comments(trimmed).trim_end();
+        if clean.ends_with('{') {
+            return Some(format!("{clean} }}"));
+        }
+        return Some(trimmed.to_owned());
+    }
+
+    None
+}
+
+fn parse_exported_callable(file: &str, raw: &str) -> Option<CallableSig> {
+    let snippet = prepare_callable_parse_snippet(raw)?;
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(file);
+    let ret = Parser::new(&allocator, &snippet, source_type).parse();
+    if ret.panicked || !ret.errors.is_empty() || ret.program.body.len() != 1 {
+        return None;
+    }
+    match &ret.program.body[0] {
+        Statement::ExportNamedDeclaration(export) => {
+            if !export.specifiers.is_empty() || export.source.is_some() {
+                return None;
+            }
+            match export.declaration.as_ref()? {
+                Declaration::FunctionDeclaration(func) => {
+                    if func.declare || func.body.is_none() {
+                        return None;
+                    }
+                    let name = func.id.as_ref()?.name.to_string();
+                    Some(callable_from_function(name, func, &snippet, None, None))
+                }
+                Declaration::VariableDeclaration(var_decl) => {
+                    if var_decl.declare || var_decl.declarations.len() != 1 {
+                        return None;
+                    }
+                    let declarator = &var_decl.declarations[0];
+                    let BindingPattern::BindingIdentifier(ident) = &declarator.id else {
+                        return None;
+                    };
+                    let name = ident.name.to_string();
+                    let binding_type_ann = declarator
+                        .type_annotation
+                        .as_ref()
+                        .map(|ann| compact_span(&snippet, ann.type_annotation.span()));
+                    let fc_props_type = declarator
+                        .type_annotation
+                        .as_ref()
+                        .and_then(|ann| extract_fc_props_type(&ann.type_annotation, &snippet));
+                    let init = declarator.init.as_ref()?.without_parentheses();
+                    callable_from_expr(name, init, &snippet, binding_type_ann, fc_props_type)
+                }
+                _ => None,
+            }
+        }
+        Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                if func.declare || func.body.is_none() {
+                    return None;
+                }
+                Some(callable_from_function(
+                    "default".to_owned(),
+                    func,
+                    &snippet,
+                    None,
+                    None,
+                ))
+            }
+            other => {
+                let expr = other.as_expression()?.without_parentheses();
+                callable_from_expr("default".to_owned(), expr, &snippet, None, None)
+            }
+        },
+        _ => None,
+    }
+}
+
+fn callable_from_expr(
+    name: String,
+    expr: &Expression<'_>,
+    source: &str,
+    binding_type_ann: Option<String>,
+    fc_props_type: Option<ParamType>,
+) -> Option<CallableSig> {
+    match expr {
+        Expression::ArrowFunctionExpression(arrow) => Some(CallableSig {
+            name,
+            is_async: arrow.r#async,
+            is_generator: false,
+            type_params: arrow
+                .type_parameters
+                .as_ref()
+                .map(|tp| compact_span(source, tp.span)),
+            this_param: None,
+            binding_type_ann,
+            fc_props_type,
+            params: extract_params(&arrow.params, source),
+            rest: arrow
+                .params
+                .rest
+                .as_ref()
+                .map(|r| compact_span(source, r.span)),
+            return_type: arrow
+                .return_type
+                .as_ref()
+                .map(|rt| extract_return_type(&rt.type_annotation, source)),
+        }),
+        Expression::FunctionExpression(func) => {
+            func.body.as_ref()?;
+            Some(callable_from_function(
+                name,
+                func,
+                source,
+                binding_type_ann,
+                fc_props_type,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn callable_from_function(
+    name: String,
+    func: &Function<'_>,
+    source: &str,
+    binding_type_ann: Option<String>,
+    fc_props_type: Option<ParamType>,
+) -> CallableSig {
+    CallableSig {
+        name,
+        is_async: func.r#async,
+        is_generator: func.generator,
+        type_params: func
+            .type_parameters
+            .as_ref()
+            .map(|tp| compact_span(source, tp.span)),
+        this_param: func
+            .this_param
+            .as_ref()
+            .map(|tp| compact_span(source, tp.span)),
+        binding_type_ann,
+        fc_props_type,
+        params: extract_params(&func.params, source),
+        rest: func
+            .params
+            .rest
+            .as_ref()
+            .map(|r| compact_span(source, r.span)),
+        return_type: func
+            .return_type
+            .as_ref()
+            .map(|rt| extract_return_type(&rt.type_annotation, source)),
+    }
+}
+
+fn extract_return_type(ty: &TSType<'_>, source: &str) -> ReturnTypeInfo {
+    ReturnTypeInfo {
+        canonical: compact_span(source, ty.span()),
+        is_promise: is_promise_ts_type(ty),
+    }
+}
+
+fn is_promise_ts_type(ty: &TSType<'_>) -> bool {
+    match ty {
+        TSType::TSTypeReference(tr) => match &tr.type_name {
+            TSTypeName::IdentifierReference(id) => id.name == "Promise",
+            _ => false,
+        },
+        TSType::TSParenthesizedType(paren) => is_promise_ts_type(&paren.type_annotation),
+        _ => false,
+    }
+}
+
+fn extract_fc_props_type(ty: &TSType<'_>, source: &str) -> Option<ParamType> {
+    let TSType::TSTypeReference(tr) = ty else {
+        return None;
+    };
+    let is_fc = match &tr.type_name {
+        TSTypeName::IdentifierReference(id) => {
+            matches!(id.name.as_str(), "FC" | "FunctionComponent")
+        }
+        TSTypeName::QualifiedName(qn) => {
+            matches!(qn.right.name.as_str(), "FC" | "FunctionComponent")
+        }
+        _ => false,
+    };
+    if !is_fc {
+        return None;
+    }
+    let type_args = tr.type_arguments.as_ref()?;
+    if type_args.params.len() != 1 {
+        return None;
+    }
+    Some(extract_param_type(&type_args.params[0], source))
+}
+
+fn extract_params(params: &FormalParameters<'_>, source: &str) -> Vec<TsParam> {
+    params
+        .items
+        .iter()
+        .map(|param| extract_param(param, source))
+        .collect()
+}
+
+fn extract_param(param: &FormalParameter<'_>, source: &str) -> TsParam {
+    let has_default = param.initializer.is_some();
+    let optional = param.optional || has_default;
+    let type_ann = param
+        .type_annotation
+        .as_ref()
+        .map(|ann| extract_param_type(&ann.type_annotation, source));
+    let kind = match &param.pattern {
+        BindingPattern::BindingIdentifier(id) => ParamPatternKind::Identifier(id.name.to_string()),
+        BindingPattern::ObjectPattern(obj) => extract_object_pattern(obj),
+        other => ParamPatternKind::Other(compact_span(source, other.span())),
+    };
+    TsParam {
+        kind,
+        optional,
+        has_default,
+        type_ann,
+    }
+}
+
+fn extract_object_pattern(obj: &ObjectPattern<'_>) -> ParamPatternKind {
+    let mut props = BTreeMap::new();
+    let mut has_computed = false;
+    for prop in &obj.properties {
+        if prop.computed {
+            has_computed = true;
+            continue;
+        }
+        let Some(key) = property_key_name(&prop.key) else {
+            has_computed = true;
+            continue;
+        };
+        let has_default = matches!(prop.value, BindingPattern::AssignmentPattern(_));
+        props.insert(key.clone(), DestructuredProp { key, has_default });
+    }
+    ParamPatternKind::Object {
+        props,
+        has_rest: obj.rest.is_some(),
+        has_computed,
+    }
+}
+
+fn extract_param_type(ty: &TSType<'_>, source: &str) -> ParamType {
+    match ty {
+        TSType::TSTypeReference(tr) if tr.type_arguments.is_none() => match &tr.type_name {
+            TSTypeName::IdentifierReference(id) => ParamType::Named(id.name.to_string()),
+            _ => ParamType::Other(compact_span(source, ty.span())),
+        },
+        TSType::TSTypeLiteral(lit) => {
+            let (members, has_non_property) = extract_signatures_members(&lit.members, source);
+            ParamType::InlineObject {
+                members,
+                has_non_property,
+            }
+        }
+        TSType::TSParenthesizedType(paren) => extract_param_type(&paren.type_annotation, source),
+        _ => ParamType::Other(compact_span(source, ty.span())),
+    }
+}
+
+fn parse_exported_object_type(file: &str, raw: &str) -> Option<ExportedObjectType> {
+    let trimmed = raw.trim();
+    let decl = strip_js_keyword(trimmed, "export")?;
+    let rest = strip_js_modifiers(decl, &["declare"]);
+    if strip_js_keyword(rest, "interface").is_none() && strip_js_keyword(rest, "type").is_none() {
+        return None;
+    }
+
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(file);
+    let mut candidate = trimmed.to_owned();
+    let mut ret = Parser::new(&allocator, &candidate, source_type).parse();
+    if ret.panicked || !ret.errors.is_empty() {
+        let bal = delimiter_balance(&candidate);
+        if bal.brace > 0 {
+            candidate.push('\n');
+            for _ in 0..bal.brace {
+                candidate.push('}');
+            }
+            ret = Parser::new(&allocator, &candidate, source_type).parse();
+        }
+    }
+    if ret.panicked || !ret.errors.is_empty() || ret.program.body.len() != 1 {
+        return None;
+    }
+    let Statement::ExportNamedDeclaration(export) = &ret.program.body[0] else {
+        return None;
+    };
+    match export.declaration.as_ref()? {
+        Declaration::TSInterfaceDeclaration(iface) => {
+            let (members, has_non_property) =
+                extract_interface_body_members(&iface.body, &candidate);
+            let extends = if iface.extends.is_empty() {
+                None
+            } else {
+                Some(
+                    iface
+                        .extends
+                        .iter()
+                        .map(|h| compact_span(&candidate, h.span))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+            };
+            Some(ExportedObjectType {
+                name: iface.id.name.to_string(),
+                type_params: iface
+                    .type_parameters
+                    .as_ref()
+                    .map(|tp| compact_span(&candidate, tp.span)),
+                extends,
+                members,
+                has_non_property,
+            })
+        }
+        Declaration::TSTypeAliasDeclaration(alias) => {
+            let TSType::TSTypeLiteral(lit) = &alias.type_annotation else {
+                return None;
+            };
+            let (members, has_non_property) = extract_signatures_members(&lit.members, &candidate);
+            Some(ExportedObjectType {
+                name: alias.id.name.to_string(),
+                type_params: alias
+                    .type_parameters
+                    .as_ref()
+                    .map(|tp| compact_span(&candidate, tp.span)),
+                extends: None,
+                members,
+                has_non_property,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_exported_object_type_compatible(
+    before: &ExportedObjectType,
+    after: &ExportedObjectType,
+) -> bool {
+    if before.name != after.name
+        || before.type_params != after.type_params
+        || before.extends != after.extends
+        || before.has_non_property
+        || after.has_non_property
+    {
+        return false;
+    }
+    for (name, bf) in &before.members {
+        let Some(af) = after.members.get(name) else {
+            return false;
+        };
+        if bf.canonical_type != af.canonical_type
+            || bf.readonly != af.readonly
+            || (bf.optional && !af.optional)
+        {
+            return false;
+        }
+    }
+    for (name, af) in &after.members {
+        if !before.members.contains_key(name) && !af.optional {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility & Equivalence Verifiers
+// ---------------------------------------------------------------------------
+
+fn return_and_async_compatible(before: &CallableSig, after: &CallableSig) -> bool {
+    match (&before.return_type, &after.return_type) {
+        (Some(b_ret), Some(a_ret)) => {
+            if b_ret.canonical != a_ret.canonical {
+                return false;
+            }
+            if before.is_async == after.is_async {
+                true
+            } else {
+                // Adding or removing `async` on a function whose explicit
+                // return type is `Promise<...>` on both sides does not change
+                // the caller-visible contract.
+                b_ret.is_promise && a_ret.is_promise
+            }
+        }
+        (None, None) => before.is_async == after.is_async,
+        // Mixing explicit and inferred return types stays conservative.
+        _ => false,
+    }
+}
+
+fn is_callable_contract_identical(
+    file: &str,
+    before: &CallableSig,
+    after: &CallableSig,
+    props_ctx: &PropsTypeContext,
+) -> bool {
+    if before.name != after.name
+        || before.is_generator != after.is_generator
+        || before.type_params != after.type_params
+        || before.this_param != after.this_param
+        || before.binding_type_ann != after.binding_type_ann
+        || before.rest != after.rest
+        || before.params.len() != after.params.len()
+        || !return_and_async_compatible(before, after)
+    {
+        return false;
+    }
+
+    for (idx, (bp, ap)) in before.params.iter().zip(after.params.iter()).enumerate() {
+        if bp.optional != ap.optional {
+            return false;
+        }
+        let b_ty = effective_param_type(before, bp, idx);
+        let a_ty = effective_param_type(after, ap, idx);
+        if b_ty != a_ty {
+            return false;
+        }
+        match (&bp.kind, &ap.kind) {
+            (ParamPatternKind::Identifier(b_name), ParamPatternKind::Identifier(a_name)) => {
+                if b_name != a_name {
+                    return false;
+                }
+            }
+            (
+                ParamPatternKind::Object {
+                    props: b_props,
+                    has_computed: b_comp,
+                    ..
+                },
+                ParamPatternKind::Object {
+                    props: a_props,
+                    has_computed: a_comp,
+                    ..
+                },
+            ) => {
+                if *b_comp || *a_comp {
+                    return false;
+                }
+                match a_ty {
+                    Some(ParamType::Named(type_name)) => {
+                        // Destructuring local defaults on an UNMODIFIED named
+                        // `Props` parameter does not change the external
+                        // signature, provided every newly destructured binding
+                        // has a default value (or is known optional in `Props`).
+                        if let Some(delta) = props_ctx.get(file, type_name) {
+                            if delta.modified {
+                                return false;
+                            }
+                            if !newly_destructured_are_safe(b_props, a_props, Some(delta)) {
+                                return false;
+                            }
+                        } else if !newly_destructured_are_safe(b_props, a_props, None) {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if b_props != a_props {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_callable_compatible(
+    file: &str,
+    before: &CallableSig,
+    after: &CallableSig,
+    props_ctx: &PropsTypeContext,
+) -> bool {
+    if before.name != after.name
+        || before.is_generator != after.is_generator
+        || before.type_params != after.type_params
+        || before.this_param != after.this_param
+        || before.binding_type_ann != after.binding_type_ann
+        || before.rest != after.rest
+        || !return_and_async_compatible(before, after)
+    {
+        return false;
+    }
+
+    // Removing parameters is breaking in TypeScript (excess-argument error).
+    if after.params.len() < before.params.len() {
+        return false;
+    }
+
+    // Every existing parameter must remain call-compatible in place.
+    for (idx, (bp, ap)) in before.params.iter().zip(after.params.iter()).enumerate() {
+        if !is_existing_param_compatible(file, before, after, bp, ap, idx, props_ctx) {
+            return false;
+        }
+    }
+
+    // Every appended trailing parameter must be optional (`?:`) or defaulted (`= ...`).
+    for trailing in &after.params[before.params.len()..] {
+        if !trailing.optional {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn effective_param_type<'a>(
+    sig: &'a CallableSig,
+    param: &'a TsParam,
+    idx: usize,
+) -> Option<&'a ParamType> {
+    if let Some(ty) = param.type_ann.as_ref() {
+        return Some(ty);
+    }
+    if idx == 0 {
+        return sig.fc_props_type.as_ref();
+    }
+    None
+}
+
+fn is_existing_param_compatible(
+    file: &str,
+    before_sig: &CallableSig,
+    after_sig: &CallableSig,
+    bp: &TsParam,
+    ap: &TsParam,
+    idx: usize,
+    props_ctx: &PropsTypeContext,
+) -> bool {
+    // Tightening an optional parameter to required is breaking.
+    if bp.optional && !ap.optional {
+        return false;
+    }
+
+    let b_ty = effective_param_type(before_sig, bp, idx);
+    let a_ty = effective_param_type(after_sig, ap, idx);
+
+    match (&bp.kind, &ap.kind) {
+        (ParamPatternKind::Identifier(b_name), ParamPatternKind::Identifier(a_name)) => {
+            // Require identical identifier name + type annotation so swapping
+            // same-typed required parameters `(a: string, b: string)` -> `(b: string, a: string)`
+            // is still caught as breaking.
+            b_name == a_name && b_ty == a_ty
+        }
+        (
+            ParamPatternKind::Object {
+                props: b_props,
+                has_computed: b_comp,
+                ..
+            },
+            ParamPatternKind::Object {
+                props: a_props,
+                has_computed: a_comp,
+                ..
+            },
+        ) => {
+            if *b_comp || *a_comp {
+                return false;
+            }
+            match (b_ty, a_ty) {
+                // Inline object type: `{ summary: WeightSummary }` ->
+                // `{ summary: WeightSummary; onDeleteWeight?: (id: string) => void }`.
+                (
+                    Some(ParamType::InlineObject {
+                        members: b_members,
+                        has_non_property: b_non_prop,
+                    }),
+                    Some(ParamType::InlineObject {
+                        members: a_members,
+                        has_non_property: a_non_prop,
+                    }),
+                ) => {
+                    if *b_non_prop || *a_non_prop {
+                        return false;
+                    }
+                    if !inline_object_type_compatible(b_members, a_members) {
+                        return false;
+                    }
+                    // Every destructured key in `after` must exist in `a_members`
+                    // (or carry a default value).
+                    a_props
+                        .values()
+                        .all(|prop| a_members.contains_key(&prop.key) || prop.has_default)
+                }
+                // Named `Props` type: `: CompanionRecordProps` or `: WeightTrendChartProps`.
+                (Some(ParamType::Named(b_name)), Some(ParamType::Named(a_name)))
+                    if b_name == a_name =>
+                {
+                    if let Some(delta) = props_ctx.get(file, a_name) {
+                        if !delta.is_compatible_for_callers() {
+                            return false;
+                        }
+                        newly_destructured_are_safe(b_props, a_props, Some(delta))
+                    } else {
+                        // Named `Props` definition is not in the diff: allow
+                        // adding default values in destructuring (`limitReached = false`)
+                        // while staying conservative if a non-defaulted binding
+                        // is added with no proof of optionality.
+                        newly_destructured_are_safe(b_props, a_props, None)
+                    }
+                }
+                // Untyped JS destructuring: every newly destructured prop must
+                // carry a default value.
+                (None, None) => newly_destructured_are_safe(b_props, a_props, None),
+                _ => false,
+            }
+        }
+        // Refactoring `(props: Props)` <-> `({ a, b = false }: Props)` on the
+        // same named `Props` type (when `Props` itself stayed compatible).
+        (ParamPatternKind::Identifier(_), ParamPatternKind::Object { has_computed, .. })
+        | (ParamPatternKind::Object { has_computed, .. }, ParamPatternKind::Identifier(_)) => {
+            if *has_computed {
+                return false;
+            }
+            match (b_ty, a_ty) {
+                (Some(ParamType::Named(b_name)), Some(ParamType::Named(a_name)))
+                    if b_name == a_name =>
+                {
+                    props_ctx
+                        .get(file, a_name)
+                        .is_none_or(PropsTypeDelta::is_compatible_for_callers)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn inline_object_type_compatible(
+    before: &BTreeMap<String, ObjectTypeMember>,
+    after: &BTreeMap<String, ObjectTypeMember>,
+) -> bool {
+    for (name, bf) in before {
+        let Some(af) = after.get(name) else {
+            return false;
+        };
+        if bf.canonical_type != af.canonical_type
+            || bf.readonly != af.readonly
+            || (bf.optional && !af.optional)
+        {
+            return false;
+        }
+    }
+    for (name, af) in after {
+        if !before.contains_key(name) && !af.optional {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check that every newly destructured property in `after` (not present in
+/// `before`) is safe for existing callers:
+/// - If `props_delta` is known: either `key` was already present in
+///   `before_members`, or `key` is present in `after_members` with
+///   `optional == true`, or (`prop.has_default` and `key` was not added as a
+///   required member in `after_members`).
+/// - If `props_delta` is unknown: `prop.has_default` must be `true`.
+fn newly_destructured_are_safe(
+    before: &BTreeMap<String, DestructuredProp>,
+    after: &BTreeMap<String, DestructuredProp>,
+    props_delta: Option<&PropsTypeDelta>,
+) -> bool {
+    for (key, prop) in after {
+        if before.contains_key(key) {
+            continue;
+        }
+        if let Some(delta) = props_delta {
+            if delta.before_members.contains_key(key) {
+                continue;
+            }
+            if let Some(member) = delta.after_members.get(key) {
+                if member.optional {
+                    continue;
+                }
+                // Added as a required field in `Props`: breaking even with a
+                // destructuring default, because TS callers must still pass it.
+                return false;
+            }
+            if prop.has_default {
+                continue;
+            }
+            return false;
+        } else if !prop.has_default {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::breaking::{BreakingKind, analyze_js_ts_breaking_changes};
+    use super::super::public_api::analyze_js_ts_public_api_diff;
+
+    fn has_breaking_signature_change(patch: &str) -> bool {
+        analyze_js_ts_breaking_changes(&[patch.to_owned()])
+            .iter()
+            .any(|f| matches!(f.kind, BreakingKind::ChangedSignature { .. }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Case 1: CompanionRecord — destructured default props on exported component
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn companion_record_destructured_default_props_with_optional_interface_is_non_breaking() {
+        let patch = "\
+diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
+--- a/apps/pwa/src/screens/CompanionRecord.tsx
++++ b/apps/pwa/src/screens/CompanionRecord.tsx
+@@ -12,6 +12,8 @@ interface CompanionRecordProps {
+   companion: Companion;
+   onBack: () => void;
++  limitReached?: boolean;
++  uiLanguage?: 'pl' | 'en';
+ }
+@@ -64,6 +66,8 @@ export function CompanionRecord({
+ export function CompanionRecord({
+   companion,
+   onBack,
++  limitReached = false,
++  uiLanguage = 'pl',
+ }: CompanionRecordProps) {
+   return <div />;
+ }
+";
+        let findings = analyze_js_ts_breaking_changes(&[patch.to_owned()]);
+        assert!(
+            findings.is_empty(),
+            "adding optional Props + destructured defaults must not alarm: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn companion_record_destructured_defaults_single_to_multiline_without_interface_hunk() {
+        let patch = "\
+diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
+--- a/apps/pwa/src/screens/CompanionRecord.tsx
++++ b/apps/pwa/src/screens/CompanionRecord.tsx
+@@ -64,2 +64,7 @@
+-export function CompanionRecord({ companion, onBack }: CompanionRecordProps) {
++export function CompanionRecord({
++  companion,
++  onBack,
++  limitReached = false,
++  uiLanguage = 'pl',
++}: CompanionRecordProps) {
+   return <div />;
+ }
+";
+        let findings = analyze_js_ts_breaking_changes(&[patch.to_owned()]);
+        assert!(
+            findings.is_empty(),
+            "single-line -> multiline with defaulted destructured props must not alarm: {findings:#?}"
+        );
+
+        let public = analyze_js_ts_public_api_diff(&[patch.to_owned()]);
+        assert!(
+            public.changed.is_empty() && public.removed.is_empty() && public.added.is_empty(),
+            "destructuring defaults on an unchanged Props type leave external signature unchanged: {public:#?}"
+        );
+    }
+
+    #[test]
+    fn companion_record_arrow_and_react_fc_variants_are_non_breaking() {
+        let arrow_patch = "\
+diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
+--- a/apps/pwa/src/screens/CompanionRecord.tsx
++++ b/apps/pwa/src/screens/CompanionRecord.tsx
+@@ -64,4 +64,6 @@
+ export const CompanionRecord = ({
+   companion,
+   onBack,
++  limitReached = false,
++  uiLanguage = 'pl',
+ }: CompanionRecordProps) => {
+   return <div />;
+ };
+";
+        assert!(
+            !has_breaking_signature_change(arrow_patch),
+            "arrow component adding destructured defaults must not alarm"
+        );
+
+        let fc_patch = "\
+diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
+--- a/apps/pwa/src/screens/CompanionRecord.tsx
++++ b/apps/pwa/src/screens/CompanionRecord.tsx
+@@ -64,4 +64,6 @@
+ export const CompanionRecord: React.FC<CompanionRecordProps> = ({
+   companion,
+   onBack,
++  limitReached = false,
++  uiLanguage = 'pl',
+ }) => {
+   return <div />;
+ };
+";
+        assert!(
+            !has_breaking_signature_change(fc_patch),
+            "React.FC component adding destructured defaults must not alarm"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Case 2: useTaskCounts — multiline function adding optional trailing param
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn use_task_counts_multiline_optional_trailing_parameter_is_non_breaking() {
+        let context_opener_patch = "\
+diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+--- a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
++++ b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+@@ -10,5 +10,6 @@
+ export function useTaskCounts(
+   a: Foo,
+   b: Bar,
++  refreshTrigger?: string,
+ ): TaskCounts {
+   return { pending: 0 };
+ }
+";
+        let findings = analyze_js_ts_breaking_changes(&[context_opener_patch.to_owned()]);
+        assert!(
+            findings.is_empty(),
+            "multiline function adding optional trailing param (context opener) must not alarm: {findings:#?}"
+        );
+        let public = analyze_js_ts_public_api_diff(&[context_opener_patch.to_owned()]);
+        assert_eq!(
+            public.changed.len(),
+            1,
+            "PUBLIC_API_DIFF still observes the new optional parameter: {public:#?}"
+        );
+
+        let single_to_multiline_patch = "\
+diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+--- a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
++++ b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+@@ -10,2 +10,6 @@
+-export function useTaskCounts(a: Foo, b: Bar): TaskCounts {
++export function useTaskCounts(
++  a: Foo,
++  b: Bar,
++  refreshTrigger?: string,
++): TaskCounts {
+   return { pending: 0 };
+ }
+";
+        assert!(
+            !has_breaking_signature_change(single_to_multiline_patch),
+            "single-line -> multiline adding optional trailing param must not alarm"
+        );
+
+        let default_param_patch = "\
+diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+--- a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
++++ b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+@@ -10,5 +10,6 @@
+ export function useTaskCounts(
+   a: Foo,
+   b: Bar,
++  refreshTrigger = '',
+ ): TaskCounts {
+   return { pending: 0 };
+ }
+";
+        assert!(
+            !has_breaking_signature_change(default_param_patch),
+            "multiline function adding defaulted trailing param must not alarm"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Case 3: portalLogout — arrow <-> async arrow <-> export async function
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn portal_logout_arrow_to_async_arrow_and_async_function_is_non_breaking() {
+        let to_async_arrow = "\
+diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
+--- a/apps/desktop/src/vista-auth/ipc.ts
++++ b/apps/desktop/src/vista-auth/ipc.ts
+@@ -137,2 +137,4 @@
+-export const portalLogout = (): Promise<PortalStatus> =>
+-  invoke<PortalStatus>('portal_logout');
++export const portalLogout = async (): Promise<PortalStatus> => {
++  const status = await invoke<PortalStatus>('portal_logout');
++  return status;
++};
+";
+        assert!(
+            analyze_js_ts_breaking_changes(&[to_async_arrow.to_owned()]).is_empty(),
+            "arrow -> async arrow with identical Promise<PortalStatus> return must not alarm"
+        );
+        let pub_arrow = analyze_js_ts_public_api_diff(&[to_async_arrow.to_owned()]);
+        assert!(
+            pub_arrow.changed.is_empty()
+                && pub_arrow.removed.is_empty()
+                && pub_arrow.added.is_empty(),
+            "identical Promise<PortalStatus> arrow refactor produces no public API diff: {pub_arrow:#?}"
+        );
+
+        let to_async_function = "\
+diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
+--- a/apps/desktop/src/vista-auth/ipc.ts
++++ b/apps/desktop/src/vista-auth/ipc.ts
+@@ -137,2 +137,4 @@
+-export const portalLogout = (): Promise<PortalStatus> =>
+-  invoke<PortalStatus>('portal_logout');
++export async function portalLogout(): Promise<PortalStatus> {
++  const status = await invoke<PortalStatus>('portal_logout');
++  return status;
++}
+";
+        assert!(
+            analyze_js_ts_breaking_changes(&[to_async_function.to_owned()]).is_empty(),
+            "arrow -> export async function with identical Promise<PortalStatus> return must not alarm"
+        );
+        let pub_fn = analyze_js_ts_public_api_diff(&[to_async_function.to_owned()]);
+        assert!(
+            pub_fn.changed.is_empty() && pub_fn.removed.is_empty() && pub_fn.added.is_empty(),
+            "identical Promise<PortalStatus> arrow -> async function refactor produces no public API diff: {pub_fn:#?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Case 4: WeightTrendChart — optional callback property in Props / inline type
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn weight_trend_chart_optional_prop_in_interface_and_inline_type_is_non_breaking() {
+        let same_file_interface = "\
+diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/components/WeightTrendChart.tsx
+--- a/apps/pwa/src/components/WeightTrendChart.tsx
++++ b/apps/pwa/src/components/WeightTrendChart.tsx
+@@ -8,4 +8,5 @@
+ interface WeightTrendChartProps {
+   summary: WeightSummary;
++  onDeleteWeight?: (weightId: string) => void;
+ }
+@@ -30,2 +31,2 @@
+-export function WeightTrendChart({ summary }: WeightTrendChartProps) {
++export function WeightTrendChart({ summary, onDeleteWeight }: WeightTrendChartProps) {
+   return <svg />;
+ }
+";
+        let findings = analyze_js_ts_breaking_changes(&[same_file_interface.to_owned()]);
+        assert!(
+            findings.is_empty(),
+            "adding optional callback to WeightTrendChartProps + destructuring must not alarm: {findings:#?}"
+        );
+
+        let exported_interface = same_file_interface.replace(
+            " interface WeightTrendChartProps {",
+            " export interface WeightTrendChartProps {",
+        );
+        let findings = analyze_js_ts_breaking_changes(&[exported_interface]);
+        assert!(
+            findings.is_empty(),
+            "adding optional callback to exported WeightTrendChartProps + component must not alarm: {findings:#?}"
+        );
+
+        let inline_type = "\
+diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/components/WeightTrendChart.tsx
+--- a/apps/pwa/src/components/WeightTrendChart.tsx
++++ b/apps/pwa/src/components/WeightTrendChart.tsx
+@@ -30,2 +30,9 @@
+-export function WeightTrendChart({ summary }: { summary: WeightSummary }) {
++export function WeightTrendChart({
++  summary,
++  onDeleteWeight,
++}: {
++  summary: WeightSummary;
++  onDeleteWeight?: (weightId: string) => void;
++}) {
+   return <svg />;
+ }
+";
+        let findings = analyze_js_ts_breaking_changes(&[inline_type.to_owned()]);
+        assert!(
+            findings.is_empty(),
+            "adding optional property to inline Props type literal must not alarm: {findings:#?}"
+        );
+
+        // Cross-file Props interface in `types.ts` + component in `WeightTrendChart.tsx`
+        let types_patch = "\
+diff --git a/apps/pwa/src/components/types.ts b/apps/pwa/src/components/types.ts
+--- a/apps/pwa/src/components/types.ts
++++ b/apps/pwa/src/components/types.ts
+@@ -1,3 +1,4 @@
+ export interface WeightTrendChartProps {
+   summary: WeightSummary;
++  onDeleteWeight?: (weightId: string) => void;
+ }
+"
+        .to_owned();
+        let comp_patch = "\
+diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/components/WeightTrendChart.tsx
+--- a/apps/pwa/src/components/WeightTrendChart.tsx
++++ b/apps/pwa/src/components/WeightTrendChart.tsx
+@@ -10,2 +10,2 @@
+-export function WeightTrendChart({ summary }: WeightTrendChartProps) {
++export function WeightTrendChart({ summary, onDeleteWeight }: WeightTrendChartProps) {
+   return <svg />;
+ }
+".to_owned();
+        let findings = analyze_js_ts_breaking_changes(&[types_patch, comp_patch]);
+        assert!(
+            findings.is_empty(),
+            "cross-file optional WeightTrendChartProps + component destructuring must not alarm: {findings:#?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Positive Controls — REAL breaking changes MUST still be detected!
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn positive_control_adding_required_parameter_single_and_multiline_is_breaking() {
+        let single_line = "\
+diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
+--- a/src/useTaskCounts.ts
++++ b/src/useTaskCounts.ts
+@@ -1,3 +1,3 @@
+-export function useTaskCounts(a: Foo, b: Bar): TaskCounts {
++export function useTaskCounts(a: Foo, b: Bar, requiredFlag: boolean): TaskCounts {
+   return { pending: 0 };
+ }
+";
+        assert!(
+            has_breaking_signature_change(single_line),
+            "single-line added required parameter must be breaking"
+        );
+
+        let multiline_context_opener = "\
+diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
+--- a/src/useTaskCounts.ts
++++ b/src/useTaskCounts.ts
+@@ -1,5 +1,6 @@
+ export function useTaskCounts(
+   a: Foo,
+   b: Bar,
++  requiredFlag: boolean,
+ ): TaskCounts {
+   return { pending: 0 };
+ }
+";
+        assert!(
+            has_breaking_signature_change(multiline_context_opener),
+            "multiline added required parameter (context opener) must be breaking"
+        );
+
+        let multiline_replaced = "\
+diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
+--- a/src/useTaskCounts.ts
++++ b/src/useTaskCounts.ts
+@@ -1,4 +1,5 @@
+-export function useTaskCounts(a: Foo, b: Bar): TaskCounts {
++export function useTaskCounts(
++  a: Foo,
++  b: Bar,
++  requiredFlag: boolean,
++): TaskCounts {
+   return { pending: 0 };
+ }
+";
+        assert!(
+            has_breaking_signature_change(multiline_replaced),
+            "single-line -> multiline added required parameter must be breaking"
+        );
+    }
+
+    #[test]
+    fn positive_control_adding_required_prop_to_component_is_breaking() {
+        let inline_required = "\
+diff --git a/src/WeightTrendChart.tsx b/src/WeightTrendChart.tsx
+--- a/src/WeightTrendChart.tsx
++++ b/src/WeightTrendChart.tsx
+@@ -1,2 +1,9 @@
+-export function WeightTrendChart({ summary }: { summary: WeightSummary }) {
++export function WeightTrendChart({
++  summary,
++  onDeleteWeight,
++}: {
++  summary: WeightSummary;
++  onDeleteWeight: (weightId: string) => void;
++}) {
+   return <svg />;
+ }
+";
+        assert!(
+            has_breaking_signature_change(inline_required),
+            "inline required property on component Props must be breaking"
+        );
+
+        let interface_required = "\
+diff --git a/src/WeightTrendChart.tsx b/src/WeightTrendChart.tsx
+--- a/src/WeightTrendChart.tsx
++++ b/src/WeightTrendChart.tsx
+@@ -1,4 +1,5 @@
+ interface WeightTrendChartProps {
+   summary: WeightSummary;
++  onDeleteWeight: (weightId: string) => void;
+ }
+@@ -10,2 +11,2 @@
+-export function WeightTrendChart({ summary }: WeightTrendChartProps) {
++export function WeightTrendChart({ summary, onDeleteWeight }: WeightTrendChartProps) {
+   return <svg />;
+ }
+";
+        assert!(
+            has_breaking_signature_change(interface_required),
+            "required property added to Props interface must be breaking"
+        );
+
+        let interface_required_even_with_default = "\
+diff --git a/src/CompanionRecord.tsx b/src/CompanionRecord.tsx
+--- a/src/CompanionRecord.tsx
++++ b/src/CompanionRecord.tsx
+@@ -1,4 +1,5 @@
+ interface CompanionRecordProps {
+   companion: Companion;
++  limitReached: boolean;
+ }
+@@ -10,2 +11,2 @@
+-export function CompanionRecord({ companion }: CompanionRecordProps) {
++export function CompanionRecord({ companion, limitReached = false }: CompanionRecordProps) {
+   return <div />;
+ }
+";
+        assert!(
+            has_breaking_signature_change(interface_required_even_with_default),
+            "required field (without `?`) on Props interface breaks TS callers even with a destructuring default"
+        );
+
+        let untyped_no_default = "\
+diff --git a/src/Widget.jsx b/src/Widget.jsx
+--- a/src/Widget.jsx
++++ b/src/Widget.jsx
+@@ -1,2 +1,2 @@
+-export function Widget({ title }) {
++export function Widget({ title, subtitle }) {
+   return <div />;
+ }
+";
+        assert!(
+            has_breaking_signature_change(untyped_no_default),
+            "untyped destructured prop without default must remain breaking"
+        );
+
+        let unknown_props_no_default = "\
+diff --git a/src/Widget.tsx b/src/Widget.tsx
+--- a/src/Widget.tsx
++++ b/src/Widget.tsx
+@@ -1,2 +1,2 @@
+-export function Widget({ title }: WidgetProps) {
++export function Widget({ title, requiredProp }: WidgetProps) {
+   return <div />;
+ }
+";
+        assert!(
+            has_breaking_signature_change(unknown_props_no_default),
+            "newly destructured prop without default or visible optionality in Props must remain breaking"
+        );
+    }
+
+    #[test]
+    fn positive_control_removing_reordering_or_changing_parameter_types_is_breaking() {
+        for (label, patch) in [
+            (
+                "removed parameter",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export function compute(a: Foo, b: Bar): number {
++export function compute(a: Foo): number {
+   return 0;
+ }
+",
+            ),
+            (
+                "reordered distinct-type parameters",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export function compute(a: Foo, b: Bar): number {
++export function compute(b: Bar, a: Foo): number {
+   return 0;
+ }
+",
+            ),
+            (
+                "reordered same-type parameters",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export function copyRange(from: string, to: string): void {
++export function copyRange(to: string, from: string): void {
+ }
+",
+            ),
+            (
+                "changed parameter type",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export function load(id: string): Promise<Item> {
++export function load(id: number): Promise<Item> {
+   return fetchItem(id);
+ }
+",
+            ),
+            (
+                "tightened optional parameter to required",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export function load(id: string, force?: boolean): Promise<Item> {
++export function load(id: string, force: boolean): Promise<Item> {
+   return fetchItem(id);
+ }
+",
+            ),
+        ] {
+            assert!(
+                has_breaking_signature_change(patch),
+                "{label} must be detected as breaking"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_control_changing_return_type_or_sync_to_async_is_breaking() {
+        for (label, patch) in [
+            (
+                "Promise<PortalStatus> -> Promise<void>",
+                "\
+diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
+--- a/apps/desktop/src/vista-auth/ipc.ts
++++ b/apps/desktop/src/vista-auth/ipc.ts
+@@ -1,2 +1,3 @@
+-export const portalLogout = (): Promise<PortalStatus> =>
+-  invoke<PortalStatus>('portal_logout');
++export async function portalLogout(): Promise<void> {
++  await invoke('portal_logout');
++}
+",
+            ),
+            (
+                "Promise<PortalStatus> -> Promise<string>",
+                "\
+diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
+--- a/apps/desktop/src/vista-auth/ipc.ts
++++ b/apps/desktop/src/vista-auth/ipc.ts
+@@ -1,2 +1,3 @@
+-export const portalLogout = (): Promise<PortalStatus> =>
+-  invoke<PortalStatus>('portal_logout');
++export const portalLogout = async (): Promise<string> => {
++  return 'ok';
++};
+",
+            ),
+            (
+                "sync string -> async string",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export function getName(): string {
++export async function getName(): string {
+   return 'x';
+ }
+",
+            ),
+            (
+                "sync untyped -> async untyped",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export const getName = () => 'x';
++export const getName = async () => 'x';
+",
+            ),
+        ] {
+            assert!(
+                has_breaking_signature_change(patch),
+                "{label} must be detected as breaking"
+            );
+        }
+    }
+}
