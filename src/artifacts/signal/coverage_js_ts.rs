@@ -12,10 +12,10 @@ use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingIdentifier,
     BindingPattern, CallExpression, ChainElement, Declaration, ExportAllDeclaration,
     ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportNamedDeclaration,
-    ExportSpecifier, Expression, IdentifierReference, ImportDeclaration,
-    ImportDeclarationSpecifier, ImportExpression, ImportSpecifier, JSXIdentifier,
-    ObjectPropertyKind, StaticMemberExpression, TSImportEqualsDeclaration, TSImportType,
-    TSInterfaceDeclaration, TSModuleDeclarationName, TSModuleReference, TSType,
+    ExportSpecifier, Expression, FormalParameters, FunctionBody, IdentifierReference,
+    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportSpecifier,
+    JSXIdentifier, ObjectPropertyKind, StaticMemberExpression, TSImportEqualsDeclaration,
+    TSImportType, TSInterfaceDeclaration, TSModuleDeclarationName, TSModuleReference, TSType,
     TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeParameterDeclaration,
     TSTypeParameterInstantiation,
 };
@@ -82,34 +82,48 @@ fn is_relative_js_ts_specifier(spec: &str) -> bool {
     spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
 }
 
-fn is_local_js_ts_specifier(spec: &str) -> bool {
-    is_relative_js_ts_specifier(spec) || spec.starts_with("@/") || spec.starts_with("~/")
+fn without_js_ts_extension(path: &str) -> &str {
+    strip_js_ts_extension(path).map_or(path, |(stem, _)| stem)
 }
 
-fn local_specifier_stem(spec: &str) -> Option<&str> {
-    if spec.is_empty() || spec.contains('?') || spec.contains('#') {
-        return None;
-    }
-    let trimmed = spec.trim_end_matches('/');
-    let last = trimmed.rsplit('/').next()?;
-    if last.is_empty() || last == "." || last == ".." {
-        return None;
-    }
-    Some(strip_js_ts_extension(last).map_or(last, |(stem, _)| stem))
+/// `__mocks__/` and `__fixtures__/` files count as test files for the
+/// filename heuristic, but they are mock implementations and data, not tests:
+/// their imports are never evidence that a source module was exercised.
+fn is_js_ts_mock_or_fixture_path(path: &str) -> bool {
+    path.split('/')
+        .any(|seg| seg == "__mocks__" || seg == "__fixtures__")
 }
 
-fn shares_app_tree_prefix(source_path: &str, test_path: &str) -> bool {
-    let mut src_segs = source_path.split('/');
-    let mut test_segs = test_path.split('/');
-    match (
-        src_segs.next(),
-        src_segs.next(),
-        test_segs.next(),
-        test_segs.next(),
-    ) {
-        (Some(s1), Some(s2), Some(t1), Some(t2)) => s1 == t1 && s2 == t2,
-        _ => false,
+/// Monorepo container directories whose direct children are separate
+/// applications or workspace packages (`apps/web`, `packages/ui`, ...).
+const WORKSPACE_CONTAINERS: &[&str] = &["apps", "packages", "libs", "modules", "projects"];
+
+/// Directory names commonly used as the root of a path alias (`@/*` ->
+/// `src/*`, `app/*`, ...). Single-segment alias subpaths (`@/time`) only match
+/// a target directly below one of these or the repository root.
+const ALIAS_ROOT_DIRS: &[&str] = &["src", "app", "lib", "source"];
+
+/// `apps/web` for `apps/web/src/x.ts`: the application or workspace package a
+/// path belongs to, if it lives under a monorepo container directory.
+fn workspace_root(path: &str) -> Option<&str> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let container = segments
+        .iter()
+        .position(|seg| WORKSPACE_CONTAINERS.contains(seg))?;
+    // The package name must be a directory, not the file itself.
+    if container + 2 >= segments.len() {
+        return None;
     }
+    let end: usize = segments[..=container + 1]
+        .iter()
+        .map(|seg| seg.len() + 1)
+        .sum::<usize>()
+        - 1;
+    Some(&path[..end])
+}
+
+fn in_different_workspaces(a: &str, b: &str) -> bool {
+    matches!((workspace_root(a), workspace_root(b)), (Some(x), Some(y)) if x != y)
 }
 
 fn normalize_relative_js_ts_specifier(importer_path: &str, spec: &str) -> Option<String> {
@@ -185,85 +199,131 @@ fn resolve_relative_js_ts_file_candidates(importer_path: &str, spec: &str) -> Ve
     candidates
 }
 
-fn alias_candidate_matches(
-    candidate: &str,
-    subpath_without_ext: &str,
-    scoped_pkg: Option<&str>,
-) -> bool {
-    let prefix = if candidate == subpath_without_ext {
-        ""
-    } else if let Some(prefix) = candidate.strip_suffix(subpath_without_ext)
-        && prefix.ends_with('/')
-    {
-        prefix
-    } else {
-        return false;
-    };
-
-    // Scoped package aliases (`@scope/pkg/a/b`) always require `pkg` to appear
-    // as a path component owning the subpath regardless of subpath depth.
-    if let Some(pkg) = scoped_pkg {
-        return prefix.split('/').any(|seg| seg == pkg);
-    }
-
-    subpath_without_ext.contains('/')
-        || prefix.is_empty()
-        || prefix == "src/"
-        || prefix.ends_with("/src/")
+/// One reading of a non-relative specifier as a project-local path alias.
+///
+/// Without resolving `tsconfig.json` `paths` or `package.json` `imports`, a
+/// specifier such as `@utils/time`, `$lib/time`, `#lib/time`, `@app/engine`
+/// or `@/components/Button` is read as a subpath that must end the target's
+/// path (`src/utils/time.ts`). A scoped specifier `@scope/pkg/sub` is also read
+/// as a workspace package `pkg` owning `sub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsTsAliasCandidate<'s> {
+    Subpath(&'s str),
+    Package { pkg: &'s str, subpath: &'s str },
 }
 
-fn js_ts_alias_specifier_matches_target(
-    spec: &str,
+fn js_ts_alias_candidates(spec: &str) -> Vec<JsTsAliasCandidate<'_>> {
+    let mut out = Vec::new();
+    if spec.is_empty() || spec.contains('?') || spec.split('/').any(|seg| seg == "..") {
+        return out;
+    }
+    for root_prefix in ["@/", "~/", "#/", "$/"] {
+        if let Some(rest) = spec.strip_prefix(root_prefix) {
+            out.push(JsTsAliasCandidate::Subpath(rest));
+            return out;
+        }
+    }
+    if spec.contains('#') && !spec.starts_with('#') {
+        return out;
+    }
+    let (first, rest) = match spec.split_once('/') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (spec, None),
+    };
+    let has_sigil = first.starts_with(['@', '~', '#', '$']);
+    if has_sigil {
+        // `@utils/time` -> `utils/time`, `#lib/time` -> `lib/time`, `#time` -> `time`.
+        if first.len() > 1 {
+            out.push(JsTsAliasCandidate::Subpath(&spec[1..]));
+        }
+        if first.starts_with('@')
+            && let Some(rest) = rest
+            && let Some((pkg, subpath)) = rest.split_once('/')
+            && !pkg.is_empty()
+            && !subpath.is_empty()
+        {
+            out.push(JsTsAliasCandidate::Package { pkg, subpath });
+        }
+    } else if rest.is_some() {
+        // `baseUrl`-style `components/Button`; a bare `react` or `time` is a package.
+        out.push(JsTsAliasCandidate::Subpath(spec));
+    }
+    out
+}
+
+fn js_ts_alias_candidate_subpath<'s>(candidate: &JsTsAliasCandidate<'s>) -> &'s str {
+    match candidate {
+        JsTsAliasCandidate::Subpath(subpath) => subpath.trim_matches('/'),
+        JsTsAliasCandidate::Package { subpath, .. } => subpath.trim_matches('/'),
+    }
+}
+
+/// `pkg` must be the package directory owning the subpath: directly under a
+/// workspace container (`packages/pkg`, `apps/pkg`) or at the repository root,
+/// optionally followed by `src`.
+fn js_ts_package_root_matches(prefix: &str, pkg: &str) -> bool {
+    let package_dir = prefix.strip_suffix("/src").unwrap_or(prefix);
+    let (parent, name) = package_dir.rsplit_once('/').unwrap_or(("", package_dir));
+    name == pkg
+        && (parent.is_empty()
+            || WORKSPACE_CONTAINERS.contains(&parent.rsplit('/').next().unwrap_or(parent)))
+}
+
+fn js_ts_alias_candidate_matches_target(
+    importer_path: &str,
+    candidate: &JsTsAliasCandidate<'_>,
     target_without_ext: &str,
     target_ext: &str,
 ) -> bool {
-    if !spec.contains('/') || spec.contains("..") {
+    let raw_subpath = js_ts_alias_candidate_subpath(candidate);
+    if raw_subpath.is_empty()
+        || raw_subpath
+            .split('/')
+            .any(|seg| seg == "." || seg.is_empty())
+    {
         return false;
     }
-
-    let (raw_subpath, scoped_pkg): (&str, Option<&str>) =
-        if let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) {
-            (rest, None)
-        } else if let Some(after_at) = spec.strip_prefix('@') {
-            let mut segments = after_at.splitn(3, '/');
-            let scope = segments.next().unwrap_or("");
-            let pkg = segments.next().unwrap_or("");
-            let subpath = segments.next().unwrap_or("");
-            if scope.is_empty() || pkg.is_empty() || subpath.is_empty() {
-                return false;
-            }
-            (subpath, Some(pkg))
-        } else {
-            (spec, None)
-        };
-
-    let raw_subpath = raw_subpath.trim_matches('/');
-    if raw_subpath.is_empty() {
-        return false;
-    }
-
-    let (subpath_without_ext, had_explicit_ext) =
-        if let Some((stem, spec_ext)) = strip_js_ts_extension(raw_subpath) {
+    let (subpath, had_explicit_ext) = match strip_js_ts_extension(raw_subpath) {
+        Some((stem, spec_ext)) => {
             if !js_ts_extensions_match_nodenext(spec_ext, target_ext) {
                 return false;
             }
             (stem, true)
-        } else {
-            (raw_subpath, false)
-        };
-
-    if subpath_without_ext.is_empty() {
+        }
+        None => (raw_subpath, false),
+    };
+    if subpath.is_empty() {
         return false;
     }
 
-    if alias_candidate_matches(target_without_ext, subpath_without_ext, scoped_pkg) {
-        return true;
-    }
+    let matches_path = |path: &str| -> bool {
+        let prefix = if path == subpath {
+            ""
+        } else if let Some(prefix) = path.strip_suffix(subpath)
+            && let Some(prefix) = prefix.strip_suffix('/')
+        {
+            prefix
+        } else {
+            return false;
+        };
+        match candidate {
+            JsTsAliasCandidate::Package { pkg, .. } => js_ts_package_root_matches(prefix, pkg),
+            JsTsAliasCandidate::Subpath(_) => {
+                let plausible_root = subpath.contains('/')
+                    || prefix.is_empty()
+                    || ALIAS_ROOT_DIRS.contains(&prefix.rsplit('/').next().unwrap_or(prefix));
+                // An alias resolves inside the importer's own application: a
+                // test in `apps/web` importing `@/components/Button` does not
+                // load `apps/admin/src/components/Button.tsx`.
+                plausible_root && !in_different_workspaces(importer_path, path)
+            }
+        }
+    };
 
-    !had_explicit_ext
-        && target_dir_if_index(target_without_ext).is_some_and(|dir| {
-            !dir.is_empty() && alias_candidate_matches(dir, subpath_without_ext, scoped_pkg)
-        })
+    matches_path(target_without_ext)
+        || (!had_explicit_ext
+            && target_dir_if_index(target_without_ext)
+                .is_some_and(|dir| !dir.is_empty() && matches_path(dir)))
 }
 
 pub(super) fn js_ts_specifier_matches_target(
@@ -271,7 +331,7 @@ pub(super) fn js_ts_specifier_matches_target(
     spec: &str,
     target_path: &str,
 ) -> bool {
-    if spec.is_empty() || spec.contains('?') || spec.contains('#') {
+    if spec.is_empty() || spec.contains('?') {
         return false;
     }
     let Some((target_without_ext, target_ext)) = strip_js_ts_extension(target_path) else {
@@ -290,13 +350,67 @@ pub(super) fn js_ts_specifier_matches_target(
                 || target_dir_if_index(target_without_ext).is_some_and(|dir| dir == normalized)
         }
     } else {
-        js_ts_alias_specifier_matches_target(spec, target_without_ext, target_ext)
+        js_ts_alias_candidates(spec).iter().any(|candidate| {
+            js_ts_alias_candidate_matches_target(
+                importer_path,
+                candidate,
+                target_without_ext,
+                target_ext,
+            )
+        })
+    }
+}
+
+/// Index keys under which a specifier can match a target: the normalized
+/// extension-less path of a relative specifier, or each alias subpath, which
+/// must be a component suffix of the target (see [`js_ts_target_index_keys`]).
+fn js_ts_specifier_index_keys(importer_path: &str, spec: &str) -> Vec<String> {
+    if spec.is_empty() || spec.contains('?') {
+        return Vec::new();
+    }
+    if is_relative_js_ts_specifier(spec) {
+        return normalize_relative_js_ts_specifier(importer_path, spec)
+            .map(|normalized| vec![without_js_ts_extension(&normalized).to_string()])
+            .unwrap_or_default();
+    }
+    js_ts_alias_candidates(spec)
+        .iter()
+        .map(|candidate| {
+            without_js_ts_extension(js_ts_alias_candidate_subpath(candidate)).to_string()
+        })
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+/// Every component suffix of the target's extension-less path (and of its
+/// directory for an `index.*` file): `a/b/c`, `b/c`, `c`.
+fn js_ts_target_index_keys(target_path: &str) -> Vec<&str> {
+    let Some((without_ext, _)) = strip_js_ts_extension(target_path) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    push_path_suffixes(without_ext, &mut keys);
+    if let Some(dir) = target_dir_if_index(without_ext) {
+        push_path_suffixes(dir, &mut keys);
+    }
+    keys
+}
+
+fn push_path_suffixes<'p>(path: &'p str, keys: &mut Vec<&'p str>) {
+    keys.push(path);
+    for (idx, ch) in path.char_indices() {
+        if ch == '/' {
+            keys.push(&path[idx + 1..]);
+        }
     }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct JsTsModuleRefs {
     pub(super) runtime_imports: Vec<String>,
+    /// Specifiers whose original module is loaded despite a mock:
+    /// `vi.importActual`/`jest.requireActual`, and the specifier of a
+    /// `vi.mock(spec, factory)` whose factory uses its `importOriginal` parameter.
     pub(super) actual_imports: Vec<String>,
     pub(super) reexports: Vec<String>,
     pub(super) mocked_modules: Vec<String>,
@@ -314,14 +428,10 @@ pub(super) struct JsTsAnalysisCache {
 }
 
 impl JsTsAnalysisCache {
-    pub(super) fn from_test_contents(test_contents: &HashMap<String, String>) -> Self {
-        let mut files = HashMap::new();
-        for (path, content) in test_contents {
-            if is_js_ts_file(path) {
-                files.insert(path.clone(), Some(analyze_js_ts_source(path, content)));
-            }
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
         }
-        Self { files }
     }
 
     pub(super) fn ensure_loaded(
@@ -474,6 +584,44 @@ fn collect_binding_pattern_idents(pattern: &BindingPattern<'_>, out: &mut impl F
     }
 }
 
+fn first_param_name<'b>(params: &'b FormalParameters<'_>) -> Option<&'b str> {
+    match &params.items.first()?.pattern {
+        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+        _ => None,
+    }
+}
+
+struct IdentifierUse<'n> {
+    name: &'n str,
+    found: bool,
+}
+
+impl<'a> Visit<'a> for IdentifierUse<'_> {
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if it.name.as_str() == self.name {
+            self.found = true;
+        }
+    }
+}
+
+fn body_references(body: &FunctionBody<'_>, name: &str) -> bool {
+    let mut finder = IdentifierUse { name, found: false };
+    finder.visit_function_body(body);
+    finder.found
+}
+
+fn mock_factory_loads_original(factory: &Expression<'_>) -> bool {
+    match unwrap_ts_wrappers(factory) {
+        Expression::ArrowFunctionExpression(arrow) => {
+            first_param_name(&arrow.params).is_some_and(|name| body_references(&arrow.body, name))
+        }
+        Expression::FunctionExpression(func) => func.body.as_ref().is_some_and(|body| {
+            first_param_name(&func.params).is_some_and(|name| body_references(body, name))
+        }),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct JsTsModuleVisitor {
     refs: JsTsModuleRefs,
@@ -526,6 +674,16 @@ impl JsTsModuleVisitor {
             }
             _ => {}
         }
+    }
+
+    /// A mock whose factory uses its first parameter (`importOriginal` in
+    /// Vitest, under any name) loads the original module: a partial mock.
+    /// A factory that never touches it, or no factory, replaces the module.
+    fn record_mock(&mut self, spec: String, factory: Option<&Expression<'_>>) {
+        if factory.is_some_and(mock_factory_loads_original) {
+            self.refs.actual_imports.push(spec.clone());
+        }
+        self.refs.mocked_modules.push(spec);
     }
 
     fn into_analyzed_file(self) -> JsTsAnalyzedFile {
@@ -714,14 +872,15 @@ impl<'a> Visit<'a> for JsTsModuleVisitor {
             if matches!(prop, "mock" | "doMock")
                 && let Some(first_expr) = it.arguments.first().and_then(Argument::as_expression)
             {
+                let factory = it.arguments.get(1).and_then(Argument::as_expression);
                 if let Some(spec) = extract_static_string(first_expr) {
-                    self.refs.mocked_modules.push(spec);
+                    self.record_mock(spec, factory);
                     walk::walk_call_expression(self, it);
                     return;
                 }
                 if let Expression::ImportExpression(imp) = first_expr.without_parentheses() {
                     if let Some(spec) = extract_static_string(&imp.source) {
-                        self.refs.mocked_modules.push(spec);
+                        self.record_mock(spec, factory);
                     }
                     // Walk callee and remaining arguments (e.g. mock factory with
                     // `vi.importActual`), but skip `arguments[0]` so the inner
@@ -848,16 +1007,51 @@ fn resolve_existing_relative_js_ts_file(
         .find(|candidate| cache.ensure_loaded(candidate, read_file))
 }
 
-fn is_js_ts_target_mocked(
+/// Whether two specifiers written in `importer_path` name the same module:
+/// the identical string, or two relative specifiers normalizing to the same
+/// extension-less path. A package-like specifier is never equated with a
+/// relative one, because it cannot be resolved without the project config.
+fn js_ts_same_module_specifier(importer_path: &str, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if !(is_relative_js_ts_specifier(a) && is_relative_js_ts_specifier(b)) {
+        return false;
+    }
+    match (
+        normalize_relative_js_ts_specifier(importer_path, a),
+        normalize_relative_js_ts_specifier(importer_path, b),
+    ) {
+        (Some(a), Some(b)) => without_js_ts_extension(&a) == without_js_ts_extension(&b),
+        _ => false,
+    }
+}
+
+/// `spec` is replaced wholesale by a mock in this file: mocked without a
+/// factory that loads the original and without `importActual`/`requireActual`.
+fn is_js_ts_specifier_fully_mocked(importer_path: &str, refs: &JsTsModuleRefs, spec: &str) -> bool {
+    refs.mocked_modules
+        .iter()
+        .any(|mocked| js_ts_same_module_specifier(importer_path, mocked, spec))
+        && !refs
+            .actual_imports
+            .iter()
+            .any(|actual| js_ts_same_module_specifier(importer_path, actual, spec))
+}
+
+/// The file fully mocks `target_path` through a relative mock specifier that
+/// resolves to it. Package-like mock specifiers (`@tauri-apps/api/core`) never
+/// mark a local file as mocked.
+fn js_ts_mocks_target(
     importer_path: &str,
     refs: &JsTsModuleRefs,
     target_path: &str,
     allow_actual_override: bool,
 ) -> bool {
-    let mocked = refs
-        .mocked_modules
-        .iter()
-        .any(|spec| js_ts_specifier_matches_target(importer_path, spec, target_path));
+    let mocked = refs.mocked_modules.iter().any(|spec| {
+        is_relative_js_ts_specifier(spec)
+            && js_ts_specifier_matches_target(importer_path, spec, target_path)
+    });
     mocked
         && !(allow_actual_override
             && refs
@@ -866,7 +1060,9 @@ fn is_js_ts_target_mocked(
                 .any(|spec| js_ts_specifier_matches_target(importer_path, spec, target_path)))
 }
 
-fn is_js_ts_target_mocked_directly_or_via_barrel(
+/// Like [`js_ts_mocks_target`], also counting a relative mock of a 1-hop
+/// barrel (`index.*`) that re-exports `target_path`.
+fn js_ts_mocks_target_directly_or_via_barrel(
     importer_path: &str,
     refs: &JsTsModuleRefs,
     target_path: &str,
@@ -874,10 +1070,14 @@ fn is_js_ts_target_mocked_directly_or_via_barrel(
     cache: &mut JsTsAnalysisCache,
     read_file: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    if is_js_ts_target_mocked(importer_path, refs, target_path, allow_actual_override) {
+    if js_ts_mocks_target(importer_path, refs, target_path, allow_actual_override) {
         return true;
     }
     for mock_spec in &refs.mocked_modules {
+        if allow_actual_override && !is_js_ts_specifier_fully_mocked(importer_path, refs, mock_spec)
+        {
+            continue;
+        }
         if let Some(barrel_path) =
             resolve_existing_relative_js_ts_file(importer_path, mock_spec, cache, read_file)
             && is_js_ts_barrel_path(&barrel_path)
@@ -891,7 +1091,6 @@ fn is_js_ts_target_mocked_directly_or_via_barrel(
             if allow_actual_override
                 && refs.actual_imports.iter().any(|actual_spec| {
                     js_ts_specifier_matches_target(importer_path, actual_spec, target_path)
-                        || js_ts_specifier_matches_target(importer_path, actual_spec, &barrel_path)
                 })
             {
                 continue;
@@ -902,241 +1101,372 @@ fn is_js_ts_target_mocked_directly_or_via_barrel(
     false
 }
 
-/// Decide whether a Strategy 3 (`KeywordOverlap`) `Low`-tier JS/TS filename match
-/// should be vetoed when `matched_test_path` is readable and has no direct/barrel
-/// link to `src_path`.
-///
-/// Preserves E2E browser specs (e.g. `e2e/event_calendar_time.spec.ts` driving
-/// Playwright/Cypress with zero local imports), while vetoing:
-/// - tests importing a conflicting local module with the same stem as `src_path`,
-/// - tests living in a unit-test `__tests__/` directory,
-/// - tests in `src/` or the same app tree (outside E2E directories) that import
-///   other local modules.
-pub(super) fn should_veto_js_ts_keyword_low_match(
-    src_path: &str,
-    matched_test_path: &str,
-    test_refs: &JsTsModuleRefs,
-) -> bool {
-    let src_stem = Path::new(src_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let local_imports: Vec<&str> = test_refs
-        .runtime_imports
-        .iter()
-        .map(String::as_str)
-        .filter(|spec| is_local_js_ts_specifier(spec))
-        .collect();
-
-    let imports_conflicting_same_stem = !src_stem.is_empty()
-        && local_imports.iter().any(|spec| {
-            !js_ts_specifier_matches_target(matched_test_path, spec, src_path)
-                && local_specifier_stem(spec).is_some_and(|stem| stem == src_stem)
-        });
-    if imports_conflicting_same_stem {
+/// A non-relative specifier that might name `src_path` once project aliases
+/// are applied. It cannot be resolved here, so it is never evidence that the
+/// test imports some other module.
+fn js_ts_unresolved_specifier_could_name(importer_path: &str, spec: &str, src_path: &str) -> bool {
+    let spec = spec.split('?').next().unwrap_or(spec);
+    if js_ts_specifier_matches_target(importer_path, spec, src_path) {
         return true;
     }
-
-    if matched_test_path.split('/').any(|seg| seg == "__tests__") {
-        return true;
-    }
-
-    let is_e2e_dir = matched_test_path.split('/').any(|seg| {
-        matches!(
-            seg.to_ascii_lowercase().as_str(),
-            "e2e" | "cypress" | "playwright"
-        )
-    });
-    let in_unit_tree = !is_e2e_dir
-        && (matched_test_path.starts_with("src/")
-            || matched_test_path.contains("/src/")
-            || shares_app_tree_prefix(src_path, matched_test_path));
-
-    in_unit_tree && !local_imports.is_empty()
+    let Some((src_without_ext, _)) = strip_js_ts_extension(src_path) else {
+        return false;
+    };
+    let src_name = match target_dir_if_index(src_without_ext) {
+        Some(dir) => dir.rsplit('/').next().unwrap_or(dir),
+        None => src_without_ext
+            .rsplit('/')
+            .next()
+            .unwrap_or(src_without_ext),
+    };
+    let spec_last = spec
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(spec);
+    let spec_last = spec_last.trim_start_matches(['@', '~', '#', '$']);
+    !src_name.is_empty() && without_js_ts_extension(spec_last) == src_name
 }
 
-/// Find a changed JS/TS test that directly runtime-imports `source.path` or
-/// imports it through a 1-hop barrel (`index.{ts,tsx,js,jsx,mts,cts,mjs,cjs}`).
-/// Prefers a test whose stem matches `source.path` over incidental importers.
-pub(super) fn find_js_ts_direct_or_barrel_test<'a>(
-    source: &FileChange,
-    test_files: &[&'a FileChange],
-    cache: &mut JsTsAnalysisCache,
-    read_file: &dyn Fn(&str) -> Option<String>,
-) -> Option<&'a FileChange> {
-    let src_stem = Path::new(&source.path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let mut fallback: Option<&'a FileChange> = None;
+/// Decide whether a `Low`-tier JS/TS filename pair (a cross-module stem or
+/// path-mirrored match, or keyword overlap) should be vetoed after no direct or
+/// barrel import link was found.
+///
+/// An import specifier that cannot be resolved is not evidence that the import
+/// is absent, so the pair is vetoed only on positive evidence:
+/// - the test fully mocks `src_path` through a relative specifier, or
+/// - the test runtime-imports at least one relative module, every relative
+///   import resolves to a module other than `src_path` (and not to a directory
+///   that could hold a barrel for it), and no package-like specifier could name
+///   `src_path` through an alias.
+///
+/// A browser E2E spec importing only `@playwright/test`, or a test importing
+/// `src_path` through an unresolvable alias, keeps the `Low` pair.
+pub(super) fn should_veto_js_ts_low_filename_match(
+    src_path: &str,
+    test_path: &str,
+    test_refs: &JsTsModuleRefs,
+) -> bool {
+    if js_ts_mocks_target(test_path, test_refs, src_path, true) {
+        return true;
+    }
+    let Some((src_without_ext, _)) = strip_js_ts_extension(src_path) else {
+        return false;
+    };
 
-    for test in test_files {
-        if !is_js_ts_file(&test.path) {
+    let mut imports_other_local_module = false;
+    for spec in test_refs
+        .runtime_imports
+        .iter()
+        .chain(test_refs.reexports.iter())
+    {
+        if !is_relative_js_ts_specifier(spec) {
+            if js_ts_unresolved_specifier_could_name(test_path, spec, src_path) {
+                return false;
+            }
             continue;
         }
-        let Some(test_refs) = cache.get(&test.path).map(|a| a.refs.clone()) else {
-            continue;
+        if js_ts_specifier_matches_target(test_path, spec, src_path) {
+            return false;
+        }
+        let Some(normalized) = normalize_relative_js_ts_specifier(test_path, spec) else {
+            // Query/hash suffixes or paths above the repository root.
+            return false;
+        };
+        let normalized = without_js_ts_extension(&normalized);
+        let is_possible_barrel = normalized.is_empty()
+            || src_without_ext.starts_with(&format!("{normalized}/"))
+            || normalized.rsplit('/').next() == Some("index");
+        if is_possible_barrel {
+            return false;
+        }
+        imports_other_local_module = true;
+    }
+    imports_other_local_module
+}
+
+struct JsTsImportLink {
+    importer: String,
+    spec: String,
+    usable: bool,
+}
+
+struct JsTsRelativeImport {
+    usable: bool,
+    resolved: Option<String>,
+}
+
+struct IndexedJsTsTest {
+    position: usize,
+    path: String,
+    stem: String,
+    refs: JsTsModuleRefs,
+    links: Vec<JsTsImportLink>,
+    relative_imports: Vec<JsTsRelativeImport>,
+}
+
+/// Import index over the changed JS/TS tests, built once per coverage run.
+///
+/// Each test's specifiers (and those of 1-hop barrels it imports) are resolved
+/// once and indexed by the target path keys they can match, so pairing a
+/// source looks up its own path suffixes instead of scanning every test.
+/// `__mocks__/` and `__fixtures__/` files are not indexed.
+pub(super) struct JsTsTestIndex {
+    cache: JsTsAnalysisCache,
+    tests: Vec<IndexedJsTsTest>,
+    by_path: HashMap<String, usize>,
+    links_by_key: HashMap<String, Vec<(usize, usize)>>,
+    tests_by_ident: HashMap<String, Vec<usize>>,
+}
+
+impl JsTsTestIndex {
+    pub(super) fn build(
+        test_files: &[&FileChange],
+        test_contents: &HashMap<String, String>,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
+        let mut index = Self {
+            cache: JsTsAnalysisCache::new(),
+            tests: Vec::new(),
+            by_path: HashMap::new(),
+            links_by_key: HashMap::new(),
+            tests_by_ident: HashMap::new(),
         };
 
-        if is_js_ts_target_mocked_directly_or_via_barrel(
-            &test.path,
-            &test_refs,
-            &source.path,
-            true,
-            cache,
-            read_file,
-        ) {
-            continue;
+        for (position, test) in test_files.iter().enumerate() {
+            if !is_js_ts_file(&test.path)
+                || is_js_ts_mock_or_fixture_path(&test.path)
+                || index.by_path.contains_key(&test.path)
+            {
+                continue;
+            }
+            let Some(content) = test_contents.get(&test.path) else {
+                continue;
+            };
+            let analyzed = analyze_js_ts_source(&test.path, content);
+            let test_idx = index.tests.len();
+            for ident in &analyzed.code_idents {
+                index
+                    .tests_by_ident
+                    .entry(ident.clone())
+                    .or_default()
+                    .push(test_idx);
+            }
+            let refs = analyzed.refs;
+
+            let mut links = Vec::new();
+            let mut relative_imports = Vec::new();
+            for spec in refs.runtime_imports.iter().chain(refs.reexports.iter()) {
+                let usable = !is_js_ts_specifier_fully_mocked(&test.path, &refs, spec);
+                links.push(JsTsImportLink {
+                    importer: test.path.clone(),
+                    spec: spec.clone(),
+                    usable,
+                });
+                if !is_relative_js_ts_specifier(spec) {
+                    continue;
+                }
+                let resolved = resolve_existing_relative_js_ts_file(
+                    &test.path,
+                    spec,
+                    &mut index.cache,
+                    read_file,
+                );
+                if let Some(barrel_path) = resolved.as_deref()
+                    && is_js_ts_barrel_path(barrel_path)
+                    && let Some(barrel) = index.cache.get(barrel_path)
+                {
+                    for re_spec in &barrel.refs.reexports {
+                        links.push(JsTsImportLink {
+                            importer: barrel_path.to_string(),
+                            spec: re_spec.clone(),
+                            usable,
+                        });
+                    }
+                }
+                relative_imports.push(JsTsRelativeImport { usable, resolved });
+            }
+
+            for (link_idx, link) in links.iter().enumerate() {
+                for key in js_ts_specifier_index_keys(&link.importer, &link.spec) {
+                    index
+                        .links_by_key
+                        .entry(key)
+                        .or_default()
+                        .push((test_idx, link_idx));
+                }
+            }
+
+            index.by_path.insert(test.path.clone(), test_idx);
+            index.tests.push(IndexedJsTsTest {
+                position,
+                path: test.path.clone(),
+                stem: stripped_test_stem(&test.path).to_string(),
+                refs,
+                links,
+                relative_imports,
+            });
         }
+        index
+    }
 
-        let direct_match = test_refs
-            .runtime_imports
+    /// Analyzed module references of an indexed test (`None` for unreadable
+    /// tests and for `__mocks__/`/`__fixtures__/` files).
+    pub(super) fn test_refs(&self, test_path: &str) -> Option<&JsTsModuleRefs> {
+        self.by_path
+            .get(test_path)
+            .map(|&idx| &self.tests[idx].refs)
+    }
+
+    fn pick<'a>(
+        &self,
+        matched: Vec<usize>,
+        source_path: &str,
+        test_files: &[&'a FileChange],
+    ) -> Option<&'a FileChange> {
+        let src_stem = Path::new(source_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let chosen = matched
             .iter()
-            .any(|spec| js_ts_specifier_matches_target(&test.path, spec, &source.path));
+            .copied()
+            .find(|&idx| !src_stem.is_empty() && self.tests[idx].stem == src_stem)
+            .or_else(|| matched.first().copied())?;
+        test_files.get(self.tests[chosen].position).copied()
+    }
 
-        let barrel_match = !direct_match
-            && test_refs.runtime_imports.iter().any(|spec| {
-                let Some(barrel_path) =
-                    resolve_existing_relative_js_ts_file(&test.path, spec, cache, read_file)
+    /// Find a changed JS/TS test that runtime-imports `source.path` directly or
+    /// through a 1-hop barrel (`index.*`), over a link that is not fully mocked.
+    /// Prefers a test whose stem matches `source.path` over incidental importers.
+    pub(super) fn find_direct_or_barrel_test<'a>(
+        &self,
+        source: &FileChange,
+        test_files: &[&'a FileChange],
+    ) -> Option<&'a FileChange> {
+        let mut matched: Vec<usize> = Vec::new();
+        for key in js_ts_target_index_keys(&source.path) {
+            let Some(entries) = self.links_by_key.get(key) else {
+                continue;
+            };
+            for &(test_idx, link_idx) in entries {
+                let link = &self.tests[test_idx].links[link_idx];
+                if link.usable
+                    && js_ts_specifier_matches_target(&link.importer, &link.spec, &source.path)
+                {
+                    matched.push(test_idx);
+                }
+            }
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        matched.retain(|&idx| {
+            let test = &self.tests[idx];
+            !js_ts_mocks_target(&test.path, &test.refs, &source.path, true)
+        });
+        self.pick(matched, &source.path, test_files)
+    }
+
+    /// Strict, zero-fan-out 1-hop indirect JS/TS link (`CoverageMatchTier::Low`):
+    /// matches ONLY when ALL of the following hold:
+    /// (a) `test` relatively runtime-imports `intermediate` (resolved, not mocked),
+    /// (b) `intermediate` runtime-imports `source` (path-resolved, not mocked),
+    /// (c) neither `test` nor `intermediate` mocks `source` (directly or via barrel),
+    /// (d) `test` references at least one non-generic exported runtime identifier
+    ///     from `source` in runtime AST positions (identifier len >= 4).
+    pub(super) fn find_indirect_test<'a>(
+        &mut self,
+        source: &FileChange,
+        test_files: &[&'a FileChange],
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<&'a FileChange> {
+        if self.tests.is_empty() || !self.cache.ensure_loaded(&source.path, read_file) {
+            return None;
+        }
+        let exported_symbols = self
+            .cache
+            .get(&source.path)
+            .map(|a| a.exported_symbols.clone())
+            .unwrap_or_default();
+
+        // (d) only tests referencing an exported symbol are candidates.
+        let mut candidates: Vec<usize> = exported_symbols
+            .iter()
+            .filter_map(|sym| self.tests_by_ident.get(sym))
+            .flatten()
+            .copied()
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut matched = Vec::new();
+        for test_idx in candidates {
+            let test = &self.tests[test_idx];
+            let test_path = test.path.clone();
+            let test_refs = test.refs.clone();
+            let intermediates: Vec<String> = test
+                .relative_imports
+                .iter()
+                .filter(|import| import.usable)
+                .filter_map(|import| import.resolved.clone())
+                .filter(|resolved| *resolved != source.path)
+                .collect();
+
+            // (c) test must NOT mock `source` (directly or via barrel)
+            if js_ts_mocks_target_directly_or_via_barrel(
+                &test_path,
+                &test_refs,
+                &source.path,
+                false,
+                &mut self.cache,
+                read_file,
+            ) {
+                continue;
+            }
+
+            // (a) & (b) test -> intermediate -> source (strictly 1 hop, neither link mocked)
+            let links_via_intermediate = intermediates.iter().any(|intermediate_path| {
+                if js_ts_mocks_target_directly_or_via_barrel(
+                    &test_path,
+                    &test_refs,
+                    intermediate_path,
+                    true,
+                    &mut self.cache,
+                    read_file,
+                ) {
+                    return false;
+                }
+                let Some(intermediate_refs) =
+                    self.cache.get(intermediate_path).map(|a| a.refs.clone())
                 else {
                     return false;
                 };
-                if !is_js_ts_barrel_path(&barrel_path) {
+                if js_ts_mocks_target_directly_or_via_barrel(
+                    intermediate_path,
+                    &intermediate_refs,
+                    &source.path,
+                    false,
+                    &mut self.cache,
+                    read_file,
+                ) {
                     return false;
                 }
-                if is_js_ts_target_mocked(&test.path, &test_refs, &barrel_path, true) {
-                    return false;
-                }
-                cache.get(&barrel_path).is_some_and(|barrel| {
-                    barrel.refs.reexports.iter().any(|re_spec| {
-                        js_ts_specifier_matches_target(&barrel_path, re_spec, &source.path)
-                    })
+                intermediate_refs.runtime_imports.iter().any(|int_spec| {
+                    js_ts_specifier_matches_target(intermediate_path, int_spec, &source.path)
+                        && !is_js_ts_specifier_fully_mocked(
+                            intermediate_path,
+                            &intermediate_refs,
+                            int_spec,
+                        )
                 })
             });
 
-        if direct_match || barrel_match {
-            if !src_stem.is_empty() && stripped_test_stem(&test.path) == src_stem {
-                return Some(test);
-            }
-            if fallback.is_none() {
-                fallback = Some(test);
+            if links_via_intermediate {
+                matched.push(test_idx);
             }
         }
+        self.pick(matched, &source.path, test_files)
     }
-
-    fallback
-}
-
-/// Strict, zero-fan-out 1-hop indirect JS/TS link (`CoverageMatchTier::Low`):
-/// matches ONLY when ALL of the following hold:
-/// (a) `test` directly runtime-imports `intermediate` (path-resolved, not mocked),
-/// (b) `intermediate` directly runtime-imports `source` (path-resolved, not mocked),
-/// (c) neither `test` nor `intermediate` mocks `source` (directly or via barrel),
-/// (d) `test` references at least one non-generic exported runtime identifier from
-///     `source` in runtime AST positions (identifier len >= 4).
-pub(super) fn find_js_ts_indirect_test<'a>(
-    source: &FileChange,
-    test_files: &[&'a FileChange],
-    cache: &mut JsTsAnalysisCache,
-    read_file: &dyn Fn(&str) -> Option<String>,
-) -> Option<&'a FileChange> {
-    if !cache.ensure_loaded(&source.path, read_file) {
-        return None;
-    }
-    let exported_symbols = cache
-        .get(&source.path)
-        .map(|a| a.exported_symbols.clone())
-        .unwrap_or_default();
-    if exported_symbols.is_empty() {
-        return None;
-    }
-
-    let src_stem = Path::new(&source.path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let mut fallback: Option<&'a FileChange> = None;
-
-    for test in test_files {
-        if !is_js_ts_file(&test.path) {
-            continue;
-        }
-        let Some((test_refs, references_exported_symbol)) = cache.get(&test.path).map(|a| {
-            let has_sym = exported_symbols
-                .iter()
-                .any(|sym| a.code_idents.contains(sym));
-            (a.refs.clone(), has_sym)
-        }) else {
-            continue;
-        };
-
-        // (d) test must reference a non-generic exported runtime identifier from `source`
-        if !references_exported_symbol {
-            continue;
-        }
-
-        // (c) test must NOT mock `source` (directly or via barrel)
-        if is_js_ts_target_mocked_directly_or_via_barrel(
-            &test.path,
-            &test_refs,
-            &source.path,
-            false,
-            cache,
-            read_file,
-        ) {
-            continue;
-        }
-
-        // (a) & (b) test -> intermediate -> source (strictly 1 hop, neither link mocked)
-        let links_via_intermediate = test_refs.runtime_imports.iter().any(|spec| {
-            let Some(intermediate_path) =
-                resolve_existing_relative_js_ts_file(&test.path, spec, cache, read_file)
-            else {
-                return false;
-            };
-            if intermediate_path == source.path {
-                return false;
-            }
-            if is_js_ts_target_mocked_directly_or_via_barrel(
-                &test.path,
-                &test_refs,
-                &intermediate_path,
-                true,
-                cache,
-                read_file,
-            ) {
-                return false;
-            }
-            let Some(intermediate_refs) = cache.get(&intermediate_path).map(|a| a.refs.clone())
-            else {
-                return false;
-            };
-            if is_js_ts_target_mocked_directly_or_via_barrel(
-                &intermediate_path,
-                &intermediate_refs,
-                &source.path,
-                false,
-                cache,
-                read_file,
-            ) {
-                return false;
-            }
-            intermediate_refs.runtime_imports.iter().any(|int_spec| {
-                js_ts_specifier_matches_target(&intermediate_path, int_spec, &source.path)
-            })
-        });
-
-        if links_via_intermediate {
-            if !src_stem.is_empty() && stripped_test_stem(&test.path) == src_stem {
-                return Some(test);
-            }
-            if fallback.is_none() {
-                fallback = Some(test);
-            }
-        }
-    }
-
-    fallback
 }
 
 #[cfg(test)]
@@ -1317,7 +1647,7 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
     }
 
     #[test]
-    fn js_ts_keyword_low_veto_preserves_e2e_and_vetoes_conflicting_or_unit_tree_tests() {
+    fn js_ts_low_filename_veto_requires_positive_evidence_of_another_module() {
         let src = "apps/desktop/src/event_calendar/time.ts";
 
         // E2E Playwright spec with zero local imports -> preserved
@@ -1325,7 +1655,7 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
             runtime_imports: vec!["@playwright/test".to_string()],
             ..Default::default()
         };
-        assert!(!should_veto_js_ts_keyword_low_match(
+        assert!(!should_veto_js_ts_low_filename_match(
             src,
             "e2e/event_calendar_time.spec.ts",
             &e2e_refs
@@ -1336,14 +1666,14 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
             runtime_imports: vec!["../other-module/time".to_string()],
             ..Default::default()
         };
-        assert!(should_veto_js_ts_keyword_low_match(
+        assert!(should_veto_js_ts_low_filename_match(
             src,
             "tests/event_calendar_time.test.ts",
             &conflicting_refs
         ));
 
-        // Unrelated `__tests__/` unit directory -> vetoed
-        assert!(should_veto_js_ts_keyword_low_match(
+        // A `__tests__/` location alone is not import evidence -> preserved
+        assert!(!should_veto_js_ts_low_filename_match(
             src,
             "apps/desktop/src/other-module/__tests__/event_calendar_time.test.ts",
             &e2e_refs
@@ -1354,10 +1684,57 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
             runtime_imports: vec!["./unrelatedHelper".to_string()],
             ..Default::default()
         };
-        assert!(should_veto_js_ts_keyword_low_match(
+        assert!(should_veto_js_ts_low_filename_match(
             src,
             "apps/desktop/src/other-module/event_calendar_time.test.ts",
             &other_local_refs
+        ));
+
+        // An unresolvable alias that could name `src` blocks the veto even next
+        // to a relative import of another module.
+        let alias_refs = JsTsModuleRefs {
+            runtime_imports: vec![
+                "./unrelatedHelper".to_string(),
+                "@calendar/time".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert!(!should_veto_js_ts_low_filename_match(
+            src,
+            "apps/desktop/src/other-module/event_calendar_time.test.ts",
+            &alias_refs
+        ));
+
+        // A directory import that could be a barrel for `src` blocks the veto.
+        let dir_refs = JsTsModuleRefs {
+            runtime_imports: vec!["../event_calendar".to_string()],
+            ..Default::default()
+        };
+        assert!(!should_veto_js_ts_low_filename_match(
+            src,
+            "apps/desktop/src/other-module/event_calendar_time.test.ts",
+            &dir_refs
+        ));
+
+        // A relative full mock of `src` is positive evidence -> vetoed; a
+        // package mock with the same tail is not.
+        let relative_mock_refs = JsTsModuleRefs {
+            mocked_modules: vec!["../event_calendar/time".to_string()],
+            ..Default::default()
+        };
+        assert!(should_veto_js_ts_low_filename_match(
+            src,
+            "apps/desktop/src/other-module/event_calendar_time.test.ts",
+            &relative_mock_refs
+        ));
+        let package_mock_refs = JsTsModuleRefs {
+            mocked_modules: vec!["@tauri-apps/api/time".to_string()],
+            ..Default::default()
+        };
+        assert!(!should_veto_js_ts_low_filename_match(
+            src,
+            "apps/desktop/src/other-module/event_calendar_time.test.ts",
+            &package_mock_refs
         ));
     }
 
