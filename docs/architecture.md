@@ -2931,7 +2931,9 @@ directory, `RunIndex::rebuild`, now registers only a directory with a readable
 allocation, never comes back as a run — and skips one marked `INCOMPLETE.json`.
 Ctrl-C keeps the old behaviour — no evidence, exit 130: the operator is watching
 each finished check print, can press Ctrl-C again to exit at once, and the MCP
-server's quick-budget cleanup is itself a Ctrl-C.
+server's quick-budget cleanup is itself a Ctrl-C. Once the supervisor has
+stopped nothing else listens for Ctrl-C, so `write_bounded_unless` races the
+evidence writer against it and `main` exits 130 at once.
 
 An explicit `--output-dir` is claimed only when something is written into it,
 which for a deep run is long after the checks.

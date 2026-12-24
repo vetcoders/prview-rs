@@ -647,7 +647,8 @@ and `latest` and the run index are never touched:
 - **Stopped before the checks began**, it leaves nothing.
 
 Writing the evidence is bounded (20 s) and best effort: if it fails or the
-filesystem stalls, stderr says so and the run still exits 3. Every reader treats
+filesystem stalls, stderr says so and the run still exits 3. A Ctrl-C while it
+is being written exits 130 at once. Every reader treats
 such a directory as what it is — `--update` never reuses it, `prview runs
 --rebuild` registers only directories that carry a `report.json`, so neither
 evidence nor a directory left without any marker comes back as a run, the MCP `verdict` tool reports it as a run that did

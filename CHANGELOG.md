@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stopped before its marker — came back as a run with merge status N/A, which
   MCP `state` reported as completed.
 
+- **Ctrl-C ends the incomplete-evidence write at once.** It was ignored for up
+  to 20 seconds while the evidence was written; it now exits 130 immediately.
+
 - **Incomplete runs no longer pile up.** Evidence directories prview allocated
   under `runs/` follow the same count and size retention as published runs,
   counted among themselves and removed through the same reversible staging.

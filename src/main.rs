@@ -260,8 +260,14 @@ async fn run() -> Result<()> {
         DeadlineOrCtrlC::new(app.config.deadline),
         |report| !report.unchanged,
     )
-    .await
-    .inspect_err(|err| keep_interrupted_checks(&app, err))?;
+    .await;
+    let report = match report {
+        Ok(report) => report,
+        Err(err) => {
+            keep_interrupted_checks(&app, &err).await;
+            return Err(err);
+        }
+    };
 
     // The verdict comes from the pack's MERGE_GATE.json and nowhere else. If it
     // cannot be read, prview cannot report a verdict — that is an execution
@@ -401,24 +407,42 @@ fn run_private_rust_api_worker() -> Result<()> {
 /// local run), which is exactly when the finished work used to be lost.
 ///
 /// Bounded and best effort: a failure or a stuck filesystem is reported on
-/// stderr and never replaces the exit code the deadline already owns.
-fn keep_interrupted_checks(app: &App, err: &anyhow::Error) {
+/// stderr and never replaces the exit code the deadline already owns. A Ctrl-C
+/// while it writes exits 130 at once.
+async fn keep_interrupted_checks(app: &App, err: &anyhow::Error) {
     let Some(budget) = deadline_exceeded(err) else {
         return;
     };
     if let Some(pending) = app.take_interrupted_checks() {
-        match prview::artifacts::interrupted::write_bounded(
+        // The interrupt supervisor has stopped, so nothing else answers Ctrl-C
+        // now; without this the operator would wait out the writer's limit.
+        let ctrl_c = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        match prview::artifacts::interrupted::write_bounded_unless(
             pending,
             prview::config::prview_home(),
             budget,
             prview::artifacts::interrupted::EVIDENCE_WRITE_LIMIT,
-        ) {
-            Ok(kept) => {
+            ctrl_c,
+        )
+        .await
+        {
+            None => {
+                eprintln!(
+                    "{} interrupted while keeping incomplete evidence — exiting now",
+                    "^C".yellow().bold()
+                );
+                std::process::exit(prview::governor::CANCELLED_EXIT_CODE);
+            }
+            Some(Ok(kept)) => {
                 for line in kept.describe() {
                     eprintln!("{} {line}", "⏱".yellow().bold());
                 }
             }
-            Err(error) => eprintln!(
+            Some(Err(error)) => eprintln!(
                 "{} incomplete evidence could not be kept: {error:#}",
                 "⏱".yellow().bold()
             ),
@@ -501,9 +525,14 @@ async fn run_gate_command(cli: &Cli, args: &GateArgs) -> Result<i32> {
         DeadlineOrCtrlC::new(app.config.deadline),
         |report| !report.unchanged,
     )
-    .await
-    .inspect_err(|err| keep_interrupted_checks(&app, err))
-    .context("gate review run failed")?;
+    .await;
+    let report = match report {
+        Ok(report) => report,
+        Err(err) => {
+            keep_interrupted_checks(&app, &err).await;
+            return Err(err.context("gate review run failed"));
+        }
+    };
     let cli_summary = prview::output::build_cli_json_summary(&app.config, &report)?;
     let merge_gate_path = report
         .artifacts_dir

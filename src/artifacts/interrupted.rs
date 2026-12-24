@@ -118,6 +118,59 @@ pub fn write_bounded(
     run_bounded(limit, move || write(&pending, &prview_home, deadline))
 }
 
+/// [`write_bounded`] for the process that is about to exit 3, which must still
+/// answer the operator: `None` when `interrupt` resolves first — a Ctrl-C while
+/// the evidence is being written — so the caller can exit at once instead of
+/// waiting out the limit. A directory left half-written already carries its
+/// `INCOMPLETE.json` if it got that far, and an empty one is never mistaken
+/// for a run (`RunIndex::rebuild` registers only directories with a report).
+pub async fn write_bounded_unless(
+    pending: PendingChecksEvidence,
+    prview_home: PathBuf,
+    deadline: Duration,
+    limit: Duration,
+    interrupt: impl std::future::Future<Output = ()>,
+) -> Option<Result<KeptEvidence>> {
+    run_bounded_unless(
+        limit,
+        move || write(&pending, &prview_home, deadline),
+        interrupt,
+    )
+    .await
+}
+
+async fn run_bounded_unless<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+    interrupt: impl std::future::Future<Output = ()>,
+) -> Option<Result<T>> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    if let Err(error) = std::thread::Builder::new()
+        .name("prview-evidence".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+    {
+        return Some(Err(
+            anyhow::Error::new(error).context("start the incomplete-evidence writer")
+        ));
+    }
+    tokio::select! {
+        biased;
+        () = interrupt => None,
+        outcome = tokio::time::timeout(limit, receiver) => Some(match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow::anyhow!(
+                "the incomplete-evidence writer stopped without a result"
+            )),
+            Err(_) => Err(anyhow::anyhow!(
+                "writing the incomplete evidence did not finish within {}s",
+                limit.as_secs()
+            )),
+        }),
+    }
+}
+
 /// Run `work` on its own thread and wait at most `limit` for it.
 fn run_bounded<T: Send + 'static>(
     limit: Duration,
@@ -350,6 +403,29 @@ mod tests {
             !lines.contains("Cargo test ("),
             "an interrupted check must not read as finished: {lines}"
         );
+    }
+
+    /// A Ctrl-C while the evidence is being written answers at once, however
+    /// long the writer would still take; without one the writer's own result
+    /// comes back.
+    #[tokio::test]
+    async fn a_ctrl_c_during_the_evidence_write_answers_at_once() {
+        let started = std::time::Instant::now();
+        let outcome = run_bounded_unless(
+            EVIDENCE_WRITE_LIMIT,
+            || {
+                std::thread::sleep(Duration::from_secs(30));
+                Ok(())
+            },
+            std::future::ready(()),
+        )
+        .await;
+        assert!(outcome.is_none(), "the interrupt wins");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let outcome =
+            run_bounded_unless(EVIDENCE_WRITE_LIMIT, || Ok(7), std::future::pending()).await;
+        assert_eq!(outcome.map(|result| result.unwrap()), Some(7));
     }
 
     /// The writer runs while the process is on its way to exit 3. A stuck
