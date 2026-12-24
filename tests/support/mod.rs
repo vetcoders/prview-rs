@@ -3,6 +3,9 @@
 use std::process::Command;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+mod executable;
+
 pub struct ContractEnvironment {
     root: TempDir,
 }
@@ -13,17 +16,10 @@ impl ContractEnvironment {
         let bin = root.path().join("bin");
         std::fs::create_dir(&bin).expect("contract bin directory");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let scanner = bin.join("semgrep");
-            std::fs::write(
-                &scanner,
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  printf '%s\\n' '1.0.0-contract-fixture'\nelse\n  printf '%s\\n' '{\"results\":[],\"errors\":[]}'\nfi\n",
-            )
-            .expect("write contract scanner");
-            std::fs::set_permissions(&scanner, std::fs::Permissions::from_mode(0o755))
-                .expect("executable contract scanner");
-        }
+        executable::write_executable(
+            &bin.join("semgrep"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  printf '%s\\n' '1.0.0-contract-fixture'\nelse\n  printf '%s\\n' '{\"results\":[],\"errors\":[]}'\nfi\n",
+        );
         #[cfg(windows)]
         std::fs::write(
             bin.join("semgrep.cmd"),

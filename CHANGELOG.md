@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Canceling a tool no longer gives up after one slow `/bin/ps` run.** On a busy
+  Mac or Linux machine, prview could report that it had not confirmed the
+  shutdown of a tool's child processes. It now retries for up to two seconds.
 - **Dashboard HTML sanitizer picks up the fix for RUSTSEC-2026-0716.** `ammonia`
   moves from 4.1.9 to 4.1.11, which fixes incorrect namespace handling on the
   `set` tag that could allow XSS via `javascript:` `href` URLs. The requirement

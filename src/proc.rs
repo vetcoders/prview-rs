@@ -1420,16 +1420,34 @@ fn bounded_unix_process_table(timeout: Duration) -> std::io::Result<Vec<UnixProc
     parse_unix_process_table(&stdout)
 }
 
+/// Time to reach two stable censuses. One slow `/bin/ps` run plus its cleanup
+/// takes about 350 ms, so this leaves room for retries on a busy machine.
+#[cfg(unix)]
+const HARDENED_DESCENDANT_FREEZE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Freeze every live descendant group of a stopped hardened tool until two
 /// consecutive censuses reach a stable fixed point.
 ///
 /// The original tool group is already stopped by the caller. Each newly found
 /// group is bound to its native birth identity before and after SIGSTOP, so a
 /// later kill never relies on a recyclable PID/PGID alone.
+///
+/// On a busy machine one `/bin/ps` run can outlast its own budget. Such a
+/// census proves nothing, so it resets the stable count and the loop tries
+/// again until `timeout`. The retry may use all the time that is left.
 #[cfg(unix)]
 fn freeze_hardened_descendant_groups(
     root_pid: u32,
     timeout: Duration,
+) -> Result<Vec<UnixOwnedDescendantGroup>, HardenedDescendantFreezeError> {
+    freeze_hardened_descendant_groups_with(root_pid, timeout, bounded_unix_process_table)
+}
+
+#[cfg(unix)]
+fn freeze_hardened_descendant_groups_with(
+    root_pid: u32,
+    timeout: Duration,
+    mut census: impl FnMut(Duration) -> std::io::Result<Vec<UnixProcessRow>>,
 ) -> Result<Vec<UnixOwnedDescendantGroup>, HardenedDescendantFreezeError> {
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
@@ -1440,6 +1458,7 @@ fn freeze_hardened_descendant_groups(
         })?;
     let mut owned = std::collections::BTreeMap::<u32, UnixOwnedDescendantGroup>::new();
     let mut consecutive_stable_censuses = 0_u8;
+    let mut census_budget = Duration::from_millis(250);
 
     loop {
         let now = std::time::Instant::now();
@@ -1454,12 +1473,16 @@ fn freeze_hardened_descendant_groups(
                 ),
             ));
         }
-        let rows = match bounded_unix_process_table(
-            deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(250)),
-        ) {
+        let rows = match census(deadline.saturating_duration_since(now).min(census_budget)) {
             Ok(rows) => rows,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    && std::time::Instant::now() < deadline =>
+            {
+                stable_census_step(&mut consecutive_stable_censuses, false);
+                census_budget = timeout;
+                continue;
+            }
             Err(error) => {
                 return Err(HardenedDescendantFreezeError::Other(
                     cleanup_frozen_descendant_groups(&owned, error),
@@ -1620,7 +1643,7 @@ pub fn terminate_hardened_process_tree(pid: u32) -> bool {
 
     let root_suspended = suspend_process_group(pid);
     let descendants = if root_suspended {
-        freeze_hardened_descendant_groups(pid, Duration::from_secs(1))
+        freeze_hardened_descendant_groups(pid, HARDENED_DESCENDANT_FREEZE_TIMEOUT)
     } else {
         Err(HardenedDescendantFreezeError::Other(std::io::Error::other(
             format!("could not suspend hardened root process group {pid}"),

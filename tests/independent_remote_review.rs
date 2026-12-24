@@ -3,10 +3,13 @@
 use assert_cmd::prelude::*;
 use prview::git::git_cmd;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+#[path = "support/executable.rs"]
+mod executable;
+use executable::write_executable;
 
 fn git(root: &Path, args: &[&str]) -> String {
     let output = git_cmd()
@@ -199,7 +202,7 @@ fn remote_review_keeps_parallel_foreign_edits_without_changing_its_patch() {
         .find(|path| path.is_file())
         .unwrap();
     let shim = bin.join("git");
-    fs::write(
+    write_executable(
         &shim,
         r#"#!/bin/sh
 case "$*" in
@@ -214,9 +217,7 @@ case "$*" in
 esac
 exec "$PRVIEW_TEST_REAL_GIT" "$@"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let ready = parent.path().join("ready");
     let release = parent.path().join("release");
     let mut cmd = command(&caller, parent.path());
@@ -332,15 +333,13 @@ fn remote_only_no_fetch_reviews_unreferenced_target_and_base_shas_without_touchi
 
     let trap_marker = parent.path().join("origin-network-used");
     let trap_uploadpack = parent.path().join("trap-upload-pack");
-    fs::write(
+    write_executable(
         &trap_uploadpack,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf x >> '{}'\nexit 42\n",
             trap_marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&trap_uploadpack, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     git(
         &caller,
         &[
@@ -446,15 +445,13 @@ fn remote_only_no_fetch_rejects_missing_target_sha_without_network_fetch() {
     let (caller, _foreign) = fixture(parent.path());
     let trap_marker = parent.path().join("origin-network-used");
     let trap_uploadpack = parent.path().join("trap-upload-pack");
-    fs::write(
+    write_executable(
         &trap_uploadpack,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf x >> '{}'\nexit 42\n",
             trap_marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&trap_uploadpack, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     git(
         &caller,
         &[
