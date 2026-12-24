@@ -283,15 +283,20 @@ pub fn compute_coverage_signal_with_patches(
                     covered.push((src, best_test, CoverageMatchTier::Medium));
                     continue;
                 }
-                let veto = js_ts_index.should_veto_low_filename_match(
-                    &src.path,
-                    &matched_test.path,
-                    &read_file,
-                );
-                if veto {
-                    uncovered.push(src);
-                    continue;
+                // Keep the first filename candidate that survives the veto;
+                // only when every candidate is vetoed is the source uncovered.
+                let kept = filename_match_candidates(src, &test_files)
+                    .into_iter()
+                    .map(|(test, _)| test)
+                    .find(|test| {
+                        !js_ts_index
+                            .should_veto_low_filename_match(&src.path, &test.path, &read_file)
+                    });
+                match kept {
+                    Some(test) => covered.push((src, test, CoverageMatchTier::Low)),
+                    None => uncovered.push(src),
                 }
+                continue;
             }
             covered.push((src, matched_test, tier));
         }
@@ -1652,12 +1657,32 @@ fn find_matching_test<'a>(
     source: &FileChange,
     test_files: &[&'a FileChange],
 ) -> Option<(&'a FileChange, CoverageMatchTier)> {
+    filename_match_candidates(source, test_files)
+        .into_iter()
+        .next()
+}
+
+/// Every filename match of `source`, best first: a single same-module (`High`)
+/// match, or else the cross-module stem and path-mirrored `Low` matches in
+/// test order followed by keyword-overlap `Low` matches (highest overlap
+/// first). [`find_matching_test`] takes the first; a caller that vetoes a
+/// `Low` candidate tries the next one, so the result does not depend on the
+/// order of the changed tests.
+fn filename_match_candidates<'a>(
+    source: &FileChange,
+    test_files: &[&'a FileChange],
+) -> Vec<(&'a FileChange, CoverageMatchTier)> {
     let src_stem = Path::new(&source.path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
 
-    let mut fallback_low: Option<&'a FileChange> = None;
+    let mut lows: Vec<&'a FileChange> = Vec::new();
+    let push_low = |test: &'a FileChange, lows: &mut Vec<&'a FileChange>| {
+        if !lows.iter().any(|known| known.path == test.path) {
+            lows.push(test);
+        }
+    };
 
     // Strategy 1: Exact stem match (strip test prefix/suffix).
     // Prefer a same-module (`High`) match over an earlier cross-module (`Low`) match.
@@ -1669,11 +1694,9 @@ fn find_matching_test<'a>(
 
         if test_base == src_stem {
             if same_coverage_module(&source.path, &test.path) {
-                return Some((test, CoverageMatchTier::High));
+                return vec![(test, CoverageMatchTier::High)];
             }
-            if fallback_low.is_none() {
-                fallback_low = Some(test);
-            }
+            push_low(test, &mut lows);
         }
     }
 
@@ -1690,18 +1713,17 @@ fn find_matching_test<'a>(
                 .unwrap_or("");
             if test_filename == src_stem {
                 if same_coverage_module(&source.path, &test.path) {
-                    return Some((test, CoverageMatchTier::High));
+                    return vec![(test, CoverageMatchTier::High)];
                 }
-                if fallback_low.is_none() {
-                    fallback_low = Some(test);
-                }
+                push_low(test, &mut lows);
             }
         }
     }
 
-    if let Some(test) = fallback_low {
-        return Some((test, CoverageMatchTier::Low));
-    }
+    let mut candidates: Vec<(&'a FileChange, CoverageMatchTier)> = lows
+        .iter()
+        .map(|test| (*test, CoverageMatchTier::Low))
+        .collect();
 
     // Strategy 3: Keyword overlap — source path segments appear in test filename → Low
     // e.g. core/audio/chunker.rs <-> tests/e2e_audio_chunker.rs
@@ -1712,7 +1734,7 @@ fn find_matching_test<'a>(
         .collect();
 
     if src_segments.len() >= 2 {
-        let mut best_match: Option<(&'a FileChange, usize)> = None;
+        let mut keyword_matches: Vec<(&'a FileChange, usize)> = Vec::new();
 
         for test in test_files {
             if !compatible_test_language(&source.path, &test.path) {
@@ -1747,17 +1769,21 @@ fn find_matching_test<'a>(
                 })
                 .count();
 
-            if overlap >= 2 && best_match.is_none_or(|(_, best)| overlap > best) {
-                best_match = Some((test, overlap));
+            if overlap >= 2 {
+                keyword_matches.push((test, overlap));
             }
         }
 
-        if let Some((test, _)) = best_match {
-            return Some((test, CoverageMatchTier::Low));
+        // Stable: equal overlaps keep test order, as the single best match did.
+        keyword_matches.sort_by_key(|(_, overlap)| std::cmp::Reverse(*overlap));
+        for (test, _) in keyword_matches {
+            if !candidates.iter().any(|(known, _)| known.path == test.path) {
+                candidates.push((test, CoverageMatchTier::Low));
+            }
         }
     }
 
-    None
+    candidates
 }
 
 fn compatible_test_language(source: &str, test: &str) -> bool {
@@ -6409,5 +6435,275 @@ export function View() {
             );
             assert_eq!(signal.uncovered_files, vec![src]);
         }
+    }
+
+    #[test]
+    fn ts_pairing_regression_vetoed_filename_candidate_falls_through_to_the_next() {
+        let src = "apps/desktop/src/event_calendar/time.ts";
+        let unit = "apps/desktop/src/workspace/__tests__/time.test.ts";
+        let spec = "e2e/event_calendar/time.spec.ts";
+        let src_body = "export function formatCalendarTime(iso: string) { return iso; }\n";
+        let files = [
+            (
+                "apps/desktop/src/workspace/logic/time.ts",
+                "export const workspaceTime = 1;\n",
+            ),
+            (src, src_body),
+            (
+                unit,
+                "import { workspaceTime } from \"../logic/time\";\ntest('t', () => { expect(workspaceTime).toBe(1); });\n",
+            ),
+            (
+                spec,
+                "import { test } from \"@playwright/test\";\ntest('t', async ({ page }) => { await page.goto('/calendar'); });\n",
+            ),
+        ];
+        // The unit test imports a twin and is vetoed; the E2E spec with the same
+        // stem survives, whatever the order of the changed tests.
+        for changed in [[src, unit, spec], [src, spec, unit]] {
+            let signal = js_ts_pairing_signal(&files, &changed);
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(src, spec, CoverageMatchTier::Low)],
+                "{changed:?}"
+            );
+        }
+
+        // Negative control: with only the vetoed candidate the source is uncovered.
+        let signal = js_ts_pairing_signal(&files, &[src, unit]);
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec![src]);
+    }
+
+    #[test]
+    fn ts_pairing_regression_incompatible_explicit_extensions_stay_distinct() {
+        // A `.cjs` mock does not mock the `.mjs` import of the `.mts` source.
+        let src = "src/time.mts";
+        let test = "tests/consumer.test.mts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let signal = js_ts_pairing_signal(
+            &[
+                (src, src_body),
+                ("src/time.cjs", "module.exports = {};\n"),
+                (
+                    test,
+                    "import { vi } from \"vitest\";\nimport { formatTime } from \"../src/time.mjs\";\nvi.mock(\"../src/time.cjs\");\ntest('t', () => { expect(formatTime(1)).toBe('1'); });\n",
+                ),
+            ],
+            &[src, test],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(src, test, CoverageMatchTier::Medium)]
+        );
+        // Negative control: mocking the same module (`.mjs` for `.mts`) replaces it.
+        let signal = js_ts_pairing_signal(
+            &[
+                (src, src_body),
+                (
+                    test,
+                    "import { vi } from \"vitest\";\nimport { formatTime } from \"../src/time.mjs\";\nvi.mock(\"../src/time.mjs\");\ntest('t', () => { expect(formatTime(1)).toBe('1'); });\n",
+                ),
+            ],
+            &[src, test],
+        );
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+
+        // Package subpaths: an explicit `.cjs` does not name the `.mjs` module, and
+        // an explicit extension never names a directory index.
+        let clock_src = "packages/clock/time.mjs";
+        let clock_test = "apps/web/tests/clock.test.cjs";
+        for (spec, expected_tier) in [
+            ("@acme/clock/time.cjs", CoverageMatchTier::Low),
+            ("@acme/clock/time.mjs", CoverageMatchTier::Medium),
+            ("@acme/clock/time", CoverageMatchTier::Medium),
+        ] {
+            let body = format!(
+                "const {{ formatTime }} = require(\"{spec}\");\ntest('t', () => {{ expect(formatTime(1)).toBe('1'); }});\n"
+            );
+            let signal = js_ts_pairing_signal(
+                &[
+                    (
+                        "packages/clock/package.json",
+                        "{ \"name\": \"@acme/clock\" }\n",
+                    ),
+                    ("packages/clock/time.cjs", "module.exports = {};\n"),
+                    (clock_src, src_body),
+                    (clock_test, body.as_str()),
+                ],
+                &[clock_src, clock_test],
+            );
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(clock_src, clock_test, expected_tier)],
+                "{spec}"
+            );
+        }
+        let index_src = "packages/clock/time/index.cjs";
+        let signal = js_ts_pairing_signal(
+            &[
+                (
+                    "packages/clock/package.json",
+                    "{ \"name\": \"@acme/clock\" }\n",
+                ),
+                (index_src, src_body),
+                (
+                    clock_test,
+                    "const { formatTime } = require(\"@acme/clock/time.cjs\");\ntest('t', () => { expect(formatTime(1)).toBe('1'); });\n",
+                ),
+            ],
+            &[index_src, clock_test],
+        );
+        assert!(
+            !signal
+                .covered_files
+                .iter()
+                .any(|(_, _, tier)| *tier == CoverageMatchTier::Medium),
+            "{:?}",
+            signal.covered_files
+        );
+    }
+
+    #[test]
+    fn ts_pairing_regression_existing_file_takes_precedence_over_directory_index() {
+        let index_src = "src/widget/index.cjs";
+        let test = "tests/consumer.test.cjs";
+        let src_body = "module.exports = { widget: () => 1 };\n";
+        let require_body = "const { widget } = require(\"../src/widget\");\ntest('t', () => { expect(widget()).toBe(1); });\n";
+
+        // `src/widget.js` exists: `require("../src/widget")` loads it, not the index.
+        let signal = js_ts_pairing_signal(
+            &[
+                ("src/widget.js", "module.exports = { widget: () => 2 };\n"),
+                (index_src, src_body),
+                (test, require_body),
+            ],
+            &[index_src, test],
+        );
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec![index_src]);
+
+        // Negative control: without the sibling file the directory index loads.
+        let signal = js_ts_pairing_signal(
+            &[(index_src, src_body), (test, require_body)],
+            &[index_src, test],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(index_src, test, CoverageMatchTier::Medium)]
+        );
+
+        // The same rule for mocks: `vi.mock("../src/widget")` mocks `widget.js`,
+        // so the explicit import of the index stays a real import.
+        let signal = js_ts_pairing_signal(
+            &[
+                ("src/widget.js", "module.exports = { widget: () => 2 };\n"),
+                (index_src, src_body),
+                (
+                    test,
+                    "const { vi } = require(\"vitest\");\nvi.mock(\"../src/widget\");\nconst { widget } = require(\"../src/widget/index.cjs\");\ntest('t', () => { expect(widget()).toBe(1); });\n",
+                ),
+            ],
+            &[index_src, test],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(index_src, test, CoverageMatchTier::Medium)]
+        );
+    }
+
+    #[test]
+    fn ts_pairing_regression_barrel_that_mocks_its_reexport_is_not_a_link() {
+        let src = "src/time.ts";
+        let test = "tests/consumer.test.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let test_body = "import * as helpers from \"./helpers\";\ntest('t', () => { expect(helpers).toBeDefined(); });\n";
+        let signal = js_ts_pairing_signal(
+            &[
+                (src, src_body),
+                (
+                    "tests/helpers/index.ts",
+                    "import { vi } from \"vitest\";\nvi.mock(\"../../src/time\");\nexport * from \"../../src/time\";\n",
+                ),
+                (test, test_body),
+            ],
+            &[src, test],
+        );
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec![src]);
+
+        // Negative controls: a barrel without the mock, or with `importActual`,
+        // passes the real module through.
+        for barrel in [
+            "export * from \"../../src/time\";\n",
+            "import { vi } from \"vitest\";\nvi.mock(\"../../src/time\", async () => ({ ...(await vi.importActual(\"../../src/time\")) }));\nexport * from \"../../src/time\";\n",
+        ] {
+            let signal = js_ts_pairing_signal(
+                &[
+                    (src, src_body),
+                    ("tests/helpers/index.ts", barrel),
+                    (test, test_body),
+                ],
+                &[src, test],
+            );
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(src, test, CoverageMatchTier::Medium)],
+                "{barrel}"
+            );
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_partial_mock_ignores_shadowing_bindings() {
+        let src = "src/feature/logic/time.ts";
+        let test = "src/feature/__tests__/time.test.ts";
+        let src_body = "export const now = () => 2;\nexport function formatTime(x: number) { return String(x + 2); }\n";
+        let head = "import { vi, test, expect } from \"vitest\";\nimport { formatTime } from \"../logic/time\";\n";
+        let call = "test('t', () => { expect(formatTime(2)).toBeDefined(); });\n";
+
+        // Every call goes to a local binding that shadows the parameter.
+        for mock in [
+            "vi.mock(\"../logic/time\", (orig) => { { const orig = () => ({}); orig(); } return { formatTime: () => \"stub\" }; });\n",
+            "vi.mock(\"../logic/time\", (orig) => { { function orig() { return {}; } orig(); } return { formatTime: () => \"stub\" }; });\n",
+            "vi.mock(\"../logic/time\", (orig) => { try { throw 1; } catch (orig) { orig(); } return { formatTime: () => \"stub\" }; });\n",
+            "vi.mock(\"../logic/time\", (orig) => { for (const orig of [() => 1]) { orig(); } return { formatTime: () => \"stub\" }; });\n",
+            "vi.mock(\"../logic/time\", (orig) => { switch (1) { case 1: { break; } default: const orig = () => 1; orig(); } return { formatTime: () => \"stub\" }; });\n",
+        ] {
+            let body = format!("{head}{mock}{call}");
+            let signal = js_ts_pairing_signal(&[(src, src_body), (test, &body)], &[src, test]);
+            assert!(
+                signal.covered_files.is_empty(),
+                "{mock}: {:?}",
+                signal.covered_files
+            );
+            assert_eq!(signal.uncovered_files, vec![src], "{mock}");
+        }
+
+        // Negative control: a shadowing block elsewhere does not hide a real call.
+        let body = format!(
+            "{head}vi.mock(\"../logic/time\", async (orig) => {{ {{ const orig = 1; void orig; }} return {{ ...(await orig()), now: vi.fn() }}; }});\n{call}"
+        );
+        let signal = js_ts_pairing_signal(&[(src, src_body), (test, &body)], &[src, test]);
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(src, test, CoverageMatchTier::Medium)]
+        );
     }
 }

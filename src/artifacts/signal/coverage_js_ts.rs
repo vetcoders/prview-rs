@@ -11,14 +11,16 @@ use crate::regression::tests::is_test_file;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    BindingIdentifier, BindingPattern, CallExpression, ChainElement, Declaration,
-    ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
-    ExportNamedDeclaration, ExportSpecifier, Expression, FormalParameters, FunctionBody,
+    BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause, ChainElement,
+    Declaration, ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
+    ExportNamedDeclaration, ExportSpecifier, Expression, ForInStatement, ForOfStatement,
+    ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, Function, FunctionBody,
     IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression,
-    ImportSpecifier, JSXIdentifier, ObjectPropertyKind, StaticMemberExpression,
-    TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration, TSModuleDeclarationName,
-    TSModuleReference, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
-    TSTypeParameterDeclaration, TSTypeParameterInstantiation,
+    ImportSpecifier, JSXIdentifier, ObjectPropertyKind, Statement, StaticMemberExpression,
+    SwitchStatement, TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration,
+    TSModuleDeclarationName, TSModuleReference, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
+    TSTypeParameterDeclaration, TSTypeParameterInstantiation, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -553,9 +555,36 @@ fn params_bind(params: &FormalParameters<'_>, name: &str) -> bool {
     bound
 }
 
+/// `statements` bind `name` in their own scope: a `let`/`const`/`using`
+/// declaration, a function declaration, or a class declaration.
+fn statements_bind(statements: &[Statement<'_>], name: &str) -> bool {
+    statements.iter().any(|statement| match statement {
+        Statement::VariableDeclaration(decl) => lexical_declaration_binds(decl, name),
+        Statement::FunctionDeclaration(func) => {
+            func.id.as_ref().is_some_and(|id| id.name.as_str() == name)
+        }
+        Statement::ClassDeclaration(cls) => {
+            cls.id.as_ref().is_some_and(|id| id.name.as_str() == name)
+        }
+        _ => false,
+    })
+}
+
+fn lexical_declaration_binds(decl: &VariableDeclaration<'_>, name: &str) -> bool {
+    let mut bound = false;
+    if decl.kind != VariableDeclarationKind::Var {
+        for declarator in &decl.declarations {
+            collect_binding_pattern_idents(&declarator.id, &mut |ident| bound |= ident == name);
+        }
+    }
+    bound
+}
+
 /// Finds a call of `name` (`importOriginal()`, `orig<T>()`), or `name` passed
 /// as a call argument (`load(importOriginal)`), that refers to the factory
-/// parameter: nested functions that rebind `name` are skipped.
+/// parameter: scopes that rebind `name` (nested function parameters, block
+/// `let`/`const`/function/class declarations, loop heads, catch parameters,
+/// `switch` cases) are skipped.
 struct ParameterCall<'n> {
     name: &'n str,
     found: bool,
@@ -582,25 +611,106 @@ impl<'a> Visit<'a> for ParameterCall<'_> {
     }
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        if !params_bind(&it.params, self.name) {
+        if !params_bind(&it.params, self.name) && !statements_bind(&it.body.statements, self.name) {
             self.visit_function_body(&it.body);
         }
     }
 
     fn visit_expression(&mut self, it: &Expression<'a>) {
         if let Expression::FunctionExpression(func) = it {
-            if !params_bind(&func.params, self.name)
-                && let Some(body) = &func.body
-            {
-                self.visit_function_body(body);
-            }
+            self.visit_nested_function(func);
             return;
         }
         walk::walk_expression(self, it);
     }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        if let Statement::FunctionDeclaration(func) = it {
+            self.visit_nested_function(func);
+            return;
+        }
+        walk::walk_statement(self, it);
+    }
+
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        if !statements_bind(&it.body, self.name) {
+            walk::walk_block_statement(self, it);
+        }
+    }
+
+    fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+        self.visit_expression(&it.discriminant);
+        if it
+            .cases
+            .iter()
+            .any(|case| statements_bind(&case.consequent, self.name))
+        {
+            return;
+        }
+        for case in &it.cases {
+            self.visit_switch_case(case);
+        }
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        if let Some(ForStatementInit::VariableDeclaration(decl)) = &it.init
+            && lexical_declaration_binds(decl, self.name)
+        {
+            return;
+        }
+        walk::walk_for_statement(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        if let ForStatementLeft::VariableDeclaration(decl) = &it.left
+            && lexical_declaration_binds(decl, self.name)
+        {
+            self.visit_expression(&it.right);
+            return;
+        }
+        walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        if let ForStatementLeft::VariableDeclaration(decl) = &it.left
+            && lexical_declaration_binds(decl, self.name)
+        {
+            self.visit_expression(&it.right);
+            return;
+        }
+        walk::walk_for_in_statement(self, it);
+    }
+
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        let mut bound = false;
+        if let Some(param) = &it.param {
+            collect_binding_pattern_idents(&param.pattern, &mut |ident| {
+                bound |= ident == self.name
+            });
+        }
+        if !bound {
+            walk::walk_catch_clause(self, it);
+        }
+    }
+}
+
+impl ParameterCall<'_> {
+    fn visit_nested_function(&mut self, func: &Function<'_>) {
+        if params_bind(&func.params, self.name) {
+            return;
+        }
+        if let Some(body) = &func.body
+            && !statements_bind(&body.statements, self.name)
+        {
+            self.visit_function_body(body);
+        }
+    }
 }
 
 fn body_calls(body: &FunctionBody<'_>, name: &str) -> bool {
+    if statements_bind(&body.statements, name) {
+        return false;
+    }
     let mut finder = ParameterCall { name, found: false };
     finder.visit_function_body(body);
     finder.found
@@ -1018,57 +1128,128 @@ fn resolve_existing_relative_js_ts_file(
         .find(|candidate| cache.ensure_loaded(candidate, read_file))
 }
 
+/// Two module paths (normalized, each with or without an explicit extension)
+/// can name the same module: equal extension-less paths, and explicit
+/// extensions that NodeNext maps onto each other (`.mjs`/`.mts` never equal
+/// `.cjs`/`.cts`). The one comparison every extension-stripping check uses.
+fn js_ts_module_paths_compatible(a: &str, b: &str) -> bool {
+    match (strip_js_ts_extension(a), strip_js_ts_extension(b)) {
+        (Some((a_stem, a_ext)), Some((b_stem, b_ext))) => {
+            a_stem == b_stem
+                && (js_ts_extensions_match_nodenext(a_ext, b_ext)
+                    || js_ts_extensions_match_nodenext(b_ext, a_ext))
+        }
+        (Some((a_stem, _)), None) => a_stem == b,
+        (None, Some((b_stem, _))) => a == b_stem,
+        (None, None) => a == b,
+    }
+}
+
+/// A relative specifier reaches `target_path`: the module it resolves to at
+/// the reviewed revision (a file before a directory index) is the target, or,
+/// when nothing resolves, it names the target syntactically.
+fn js_ts_relative_spec_reaches(
+    importer_path: &str,
+    spec: &str,
+    target_path: &str,
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    if !is_relative_js_ts_specifier(spec) {
+        return false;
+    }
+    match resolve_existing_relative_js_ts_file(importer_path, spec, cache, read_file) {
+        Some(resolved) => resolved == target_path,
+        None => js_ts_specifier_matches_target(importer_path, spec, target_path),
+    }
+}
+
+/// [`js_ts_relative_spec_reaches`] for relative specifiers, syntactic alias
+/// matching otherwise.
+fn js_ts_spec_reaches(
+    importer_path: &str,
+    spec: &str,
+    target_path: &str,
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    if is_relative_js_ts_specifier(spec) {
+        js_ts_relative_spec_reaches(importer_path, spec, target_path, cache, read_file)
+    } else {
+        js_ts_specifier_matches_target(importer_path, spec, target_path)
+    }
+}
+
 /// Whether two specifiers written in `importer_path` name the same module:
-/// the identical string, or two relative specifiers normalizing to the same
-/// extension-less path. A package-like specifier is never equated with a
-/// relative one, because it cannot be resolved without the project config.
-fn js_ts_same_module_specifier(importer_path: &str, a: &str, b: &str) -> bool {
+/// the identical string, two relative specifiers resolving to the same file,
+/// or, when they do not resolve, normalizing to compatible module paths. A
+/// package-like specifier is never equated with a relative one, because it
+/// cannot be resolved without the project config.
+fn js_ts_same_module_specifier(
+    importer_path: &str,
+    a: &str,
+    b: &str,
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> bool {
     if a == b {
         return true;
     }
     if !(is_relative_js_ts_specifier(a) && is_relative_js_ts_specifier(b)) {
         return false;
     }
+    if let (Some(a), Some(b)) = (
+        resolve_existing_relative_js_ts_file(importer_path, a, cache, read_file),
+        resolve_existing_relative_js_ts_file(importer_path, b, cache, read_file),
+    ) {
+        return a == b;
+    }
     match (
         normalize_relative_js_ts_specifier(importer_path, a),
         normalize_relative_js_ts_specifier(importer_path, b),
     ) {
-        (Some(a), Some(b)) => without_js_ts_extension(&a) == without_js_ts_extension(&b),
+        (Some(a), Some(b)) => js_ts_module_paths_compatible(&a, &b),
         _ => false,
     }
 }
 
 /// `spec` is replaced wholesale by a mock in this file: mocked without a
 /// factory that loads the original and without `importActual`/`requireActual`.
-fn is_js_ts_specifier_fully_mocked(importer_path: &str, refs: &JsTsModuleRefs, spec: &str) -> bool {
+fn is_js_ts_specifier_fully_mocked(
+    importer_path: &str,
+    refs: &JsTsModuleRefs,
+    spec: &str,
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
+) -> bool {
     refs.mocked_modules
         .iter()
-        .any(|mocked| js_ts_same_module_specifier(importer_path, mocked, spec))
-        && !refs
-            .actual_imports
-            .iter()
-            .any(|actual| js_ts_same_module_specifier(importer_path, actual, spec))
+        .any(|mocked| js_ts_same_module_specifier(importer_path, mocked, spec, cache, read_file))
+        && !refs.actual_imports.iter().any(|actual| {
+            js_ts_same_module_specifier(importer_path, actual, spec, cache, read_file)
+        })
 }
 
 /// The file fully mocks `target_path` through a relative mock specifier that
-/// resolves to it. Package-like mock specifiers (`@tauri-apps/api/core`) never
+/// reaches it. Package-like mock specifiers (`@tauri-apps/api/core`) never
 /// mark a local file as mocked.
 fn js_ts_mocks_target(
     importer_path: &str,
     refs: &JsTsModuleRefs,
     target_path: &str,
     allow_actual_override: bool,
+    cache: &mut JsTsAnalysisCache,
+    read_file: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
     let mocked = refs.mocked_modules.iter().any(|spec| {
-        is_relative_js_ts_specifier(spec)
-            && js_ts_specifier_matches_target(importer_path, spec, target_path)
+        js_ts_relative_spec_reaches(importer_path, spec, target_path, cache, read_file)
     });
     mocked
         && !(allow_actual_override
             && refs
                 .actual_imports
                 .iter()
-                .any(|spec| js_ts_specifier_matches_target(importer_path, spec, target_path)))
+                .any(|spec| js_ts_spec_reaches(importer_path, spec, target_path, cache, read_file)))
 }
 
 /// Like [`js_ts_mocks_target`], also counting a relative mock of a 1-hop
@@ -1081,27 +1262,41 @@ fn js_ts_mocks_target_directly_or_via_barrel(
     cache: &mut JsTsAnalysisCache,
     read_file: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    if js_ts_mocks_target(importer_path, refs, target_path, allow_actual_override) {
+    if js_ts_mocks_target(
+        importer_path,
+        refs,
+        target_path,
+        allow_actual_override,
+        cache,
+        read_file,
+    ) {
         return true;
     }
     for mock_spec in &refs.mocked_modules {
-        if allow_actual_override && !is_js_ts_specifier_fully_mocked(importer_path, refs, mock_spec)
+        if allow_actual_override
+            && !is_js_ts_specifier_fully_mocked(importer_path, refs, mock_spec, cache, read_file)
         {
             continue;
         }
-        if let Some(barrel_path) =
+        let Some(barrel_path) =
             resolve_existing_relative_js_ts_file(importer_path, mock_spec, cache, read_file)
-            && is_js_ts_barrel_path(&barrel_path)
-            && let Some(barrel) = cache.get(&barrel_path)
-            && barrel
-                .refs
-                .reexports
-                .iter()
-                .any(|re_spec| js_ts_specifier_matches_target(&barrel_path, re_spec, target_path))
+        else {
+            continue;
+        };
+        if !is_js_ts_barrel_path(&barrel_path) {
+            continue;
+        }
+        let reexports = cache
+            .get(&barrel_path)
+            .map(|barrel| barrel.refs.reexports.clone())
+            .unwrap_or_default();
+        if reexports
+            .iter()
+            .any(|re_spec| js_ts_spec_reaches(&barrel_path, re_spec, target_path, cache, read_file))
         {
             if allow_actual_override
                 && refs.actual_imports.iter().any(|actual_spec| {
-                    js_ts_specifier_matches_target(importer_path, actual_spec, target_path)
+                    js_ts_spec_reaches(importer_path, actual_spec, target_path, cache, read_file)
                 })
             {
                 continue;
@@ -1402,7 +1597,13 @@ impl JsTsTestIndex {
             let mut links = Vec::new();
             let mut relative_imports = Vec::new();
             for spec in refs.runtime_imports.iter().chain(refs.reexports.iter()) {
-                let usable = !is_js_ts_specifier_fully_mocked(&test.path, &refs, spec);
+                let usable = !is_js_ts_specifier_fully_mocked(
+                    &test.path,
+                    &refs,
+                    spec,
+                    &mut index.cache,
+                    read_file,
+                );
                 links.push(JsTsImportLink {
                     importer: test.path.clone(),
                     spec: spec.clone(),
@@ -1419,13 +1620,26 @@ impl JsTsTestIndex {
                 );
                 if let Some(barrel_path) = resolved.as_deref()
                     && is_js_ts_barrel_path(barrel_path)
-                    && let Some(barrel) = index.cache.get(barrel_path)
+                    && let Some(barrel_refs) = index
+                        .cache
+                        .get(barrel_path)
+                        .map(|barrel| barrel.refs.clone())
                 {
-                    for re_spec in &barrel.refs.reexports {
+                    for re_spec in &barrel_refs.reexports {
+                        // A barrel that itself fully mocks what it re-exports
+                        // passes the mock through, not the module.
+                        let re_usable = usable
+                            && !is_js_ts_specifier_fully_mocked(
+                                barrel_path,
+                                &barrel_refs,
+                                re_spec,
+                                &mut index.cache,
+                                read_file,
+                            );
                         links.push(JsTsImportLink {
                             importer: barrel_path.to_string(),
                             spec: re_spec.clone(),
-                            usable,
+                            usable: re_usable,
                         });
                     }
                 }
@@ -1678,33 +1892,59 @@ impl JsTsTestIndex {
         let Some(relative) = js_ts_relative_to(&package_dir, source_path) else {
             return false;
         };
-        let relative = without_js_ts_extension(relative);
         let entries = self
             .manifest(&package_dir, read_file)
             .map(|package| package.entries.clone())
             .unwrap_or_default();
 
         if subpath.is_empty() {
-            if entries.iter().any(|entry| entry == relative) {
+            if entries
+                .iter()
+                .any(|entry| js_ts_module_paths_compatible(entry, relative))
+            {
                 return true;
             }
             return entries.iter().any(|entry| {
-                let Some(entry_path) =
-                    self.existing_js_ts_module(&js_ts_join(&package_dir, entry), read_file)
-                else {
+                let entry_base = js_ts_join(&package_dir, entry);
+                let entry_path = if strip_js_ts_extension(entry).is_some() {
+                    self.cache
+                        .ensure_loaded(&entry_base, read_file)
+                        .then_some(entry_base)
+                } else {
+                    self.existing_js_ts_module(&entry_base, read_file)
+                };
+                let Some(entry_path) = entry_path else {
                     return false;
                 };
-                is_js_ts_barrel_path(&entry_path)
-                    && self.cache.get(&entry_path).is_some_and(|barrel| {
-                        barrel.refs.reexports.iter().any(|re_spec| {
-                            is_relative_js_ts_specifier(re_spec)
-                                && js_ts_specifier_matches_target(&entry_path, re_spec, source_path)
-                        })
-                    })
+                if !is_js_ts_barrel_path(&entry_path) {
+                    return false;
+                }
+                let reexports = self
+                    .cache
+                    .get(&entry_path)
+                    .map(|barrel| barrel.refs.reexports.clone())
+                    .unwrap_or_default();
+                reexports.iter().any(|re_spec| {
+                    js_ts_relative_spec_reaches(
+                        &entry_path,
+                        re_spec,
+                        source_path,
+                        &mut self.cache,
+                        read_file,
+                    )
+                })
             });
         }
 
-        let subpath = without_js_ts_extension(subpath);
+        // An explicit extension must be compatible with the source's and never
+        // names a directory index; an extensionless subpath may.
+        if strip_js_ts_extension(subpath).is_some() {
+            return js_ts_module_paths_compatible(subpath, relative)
+                || relative
+                    .strip_prefix("src/")
+                    .is_some_and(|relative| js_ts_module_paths_compatible(subpath, relative));
+        }
+        let relative = without_js_ts_extension(relative);
         let relative_dir = target_dir_if_index(relative);
         [Some(relative), relative_dir]
             .into_iter()
@@ -1810,7 +2050,13 @@ impl JsTsTestIndex {
             }
             let (importer, spec) = (link.importer.clone(), link.spec.clone());
             let sound = if is_relative_js_ts_specifier(&spec) {
-                js_ts_specifier_matches_target(&importer, &spec, source_path)
+                js_ts_relative_spec_reaches(
+                    &importer,
+                    &spec,
+                    source_path,
+                    &mut self.cache,
+                    read_file,
+                )
             } else {
                 self.alias_verdict(&importer, &spec, source_path, read_file)
                     == JsTsAliasVerdict::Sound
@@ -1853,10 +2099,22 @@ impl JsTsTestIndex {
         self.resolved_links.extend(links.iter().copied());
         let mut matched: Vec<usize> = links.into_iter().map(|(test_idx, _)| test_idx).collect();
         matched.dedup();
-        matched.retain(|&idx| {
-            let test = &self.tests[idx];
-            !js_ts_mocks_target(&test.path, &test.refs, source_path, true)
-        });
+        let mut unmocked = Vec::with_capacity(matched.len());
+        for idx in matched {
+            let (test_path, test_refs) =
+                (self.tests[idx].path.clone(), self.tests[idx].refs.clone());
+            if !js_ts_mocks_target(
+                &test_path,
+                &test_refs,
+                source_path,
+                true,
+                &mut self.cache,
+                read_file,
+            ) {
+                unmocked.push(idx);
+            }
+        }
+        let matched = unmocked;
         self.direct_by_source
             .insert(source_path.to_string(), matched.clone());
         matched
@@ -1935,10 +2193,21 @@ impl JsTsTestIndex {
         {
             return false;
         }
-        let test = &self.tests[test_idx];
-        if js_ts_mocks_target(&test.path, &test.refs, source_path, true) {
+        let (test_path, test_refs) = (
+            self.tests[test_idx].path.clone(),
+            self.tests[test_idx].refs.clone(),
+        );
+        if js_ts_mocks_target(
+            &test_path,
+            &test_refs,
+            source_path,
+            true,
+            &mut self.cache,
+            read_file,
+        ) {
             return true;
         }
+        let test = &self.tests[test_idx];
         // A browser E2E spec's page objects and helpers live in the test tree;
         // a same-named one there is not a twin of the application module.
         let browser_e2e = is_js_ts_browser_e2e_spec(&test.path, &test.refs);
@@ -2071,12 +2340,19 @@ impl JsTsTestIndex {
                     return false;
                 }
                 intermediate_refs.runtime_imports.iter().any(|int_spec| {
-                    js_ts_specifier_matches_target(intermediate_path, int_spec, &source.path)
-                        && !is_js_ts_specifier_fully_mocked(
-                            intermediate_path,
-                            &intermediate_refs,
-                            int_spec,
-                        )
+                    js_ts_spec_reaches(
+                        intermediate_path,
+                        int_spec,
+                        &source.path,
+                        &mut self.cache,
+                        read_file,
+                    ) && !is_js_ts_specifier_fully_mocked(
+                        intermediate_path,
+                        &intermediate_refs,
+                        int_spec,
+                        &mut self.cache,
+                        read_file,
+                    )
                 })
             });
 
