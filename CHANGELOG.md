@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A missing mypy is no longer skipped on a claim wider than what was read.**
+  The configured-mypy check read only a few root files and then reported "the
+  project does not configure it". It now also reads Poetry/Pipfile
+  `mypy = …` keys, `[[tool.mypy.overrides]]`, `setup.py`, `tox.ini`,
+  `.pre-commit-config.yaml` and `requirements/*.txt` / `*-requirements.txt`
+  files, from the check's directory up to the repository root. The skip
+  reason names the files read; a file it could not read makes the reason say
+  the configuration was not checked. A bare `mypy` that never started now
+  records no command, so the task ledger counts it as a skip instead of a run.
+
 - **Failed-test counting no longer reads a replayed nested run or misses an
   unlisted target.** A clean `failures:` list inside a test's captured output
   (a nested libtest run the test replays) was taken as the binary's own and

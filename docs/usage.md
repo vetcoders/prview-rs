@@ -426,14 +426,19 @@ resolver. When uv is unavailable, direct Ruff, Mypy, and Pytest invocations do
 not parse `uv.toml`, `uv.lock`, `[tool.uv]`, or uv-only environment selectors;
 those inputs cannot affect a process that will not consume them. Generic Python
 metadata and the run's `CARGO_BUILD_JOBS` descendant cap remain in force.
-Mypy that cannot be started is judged against the project: when the reviewed
-tree neither installs nor configures mypy (no `mypy.ini`/`.mypy.ini`, no
-`[mypy]` in `setup.cfg`, no `[tool.mypy]` or `mypy` dependency in
-`pyproject.toml`, no `mypy` line in a `requirements*.txt`), the check is
-skipped as unavailable with the one-line reason `mypy is not installed in the
-project environment, and the project does not configure it`; when the project
-does configure it, a mypy that fails to start is an `error`, not a skip. The
-launcher's own message stays in `20_quality/mypy.log`.
+Mypy that cannot be started is judged against what the project asks for.
+prview reads `mypy.ini`, `.mypy.ini`, `setup.cfg` (`[mypy]` or a dependency),
+`pyproject.toml` (`[tool.mypy]`, `[[tool.mypy.overrides]]`, a quoted `mypy`
+dependency or a `mypy = …` key such as a Poetry group), `setup.py`, `Pipfile`,
+`tox.ini`, `.pre-commit-config.yaml` and requirements files (`*requirements*.txt`
+or `.in`, `requirements/*.txt`) in the check's directory and each parent up to
+the repository root. When one of them asks for mypy, a mypy that fails to start
+is an `error`, not a skip. When none does, the check is skipped as unavailable
+with a one-line reason that names the files read rather than claiming the
+project has no mypy configuration. When one of them could not be read (larger
+than 1 MiB, unreadable), the skip says that the configuration was not checked.
+A bare `mypy` that never started records no command, so the task ledger counts
+it as a skip. The launcher's own message stays in `20_quality/mypy.log`.
 Pytest also receives `PYTEST_XDIST_AUTO_NUM_WORKERS`; when project or inherited addopts request
 xdist (`-n auto`, `logical`, or explicit `-n N`), prview caps only a dynamic or
 too-large pool. An explicit smaller count and `-n 0` remain unchanged. A short,
