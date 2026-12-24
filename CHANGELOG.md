@@ -19,26 +19,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fully mocked: a relative import (multiline, `require`, dynamic `import()`,
   NodeNext `.js`→`.ts`, directory `index.*`) or 1-hop barrel resolving to the
   source, a path alias (`@/`, `~/`, `#`, `$`, `@name/`) naming it inside the
-  test's own package (nearest `package.json`, read at the reviewed revision),
-  or a package import whose name equals the source package's real
-  `package.json` `name`. An alias no longer pairs across `package.json`
-  boundaries or with a module shadowed by a same-path file in the test's own
-  app, and a package import declared as a dependency is never read as an
-  alias. An import that cannot be resolved but whose last segment names the
-  source gives a weak match rather than none. Type-only imports and imports
-  inside comments or strings no longer count. A weak filename match is dropped
-  only when the test fully mocks the source by relative path or imports a
-  different existing module with the same name; helpers, page objects, assets
-  and packages keep it. Vitest partial mocks (a factory that calls its
-  `importOriginal` parameter, or `{ spy: true }`) count as loading the original
-  module, barrel and package mocks no longer hide direct imports,
-  `__mocks__/` and `__fixtures__/` files are never import evidence, and a
-  strict 1-hop indirect link can pair a remaining source at low confidence.
-  Without `tsconfig.json` `paths`, alias suffix matching stays heuristic: a
-  local `api/core.ts` can still pair with `@tauri-apps/api/core` when no
-  `package.json` declares that dependency. For every language, a same-module
-  stem match now wins over an earlier cross-module one. The test-change
-  matching fingerprint advances to `source_test_change_match/ts-import-v9`.
+  test's own package, or a package import whose name equals the source
+  package's real `package.json` `name`. Package boundaries are the nearest
+  `package.json` with a non-empty `name`, read at the reviewed revision;
+  nameless or malformed manifests only contribute declared dependencies.
+  Because `tsconfig.json` `paths` are not read, an alias into another package
+  or shadowed by a same-path module in the test's own directories becomes a
+  weak match rather than none, and an import that cannot be resolved but
+  whose last segment names the source is a weak match too; only Node.js
+  built-ins and declared non-local dependencies are excluded as external. Type-only
+  imports and imports inside comments or strings no longer count. A weak
+  filename match is dropped only when the test fully mocks the source by
+  relative path or imports a different existing module with the same name;
+  helpers, assets and packages, and the page objects of Playwright or Cypress
+  specs, keep it. Vitest partial mocks (a factory that calls its
+  `importOriginal` parameter or passes it on, or `{ spy: true }`) count as
+  loading the original module, barrel and package mocks no longer hide direct
+  imports, `__mocks__/` and `__fixtures__/` files are never import evidence,
+  and a strict 1-hop indirect link can pair a remaining source at low
+  confidence. Still heuristic: alias suffix matching (a local `api/core.ts`
+  can pair with `@tauri-apps/api/core` when no manifest declares it), aliases
+  that equal a declared dependency name, and `exports` subpath maps, which are
+  not read. For every language, a same-module stem match now wins over an
+  earlier cross-module one. The test-change matching fingerprint advances to
+  `source_test_change_match/ts-import-v9`.
 
 ## [0.9.0] - 2026-12-22
 

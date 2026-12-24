@@ -1641,23 +1641,30 @@ count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. JS/TS
 pairing parses each changed test once and pairs with medium confidence only on
 a sound import link that is not fully mocked: a relative import or 1-hop
 barrel resolving to the source, a path alias (`@/`, `~/`, `#`, `$`, `@name/`)
-naming it inside the test's own package (nearest `package.json`), or a package
-import whose name equals the source package's real `package.json` `name`. An
-import the matcher cannot resolve but whose last segment names the source
+naming it inside the test's own package, or a package import whose name equals
+the source package's real `package.json` `name`. A package boundary is the
+nearest `package.json` with a non-empty `name`; nameless or malformed manifests
+only contribute their declared dependencies. Without reading `tsconfig.json`
+`paths` an alias is never disproved: an alias into another package, or one
+whose subpath also exists in the test's own directories, gives a weak match.
+An import that cannot be resolved but whose last segment names the source
 (for example `@acme/ui/button` for `button.ts` with no `package.json` to decide)
-gives a weak match instead of none, unless an alias crosses into another
-package or the package's real name is known to differ. A weak filename match is
-dropped only when the test fully mocks the source through a relative path or
-imports a different existing module with the same name; helpers, page objects,
-assets and packages never drop it. Vitest partial mocks (a factory that calls
-its `importOriginal` parameter, under any name, or `{ spy: true }`) keep the
-original module, a barrel mock does not hide a direct import, and a package
-mock never marks a local file as mocked. `__mocks__/` and `__fixtures__/` files
-still count as test files but never serve as import evidence. Remaining
-sources may pair at low confidence through a strict 1-hop indirect link.
-Without `tsconfig.json` `paths`, alias suffix matching and `@name/` or
-`baseUrl`-style specifiers stay heuristic. In every language, a same-module
-stem match wins over an earlier cross-module one. This definition uses
+also gives a weak match instead of none; only Node.js built-ins and declared
+dependencies (other than `workspace:`, `file:`, `link:` or `portal:` ones) are
+excluded as proven external. A weak filename match is dropped
+only when the test fully mocks the source through a relative path or imports a
+different existing module with the same name (for Playwright or Cypress specs,
+not a same-named page object or helper in the test tree); helpers, assets and
+packages never drop it. Vitest partial mocks (a factory that calls its
+`importOriginal` parameter, under any name, or passes it to a helper, or
+`{ spy: true }`) keep the original module, a barrel mock does not hide a direct
+import, and a package mock never marks a local file as mocked. `__mocks__/` and
+`__fixtures__/` files still count as test files but never serve as import
+evidence. Remaining sources may pair at low confidence through a strict 1-hop
+indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers
+without a declaring manifest, and `exports` subpath maps (not read) stay
+heuristic. In every language, a same-module stem match wins over an earlier
+cross-module one. This definition uses
 fingerprint `source_test_change_match/ts-import-v9`; previous
 v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
 `pwsh-test-v8`) metrics retain provenance and are not compared to v9.

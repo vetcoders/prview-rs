@@ -1518,16 +1518,19 @@ recovery, Rust internal test-module and same-crate integration test pairing via
 crate/symbol evidence, and case-insensitive Swift source and XCTest pair
 matching) with comment/string-aware JS/TS import, re-export, and mock
 resolution (`Medium` only on a sound, not fully mocked link: relative import or
-1-hop barrel, path alias inside the test's own nearest-`package.json` package,
-or package import matched by the real `package.json` name; `Low` for an
-unresolved non-relative specifier ending in the source's module name unless an
-alias crosses packages or the package's real name differs; `Low` filename pairs
-vetoed only by a relative full mock of the source or an import of a different
-existing same-named module; Vitest `importOriginal` calls and `{ spy: true }`
-as partial mocks; `__mocks__/`/`__fixtures__/` files excluded as import
-evidence; strict 1-hop indirect JS/TS matching at `Low`), and, for every
-language, stem and path-mirrored matching that prefers a later same-module
-(`High`) test over an earlier cross-module (`Low`) one;
+1-hop barrel, path alias inside the test's own package (nearest `package.json`
+with a non-empty `name`), or package import matched by the real
+`package.json` name; aliases blocked by another package or a same-subpath
+module in the test's directories, and unresolved non-relative specifiers ending
+in the source's module name, give `Low` unless proven external (Node.js
+built-in or declared dependency); `Low` filename pairs vetoed only by a
+relative full mock of the source or an import of a different existing
+same-named module, not by a page object or helper of a Playwright or Cypress
+spec; Vitest `importOriginal` calls or hand-offs and `{ spy: true }` as partial
+mocks; `__mocks__/`/`__fixtures__/` files excluded as import evidence; strict
+1-hop indirect JS/TS matching at `Low`), and, for every language, stem and
+path-mirrored matching that prefers a later same-module (`High`) test over an
+earlier cross-module (`Low`) one;
 v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
 `pwsh-test-v8`) previous runs retain their source and raw ratio but are not
 comparable to v9. A different review range alone does

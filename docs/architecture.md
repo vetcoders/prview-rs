@@ -4503,37 +4503,46 @@ comment/string-aware JS/TS import, re-export, and mock resolution. Each changed
 JS/TS test is parsed once (`oxc_parser`) and its import links are indexed by
 the source paths, package names and module names they can name, so pairing does
 not scale with sources × tests. Type-only imports and imports inside comments or
-strings are ignored. Package identity is the nearest ancestor `package.json`,
-read at the reviewed revision through the same reader as the test contents and
-cached per directory; a repository without one is a single package. A
-`Medium` (`HAS_TEST_CHANGE`) pair needs a sound link that is not fully mocked:
-a relative import (multiline ES, CommonJS `require`, dynamic `import()`,
-NodeNext `.js`→`.ts`, directory `index.*`) or 1-hop barrel re-export resolving
-to the source; a path alias (`@/`, `~/`, `#`, `$`, `@name/`, or a
-`baseUrl`-style multi-segment path) whose subpath ends the source path inside
-the test's own package; or a package import (`name`, `name/sub`) whose `name`
-equals the source package's `package.json` `name`, with `sub` being the source
-path relative to the package directory or its `src/` (a bare `name` pairs with
-the `index`, `src/index`, `main`, `module` or `source` entry and the modules
-its entry barrel re-exports). An alias is disproved when the source's nearest
-`package.json` differs from the test's, when the test's `package.json` declares
-the specifier's package as a dependency, or when its root lies outside the
-test's directories and the same subpath exists as a different module under one
-of them. When no sound link exists, a test's runtime, not fully mocked,
-non-relative specifier that resolves to no changed source and ends in the
-source's module name (stem, or directory for `index.*`) gives a `Low`
-(`WEAK_TEST_MATCH`) pair, as the token match before this definition would have;
-disproved aliases and packages whose real name is known and differs (the
-source's `package.json` names another package, or the test's declares the
-specifier's package as a dependency) are excluded. A `Low` JS/TS filename pair
-is upgraded to `Medium` by a sound link and vetoed only when the test fully
-mocks the source through a relative specifier, or relatively imports a
-different existing JS/TS module with the same module name (directly or through
-a resolved 1-hop barrel) without importing the source; helpers, page objects,
-assets and packages never veto, and an unresolved specifier naming the source
-blocks the veto. A `vi.mock(spec, factory)` is a partial mock, which keeps the
-module loaded, when the factory calls its first (`importOriginal`) parameter
-in a scope where it is not rebound, or when its options are `{ spy: true }`;
+strings are ignored. Manifests are read at the reviewed revision through the
+same reader as the test contents and cached per directory. A package boundary
+is the nearest ancestor `package.json` that parses and has a non-empty string
+`name`; nameless or malformed manifests are skipped for the boundary, and a
+repository without a named one is a single package. The dependencies a test's
+manifests declare are the union of every `package.json` from the test's
+directory up to and including its boundary (or the repository root), named or
+not. A `Medium` (`HAS_TEST_CHANGE`) pair needs a sound link that is not fully
+mocked: a relative import (multiline ES, CommonJS `require`, dynamic
+`import()`, NodeNext `.js`→`.ts`, directory `index.*`) or 1-hop barrel
+re-export resolving to the source; a path alias (`@/`, `~/`, `#`, `$`,
+`@name/`, or a `baseUrl`-style multi-segment path) whose subpath ends the
+source path inside the test's own package; or a package import (`name`,
+`name/sub`) whose `name` equals the source package's `package.json` `name`,
+with `sub` being the source path relative to the package directory or its
+`src/` (a bare `name` pairs with the `index`, `src/index`, `main`, `module` or
+`source` entry and the modules its entry barrel re-exports). Without reading
+`tsconfig.json` `paths` an alias cannot be disproved, only blocked: an alias
+into another named package, or one whose subpath also exists as a different
+module under one of the test's own directories (unless the test imports that
+module itself by a relative specifier), gives no `Medium` pair but stays a
+weak hint. Only a specifier proven external is ruled out: a Node.js built-in
+(`fs`, `node:path`, `fs/promises`, ...) or a package the test's manifests
+declare as a dependency (a `workspace:`, `file:`, `link:` or `portal:` version
+points into the repository and is not external). When no sound link exists, a test's runtime, not
+fully mocked, non-relative specifier that resolves to no changed source, is
+not proven external, and ends in the source's module name (stem, or directory
+for `index.*`) gives a `Low` (`WEAK_TEST_MATCH`) pair. This is a match on the last path segment only, not a resolution. A `Low` JS/TS
+filename pair is upgraded to `Medium` by a sound link and vetoed only when the
+test fully mocks the source through a relative specifier, or relatively
+imports a different existing JS/TS module with the same module name (directly
+or through a resolved 1-hop barrel) without importing the source; for a
+browser end-to-end spec (importing `@playwright/test` or `cypress`, a `*.cy.*`
+file, or one under a `cypress/` or `playwright/` directory) a same-named page
+object or helper in the test tree is not such a module. Helpers, assets and
+packages never veto, and a weak hint naming the source blocks the veto, so an
+alias verdict never weakens an existing weak pair. A `vi.mock(spec, factory)`
+is a partial mock, which keeps the module loaded, when the factory calls its
+first (`importOriginal`) parameter, or passes it as a call argument, in a scope
+where it is not rebound, or when its options are `{ spy: true }`;
 `vi.importActual`/`jest.requireActual` of the path likewise override a mock.
 Mocking a barrel does not mock a module the test imports by its own path, and a
 package mock never marks a local file as mocked. `__mocks__/` and
@@ -4543,11 +4552,14 @@ matching but are never import evidence. Sources still unmatched may pair at
 mocks on the path, and the test referencing an exported symbol of the source).
 What remains heuristic without `tsconfig.json` `paths` and package `exports`
 maps: an alias whose subpath ends several files of one package pairs with each
-of them (`@/utils/time` also with `src/legacy/utils/time.ts`), a
-`baseUrl`-style or `@name/` specifier can be read as an alias when no
-`package.json` says it is a dependency (`lodash/debounce` with a local
-`src/lodash/debounce.ts`, `@tauri-apps/api/core` with a local `api/core.ts`),
-and the weak fallback matches by name only. For every language, stem and
+of them (`@/utils/time` also with `src/legacy/utils/time.ts`, and `@/time` from
+`tests/` with a nested `src/features/clock/time.ts`); a `baseUrl`-style or
+`@name/` specifier is read as an alias when no manifest declares it
+(`lodash/debounce` with a local `src/lodash/debounce.ts`, `@tauri-apps/api/core`
+with a local `api/core.ts`), while an alias that happens to equal a declared
+dependency is treated as that external package; an `exports` subpath map is not
+read, so `@acme/ui/button` mapped to `src/components/button.ts` is only a weak
+hint; entry barrels are followed one hop. For every language, stem and
 path-mirrored filename matching return a later same-module (`High`) test over
 an earlier cross-module (`Low`) one. It preserves the existing confidence rules: a stem match across different
 modules remains low confidence unless import evidence upgrades it. Previous
