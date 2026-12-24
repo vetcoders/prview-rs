@@ -193,9 +193,16 @@ pub(crate) fn generate_ai_index(
                         } else {
                             String::new()
                         };
+                        // Name the downgrade only when something was
+                        // pre-existing; otherwise state the two values.
+                        let why = if preexisting > 0 {
+                            " after the pre-existing downgrade"
+                        } else {
+                            ""
+                        };
                         writeln!(
                             md,
-                            "- Inline findings: {total} ({introduced} introduced, {preexisting} pre-existing{unclassified}) — raw status `{status}`, effective `{class}` after the pre-existing downgrade"
+                            "- Inline findings: {total} ({introduced} introduced, {preexisting} pre-existing{unclassified}) — raw status `{status}`, effective `{class}`{why}"
                         )?;
                     }
                     _ => writeln!(md, "- Inline findings: `{status}` (`{class}`)")?,

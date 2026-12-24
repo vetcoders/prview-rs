@@ -6830,6 +6830,20 @@ fn ai_index_names_the_preexisting_downgrade_of_inline_findings() {
     );
     assert!(!downgraded.contains("`failed` (`PASS`)"));
 
+    // No pre-existing finding: the row must not credit a downgrade.
+    let notes_only = render(serde_json::json!({
+        "status": "failed", "effective_class": "PASS", "findings_count": 2,
+        "introduced_count": 0, "preexisting_count": 0,
+    }));
+    assert!(
+        notes_only.contains("raw status `failed`, effective `PASS`\n"),
+        "{notes_only}"
+    );
+    assert!(
+        !notes_only.contains("pre-existing downgrade"),
+        "{notes_only}"
+    );
+
     // A class that agrees with the raw status keeps the compact row.
     let failing = render(serde_json::json!({
         "status": "failed", "effective_class": "FAIL", "findings_count": 3,
