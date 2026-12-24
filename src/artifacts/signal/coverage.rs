@@ -3,7 +3,7 @@
 use super::common::{
     contains_token_match, is_non_code_file, parse_diff_git_target_path, parse_plus_header_path,
 };
-use super::coverage_js_ts::{JsTsTestIndex, is_js_ts_file, should_veto_js_ts_low_filename_match};
+use super::coverage_js_ts::{JsTsTestIndex, is_js_ts_file};
 use crate::git::{Diff, FileChange, Repository};
 use crate::owned_output::fs;
 use crate::paths::normalize_path_display;
@@ -250,6 +250,7 @@ pub fn compute_coverage_signal_with_patches(
     let mut used_import_recovery = false;
     let mut used_js_ts_import_recovery = false;
     let mut used_js_ts_indirect_recovery = false;
+    let mut used_js_ts_unresolved_recovery = false;
     let mut used_rust_integration_recovery = false;
     if repo_root.is_some() || repo.is_some() {
         let mut test_contents: HashMap<String, String> = HashMap::new();
@@ -264,26 +265,29 @@ pub fn compute_coverage_signal_with_patches(
         }
 
         let mut js_ts_index = JsTsTestIndex::build(&test_files, &test_contents, &read_file);
+        js_ts_index.resolve_sources(&source_files, &read_file);
 
         // Re-evaluate low-confidence JS/TS pairs from Strategies 1-3:
-        // - upgrade to Medium when a changed JS/TS test directly (or via 1-hop barrel)
-        //   runtime-imports `src.path`,
+        // - upgrade to Medium when a changed JS/TS test has a sound import link
+        //   (relative/barrel, same-package alias, or real package name) to `src.path`,
         // - veto the pair (move `src` to `uncovered`, where strict 1-hop indirect
-        //   matching may still apply) only on positive evidence that the matched
-        //   test targets another local module; an unresolvable specifier is never
-        //   that evidence.
+        //   matching may still apply) only when the matched test fully mocks the
+        //   source or imports a same-named twin module instead; an unresolvable
+        //   specifier is never that evidence.
         for (src, matched_test, tier) in filename_covered {
             if is_js_ts_file(&src.path) && tier == CoverageMatchTier::Low {
-                if let Some(best_test) = js_ts_index.find_direct_or_barrel_test(src, &test_files) {
+                if let Some(best_test) =
+                    js_ts_index.find_direct_or_barrel_test(src, &test_files, &read_file)
+                {
                     used_js_ts_import_recovery = true;
                     covered.push((src, best_test, CoverageMatchTier::Medium));
                     continue;
                 }
-                let veto = js_ts_index
-                    .test_refs(&matched_test.path)
-                    .is_some_and(|refs| {
-                        should_veto_js_ts_low_filename_match(&src.path, &matched_test.path, refs)
-                    });
+                let veto = js_ts_index.should_veto_low_filename_match(
+                    &src.path,
+                    &matched_test.path,
+                    &read_file,
+                );
                 if veto {
                     uncovered.push(src);
                     continue;
@@ -296,13 +300,20 @@ pub fn compute_coverage_signal_with_patches(
         let mut import_recovered: Vec<(&FileChange, &FileChange, CoverageMatchTier)> = Vec::new();
         for src in &uncovered {
             if is_js_ts_file(&src.path) {
-                if let Some(test) = js_ts_index.find_direct_or_barrel_test(src, &test_files) {
+                if let Some(test) =
+                    js_ts_index.find_direct_or_barrel_test(src, &test_files, &read_file)
+                {
                     used_js_ts_import_recovery = true;
                     import_recovered.push((*src, test, CoverageMatchTier::Medium));
                 } else if let Some(test) =
                     js_ts_index.find_indirect_test(src, &test_files, &read_file)
                 {
                     used_js_ts_indirect_recovery = true;
+                    import_recovered.push((*src, test, CoverageMatchTier::Low));
+                } else if let Some(test) =
+                    js_ts_index.find_unresolved_import_test(src, &test_files, &read_file)
+                {
+                    used_js_ts_unresolved_recovery = true;
                     import_recovered.push((*src, test, CoverageMatchTier::Low));
                 }
                 continue;
@@ -494,6 +505,11 @@ pub fn compute_coverage_signal_with_patches(
             "JS/TS 1-hop indirect matching only signals a plausible module link via an intermediate module and exported symbol reference without claiming execution coverage",
         );
     }
+    if used_js_ts_unresolved_recovery {
+        limitations.push(
+            "JS/TS unresolved-import matching pairs a source only because a test imports a path alias or package specifier that could not be resolved but ends in the source's module name; it is a weak hint, not resolution",
+        );
+    }
     if used_rust_integration_recovery {
         limitations.push(
             "Rust integration test pairing links crate/symbol references heuristically and does not prove full execution coverage",
@@ -501,7 +517,7 @@ pub fn compute_coverage_signal_with_patches(
     }
     if has_low {
         limitations.push(
-            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, 1-hop indirect JS/TS link, or Rust integration crate/symbol reference; verify manually)",
+            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, 1-hop indirect JS/TS link, unresolved JS/TS import naming the source, or Rust integration crate/symbol reference; verify manually)",
         );
     }
 
@@ -509,6 +525,7 @@ pub fn compute_coverage_signal_with_patches(
         || used_import_recovery
         || used_js_ts_import_recovery
         || used_js_ts_indirect_recovery
+        || used_js_ts_unresolved_recovery
         || has_medium
         || has_low
     {
@@ -1560,7 +1577,7 @@ pub fn generate_coverage_delta(dir: &Path, signal: &CoverageSignal) -> Result<()
 
     if !weak_matches.is_empty() {
         output.push_str(
-            "WEAK_TEST_MATCH (low confidence - heuristic match such as keyword overlap, 1-hop indirect JS/TS link, or Rust integration crate/symbol reference, verify manually):\n",
+            "WEAK_TEST_MATCH (low confidence - heuristic match such as keyword overlap, 1-hop indirect JS/TS link, unresolved JS/TS import naming the source, or Rust integration crate/symbol reference, verify manually):\n",
         );
         for (src, test, _tier) in &weak_matches {
             let _ = writeln!(output, "  {}  <->  {}", src, test);
@@ -1917,7 +1934,7 @@ fn find_test_by_import<'a>(
     if is_js_ts_file(&source.path) {
         let no_fs = |_: &str| None;
         return JsTsTestIndex::build(test_files, test_contents, &no_fs)
-            .find_direct_or_barrel_test(source, test_files)
+            .find_direct_or_barrel_test(source, test_files, &no_fs)
             .map(|test| (test, CoverageMatchTier::Medium));
     }
 
@@ -4295,11 +4312,10 @@ export function View() {
     #[test]
     fn ts_negative_controls_reject_foreign_modules_and_veto_false_low_stem_match() {
         // Negative control 1: foreign `other-module/time.ts` vs `scheduler/__tests__/localeDateTime.test.tsx`
-        // (both single-line and multiline `"../time"`, plus bare `"time"` package specifier).
+        // (both single-line and multiline `"../time"`).
         for import_snippet in [
             "import { formatDate } from \"../time\";\n",
             "import {\n  formatDate,\n  parseDate,\n} from \"../time\";\n",
-            "import { formatDate } from \"time\";\n",
         ] {
             let tmp = TempDir::new().unwrap();
             let foreign_src = "apps/desktop/src/other-module/time.ts";
@@ -4325,15 +4341,61 @@ export function View() {
             assert_eq!(signal.uncovered_files, vec![foreign_src]);
         }
 
+        // A bare package specifier is never a sound link. Unresolved, it is at most
+        // a weak hint; declared as a dependency, it is a real package and no hint.
+        for (package_json, expected) in [
+            (
+                None,
+                vec![(
+                    "apps/desktop/src/other-module/time.ts".to_string(),
+                    "apps/desktop/src/scheduler/__tests__/localeDateTime.test.tsx".to_string(),
+                    CoverageMatchTier::Low,
+                )],
+            ),
+            (
+                Some("{ \"name\": \"desktop\", \"dependencies\": { \"time\": \"1.0.0\" } }\n"),
+                vec![],
+            ),
+        ] {
+            let mut files = vec![
+                (
+                    "apps/desktop/src/other-module/time.ts",
+                    "export function formatDate() { return 'x'; }\n",
+                ),
+                (
+                    "apps/desktop/src/scheduler/__tests__/localeDateTime.test.tsx",
+                    "import { formatDate } from \"time\";\n",
+                ),
+            ];
+            if let Some(package_json) = package_json {
+                files.push(("apps/desktop/package.json", package_json));
+            }
+            let signal = js_ts_pairing_signal(
+                &files,
+                &[
+                    "apps/desktop/src/other-module/time.ts",
+                    "apps/desktop/src/scheduler/__tests__/localeDateTime.test.tsx",
+                ],
+            );
+            assert_eq!(signal.covered_files, expected, "{package_json:?}");
+        }
+
         // Negative control 2: foreign `other-module/logic/itemsModel.ts` vs
-        // `workspace/__tests__/itemsModel.test.ts` importing `"../logic/itemsModel"`.
-        // The readable test proves it imports `workspace/logic/itemsModel`, so the
-        // `Low` stem guess MUST be vetoed -> `MODIFIED_NO_TEST_CHANGE` (NOT `WEAK_TEST_MATCH`).
+        // `workspace/__tests__/itemsModel.test.ts` importing `"../logic/itemsModel"`,
+        // which exists: the test imports a same-named twin, so the `Low` stem guess
+        // MUST be vetoed -> `MODIFIED_NO_TEST_CHANGE` (NOT `WEAK_TEST_MATCH`).
         let tmp = TempDir::new().unwrap();
         let foreign_src = "apps/desktop/src/other-module/logic/itemsModel.ts";
         let test_rel = "apps/desktop/src/workspace/__tests__/itemsModel.test.ts";
         fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module/logic")).unwrap();
         fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/__tests__")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/logic")).unwrap();
+        fs::write(
+            tmp.path()
+                .join("apps/desktop/src/workspace/logic/itemsModel.ts"),
+            "export function buildItemsModel() { return [1]; }\n",
+        )
+        .unwrap();
         fs::write(
             tmp.path().join(foreign_src),
             "export function buildItemsModel() { return []; }\n",
@@ -4935,6 +4997,13 @@ export function View() {
         fs::create_dir_all(tmp.path().join("e2e")).unwrap();
         fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module/logic")).unwrap();
         fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/__tests__")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/logic")).unwrap();
+        fs::write(
+            tmp.path()
+                .join("apps/desktop/src/workspace/logic/itemsModel.ts"),
+            "export function buildItemsModel() { return [1]; }\n",
+        )
+        .unwrap();
 
         fs::write(
             tmp.path().join(cal_src),
@@ -5104,23 +5173,57 @@ export function View() {
             )]
         );
 
-        // Negative control: a single-segment alias does not reach a nested directory.
+        // Alias roots are not guessed from directory names: any root inside the
+        // test's package works (`client/`, `web/shared/`, `src/modules/...`).
+        for (src, test, spec) in [
+            ("client/time.ts", "client/__tests__/clock.test.ts", "@/time"),
+            (
+                "web/shared/time.ts",
+                "web/tests/clock.test.ts",
+                "@helpers/time",
+            ),
+            (
+                "client/components/forms/Input.ts",
+                "client/tests/form.test.ts",
+                "@ui/forms/Input",
+            ),
+            (
+                "src/modules/users/time.ts",
+                "src/modules/orders/orders.spec.ts",
+                "@/modules/users/time",
+            ),
+        ] {
+            let test_body = format!(
+                "import {{ formatTime }} from \"{spec}\";\ntest('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
+            );
+            let signal = js_ts_pairing_signal(&[(src, src_body), (test, &test_body)], &[src, test]);
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(src, test, CoverageMatchTier::Medium)],
+                "alias {spec} from {test} should pair with {src}"
+            );
+        }
+
+        // Negative control: an alias is resolved inside the test's own package;
+        // the source belongs to another `package.json`, so no sound link exists
+        // and the unresolved hint is disproved as well.
         let signal = js_ts_pairing_signal(
             &[
-                ("src/features/clock/time.ts", src_body),
+                ("tools/package.json", "{ \"name\": \"tools\" }\n"),
+                ("tools/utils/time.ts", src_body),
                 (
                     "tests/clock.test.ts",
-                    "import { formatTime } from \"@/time\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n",
+                    "import { formatTime } from \"@utils/time\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n",
                 ),
             ],
-            &["src/features/clock/time.ts", "tests/clock.test.ts"],
+            &["tools/utils/time.ts", "tests/clock.test.ts"],
         );
         assert!(
             signal.covered_files.is_empty(),
             "{:?}",
             signal.covered_files
         );
-        assert_eq!(signal.uncovered_files, vec!["src/features/clock/time.ts"]);
+        assert_eq!(signal.uncovered_files, vec!["tools/utils/time.ts"]);
     }
 
     #[test]
@@ -5206,8 +5309,35 @@ export function View() {
             );
         }
 
-        // Factories that never load the original replace the module.
+        // `{ spy: true }` keeps the original implementation.
         for mock in [
+            "vi.mock(\"../logic/time\", { spy: true });\n",
+            "vi.mock(import(\"../logic/time\"), { spy: true });\n",
+        ] {
+            let body = format!("{import_line}{mock}{call_line}");
+            let signal = js_ts_pairing_signal(&[(src, src_body), (test, &body)], &[src, test]);
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(src, test, CoverageMatchTier::Medium)],
+                "spy mock must count as a real import: {mock}"
+            );
+        }
+        let spy_test = "src/feature/__tests__/clock.test.ts";
+        let spy_body = format!(
+            "{import_line}vi.mock(import(\"../logic/time\"), {{ spy: true }});\n{call_line}"
+        );
+        let signal =
+            js_ts_pairing_signal(&[(src, src_body), (spy_test, &spy_body)], &[src, spy_test]);
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(src, spy_test, CoverageMatchTier::Medium)]
+        );
+
+        // Factories that never call the original replace the module, including a
+        // parameter that is only shadowed or merely touched.
+        for mock in [
+            "vi.mock(\"../logic/time\", (importOriginal) => ({ formatTime: (importOriginal: number) => String(importOriginal), now: vi.fn() }));\n",
+            "vi.mock(\"../logic/time\", (importOriginal) => { expect(importOriginal).toBeTypeOf(\"function\"); return { formatTime: vi.fn(), now: vi.fn() }; });\n",
             "vi.mock(\"../logic/time\", async (importOriginal) => ({ now: vi.fn() }));\n",
             "vi.mock(\"../logic/time\", () => ({ formatTime: vi.fn() }));\n",
             "vi.mock(\"../logic/time\");\n",
@@ -5409,15 +5539,28 @@ export function View() {
         );
         assert_eq!(signal.uncovered_files, vec![src]);
 
-        // A package import is not a local import of a module sharing its tail.
+        // Without package evidence, `@tauri-apps/api/core` is indistinguishable
+        // from an `@name/*` path alias ending in `api/core` (heuristic, as
+        // before #121). Once the package.json declares `@tauri-apps/api` as a
+        // dependency, it is a real package: no link and no hint.
         let bridge_test = "tests/bridge.test.ts";
+        let bridge_body = "import { invoke } from \"@tauri-apps/api/core\";\ntest('t', () => { expect(typeof invoke).toBe('function'); });\n";
+        let signal = js_ts_pairing_signal(
+            &[(src, src_body), (bridge_test, bridge_body)],
+            &[src, bridge_test],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(src, bridge_test, CoverageMatchTier::Medium)]
+        );
         let signal = js_ts_pairing_signal(
             &[
-                (src, src_body),
                 (
-                    bridge_test,
-                    "import { invoke } from \"@tauri-apps/api/core\";\ntest('t', () => { expect(typeof invoke).toBe('function'); });\n",
+                    "package.json",
+                    "{ \"name\": \"desktop-app\", \"dependencies\": { \"@tauri-apps/api\": \"2.0.0\" } }\n",
                 ),
+                (src, src_body),
+                (bridge_test, bridge_body),
             ],
             &[src, bridge_test],
         );
@@ -5528,5 +5671,335 @@ export function View() {
         );
         assert_eq!(signal.uncovered_files, vec!["src/beta/util.ts"]);
         assert_eq!(signal.covered_count, 2);
+    }
+
+    #[test]
+    fn ts_pairing_regression_package_imports_resolve_by_real_package_name() {
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let pkg = |name: &str| format!("{{ \"name\": \"{name}\", \"version\": \"0.0.0\" }}\n");
+
+        // The package name, not the directory name, identifies the package.
+        for (package_dir, package_name, src, spec) in [
+            (
+                "frontend/ui",
+                "@acme/ui",
+                "frontend/ui/button.ts",
+                "@acme/ui/button",
+            ),
+            (
+                "services/x",
+                "@acme/x",
+                "services/x/src/handler.ts",
+                "@acme/x/handler",
+            ),
+            (
+                "packages/common",
+                "@acme/utils",
+                "packages/common/src/time.ts",
+                "@acme/utils/time",
+            ),
+            (
+                "libs/dates",
+                "dates-kit",
+                "libs/dates/src/time.ts",
+                "dates-kit/time",
+            ),
+        ] {
+            let test = "apps/web/tests/usage.test.ts";
+            let package_json_path = format!("{package_dir}/package.json");
+            let package_json = pkg(package_name);
+            let test_body = format!(
+                "import {{ formatTime }} from \"{spec}\";\ntest('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
+            );
+            let signal = js_ts_pairing_signal(
+                &[
+                    (package_json_path.as_str(), package_json.as_str()),
+                    (src, src_body),
+                    (test, &test_body),
+                ],
+                &[src, test],
+            );
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(src, test, CoverageMatchTier::Medium)],
+                "{spec} should resolve through package.json name {package_name}"
+            );
+        }
+
+        // A bare package import pairs with the package entry and, through the
+        // entry barrel, with the module it re-exports.
+        let signal = js_ts_pairing_signal(
+            &[
+                (
+                    "packages/calendar/package.json",
+                    pkg("@repo/calendar").as_str(),
+                ),
+                (
+                    "packages/calendar/src/index.ts",
+                    "export * from \"./calendar\";\n",
+                ),
+                ("packages/calendar/src/calendar.ts", src_body),
+                (
+                    "apps/web/src/__tests__/schedule.test.ts",
+                    "import { formatTime } from \"@repo/calendar\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n",
+                ),
+            ],
+            &[
+                "packages/calendar/src/calendar.ts",
+                "apps/web/src/__tests__/schedule.test.ts",
+            ],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(
+                "packages/calendar/src/calendar.ts",
+                "apps/web/src/__tests__/schedule.test.ts",
+                CoverageMatchTier::Medium
+            )]
+        );
+
+        // Negative controls: a package.json naming another package disproves the
+        // import; without any package.json the import is only a weak hint.
+        let test = "tests/widget.test.ts";
+        let test_body = "import { formatTime } from \"@acme/ui/button\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n";
+        let signal = js_ts_pairing_signal(
+            &[
+                ("frontend/ui/package.json", pkg("@acme/other").as_str()),
+                ("frontend/ui/button.ts", src_body),
+                (test, test_body),
+            ],
+            &["frontend/ui/button.ts", test],
+        );
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec!["frontend/ui/button.ts"]);
+
+        let handler = "services/x/src/handler.ts";
+        let signal = js_ts_pairing_signal(
+            &[
+                (handler, src_body),
+                (
+                    test,
+                    "import { formatTime } from \"@acme/x/handler\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n",
+                ),
+            ],
+            &[handler, test],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(handler, test, CoverageMatchTier::Low)]
+        );
+    }
+
+    #[test]
+    fn ts_pairing_regression_only_twins_and_relative_full_mocks_veto_weak_pairs() {
+        let button = "src/components/Button.tsx";
+        let button_test = "test/Button.test.tsx";
+        let button_body = "export function Button() { return <div>1</div>; }\n";
+
+        // Assets, helpers, page objects, fixtures and packages never veto.
+        for (extra, test_body) in [
+            (
+                vec![
+                    ("test/fixtures/button.json", "{}\n"),
+                    ("test/setup.css", "body{}\n"),
+                ],
+                "import { Button } from \"@acme/ui\";\nimport data from \"./fixtures/button.json\";\nimport \"./setup.css\";\ntest('t', () => { expect(data).toBeDefined(); });\n",
+            ),
+            (
+                vec![("test/utils/render.ts", "export const render = () => 1;\n")],
+                "import { Button } from \"@acme/ui\";\nimport { render } from \"./utils/render\";\ntest('t', () => { expect(render()).toBe(1); });\n",
+            ),
+            (
+                vec![("test/Button.module.css", ".a{}\n")],
+                "import styles from \"./Button.module.css\";\ntest('t', () => { expect(styles).toBeDefined(); });\n",
+            ),
+        ] {
+            let mut files = vec![(button, button_body), (button_test, test_body)];
+            files.extend(extra);
+            let signal = js_ts_pairing_signal(&files, &[button, button_test]);
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(button, button_test, CoverageMatchTier::Low)],
+                "{test_body}"
+            );
+        }
+
+        // A Playwright page object is not a twin of the page component.
+        let signal = js_ts_pairing_signal(
+            &[
+                (
+                    "src/pages/login.tsx",
+                    "export function Login() { return <div/>; }\n",
+                ),
+                (
+                    "e2e/pages/login.page.ts",
+                    "export class LoginPage { constructor(public page: unknown) {} }\n",
+                ),
+                (
+                    "e2e/login.spec.ts",
+                    "import { test } from \"@playwright/test\";\nimport { LoginPage } from \"./pages/login.page\";\ntest('t', async ({ page }) => { new LoginPage(page); });\n",
+                ),
+            ],
+            &["src/pages/login.tsx", "e2e/login.spec.ts"],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(
+                "src/pages/login.tsx",
+                "e2e/login.spec.ts",
+                CoverageMatchTier::Low
+            )]
+        );
+
+        // A non-JS relative import is not a module of the source's name.
+        let signal = js_ts_pairing_signal(
+            &[
+                ("src/widgets/counter.ts", "export const counter = 1;\n"),
+                ("src/widgets/counter.vue", "<template><div/></template>\n"),
+                (
+                    "tests/counter.test.ts",
+                    "import CounterView from \"../src/widgets/counter.vue\";\ntest('t', () => { expect(CounterView).toBeDefined(); });\n",
+                ),
+            ],
+            &["src/widgets/counter.ts", "tests/counter.test.ts"],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(
+                "src/widgets/counter.ts",
+                "tests/counter.test.ts",
+                CoverageMatchTier::Low
+            )]
+        );
+
+        // Positive controls: a same-named twin, directly or through a barrel, vetoes.
+        for (extra, import_line) in [
+            (
+                vec![(
+                    "src/legacy/Button.tsx",
+                    "export function Button() { return null; }\n",
+                )],
+                "import { Button } from \"../src/legacy/Button\";\n",
+            ),
+            (
+                vec![
+                    (
+                        "src/legacy/Button.tsx",
+                        "export function Button() { return null; }\n",
+                    ),
+                    ("src/legacy/index.ts", "export * from \"./Button\";\n"),
+                ],
+                "import { Button } from \"../src/legacy\";\n",
+            ),
+        ] {
+            let test_body =
+                format!("{import_line}test('t', () => {{ expect(Button).toBeDefined(); }});\n");
+            let mut files = vec![(button, button_body), (button_test, test_body.as_str())];
+            files.extend(extra);
+            let signal = js_ts_pairing_signal(&files, &[button, button_test]);
+            assert!(
+                signal.covered_files.is_empty(),
+                "{import_line} -> {:?}",
+                signal.covered_files
+            );
+            assert_eq!(signal.uncovered_files, vec![button]);
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_aliases_stay_inside_their_own_package() {
+        let time_body = "export function formatTime(x: number) { return String(x); }\n";
+        let admin = "apps/admin/src/lib/time.ts";
+        let web = "apps/web/src/lib/time.ts";
+        let test = "apps/web/src/__tests__/clock.test.ts";
+        let test_body = "import { formatTime } from \"@/lib/time\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n";
+
+        for with_package_json in [true, false] {
+            let mut files = vec![(admin, time_body), (web, time_body), (test, test_body)];
+            if with_package_json {
+                files.push(("apps/admin/package.json", "{ \"name\": \"admin\" }\n"));
+                files.push(("apps/web/package.json", "{ \"name\": \"web\" }\n"));
+            }
+            let signal = js_ts_pairing_signal(&files, &[admin, web, test]);
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(web, test, CoverageMatchTier::Medium)],
+                "package.json present: {with_package_json}"
+            );
+            assert_eq!(signal.uncovered_files, vec![admin]);
+        }
+
+        // Separate packages without a same-named file in the test's app: the
+        // package boundary alone disproves the alias.
+        let shared = "packages/shared/src/lib/time.ts";
+        let signal = js_ts_pairing_signal(
+            &[
+                (
+                    "packages/shared/package.json",
+                    "{ \"name\": \"@acme/shared\" }\n",
+                ),
+                ("apps/web/package.json", "{ \"name\": \"web\" }\n"),
+                (shared, time_body),
+                (test, test_body),
+            ],
+            &[shared, test],
+        );
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec![shared]);
+    }
+
+    #[test]
+    fn ts_pairing_regression_reads_package_json_from_reviewed_commit() {
+        let (tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "packages/common/package.json",
+                "{ \"name\": \"@acme/utils\" }\n",
+                "{ \"name\": \"@acme/utils\" }\n",
+            ),
+            (
+                "packages/common/src/time.ts",
+                "export function formatTime(x: number) { return String(x); }\n",
+                "export function formatTime(x: number) { return String(x + 1); }\n",
+            ),
+            (
+                "apps/web/tests/clock.test.ts",
+                "test('t', () => {});\n",
+                "import { formatTime } from \"@acme/utils/time\";\ntest('t', () => { expect(formatTime(1)).toBe('2'); });\n",
+            ),
+        ]);
+        // The working tree renames the package; the reviewed commit decides.
+        fs::write(
+            tmp.path().join("packages/common/package.json"),
+            "{ \"name\": \"@acme/renamed\" }\n",
+        )
+        .unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            [
+                "packages/common/src/time.ts",
+                "apps/web/tests/clock.test.ts",
+            ]
+            .iter()
+            .map(|path| mock_file_change(path, FileStatus::Modified, 1, 1))
+            .collect(),
+        );
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(
+                "packages/common/src/time.ts",
+                "apps/web/tests/clock.test.ts",
+                CoverageMatchTier::Medium
+            )]
+        );
     }
 }
