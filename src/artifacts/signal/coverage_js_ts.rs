@@ -7,6 +7,7 @@
 
 use super::coverage::stripped_test_stem;
 use crate::git::FileChange;
+use crate::regression::tests::is_test_file;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
@@ -165,13 +166,6 @@ fn resolve_relative_js_ts_file_candidates(importer_path: &str, spec: &str) -> Ve
         }
     }
     candidates
-}
-
-/// Whether a non-relative specifier is written in path-alias form: `@/x`,
-/// `~/x`, `#x`, `$x`, `~x` or `@name/x`. `@name/x` is also package-shaped
-/// (`@scope/pkg`); which reading holds is decided by package evidence.
-fn is_js_ts_alias_form(spec: &str) -> bool {
-    !is_relative_js_ts_specifier(spec) && spec.starts_with(['@', '~', '#', '$'])
 }
 
 /// Extension-less subpaths an aliased specifier can name, matched as a
@@ -559,8 +553,9 @@ fn params_bind(params: &FormalParameters<'_>, name: &str) -> bool {
     bound
 }
 
-/// Finds a call of `name` (`importOriginal()`, `orig<T>()`) that refers to
-/// the factory parameter: nested functions that rebind `name` are skipped.
+/// Finds a call of `name` (`importOriginal()`, `orig<T>()`), or `name` passed
+/// as a call argument (`load(importOriginal)`), that refers to the factory
+/// parameter: nested functions that rebind `name` are skipped.
 struct ParameterCall<'n> {
     name: &'n str,
     found: bool,
@@ -568,8 +563,17 @@ struct ParameterCall<'n> {
 
 impl<'a> Visit<'a> for ParameterCall<'_> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Expression::Identifier(callee) = unwrap_ts_wrappers(&it.callee)
-            && callee.name.as_str() == self.name
+        let names_parameter = |expr: &Expression<'a>| matches!(unwrap_ts_wrappers(expr), Expression::Identifier(id) if id.name.as_str() == self.name);
+        // Calling the parameter, or handing it to a helper that may call it;
+        // `expect(param)` only inspects it.
+        let is_expect = matches!(unwrap_ts_wrappers(&it.callee), Expression::Identifier(id) if id.name == "expect");
+        if names_parameter(&it.callee)
+            || (!is_expect
+                && it
+                    .arguments
+                    .iter()
+                    .filter_map(Argument::as_expression)
+                    .any(names_parameter))
         {
             self.found = true;
             return;
@@ -1152,9 +1156,85 @@ fn js_ts_relative_to<'p>(dir: &str, path: &'p str) -> Option<&'p str> {
     }
 }
 
-/// Package identity read from a `package.json` at the reviewed revision.
+/// Node.js built-in modules: always external, with or without `node:`
+/// (`node:test`, `node:sqlite` and `node:sea` exist only with the prefix).
+const NODE_BUILTIN_MODULES: &[&str] = &[
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+fn is_node_builtin_specifier(spec: &str) -> bool {
+    if spec.starts_with("node:") {
+        return true;
+    }
+    let first = spec.split('/').next().unwrap_or(spec);
+    NODE_BUILTIN_MODULES.contains(&first)
+}
+
+/// A browser end-to-end spec: it imports Playwright or Cypress, or its path
+/// marks it as one (`*.cy.*`, a `cypress/` or `playwright/` directory).
+fn is_js_ts_browser_e2e_spec(test_path: &str, refs: &JsTsModuleRefs) -> bool {
+    let imports_runner = refs.runtime_imports.iter().any(|spec| {
+        spec == "@playwright/test"
+            || spec.starts_with("@playwright/test/")
+            || spec == "cypress"
+            || spec.starts_with("cypress/")
+    });
+    let file_name = test_path.rsplit('/').next().unwrap_or(test_path);
+    imports_runner
+        || file_name.contains(".cy.")
+        || test_path
+            .split('/')
+            .any(|seg| seg == "cypress" || seg == "playwright")
+}
+
+/// A `package.json` read at the reviewed revision. Only a parseable file with
+/// a non-empty string `name` is a package boundary; a nameless or malformed
+/// one still contributes the dependencies it declares.
 struct JsTsPackage {
     name: Option<String>,
+    /// Declared dependencies that are not local (`workspace:`, `file:`,
+    /// `link:` or `portal:` versions point into the repository).
     dependencies: HashSet<String>,
     /// Extension-less entry modules relative to the package directory.
     entries: Vec<String>,
@@ -1162,6 +1242,13 @@ struct JsTsPackage {
 
 fn parse_js_ts_package(raw: &str) -> JsTsPackage {
     let value: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    if !value.is_object() {
+        return JsTsPackage {
+            name: None,
+            dependencies: HashSet::new(),
+            entries: Vec::new(),
+        };
+    }
     let name = value
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -1175,7 +1262,19 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
         "optionalDependencies",
     ] {
         if let Some(deps) = value.get(key).and_then(serde_json::Value::as_object) {
-            dependencies.extend(deps.keys().cloned());
+            // `workspace:`, `file:`, `link:` and `portal:` point into the
+            // repository: such a dependency is local, not proven external.
+            dependencies.extend(
+                deps.iter()
+                    .filter(|(_, version)| {
+                        !version.as_str().is_some_and(|version| {
+                            ["workspace:", "file:", "link:", "portal:"]
+                                .iter()
+                                .any(|protocol| version.starts_with(protocol))
+                        })
+                    })
+                    .map(|(name, _)| name.clone()),
+            );
         }
     }
     let mut entries = vec!["index".to_string(), "src/index".to_string()];
@@ -1194,18 +1293,24 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
     }
 }
 
-/// How an aliased specifier relates to a source file.
+/// How an aliased specifier relates to a source file. Without reading
+/// `tsconfig.json` `paths` an alias can be blocked but never disproved; only a
+/// specifier proven external (a Node.js built-in or a declared dependency)
+/// rules the alias reading out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JsTsAliasVerdict {
     /// No alias reading of the specifier ends at the source path.
     NoMatch,
     /// The alias names the source inside the importer's own package.
     Sound,
-    /// The alias reading is disproved: the source belongs to another
-    /// `package.json` than the importer, the specifier is a dependency the
-    /// importer's package declares, or the alias resolves, from the
-    /// importer's own directories, to a different existing file.
-    Disproved,
+    /// The alias may name the source but cannot be confirmed: the source
+    /// belongs to another named package than the importer, or the same
+    /// subpath exists as another module under one of the importer's own
+    /// directories (and the importer does not import that module itself).
+    Blocked,
+    /// The specifier is external: a Node.js built-in or a dependency the
+    /// importer's manifests declare.
+    External,
 }
 
 struct JsTsImportLink {
@@ -1246,7 +1351,8 @@ pub(super) struct JsTsTestIndex {
     unresolved_by_name: HashMap<String, Vec<(usize, usize)>>,
     tests_by_ident: HashMap<String, Vec<usize>>,
     package_dir_of: HashMap<String, Option<String>>,
-    packages: HashMap<String, JsTsPackage>,
+    manifests: HashMap<String, Option<JsTsPackage>>,
+    declared_by_dir: HashMap<String, HashSet<String>>,
     direct_by_source: HashMap<String, Vec<usize>>,
     resolved_links: HashSet<(usize, usize)>,
 }
@@ -1266,7 +1372,8 @@ impl JsTsTestIndex {
             unresolved_by_name: HashMap::new(),
             tests_by_ident: HashMap::new(),
             package_dir_of: HashMap::new(),
-            packages: HashMap::new(),
+            manifests: HashMap::new(),
+            declared_by_dir: HashMap::new(),
             direct_by_source: HashMap::new(),
             resolved_links: HashSet::new(),
         };
@@ -1365,8 +1472,22 @@ impl JsTsTestIndex {
         index
     }
 
-    /// Directory of the nearest ancestor `package.json` of `path` (`""` for
-    /// the repository root), read at the reviewed revision and cached.
+    /// The `package.json` in `dir`, if any, read at the reviewed revision.
+    fn manifest(
+        &mut self,
+        dir: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<&JsTsPackage> {
+        if !self.manifests.contains_key(dir) {
+            let manifest =
+                read_file(&js_ts_join(dir, "package.json")).map(|raw| parse_js_ts_package(&raw));
+            self.manifests.insert(dir.to_string(), manifest);
+        }
+        self.manifests.get(dir).and_then(Option::as_ref)
+    }
+
+    /// Directory of the nearest ancestor package boundary of `path` (`""` for
+    /// the repository root): a `package.json` with a non-empty string `name`.
     fn package_dir(
         &mut self,
         path: &str,
@@ -1379,8 +1500,10 @@ impl JsTsTestIndex {
                 break cached.clone();
             }
             visited.push(dir.clone());
-            if let Some(raw) = read_file(&js_ts_join(&dir, "package.json")) {
-                self.packages.insert(dir.clone(), parse_js_ts_package(&raw));
+            if self
+                .manifest(&dir, read_file)
+                .is_some_and(|package| package.name.is_some())
+            {
                 break Some(dir);
             }
             if dir.is_empty() {
@@ -1400,7 +1523,52 @@ impl JsTsTestIndex {
         read_file: &dyn Fn(&str) -> Option<String>,
     ) -> Option<String> {
         let dir = self.package_dir(path, read_file)?;
-        self.packages.get(&dir)?.name.clone()
+        self.manifest(&dir, read_file)?.name.clone()
+    }
+
+    /// Dependencies declared by every `package.json` from the directory of
+    /// `path` up to and including its package boundary (or the repository
+    /// root), named or not.
+    fn declared_dependencies(
+        &mut self,
+        path: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> HashSet<String> {
+        let start = js_ts_parent_dir(path).to_string();
+        if let Some(cached) = self.declared_by_dir.get(&start) {
+            return cached.clone();
+        }
+        let boundary = self.package_dir(path, read_file);
+        let mut declared = HashSet::new();
+        let mut dir = start.clone();
+        loop {
+            if let Some(manifest) = self.manifest(&dir, read_file) {
+                declared.extend(manifest.dependencies.iter().cloned());
+            }
+            if dir.is_empty() || boundary.as_deref() == Some(dir.as_str()) {
+                break;
+            }
+            dir = js_ts_parent_dir(&dir).to_string();
+        }
+        self.declared_by_dir.insert(start, declared.clone());
+        declared
+    }
+
+    /// The specifier is proven external for `importer`: a Node.js built-in,
+    /// or a package its manifests declare as a dependency.
+    fn is_external_specifier(
+        &mut self,
+        importer: &str,
+        spec: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if is_node_builtin_specifier(spec) {
+            return true;
+        }
+        js_ts_package_specifier(spec).is_some_and(|(package_name, _)| {
+            self.declared_dependencies(importer, read_file)
+                .contains(package_name)
+        })
     }
 
     fn existing_js_ts_module(
@@ -1430,19 +1598,23 @@ impl JsTsTestIndex {
         if subpaths.is_empty() {
             return JsTsAliasVerdict::NoMatch;
         }
-        let importer_package = self.package_dir(importer, read_file);
-        if importer_package != self.package_dir(source_path, read_file) {
-            return JsTsAliasVerdict::Disproved;
+        if self.is_external_specifier(importer, spec, read_file) {
+            return JsTsAliasVerdict::External;
         }
-        if is_js_ts_alias_form(spec)
-            && let Some((package_name, _)) = js_ts_package_specifier(spec)
-            && importer_package
-                .as_ref()
-                .and_then(|dir| self.packages.get(dir))
-                .is_some_and(|package| package.dependencies.contains(package_name))
-        {
-            return JsTsAliasVerdict::Disproved;
+        if self.package_dir(importer, read_file) != self.package_dir(source_path, read_file) {
+            return JsTsAliasVerdict::Blocked;
         }
+        let importer_imports: Vec<String> = self
+            .by_path
+            .get(importer)
+            .map(|&idx| {
+                self.tests[idx]
+                    .relative_imports
+                    .iter()
+                    .filter_map(|import| import.resolved.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let source_module = without_js_ts_extension(source_path);
         let source_dir = target_dir_if_index(source_module);
@@ -1477,11 +1649,15 @@ impl JsTsTestIndex {
                 }
                 ancestor = js_ts_parent_dir(&ancestor).to_string();
             };
-            if competing.is_none_or(|found| found == source_path) {
+            // A competing module the importer also imports by a relative
+            // specifier is a different import, not the alias target.
+            if competing
+                .is_none_or(|found| found == source_path || importer_imports.contains(&found))
+            {
                 return JsTsAliasVerdict::Sound;
             }
         }
-        JsTsAliasVerdict::Disproved
+        JsTsAliasVerdict::Blocked
     }
 
     /// `spec` imports `source_path` as a package resolved by its real
@@ -1504,8 +1680,7 @@ impl JsTsTestIndex {
         };
         let relative = without_js_ts_extension(relative);
         let entries = self
-            .packages
-            .get(&package_dir)
+            .manifest(&package_dir, read_file)
             .map(|package| package.entries.clone())
             .unwrap_or_default();
 
@@ -1540,7 +1715,7 @@ impl JsTsTestIndex {
     }
 
     /// The unresolved specifier of `test_idx`'s link plausibly names
-    /// `source_path` and nothing disproves it.
+    /// `source_path` and is not proven external.
     fn unresolved_link_names_source(
         &mut self,
         test_idx: usize,
@@ -1550,36 +1725,26 @@ impl JsTsTestIndex {
     ) -> bool {
         let test_path = self.tests[test_idx].path.clone();
         let link = &self.tests[test_idx].links[link_idx];
-        if !link.usable || self.resolved_links.contains(&(test_idx, link_idx)) {
+        if !link.usable {
             return false;
         }
+        let resolved_elsewhere = self.resolved_links.contains(&(test_idx, link_idx));
         let spec = link.spec.clone();
         if js_ts_specifier_tail_name(&spec) != Some(js_ts_module_name(source_path)) {
             return false;
         }
-        if is_js_ts_alias_form(&spec)
+        // A specifier that soundly names another changed source still names
+        // this one when an alias reading reaches it but is only blocked: an
+        // alias cannot be disproved without tsconfig paths.
+        if resolved_elsewhere
             && self.alias_verdict(&test_path, &spec, source_path, read_file)
-                == JsTsAliasVerdict::Disproved
+                != JsTsAliasVerdict::Blocked
         {
             return false;
         }
-        if let Some((package_name, _)) = js_ts_package_specifier(&spec) {
-            let source_package = self.package_name_of(source_path, read_file);
-            if source_package
-                .as_deref()
-                .is_some_and(|name| name != package_name)
-            {
-                return false;
-            }
-            let declared = self
-                .package_dir(&test_path, read_file)
-                .and_then(|dir| self.packages.get(&dir))
-                .is_some_and(|package| package.dependencies.contains(package_name));
-            if declared && source_package.as_deref() != Some(package_name) {
-                return false;
-            }
-        }
-        true
+        // Only a specifier proven external rules the hint out; a blocked
+        // alias or an undeclared package stays a weak hint.
+        !self.is_external_specifier(&test_path, &spec, read_file)
     }
 
     fn unresolved_candidates(
@@ -1729,11 +1894,10 @@ impl JsTsTestIndex {
     }
 
     /// Weak fallback: a changed test whose runtime, not fully mocked,
-    /// non-relative specifier cannot be resolved but ends in the source's
-    /// module name, as the token match before `ts-import-v9` would have
-    /// paired it. A specifier with a sound link to a changed source, an
-    /// alias disproved by package or file evidence, and a package whose real
-    /// name is known and differs, are excluded.
+    /// non-relative specifier has no sound link to any changed source but
+    /// ends in the source's module name (a last-segment match, not a
+    /// resolution). Only specifiers proven external (Node.js built-ins and
+    /// declared dependencies) are excluded; a blocked alias stays a hint.
     pub(super) fn find_unresolved_import_test<'a>(
         &mut self,
         source: &FileChange,
@@ -1750,7 +1914,9 @@ impl JsTsTestIndex {
     /// - the test fully mocks `source_path` through a relative specifier, or
     /// - the test relatively imports a different existing JS/TS module with
     ///   the same module name as `source_path` (directly or through a resolved
-    ///   1-hop barrel) and no relative import of the test resolves to it.
+    ///   1-hop barrel) and no relative import of the test resolves to it. For a
+    ///   browser E2E spec, same-named page objects and helpers in the test tree
+    ///   are not twins.
     ///
     /// Helpers, page objects, assets and packages never veto, and an
     /// unresolved specifier that could name the source blocks the veto.
@@ -1773,6 +1939,10 @@ impl JsTsTestIndex {
         if js_ts_mocks_target(&test.path, &test.refs, source_path, true) {
             return true;
         }
+        // A browser E2E spec's page objects and helpers live in the test tree;
+        // a same-named one there is not a twin of the application module.
+        let browser_e2e = is_js_ts_browser_e2e_spec(&test.path, &test.refs);
+        let counts_as_twin = |path: &str| !(browser_e2e && is_test_file(path));
         let source_name = js_ts_module_name(source_path).to_string();
         let resolved: Vec<String> = test
             .relative_imports
@@ -1785,7 +1955,7 @@ impl JsTsTestIndex {
             if path == source_path {
                 return false;
             }
-            if js_ts_module_name(&path) == source_name {
+            if js_ts_module_name(&path) == source_name && counts_as_twin(&path) {
                 twin = true;
             }
             if !is_js_ts_barrel_path(&path) {
@@ -1808,7 +1978,7 @@ impl JsTsTestIndex {
                 if target == source_path {
                     return false;
                 }
-                if js_ts_module_name(&target) == source_name {
+                if js_ts_module_name(&target) == source_name && counts_as_twin(&target) {
                     twin = true;
                 }
             }
@@ -2091,6 +2261,19 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
         assert!(js_ts_alias_subpaths("react").is_empty());
         assert!(js_ts_alias_subpaths("../x").is_empty());
 
+        // A scoped specifier never matches another package's directory by a
+        // shared component.
+        assert!(!js_ts_specifier_matches_target(
+            "packages/billing/src/__tests__/itemsModel.test.ts",
+            "@repo/billing/logic/itemsModel",
+            "packages/calendar/src/logic/itemsModel.ts",
+        ));
+        assert!(!js_ts_specifier_matches_target(
+            "packages/billing/src/__tests__/index.test.ts",
+            "@repo/billing/scheduler",
+            "packages/calendar/src/scheduler/index.ts",
+        ));
+
         // Syntactic matching only: package scoping is applied by the index.
         assert!(js_ts_specifier_matches_target(
             "apps/web/src/__tests__/a.test.ts",
@@ -2114,7 +2297,9 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
              vi.mock(\"./nested-shadow\", (orig) => ({ g: function (orig: () => void) { return orig(); } }));\n\
              vi.mock(\"./spy\", { spy: true });\n\
              vi.mock(import(\"./spy-import\"), { spy: true });\n\
-             vi.mock(\"./spy-false\", { spy: false });\n",
+             vi.mock(\"./spy-false\", { spy: false });\n\
+             vi.mock(\"./passed\", async (io) => ({ ...(await loadActual(io)) }));\n\
+             vi.mock(\"./stored\", (io) => ({ keep: { io } }));\n",
         );
         assert_eq!(
             refs.mocked_modules,
@@ -2125,12 +2310,14 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
                 "./nested-shadow",
                 "./spy",
                 "./spy-import",
-                "./spy-false"
+                "./spy-false",
+                "./passed",
+                "./stored"
             ]
         );
         assert_eq!(
             refs.actual_imports,
-            vec!["./called", "./spy", "./spy-import"]
+            vec!["./called", "./spy", "./spy-import", "./passed"]
         );
     }
 
