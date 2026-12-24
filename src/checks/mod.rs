@@ -2242,10 +2242,64 @@ fn slow_check_notice(running_secs: u64, active_names: &[&str]) -> String {
     )
 }
 
-/// Find all matching hard failure signatures in output
+/// The lines of `output` that are not part of a complete JSON document.
+///
+/// Tools such as `cargo audit --json` and `semgrep --json` print their RESULT as
+/// JSON on stdout. Advisory titles, rule messages and scanned code inside that
+/// document are data about the reviewed project — "Stack overflow in
+/// `Url::origin()`" is a vulnerability title, not a crash of the auditor. A real
+/// crash is never inside a well-formed document: the runtime prints it as plain
+/// text (usually on stderr), and a document cut short by one ends in a syntax
+/// error at the point the crash text begins, so that text stays visible here.
+///
+/// A document is recognised only where a line starts with `{` or `[` and the
+/// whole value parses, with nothing but whitespace after it on its last line —
+/// `[1] thread 'main' panicked` is text, not data. A value that runs to the end
+/// of the output without closing is truncated data and is skipped too: crash
+/// text after it would have made the parse fail before the end instead.
+fn lines_outside_json_documents(output: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    while offset < output.len() {
+        let rest = &output[offset..];
+        let line_len = rest.find('\n').map_or(rest.len(), |idx| idx + 1);
+        let line = &rest[..line_len];
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let body = &line[indent..];
+        if body.starts_with('{') || body.starts_with('[') {
+            let start = offset + indent;
+            let mut stream = serde_json::Deserializer::from_str(&output[start..])
+                .into_iter::<serde::de::IgnoredAny>();
+            match stream.next() {
+                Some(Ok(_)) => {
+                    let end = start + stream.byte_offset();
+                    let tail = &output[end..];
+                    let tail_line = &tail[..tail.find('\n').unwrap_or(tail.len())];
+                    if tail_line.trim().is_empty() {
+                        offset = end + tail_line.len();
+                        if output[offset..].starts_with('\n') {
+                            offset += 1;
+                        }
+                        continue;
+                    }
+                }
+                Some(Err(err)) if err.is_eof() => break,
+                _ => {}
+            }
+        }
+        lines.push(line.trim_end_matches(['\n', '\r']));
+        offset += line_len;
+    }
+    lines
+}
+
+/// Find all matching hard failure signatures in output.
+///
+/// Only text outside the tool's structured JSON output is searched: see
+/// [`lines_outside_json_documents`].
 pub fn find_hard_fail_signatures(output: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for line in output.lines() {
+    for line in lines_outside_json_documents(output) {
         let trimmed = line.trim_start();
         if trimmed.starts_with("test ") {
             continue;
@@ -4429,6 +4483,83 @@ test checks::tests::test_has_tool_crash_rust_panic ... ok
 test result: ok. 2 passed; 0 failed
 ";
         assert!(!has_tool_crash(output));
+    }
+
+    /// `cargo audit --json` stdout naming an advisory whose title reads like a
+    /// crash. Neutral fixture: the shape is the real report's, the text is not.
+    fn audit_json_with_crash_words() -> String {
+        serde_json::json!({
+            "vulnerabilities": {"found": true, "count": 2, "list": [
+                {"advisory": {"id": "RUSTSEC-0000-0001", "package": "demo-url",
+                    "title": "Stack overflow in `Url::origin()` on nested URLs",
+                    "description": "thread 'main' panicked on input; Segmentation fault; SIGSEGV"}},
+                {"advisory": {"id": "RUSTSEC-0000-0002", "package": "demo-json",
+                    "title": "fatal runtime error: stack overflow when parsing deep input"}}
+            ]}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn data_inside_structured_tool_output_is_not_a_crash() {
+        // Single-line JSON (cargo audit, semgrep) and a pretty-printed document.
+        let compact = audit_json_with_crash_words();
+        assert!(find_hard_fail_signatures(&compact).is_empty());
+        assert!(find_hard_fail_signatures(&format!("{compact}\n\n")).is_empty());
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+        )
+        .unwrap();
+        assert!(find_hard_fail_signatures(&pretty).is_empty());
+
+        // Semgrep reports scanned code; Python source naming a traceback is data.
+        let semgrep = serde_json::json!({"results": [{"check_id": "demo.rule",
+            "extra": {"lines": "print('Traceback (most recent call last):')",
+                "message": "AddressSanitizer finding text"}}], "errors": []})
+        .to_string();
+        assert!(find_hard_fail_signatures(&format!("{semgrep}\nscanned 3 files\n")).is_empty());
+
+        // Stderr noise beside the document is still read, and stays clean.
+        let with_stderr = format!("{compact}\n    Fetching advisory database\n");
+        assert!(!has_tool_crash(&with_stderr));
+    }
+
+    #[test]
+    fn a_real_crash_beside_structured_output_is_still_detected() {
+        // The same tool crashing: the runtime prints plain text on stderr.
+        let crashed = format!(
+            "{}\nthread 'main' has overflowed its stack\nfatal runtime error: stack overflow\n",
+            audit_json_with_crash_words()
+        );
+        let found = find_hard_fail_signatures(&crashed);
+        assert!(
+            found.contains(&"Fatal runtime error".to_string()),
+            "{found:?}"
+        );
+        assert!(found.contains(&"Stack overflow".to_string()), "{found:?}");
+
+        // A document cut short by the crash: the crash text is not inside it.
+        let cut =
+            "{\"vulnerabilities\": {\"list\": [\nthread 'main' panicked at src/main.rs:1:1:\n";
+        assert_eq!(
+            find_hard_fail_signatures(cut),
+            vec!["Rust panic".to_string()]
+        );
+
+        // A bracketed prefix that happens to parse is not a document line.
+        assert_eq!(
+            find_hard_fail_signatures("[1] thread 'main' panicked at src/lib.rs:2:3:\n"),
+            vec!["Rust panic".to_string()]
+        );
+        assert!(has_tool_crash(
+            "[2026-01-01T00:00:00Z] Segmentation fault (core dumped)"
+        ));
+    }
+
+    #[test]
+    fn a_document_that_never_closes_is_data_not_crash_text() {
+        let truncated = "{\"advisory\": {\"title\": \"Stack overflow in parser\", \"id\": ";
+        assert!(find_hard_fail_signatures(truncated).is_empty());
     }
 
     // ── PV-16: process-tree kill on timeout ─────────────────────────

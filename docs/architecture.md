@@ -1634,6 +1634,14 @@ unknown instead of being recorded as clean. They surface in
 `00_summary/RUN.json` (`checks[]`), `00_summary/PROVENANCE.json` and
 `report.json` (`checks[]`).
 
+`hard_fail_signatures` (a panic, segfault, sanitizer report, stack overflow…) are
+searched only in the text a tool prints outside its structured output. A JSON
+document on stdout — `cargo audit --json`, `semgrep --json` — is data about the
+reviewed project: an advisory titled "Stack overflow in …" is not a crash of the
+auditor. A real crash is printed as plain text beside or after the document, and
+a document cut short by one fails to parse at that point, so the crash text
+stays searched.
+
 **A check that errors keeps its substrate.** A command that times out or crashes
 returns an error, and that row used to carry no provenance at all — null `cwd`,
 `target_sha` and `tree_state` for exactly the rows a reviewer most needs to

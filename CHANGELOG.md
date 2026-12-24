@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A tool's JSON result no longer reads as a crash of the tool.**
+  Hard-fail signatures (panic, segfault, stack overflow, sanitizers…) were
+  matched against every line of a check's output, including the JSON document
+  `cargo audit --json` and `semgrep --json` print. An advisory titled "Stack
+  overflow in …" made `FAILURES_SUMMARY.md` call the audit "a crash or
+  unhandled exception", and the same match could turn a cached `Warnings`
+  result into `Error`. Complete JSON documents are now skipped; crash text the
+  runtime prints beside or after them, or that cuts a document short, is still
+  detected.
+
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links
   are indexed. A medium-confidence match now needs a sound link that is not
