@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not read. For every language, a same-module stem match now wins over an
   earlier cross-module one. The test-change matching fingerprint advances to
   `source_test_change_match/ts-import-v9`.
+- **Dashboard HTML sanitizer picks up the fix for RUSTSEC-2026-0716.** `ammonia`
+  moves from 4.1.9 to 4.1.11, which fixes incorrect namespace handling on the
+  `set` tag that could allow XSS via `javascript:` `href` URLs. The requirement
+  stays on the patched 4.1 line (`~4.1.11`).
 
 ## [0.9.0] - 2026-12-22
 
