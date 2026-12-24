@@ -2939,6 +2939,16 @@ control files) without creating or consuming anything, right before the checks
 stage in both `App::run` and the TUI. A rerun into a directory the evidence occupies therefore fails
 immediately, and the deadline message says that a rerun needs a new one.
 
+Incomplete runs never enter the index, so index-driven retention could not see
+them. `register_and_prune` now also collects `runs/<repo>/<branch>/<id>`
+directories that are real directories, absent from the index, and carry an
+`INCOMPLETE.json` whose `artifacts_root` names that very directory, applies the
+same `RetentionPolicy` to that population on its own, and stages the result
+through the same reversible prune transaction. Prune identity accepts that
+marker where a pack has no `RUN.json`. Only evidence in a directory prview
+allocated records `artifacts_root`, so an explicit `--output-dir` (and an
+artifact-stage incomplete pack, which records none) is never pruned.
+
 **Per-command caps follow an explicit budget.** `CHECK_TIMEOUT_SECS` (300),
 `COMPILE_TIMEOUT_SECS` (900, `cargo check` and Clippy), `TEST_TIMEOUT_SECS`
 (900) and geiger's 600 were the only bound a run had before

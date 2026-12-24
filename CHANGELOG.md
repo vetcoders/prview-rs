@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still passes), and the deadline message says a rerun needs a new
   `--output-dir`.
 
+- **Incomplete runs no longer pile up.** Evidence directories prview allocated
+  under `runs/` follow the same count and size retention as published runs,
+  counted among themselves and removed through the same reversible staging.
+  Only directories whose own `INCOMPLETE.json` names them (`artifacts_root`,
+  additive) are touched; an explicit `--output-dir` never is.
+
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published
   nothing, so every finished `tsc`, Vitest or Clippy result was lost, with no

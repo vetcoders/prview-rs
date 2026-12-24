@@ -1767,7 +1767,17 @@ fn register_and_prune_with_policy_locked(
     let previous = index.clone();
     let current_entry = entry.clone();
     index.append(entry);
-    let pruned = index.prune(policy, out_dir);
+    let mut pruned = index.prune(policy, out_dir);
+    // Incomplete runs (a deadline's checks evidence, an interrupted pack) are
+    // never indexed, so the index rules above cannot see them. They get the
+    // same count and size rules among themselves and go through the same
+    // reversible staging below; nothing about them ever enters the index.
+    pruned.extend(
+        RunIndex {
+            entries: incomplete_runs_in_managed_root(&index, out_dir),
+        }
+        .prune(policy, out_dir),
+    );
     let pruned_count = pruned.len();
 
     // A deletion cannot be rolled back. Move each predecessor atomically into
@@ -2513,6 +2523,11 @@ fn read_prune_payload_original(payload: &Path) -> Result<PathBuf> {
         );
     }
     let run_path = summary_path.join("RUN.json");
+    if fs::symlink_metadata(&run_path).is_err()
+        && let Some(root) = incomplete_marker_root(&summary_path)?
+    {
+        return Ok(root);
+    }
     let run_metadata = fs::symlink_metadata(&run_path).with_context(|| {
         format!(
             "Prune transaction payload has no identity {}",
@@ -2532,6 +2547,92 @@ fn read_prune_payload_original(payload: &Path) -> Result<PathBuf> {
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow!("Prune payload identity has no artifacts_root"))?;
     Ok(PathBuf::from(recorded_root))
+}
+
+/// The identity an incomplete run records for itself: `artifacts_root` in its
+/// own `00_summary/INCOMPLETE.json`, which only prview writes. `None` when the
+/// directory carries no such marker; an error when it carries a marker that is
+/// not an owned regular file or names no root.
+fn incomplete_marker_root(summary_path: &Path) -> Result<Option<PathBuf>> {
+    let marker_path = summary_path.join("INCOMPLETE.json");
+    let Ok(metadata) = fs::symlink_metadata(&marker_path) else {
+        return Ok(None);
+    };
+    if !is_owned_regular_file(&metadata) {
+        bail!(
+            "Incomplete-run marker is not an owned regular file: {}",
+            marker_path.display()
+        );
+    }
+    let marker: serde_json::Value = serde_json::from_slice(&fs::read(&marker_path)?)
+        .with_context(|| format!("Invalid incomplete-run marker {}", marker_path.display()))?;
+    if marker.get("status").and_then(serde_json::Value::as_str) != Some("incomplete") {
+        bail!(
+            "Incomplete-run marker does not say incomplete: {}",
+            marker_path.display()
+        );
+    }
+    let root = marker
+        .get("artifacts_root")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("Incomplete-run marker has no artifacts_root"))?;
+    Ok(Some(PathBuf::from(root)))
+}
+
+/// Incomplete runs inside the managed runs root that retention may manage.
+///
+/// Only directories `runs/<repo>/<branch>/<id>` that are real directories,
+/// are not in the index, are not `skip`, and carry prview's own
+/// `INCOMPLETE.json` naming exactly that directory as its `artifacts_root`.
+/// An explicit `--output-dir` outside the runs root is never seen; a marker
+/// copied into another directory names the wrong root and is ignored.
+fn incomplete_runs_in_managed_root(index: &RunIndex, skip: &Path) -> Vec<RunEntry> {
+    let runs_dir = prview_home().join("runs");
+    let owned_dir = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| is_owned_regular_dir(&metadata))
+    };
+    let mut found = Vec::new();
+    for repo_dir in read_subdirs(&runs_dir).into_iter().filter(|p| owned_dir(p)) {
+        for branch_dir in read_subdirs(&repo_dir).into_iter().filter(|p| owned_dir(p)) {
+            for run_dir in read_subdirs(&branch_dir)
+                .into_iter()
+                .filter(|p| owned_dir(p))
+            {
+                let id = dir_name(&run_dir);
+                if id == "latest"
+                    || run_dir == skip
+                    || index.entries().iter().any(|entry| entry.path == run_dir)
+                {
+                    continue;
+                }
+                let names_itself = matches!(
+                    incomplete_marker_root(&run_dir.join("00_summary")),
+                    Ok(Some(root)) if root.as_os_str() == std::ffi::OsStr::new(&run_dir.display().to_string())
+                );
+                if !names_itself {
+                    continue;
+                }
+                found.push(RunEntry {
+                    created_at: id_to_iso(&id).unwrap_or_default(),
+                    id,
+                    repo: dir_name(&repo_dir),
+                    branch: dir_name(&branch_dir),
+                    commit: String::new(),
+                    size_bytes: dir_size(&run_dir),
+                    path: run_dir,
+                    quality_pass: false,
+                    merge_status: "INCOMPLETE".to_string(),
+                    policy_mode: String::new(),
+                    checks_passed: 0,
+                    checks_failed: 0,
+                    files_changed: 0,
+                    has_dashboard: false,
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    found
 }
 
 fn remove_dir_all_cancellable(path: &Path, abort: &impl Fn() -> bool) -> Result<()> {
@@ -3394,6 +3495,67 @@ mod tests {
                 fs::read_link(branch_dir.join("latest")).unwrap(),
                 PathBuf::from("first"),
                 "recovery must skip the missing last row and advertise the last live owned pack"
+            );
+        });
+    }
+
+    /// Incomplete runs used to pile up forever: retention only saw the index,
+    /// and they are never indexed. They now get the same rules among
+    /// themselves — here one per branch — through the same reversible staging,
+    /// and only when they are prview's own: inside the managed runs root, with
+    /// a marker naming that very directory. An explicit --output-dir (no
+    /// `artifacts_root`) and a marker copied elsewhere are never touched.
+    #[test]
+    fn retention_prunes_old_incomplete_runs_and_nothing_else() {
+        with_prview_home(|home| {
+            let branch = home.join("runs/myrepo/main");
+            let incomplete = |id: &str, root: Option<&Path>| {
+                let dir = branch.join(id);
+                fs::create_dir_all(dir.join("00_summary")).unwrap();
+                let mut marker = serde_json::json!({
+                    "schema_version": "1.0",
+                    "status": "incomplete",
+                    "reason": "deadline exceeded",
+                });
+                if let Some(root) = root {
+                    marker["artifacts_root"] = serde_json::json!(root.display().to_string());
+                }
+                fs::write(dir.join("00_summary/INCOMPLETE.json"), marker.to_string()).unwrap();
+                dir
+            };
+            let oldest = branch.join("20261201-100000-aaaaaaa");
+            let oldest = incomplete("20261201-100000-aaaaaaa", Some(&oldest));
+            let newest = branch.join("20261203-100000-ccccccc");
+            let newest = incomplete("20261203-100000-ccccccc", Some(&newest));
+            let explicit = incomplete("20261202-100000-bbbbbbb", None);
+            let copied = incomplete(
+                "20261201-090000-ddddddd",
+                Some(&home.join("elsewhere/pack")),
+            );
+
+            let run = live_entry(home, "20261204-100000-eeeeeee");
+            let run_dir = run.path.clone();
+            let pruned = super::register_and_prune_with_policy(
+                &run_dir,
+                run,
+                false,
+                &tight_branch_policy(),
+                || false,
+            )
+            .expect("published");
+
+            assert_eq!(pruned, 1, "one incomplete run over the per-branch cap");
+            assert!(
+                !oldest.exists(),
+                "the older managed incomplete run is staged out"
+            );
+            assert!(newest.exists(), "the newest one stays within the cap");
+            assert!(explicit.exists(), "no artifacts_root: never managed");
+            assert!(copied.exists(), "a marker naming another root is ignored");
+            assert!(run_dir.exists());
+            assert!(
+                RunIndex::load().entries().iter().all(|e| e.path != oldest),
+                "incomplete runs never enter the index"
             );
         });
     }

@@ -166,7 +166,7 @@ fn write(
     // typed: whatever else is missing, nothing here claims a verdict.
     std::fs::write(
         summary_dir.join("INCOMPLETE.json"),
-        serde_json::to_string_pretty(&marker(pending, deadline))?,
+        serde_json::to_string_pretty(&marker(pending, deadline, &out_dir))?,
     )?;
 
     let quality_dir = out_dir.join("20_quality");
@@ -190,7 +190,15 @@ fn write(
 /// Schema `1.0`, unchanged: the four fields every incomplete marker carries,
 /// `deadline_secs` as the deadline marker already does, and the check lists
 /// as additive fields a reader that does not know them can ignore.
-fn marker(pending: &PendingChecksEvidence, deadline: Duration) -> serde_json::Value {
+///
+/// A directory prview allocated itself also records `artifacts_root`, the
+/// identity retention checks before it ever moves an incomplete run. An
+/// explicit `--output-dir` gets none, so retention never touches it.
+fn marker(
+    pending: &PendingChecksEvidence,
+    deadline: Duration,
+    out_dir: &Path,
+) -> serde_json::Value {
     let checks = &pending.checks;
     let named = |names: &[String]| -> Vec<serde_json::Value> {
         names
@@ -198,7 +206,7 @@ fn marker(pending: &PendingChecksEvidence, deadline: Duration) -> serde_json::Va
             .map(|name| serde_json::json!({ "gate": check_id_from_name(name), "name": name }))
             .collect()
     };
-    serde_json::json!({
+    let mut marker = serde_json::json!({
         "schema_version": "1.0",
         "status": "incomplete",
         "reason": "deadline exceeded",
@@ -224,7 +232,11 @@ fn marker(pending: &PendingChecksEvidence, deadline: Duration) -> serde_json::Va
             "name": skipped.name,
             "reason": skipped.reason,
         })).collect::<Vec<_>>(),
-    })
+    });
+    if pending.config.output_dir.is_none() {
+        marker["artifacts_root"] = serde_json::json!(out_dir.display().to_string());
+    }
+    marker
 }
 
 #[cfg(test)]

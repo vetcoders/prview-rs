@@ -664,6 +664,15 @@ evidence in it, or stops artifact generation there, leaves it occupied, so the
 terminal says a rerun needs a new `--output-dir`; rerunning with the same one
 fails at once instead of after the checks.
 
+**Incomplete runs are retained like runs.** Evidence directories prview
+allocated itself under `runs/` follow the same count and size limits as
+published runs (20 per branch, 200 per repository, 5 GB), counted among
+incomplete runs only and removed through the same reversible staging when a
+later run publishes. A directory is touched only if its own `INCOMPLETE.json`
+names it as its `artifacts_root`; evidence in an explicit `--output-dir` never
+records one and is never removed, and neither is an incomplete pack from
+artifact generation.
+
 **An explicit budget also governs per-command limits.** Long commands have
 fixed default caps — 900 s for the Cargo checks that compile the project
 (`cargo check`, Clippy), 300 s for other check commands (TypeScript, ESLint,
