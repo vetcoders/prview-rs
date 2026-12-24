@@ -1164,22 +1164,6 @@ fn js_ts_relative_spec_reaches(
     }
 }
 
-/// [`js_ts_relative_spec_reaches`] for relative specifiers, syntactic alias
-/// matching otherwise.
-fn js_ts_spec_reaches(
-    importer_path: &str,
-    spec: &str,
-    target_path: &str,
-    cache: &mut JsTsAnalysisCache,
-    read_file: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    if is_relative_js_ts_specifier(spec) {
-        js_ts_relative_spec_reaches(importer_path, spec, target_path, cache, read_file)
-    } else {
-        js_ts_specifier_matches_target(importer_path, spec, target_path)
-    }
-}
-
 /// Whether two specifiers written in `importer_path` name the same module:
 /// the identical string, two relative specifiers resolving to the same file,
 /// or, when they do not resolve, normalizing to compatible module paths. A
@@ -1228,83 +1212,6 @@ fn is_js_ts_specifier_fully_mocked(
         && !refs.actual_imports.iter().any(|actual| {
             js_ts_same_module_specifier(importer_path, actual, spec, cache, read_file)
         })
-}
-
-/// The file fully mocks `target_path` through a relative mock specifier that
-/// reaches it. Package-like mock specifiers (`@tauri-apps/api/core`) never
-/// mark a local file as mocked.
-fn js_ts_mocks_target(
-    importer_path: &str,
-    refs: &JsTsModuleRefs,
-    target_path: &str,
-    allow_actual_override: bool,
-    cache: &mut JsTsAnalysisCache,
-    read_file: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    let mocked = refs.mocked_modules.iter().any(|spec| {
-        js_ts_relative_spec_reaches(importer_path, spec, target_path, cache, read_file)
-    });
-    mocked
-        && !(allow_actual_override
-            && refs
-                .actual_imports
-                .iter()
-                .any(|spec| js_ts_spec_reaches(importer_path, spec, target_path, cache, read_file)))
-}
-
-/// Like [`js_ts_mocks_target`], also counting a relative mock of a 1-hop
-/// barrel (`index.*`) that re-exports `target_path`.
-fn js_ts_mocks_target_directly_or_via_barrel(
-    importer_path: &str,
-    refs: &JsTsModuleRefs,
-    target_path: &str,
-    allow_actual_override: bool,
-    cache: &mut JsTsAnalysisCache,
-    read_file: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    if js_ts_mocks_target(
-        importer_path,
-        refs,
-        target_path,
-        allow_actual_override,
-        cache,
-        read_file,
-    ) {
-        return true;
-    }
-    for mock_spec in &refs.mocked_modules {
-        if allow_actual_override
-            && !is_js_ts_specifier_fully_mocked(importer_path, refs, mock_spec, cache, read_file)
-        {
-            continue;
-        }
-        let Some(barrel_path) =
-            resolve_existing_relative_js_ts_file(importer_path, mock_spec, cache, read_file)
-        else {
-            continue;
-        };
-        if !is_js_ts_barrel_path(&barrel_path) {
-            continue;
-        }
-        let reexports = cache
-            .get(&barrel_path)
-            .map(|barrel| barrel.refs.reexports.clone())
-            .unwrap_or_default();
-        if reexports
-            .iter()
-            .any(|re_spec| js_ts_spec_reaches(&barrel_path, re_spec, target_path, cache, read_file))
-        {
-            if allow_actual_override
-                && refs.actual_imports.iter().any(|actual_spec| {
-                    js_ts_spec_reaches(importer_path, actual_spec, target_path, cache, read_file)
-                })
-            {
-                continue;
-            }
-            return true;
-        }
-    }
-    false
 }
 
 /// Comparable module name of a JS/TS file: its stem, or the directory name
@@ -1502,6 +1409,7 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
         .map(|globs| {
             globs
                 .iter()
+                .take(MAX_WORKSPACE_GLOBS)
                 .filter_map(serde_json::Value::as_str)
                 .map(|glob| {
                     glob.trim_start_matches("./")
@@ -1520,37 +1428,75 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
     }
 }
 
-/// `path` (a directory relative to the workspace root) matches a workspace
-/// glob: `*` is one path segment, `**` any number of them.
-fn js_ts_workspace_glob_matches(glob: &str, path: &str) -> bool {
-    fn segment_matches(pattern: &str, segment: &str) -> bool {
-        match pattern.split_once('*') {
-            None => pattern == segment,
-            Some((prefix, rest)) => {
-                let Some(after) = segment.strip_prefix(prefix) else {
-                    return false;
-                };
-                (0..=after.len())
-                    .filter(|&cut| after.is_char_boundary(cut))
-                    .any(|cut| segment_matches(rest, &after[cut..]))
-            }
+/// Longest workspace glob and most globs read from one manifest; longer or
+/// further globs are ignored (no membership evidence, so no `Local` link).
+const MAX_WORKSPACE_GLOB_LEN: usize = 512;
+/// Longest npm version range read from a manifest.
+const MAX_NPM_RANGE_LEN: usize = 1024;
+const MAX_WORKSPACE_GLOBS: usize = 256;
+
+/// One path segment against a pattern whose only wildcard is `*`: the
+/// iterative two-pointer match, O(pattern x segment) in the worst case.
+fn js_ts_segment_glob_matches(pattern: &[u8], segment: &[u8]) -> bool {
+    let (mut p, mut s) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while s < segment.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, s));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == segment[s] {
+            p += 1;
+            s += 1;
+        } else if let Some((star_p, star_s)) = star {
+            p = star_p + 1;
+            s = star_s + 1;
+            star = Some((star_p, star_s + 1));
+        } else {
+            return false;
         }
     }
-    fn matches(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| matches(rest, &path[skip..])),
-            Some((first, rest)) => path.split_first().is_some_and(|(segment, tail)| {
-                segment_matches(first, segment) && matches(rest, tail)
-            }),
-        }
+    pattern[p..].iter().all(|&byte| byte == b'*')
+}
+
+/// `path` (a directory relative to the workspace root) matches a workspace
+/// glob: `*` within one path segment, `**` any number of segments. A
+/// dynamic-programming match over segments, polynomial in the input; globs
+/// longer than [`MAX_WORKSPACE_GLOB_LEN`] never match.
+fn js_ts_workspace_glob_matches(glob: &str, path: &str) -> bool {
+    if glob.len() > MAX_WORKSPACE_GLOB_LEN {
+        return false;
     }
     let pattern: Vec<&str> = glob
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .collect();
     let path: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
-    !pattern.is_empty() && matches(&pattern, &path)
+    if pattern.is_empty() {
+        return false;
+    }
+    // reachable[j]: the pattern prefix consumed so far matches path[..j].
+    let mut reachable = vec![false; path.len() + 1];
+    reachable[0] = true;
+    for segment_pattern in &pattern {
+        let mut next = vec![false; path.len() + 1];
+        if *segment_pattern == "**" {
+            let mut seen = false;
+            for (j, slot) in next.iter_mut().enumerate() {
+                seen |= reachable[j];
+                *slot = seen;
+            }
+        } else {
+            for j in 0..path.len() {
+                if reachable[j]
+                    && js_ts_segment_glob_matches(segment_pattern.as_bytes(), path[j].as_bytes())
+                {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        reachable = next;
+    }
+    reachable[path.len()]
 }
 
 /// Whether the npm version range `range` admits `version`. `Some(false)` only
@@ -1560,6 +1506,10 @@ fn js_ts_workspace_glob_matches(glob: &str, path: &str) -> bool {
 /// which only a wildcard range admits).
 fn npm_range_admits(range: &str, version: Option<&str>) -> Option<bool> {
     let range = range.trim();
+    // Ranges are read from reviewed manifests: an oversized one is unreadable.
+    if range.len() > MAX_NPM_RANGE_LEN {
+        return None;
+    }
     if range.contains("://")
         || ["git+", "git:", "github:", "gitlab:", "bitbucket:"]
             .iter()
@@ -1988,18 +1938,75 @@ impl JsTsTestIndex {
         };
         match npm_range_admits(&range, local_version.as_deref()) {
             Some(false) => JsTsDependency::External,
-            Some(true) if self.is_workspace_member(&target_dir, read_file) => JsTsDependency::Local,
+            Some(true) if self.share_workspace_root(importer, &target_dir, read_file) => {
+                JsTsDependency::Local
+            }
             _ => JsTsDependency::Ambiguous,
         }
     }
 
-    /// `package_dir` is covered by the `workspaces` globs of an ancestor
-    /// `package.json` (npm and Yarn link a satisfied range to it).
+    /// The importer and the target package belong to the same npm/Yarn
+    /// workspace root (the root package itself included), the only setup in
+    /// which a satisfied registry range is linked to the local package.
+    fn share_workspace_root(
+        &mut self,
+        importer: &str,
+        target_package_dir: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        let Some(target_root) = self.workspace_root_owning(target_package_dir, read_file) else {
+            return false;
+        };
+        let importer_dir = self.importer_package_dir(importer, read_file);
+        self.workspace_root_owning(&importer_dir, read_file)
+            .is_some_and(|importer_root| importer_root == target_root)
+    }
+
+    /// Directory of the nearest `package.json` above `path` that is a package
+    /// (non-empty `name`) or a workspace root (`workspaces`); `""` otherwise.
+    fn importer_package_dir(
+        &mut self,
+        path: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> String {
+        let mut dir = js_ts_parent_dir(path).to_string();
+        loop {
+            if self
+                .manifest(&dir, read_file)
+                .is_some_and(|package| package.name.is_some() || !package.workspaces.is_empty())
+                || dir.is_empty()
+            {
+                return dir;
+            }
+            dir = js_ts_parent_dir(&dir).to_string();
+        }
+    }
+
+    /// The workspace root owning `package_dir`: the directory itself when its
+    /// manifest declares `workspaces`, else the nearest ancestor declaring
+    /// them if one of its globs covers `package_dir` (npm and Yarn do not
+    /// nest workspace roots).
+    fn workspace_root_owning(
+        &mut self,
+        package_dir: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        if self
+            .manifest(package_dir, read_file)
+            .is_some_and(|package| !package.workspaces.is_empty())
+        {
+            return Some(package_dir.to_string());
+        }
+        self.is_workspace_member(package_dir, read_file)
+    }
+
+    /// The nearest ancestor declaring `workspaces`, if its globs cover
+    /// `package_dir`.
     fn is_workspace_member(
         &mut self,
         package_dir: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
-    ) -> bool {
+    ) -> Option<String> {
         let mut root = package_dir.to_string();
         while !root.is_empty() {
             root = js_ts_parent_dir(&root).to_string();
@@ -2021,9 +2028,9 @@ impl JsTsTestIndex {
                 .iter()
                 .filter_map(|glob| glob.strip_prefix('!'))
                 .any(|glob| js_ts_workspace_glob_matches(glob, relative));
-            return included && !excluded;
+            return (included && !excluded).then_some(root);
         }
-        false
+        None
     }
 
     /// Parsed module references of a changed test or of a file read at the
@@ -2046,8 +2053,10 @@ impl JsTsTestIndex {
     /// loads `target`. Every route (direct, barrel, package, package barrel,
     /// indirect) is a chain of these hops, so each applies, in order:
     /// - mocks: `importer` fully mocking `spec` (same specifier or relative
-    ///   resolution) or `target` (relative mock resolving to it), unless a
-    ///   partial mock or `importActual` keeps the original;
+    ///   resolution) or the file `target` (any mock resolving to it through
+    ///   [`Self::spec_names_file`]), unless a partial mock or `importActual`
+    ///   keeps the original; entry barrels and relative barrels on the way
+    ///   are checked the same way by their callers;
     /// - a relative specifier: resolution at the reviewed revision (an
     ///   existing file before a directory index, NodeNext extensions);
     /// - a non-relative one: external classification ([`JsTsDependency`]),
@@ -2076,10 +2085,180 @@ impl JsTsTestIndex {
         target: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        self.file_refs(importer, read_file).is_some_and(|refs| {
-            is_js_ts_specifier_fully_mocked(importer, &refs, spec, &mut self.cache, read_file)
-                || js_ts_mocks_target(importer, &refs, target, true, &mut self.cache, read_file)
+        let Some(refs) = self.file_refs(importer, read_file) else {
+            return false;
+        };
+        (is_js_ts_specifier_fully_mocked(importer, &refs, spec, &mut self.cache, read_file)
+            && !self.actual_keeps_file(importer, &refs, target, read_file))
+            || self.mocks_file(importer, target, true, read_file)
+    }
+
+    /// The one resolver for mock and `importActual` specifiers, the same
+    /// resolution an import gets: `spec`, written in `importer`, names
+    /// `file` when it is a relative specifier resolving to it (or naming it
+    /// when nothing resolves), or the specifier of a real local package
+    /// (`name` or `name/sub`, not external for `importer`) resolving to it.
+    /// An alias spelling (`@/x`, `#x`, or an `@scope/x` that is no local
+    /// package name) never names a local file, because the alias cannot be
+    /// confirmed without `tsconfig.json` `paths`; the identical specifier is
+    /// compared separately by [`is_js_ts_specifier_fully_mocked`].
+    fn spec_names_file(
+        &mut self,
+        importer: &str,
+        spec: &str,
+        file: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if is_relative_js_ts_specifier(spec) {
+            return js_ts_relative_spec_reaches(importer, spec, file, &mut self.cache, read_file);
+        }
+        self.package_spec_file(importer, spec, file, read_file)
+            .is_some_and(|resolved| resolved == file)
+    }
+
+    /// The existing file a package specifier resolves to inside the local
+    /// package containing `near`, when the specifier names that package by
+    /// its real `package.json` name and is a local (not external, not
+    /// workspace-ambiguous) import for `importer`: a bare name through the
+    /// first entry that exists, a subpath relative to the package directory,
+    /// then to its `src/`.
+    fn package_spec_file(
+        &mut self,
+        importer: &str,
+        spec: &str,
+        near: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let (package_name, subpath) = js_ts_package_specifier(spec)?;
+        if self.package_name_of(near, read_file).as_deref() != Some(package_name)
+            || self.dependency_status(importer, spec, near, read_file) != JsTsDependency::Local
+        {
+            return None;
+        }
+        let package_dir = self.package_dir(near, read_file)?;
+        let manifest_path = js_ts_join(&package_dir, "package.json");
+        let candidates: Vec<String> = if subpath.is_empty() {
+            self.manifest(&package_dir, read_file)
+                .map(|package| package.entries.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| format!("./{entry}"))
+                .collect()
+        } else {
+            vec![format!("./{subpath}"), format!("./src/{subpath}")]
+        };
+        candidates.into_iter().find_map(|candidate| {
+            resolve_existing_relative_js_ts_file(
+                &manifest_path,
+                &candidate,
+                &mut self.cache,
+                read_file,
+            )
         })
+    }
+
+    /// `importer` replaces `file` wholesale: one of its mock specifiers names
+    /// `file` ([`Self::spec_names_file`]), and, when `allow_actual_override`,
+    /// no partial mock or `importActual`/`requireActual` of it keeps the
+    /// original. An `importActual` through an alias that may name the file
+    /// also keeps it (an override never invents a link).
+    fn mocks_file(
+        &mut self,
+        importer: &str,
+        file: &str,
+        allow_actual_override: bool,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        let Some(refs) = self.file_refs(importer, read_file) else {
+            return false;
+        };
+        let mut mocked = false;
+        for spec in &refs.mocked_modules {
+            if self.spec_names_file(importer, spec, file, read_file) {
+                mocked = true;
+                break;
+            }
+        }
+        mocked
+            && !(allow_actual_override && self.actual_keeps_file(importer, &refs, file, read_file))
+    }
+
+    /// A partial mock or `importActual`/`requireActual` in `importer` loads
+    /// the original `file`: resolved like a mock, or an alias spelling that
+    /// may name it (an override never invents a link).
+    fn actual_keeps_file(
+        &mut self,
+        importer: &str,
+        refs: &JsTsModuleRefs,
+        file: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        for spec in &refs.actual_imports {
+            if self.spec_names_file(importer, spec, file, read_file)
+                || (!is_relative_js_ts_specifier(spec)
+                    && js_ts_specifier_matches_target(importer, spec, file))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Like [`Self::mocks_file`], also counting a full mock of a 1-hop barrel
+    /// (`index.*`) that re-exports `file`, the barrel resolved by the same
+    /// resolver (relative path or the entry/subpath of `file`'s package).
+    fn mocks_file_or_its_barrel(
+        &mut self,
+        importer: &str,
+        file: &str,
+        allow_actual_override: bool,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if self.mocks_file(importer, file, allow_actual_override, read_file) {
+            return true;
+        }
+        let Some(refs) = self.file_refs(importer, read_file) else {
+            return false;
+        };
+        for mock_spec in &refs.mocked_modules {
+            let barrel = if is_relative_js_ts_specifier(mock_spec) {
+                resolve_existing_relative_js_ts_file(
+                    importer,
+                    mock_spec,
+                    &mut self.cache,
+                    read_file,
+                )
+            } else {
+                self.package_spec_file(importer, mock_spec, file, read_file)
+            };
+            let Some(barrel) = barrel.filter(|barrel| is_js_ts_barrel_path(barrel)) else {
+                continue;
+            };
+            if allow_actual_override && !self.mocks_file(importer, &barrel, true, read_file) {
+                continue;
+            }
+            let reexports = self
+                .cache
+                .get(&barrel)
+                .map(|analyzed| analyzed.refs.reexports.clone())
+                .unwrap_or_default();
+            let mut reaches = false;
+            for re_spec in &reexports {
+                if self.hop_resolution(&barrel, re_spec, file, false, read_file) == JsTsReach::Sound
+                {
+                    reaches = true;
+                    break;
+                }
+            }
+            if !reaches {
+                continue;
+            }
+            if allow_actual_override && self.actual_keeps_file(importer, &refs, file, read_file) {
+                continue;
+            }
+            return true;
+        }
+        false
     }
 
     /// [`Self::hop_reach`] without the mock check: where the specifier leads.
@@ -2117,7 +2296,13 @@ impl JsTsTestIndex {
             && let Some((package_name, _)) = js_ts_package_specifier(spec)
             && self.package_name_of(target, read_file).as_deref() == Some(package_name)
         {
-            reach = reach.max(self.package_reach(spec, target, follow_package_barrel, read_file));
+            reach = reach.max(self.package_reach(
+                importer,
+                spec,
+                target,
+                follow_package_barrel,
+                read_file,
+            ));
         }
         if dependency == JsTsDependency::Ambiguous {
             reach = reach.min(JsTsReach::Weak);
@@ -2220,6 +2405,7 @@ impl JsTsTestIndex {
     /// `src/`.
     fn package_reach(
         &mut self,
+        importer: &str,
         spec: &str,
         source_path: &str,
         follow_barrel: bool,
@@ -2267,7 +2453,11 @@ impl JsTsTestIndex {
                 ) else {
                     continue;
                 };
-                if !is_js_ts_barrel_path(&entry_path) {
+                // The importer's own mock of the entry barrel replaces it,
+                // whatever specifier names it.
+                if !is_js_ts_barrel_path(&entry_path)
+                    || self.mocks_file(importer, &entry_path, true, read_file)
+                {
                     continue;
                 }
                 let reexports = self
@@ -2387,26 +2577,16 @@ impl JsTsTestIndex {
         matched
     }
 
-    /// The test itself fully mocks `source_path` (relative mock resolving to
-    /// it, no partial mock or `importActual`): no route of it is evidence.
+    /// The test itself fully mocks `source_path` (a mock resolving to it, no
+    /// partial mock or `importActual`): no route of it is evidence.
     fn test_mocks_source(
         &mut self,
         test_idx: usize,
         source_path: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        let (test_path, test_refs) = (
-            self.tests[test_idx].path.clone(),
-            self.tests[test_idx].refs.clone(),
-        );
-        js_ts_mocks_target(
-            &test_path,
-            &test_refs,
-            source_path,
-            true,
-            &mut self.cache,
-            read_file,
-        )
+        let test_path = self.tests[test_idx].path.clone();
+        self.mocks_file(&test_path, source_path, true, read_file)
     }
 
     fn pick<'a>(
@@ -2453,10 +2633,9 @@ impl JsTsTestIndex {
         let mut sound = Vec::new();
         let mut weak = Vec::new();
         for (test_idx, link_idx) in entries {
+            // Mocks are judged per hop below, file-based, so a build-time
+            // specifier match never hides an `importActual` override.
             let link = &self.tests[test_idx].links[link_idx];
-            if !link.usable {
-                continue;
-            }
             let from_test = link.importer == self.tests[test_idx].path;
             let (importer, spec) = (link.importer.clone(), link.spec.clone());
             let reach = self.hop_resolution(&importer, &spec, source_path, from_test, read_file);
@@ -2468,6 +2647,14 @@ impl JsTsTestIndex {
             }
             if self.hop_mocked(&importer, &spec, source_path, read_file) {
                 continue;
+            }
+            // A link from a 1-hop relative barrel also needs the test not to
+            // mock that barrel file, under any specifier resolving to it.
+            if !from_test {
+                let test_path = self.tests[test_idx].path.clone();
+                if self.mocks_file(&test_path, &importer, true, read_file) {
+                    continue;
+                }
             }
             if reach == JsTsReach::Sound {
                 sound.push((test_idx, link_idx));
@@ -2565,7 +2752,7 @@ impl JsTsTestIndex {
     /// Decide whether a `Low`-tier JS/TS filename pair (cross-module stem,
     /// path-mirrored, or keyword overlap) is vetoed after no sound link was
     /// found. Only two facts veto it:
-    /// - the test fully mocks `source_path` through a relative specifier, or
+    /// - the test fully mocks `source_path` (a mock resolving to it), or
     /// - the test relatively imports a different existing JS/TS module with
     ///   the same module name as `source_path` (directly or through a resolved
     ///   1-hop barrel) and no relative import of the test resolves to it. For a
@@ -2591,18 +2778,7 @@ impl JsTsTestIndex {
         {
             return false;
         }
-        let (test_path, test_refs) = (
-            self.tests[test_idx].path.clone(),
-            self.tests[test_idx].refs.clone(),
-        );
-        if js_ts_mocks_target(
-            &test_path,
-            &test_refs,
-            source_path,
-            true,
-            &mut self.cache,
-            read_file,
-        ) {
+        if self.test_mocks_source(test_idx, source_path, read_file) {
             return true;
         }
         let test = &self.tests[test_idx];
@@ -2689,7 +2865,6 @@ impl JsTsTestIndex {
         for test_idx in candidates {
             let test = &self.tests[test_idx];
             let test_path = test.path.clone();
-            let test_refs = test.refs.clone();
             let intermediates: Vec<String> = test
                 .relative_imports
                 .iter()
@@ -2699,14 +2874,7 @@ impl JsTsTestIndex {
                 .collect();
 
             // (c) test must NOT mock `source` (directly or via barrel)
-            if js_ts_mocks_target_directly_or_via_barrel(
-                &test_path,
-                &test_refs,
-                &source.path,
-                false,
-                &mut self.cache,
-                read_file,
-            ) {
+            if self.mocks_file_or_its_barrel(&test_path, &source.path, false, read_file) {
                 continue;
             }
 
@@ -2716,14 +2884,7 @@ impl JsTsTestIndex {
             // already, so a weak hop (a blocked alias) still counts.
             let mut links_via_intermediate = false;
             for intermediate_path in &intermediates {
-                if js_ts_mocks_target_directly_or_via_barrel(
-                    &test_path,
-                    &test_refs,
-                    intermediate_path,
-                    true,
-                    &mut self.cache,
-                    read_file,
-                ) {
+                if self.mocks_file_or_its_barrel(&test_path, intermediate_path, true, read_file) {
                     continue;
                 }
                 let Some(intermediate_refs) =
@@ -2731,14 +2892,8 @@ impl JsTsTestIndex {
                 else {
                     continue;
                 };
-                if js_ts_mocks_target_directly_or_via_barrel(
-                    intermediate_path,
-                    &intermediate_refs,
-                    &source.path,
-                    false,
-                    &mut self.cache,
-                    read_file,
-                ) {
+                if self.mocks_file_or_its_barrel(intermediate_path, &source.path, false, read_file)
+                {
                     continue;
                 }
                 for int_spec in &intermediate_refs.runtime_imports {
@@ -3079,5 +3234,45 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
                 "{glob} ~ {path}"
             );
         }
+    }
+
+    #[test]
+    fn workspace_glob_matching_stays_polynomial_on_pathological_patterns() {
+        let start = std::time::Instant::now();
+        let deep_path = vec!["a"; 60].join("/");
+        let long_segment = "a".repeat(64);
+        for (glob, path) in [
+            (format!("{}b", "*a".repeat(30)), long_segment.clone()),
+            (
+                format!("packages/{}b", "*a".repeat(30)),
+                format!("packages/{long_segment}"),
+            ),
+            (format!("{}b", "**/".repeat(40)), deep_path.clone()),
+            (
+                format!("{}/b", vec!["**/*a*"; 30].join("/")),
+                deep_path.clone(),
+            ),
+        ] {
+            assert!(!js_ts_workspace_glob_matches(&glob, &path), "{glob}");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "{:?}",
+            start.elapsed()
+        );
+        // Oversized globs are ignored, not matched.
+        assert!(!js_ts_workspace_glob_matches(
+            &format!("{}*", "x".repeat(600)),
+            "x"
+        ));
+        // Wildcards still work.
+        assert!(js_ts_workspace_glob_matches(
+            "**/b",
+            &format!("{deep_path}/b")
+        ));
+        assert!(js_ts_workspace_glob_matches("*a*a*b", "xaayab"));
+        assert!(!js_ts_workspace_glob_matches("*a*a*b", "xab"));
+        // An oversized npm range is unreadable, not parsed.
+        assert_eq!(npm_range_admits(&"1.0.0 ".repeat(400), Some("1.0.0")), None);
     }
 }

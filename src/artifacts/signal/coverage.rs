@@ -7023,4 +7023,116 @@ export function View() {
             }
         }
     }
+
+    #[test]
+    fn ts_pairing_regression_workspace_link_needs_a_shared_workspace_root() {
+        let src = "a/packages/clock/src/time.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let test_body = "import { formatTime } from \"clock-kit/time\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n";
+        let web = "{ \"name\": \"web\", \"dependencies\": { \"clock-kit\": \"^1.0.0\" } }\n";
+        let common = [
+            (
+                "a/package.json",
+                "{ \"name\": \"a\", \"private\": true, \"workspaces\": [\"packages/*\", \"apps/*\"] }\n",
+            ),
+            (
+                "a/packages/clock/package.json",
+                "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\" }\n",
+            ),
+            (src, src_body),
+            (
+                "b/package.json",
+                "{ \"name\": \"b\", \"private\": true, \"workspaces\": [\"apps/*\"] }\n",
+            ),
+        ];
+        for (consumer_dir, expected) in [
+            // Same workspace root: npm and Yarn link the satisfied range.
+            ("a/apps/web", Some(CoverageMatchTier::Medium)),
+            // Another workspace root resolves the dependency on its own.
+            ("b/apps/web", Some(CoverageMatchTier::Low)),
+            // No workspace root at all.
+            ("c/web", Some(CoverageMatchTier::Low)),
+        ] {
+            let manifest = format!("{consumer_dir}/package.json");
+            let test = format!("{consumer_dir}/tests/usage.test.ts");
+            let mut files: Vec<(&str, &str)> = common.to_vec();
+            files.push((manifest.as_str(), web));
+            files.push((test.as_str(), test_body));
+            let signal = js_ts_pairing_signal(&files, &[src, test.as_str()]);
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, &test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(signal.covered_files, expected, "{consumer_dir}");
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_mocks_compare_resolved_files_on_every_route() {
+        let src = "packages/clock/src/time.ts";
+        let test = "packages/clock/tests/consumer.test.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let files = [
+            (
+                "package.json",
+                "{ \"name\": \"repo\", \"private\": true, \"workspaces\": [\"packages/*\"] }\n",
+            ),
+            (
+                "packages/clock/package.json",
+                "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\" }\n",
+            ),
+            ("packages/clock/src/index.ts", "export * from \"./time\";\n"),
+            (src, src_body),
+        ];
+        // Import spelling, and the files its route passes through.
+        let imports: [(&str, &[&str]); 5] = [
+            ("../src/time", &["time"]),
+            ("clock-kit/time", &["time"]),
+            ("@/time", &["time"]),
+            ("clock-kit", &["index", "time"]),
+            ("../src", &["index", "time"]),
+        ];
+        // Mock statement, and the file it replaces (`None`: no file, or the
+        // original is kept). An alias mock names no file: it only replaces
+        // the identical import specifier.
+        let mocks: [(&str, Option<&str>); 9] = [
+            ("", None),
+            ("vi.mock(\"../src/time\");\n", Some("time")),
+            ("vi.mock(\"clock-kit/time\");\n", Some("time")),
+            ("vi.mock(\"@/time\");\n", None),
+            ("vi.mock(\"../src/index\");\n", Some("index")),
+            ("vi.mock(\"clock-kit\");\n", Some("index")),
+            (
+                "vi.mock(\"../src/time\", async (orig) => ({ ...(await orig()) }));\n",
+                None,
+            ),
+            (
+                "vi.mock(\"../src/time\");\nawait vi.importActual(\"clock-kit/time\");\n",
+                None,
+            ),
+            (
+                "vi.mock(\"clock-kit/time\");\nawait vi.importActual(\"../src/time\");\n",
+                None,
+            ),
+        ];
+        for (import, chain) in imports {
+            for (mock, mocked_file) in mocks {
+                let identical_alias = import == "@/time" && mock.contains("\"@/time\"");
+                let mocked =
+                    identical_alias || mocked_file.is_some_and(|file| chain.contains(&file));
+                let body = format!(
+                    "import {{ vi, test, expect }} from \"vitest\";\nimport {{ formatTime }} from \"{import}\";\n{mock}test('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
+                );
+                let mut all: Vec<(&str, &str)> = files.to_vec();
+                all.push((test, body.as_str()));
+                let signal = js_ts_pairing_signal(&all, &[src, test]);
+                let expected = if mocked {
+                    Vec::new()
+                } else {
+                    vec![js_ts_pair(src, test, CoverageMatchTier::Medium)]
+                };
+                assert_eq!(signal.covered_files, expected, "import {import} / {mock}");
+            }
+        }
+    }
 }
