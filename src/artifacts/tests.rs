@@ -643,6 +643,42 @@ fn index_commit_failure_is_fatal_and_does_not_publish_a_completed_run() {
     );
 }
 
+/// The early refusal applies the claim's rule without claiming anything: a new
+/// path passes and is not created, a filled directory fails with the claim's
+/// own message, and an MCP reservation passes without being consumed.
+#[test]
+fn an_explicit_output_dir_is_validated_without_being_claimed() {
+    let tmp = tempfile::tempdir().expect("output root");
+    let fresh = tmp.path().join("fresh");
+    validate_explicit_output_dir_with_reservation(&fresh, None).expect("a new path is fine");
+    assert!(!fresh.exists(), "validation creates nothing");
+
+    let filled = tmp.path().join("filled");
+    fs::create_dir_all(filled.join("00_summary")).unwrap();
+    fs::write(filled.join("00_summary/INCOMPLETE.json"), "{}").unwrap();
+    let error = validate_explicit_output_dir_with_reservation(&filled, None)
+        .expect_err("a directory an earlier run filled can never be claimed");
+    assert!(
+        error
+            .to_string()
+            .contains("--output-dir must name a new directory for one immutable pack"),
+        "{error:#}"
+    );
+
+    let reserved = tmp.path().join("reserved");
+    fs::create_dir(&reserved).unwrap();
+    reserve_mcp_output_dir(&reserved, "nonce").unwrap();
+    fs::write(reserved.join("run.log"), "launcher output").unwrap();
+    validate_explicit_output_dir_with_reservation(&reserved, Some("nonce"))
+        .expect("MCP's reserved directory stays usable");
+    assert!(
+        reserved.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
+        "validation does not consume the reservation"
+    );
+    claim_explicit_output_dir_with_reservation(&reserved, Some("nonce"))
+        .expect("the claim still succeeds afterwards");
+}
+
 #[test]
 fn mcp_output_reservation_is_strict_and_single_use() {
     let tmp = tempfile::tempdir().expect("output root");

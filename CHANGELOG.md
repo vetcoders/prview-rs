@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--deadline` and `--no-deadline`, but its checks still stopped at the default
   caps.
 
+- **A taken `--output-dir` fails before the checks.** The directory was claimed
+  only when the pack was written, so rerunning a deadline-stopped command with
+  the same `--output-dir` ran every check and then exited 1. It is now checked
+  before the checks start, with the same rule and message (an MCP reservation
+  still passes), and the deadline message says a rerun needs a new
+  `--output-dir`.
+
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published
   nothing, so every finished `tsc`, Vitest or Clippy result was lost, with no

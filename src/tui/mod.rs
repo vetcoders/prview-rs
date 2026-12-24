@@ -925,6 +925,12 @@ async fn run_analysis_with_workspace(
         diffs: diffs.clone(),
     });
 
+    // The same early refusal as headless: an --output-dir the pack writer
+    // would refuse fails before the checks run, not after.
+    if let Some(out_dir) = config.explicit_output_dir()? {
+        crate::artifacts::validate_explicit_output_dir(&out_dir)?;
+    }
+
     // Run all checks with event callbacks for real-time updates
     let tx_checks = tx.clone();
     // The TUI honours `--deadline`/`--no-deadline`, so it honours the

@@ -432,6 +432,11 @@ impl App {
                 .map(|paths| checks::scope::ChangeSet::new(paths, diff_bases.len() == 1)))
         })?;
         self.ensure_not_cancelled()?;
+        // An explicit --output-dir the pack writer will refuse must fail the run
+        // now, before the checks spend an hour, not when the pack is written.
+        if let Some(out_dir) = self.config.explicit_output_dir()? {
+            artifacts::validate_explicit_output_dir(&out_dir)?;
+        }
         // Where the run is, for an interrupt that has to say where it landed.
         // A deadline in the checks or the heuristics leaves incomplete evidence
         // of the checks that finished; one in artifact generation leaves a
@@ -2504,6 +2509,36 @@ mod tests {
         assert!(
             crate::governor::is_cancellation(&err),
             "the run must end as cancelled, not as some other failure: {err:?}",
+        );
+    }
+
+    /// Rerunning a deadline-stopped command with the same `--output-dir` used
+    /// to run every check and only then fail to claim the directory its
+    /// evidence now occupies. It must fail before the checks start.
+    #[tokio::test]
+    async fn a_taken_output_dir_fails_the_run_before_the_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let config = reviewable_repo(tmp.path(), out.path());
+        let taken = config.output_dir.clone().unwrap();
+        std::fs::create_dir_all(taken.join("00_summary")).unwrap();
+        std::fs::write(taken.join("00_summary/INCOMPLETE.json"), "{}").unwrap();
+
+        let app = crate::App::from_config(config).unwrap();
+        let error = app
+            .run()
+            .await
+            .expect_err("the directory can never be claimed");
+        assert!(
+            error
+                .to_string()
+                .contains("--output-dir must name a new directory for one immutable pack"),
+            "{error:#}"
+        );
+        assert_eq!(
+            app.governor().stage(),
+            crate::governor::RunStage::Preparing,
+            "refused before the checks stage began"
         );
     }
 

@@ -1538,6 +1538,15 @@ impl Config {
         )
     }
 
+    /// The explicit `--output-dir`, resolved the way the pack writer resolves
+    /// it, or `None` when the run allocates its own directory.
+    pub fn explicit_output_dir(&self) -> Result<Option<PathBuf>> {
+        self.output_dir
+            .as_deref()
+            .map(absolute_output_dir)
+            .transpose()
+    }
+
     /// [`Config::allocate_artifacts_dir_for_commit`] under an explicitly given
     /// prview home, for a writer that runs on a thread of its own and must not
     /// rediscover the home there.

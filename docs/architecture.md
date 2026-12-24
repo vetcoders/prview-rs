@@ -2931,6 +2931,14 @@ Ctrl-C keeps the old behaviour — no evidence, exit 130: the operator is watchi
 each finished check print, can press Ctrl-C again to exit at once, and the MCP
 server's quick-budget cleanup is itself a Ctrl-C.
 
+An explicit `--output-dir` is claimed only when something is written into it,
+which for a deep run is long after the checks.
+`artifacts::validate_explicit_output_dir` applies the claim's own rule
+(`reserved_output_dir`: a new path, or an MCP reservation holding only its
+control files) without creating or consuming anything, right before the checks
+stage in both `App::run` and the TUI. A rerun into a directory the evidence occupies therefore fails
+immediately, and the deadline message says that a rerun needs a new one.
+
 **Per-command caps follow an explicit budget.** `CHECK_TIMEOUT_SECS` (300),
 `TEST_TIMEOUT_SECS` (900) and geiger's 600 were the only bound a run had before
 the deadline, and they kept killing work the operator had bought time for.

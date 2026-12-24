@@ -1883,6 +1883,36 @@ fn claim_explicit_output_dir(out_dir: &Path) -> Result<()> {
     claim_explicit_output_dir_with_reservation(out_dir, reservation.as_deref())
 }
 
+/// Refuse an explicit `--output-dir` that [`claim_explicit_output_dir`] would
+/// refuse, without creating or consuming anything.
+///
+/// Run before any check starts. The claim itself happens only when the run
+/// writes its pack — after the checks, which on a large repository is an hour
+/// later — so a directory that can never be claimed (most often the one an
+/// earlier run already filled, including with incomplete evidence) must fail
+/// the run at once, not after all that work. The claim keeps its own check:
+/// this is an early answer, not a reservation.
+pub(crate) fn validate_explicit_output_dir(out_dir: &Path) -> Result<()> {
+    let reservation = std::env::var(MCP_OUTPUT_RESERVATION_ENV).ok();
+    validate_explicit_output_dir_with_reservation(out_dir, reservation.as_deref())
+}
+
+fn validate_explicit_output_dir_with_reservation(
+    out_dir: &Path,
+    expected_nonce: Option<&str>,
+) -> Result<()> {
+    match fs::symlink_metadata(out_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "failed to inspect immutable --output-dir {}",
+                out_dir.display()
+            )
+        }),
+        Ok(_) => reserved_output_dir(out_dir, expected_nonce).map(|_| ()),
+    }
+}
+
 fn claim_explicit_output_dir_with_reservation(
     out_dir: &Path,
     expected_nonce: Option<&str>,
@@ -1900,6 +1930,20 @@ fn claim_explicit_output_dir_with_reservation(
         }
     }
 
+    let reservation = reserved_output_dir(out_dir, expected_nonce)?;
+    fs::remove_file(&reservation).with_context(|| {
+        format!(
+            "failed to consume MCP output reservation for {}",
+            out_dir.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// The one way an existing `--output-dir` is acceptable: an MCP reservation
+/// for this process, holding nothing but its control files. Returns the
+/// reservation file the claim consumes.
+fn reserved_output_dir(out_dir: &Path, expected_nonce: Option<&str>) -> Result<PathBuf> {
     let fail = || {
         anyhow::anyhow!(
             "--output-dir must name a new directory for one immutable pack: {}",
@@ -1932,14 +1976,7 @@ fn claim_explicit_output_dir_with_reservation(
             return Err(fail());
         }
     }
-
-    fs::remove_file(&reservation).with_context(|| {
-        format!(
-            "failed to consume MCP output reservation for {}",
-            out_dir.display()
-        )
-    })?;
-    Ok(())
+    Ok(reservation)
 }
 
 fn generate_consistency_check(

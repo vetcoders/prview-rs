@@ -657,6 +657,13 @@ to exit at once (the MCP server also stops a quick review with Ctrl-C when its
 own budget runs out). The TUI honours `--deadline` and the per-command limits
 below, but keeps no incomplete evidence when its deadline fires.
 
+**An explicit `--output-dir` is single-use.** It must name a new directory (or
+the one an MCP reservation prepared), and that is now checked before any check
+starts, with the same message the pack writer gives. A deadline that keeps
+evidence in it, or stops artifact generation there, leaves it occupied, so the
+terminal says a rerun needs a new `--output-dir`; rerunning with the same one
+fails at once instead of after the checks.
+
 **An explicit budget also governs per-command limits.** Long commands have
 fixed default caps — 300 s for a check command (`cargo check`, Clippy,
 TypeScript, ESLint, Ruff, Mypy, Semgrep, `uv sync`…), 900 s for a test command

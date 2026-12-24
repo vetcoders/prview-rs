@@ -406,24 +406,35 @@ fn keep_interrupted_checks(app: &App, err: &anyhow::Error) {
     let Some(budget) = deadline_exceeded(err) else {
         return;
     };
-    let Some(pending) = app.take_interrupted_checks() else {
-        return;
-    };
-    match prview::artifacts::interrupted::write_bounded(
-        pending,
-        prview::config::prview_home(),
-        budget,
-        prview::artifacts::interrupted::EVIDENCE_WRITE_LIMIT,
-    ) {
-        Ok(kept) => {
-            for line in kept.describe() {
-                eprintln!("{} {line}", "⏱".yellow().bold());
+    if let Some(pending) = app.take_interrupted_checks() {
+        match prview::artifacts::interrupted::write_bounded(
+            pending,
+            prview::config::prview_home(),
+            budget,
+            prview::artifacts::interrupted::EVIDENCE_WRITE_LIMIT,
+        ) {
+            Ok(kept) => {
+                for line in kept.describe() {
+                    eprintln!("{} {line}", "⏱".yellow().bold());
+                }
             }
+            Err(error) => eprintln!(
+                "{} incomplete evidence could not be kept: {error:#}",
+                "⏱".yellow().bold()
+            ),
         }
-        Err(error) => eprintln!(
-            "{} incomplete evidence could not be kept: {error:#}",
-            "⏱".yellow().bold()
-        ),
+    }
+    // An explicit --output-dir is single-use: whatever this run left in it —
+    // checks evidence, or an incomplete pack from artifact generation — the
+    // rerun the deadline message suggests needs a directory of its own.
+    if let Ok(Some(out_dir)) = app.config.explicit_output_dir()
+        && out_dir.exists()
+    {
+        eprintln!(
+            "{} {} now holds this run's incomplete output; re-run with a new --output-dir",
+            "⏱".yellow().bold(),
+            out_dir.display()
+        );
     }
 }
 
