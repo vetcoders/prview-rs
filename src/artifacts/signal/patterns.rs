@@ -123,8 +123,14 @@ fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
 /// CONTAINS `println!(`, so raw substring matching reported it while also
 /// reporting `myprintln!(`. Bounding the needle ends both, and the family it
 /// was catching for real is named here instead.
+///
+/// `expect` is the same panic site as `unwrap` with a message attached, so it
+/// gets the same treatment (production/test split, priority over a `panic!`
+/// on the line). It is matched in Rust files only: `.expect(` is how chai,
+/// supertest and pexpect spell assertions in JS/TS and Python.
 const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unwrap", &[".unwrap()"]),
+    ("expect", &[".expect("]),
     (
         "println",
         &["println!(", "print!(", "eprintln!(", "eprint!("],
@@ -606,6 +612,7 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
                     let matched = match (name, &bare_catch_lines, &rust_type_cast_lines) {
+                        ("expect", _, _) if !is_rs => false,
                         ("bare-catch", Some(bare_lines), _) => bare_lines.contains(&line_no),
                         ("type-cast", _, Some(cast_lines)) => cast_lines.contains(&line_no),
                         _ => needles
@@ -614,9 +621,10 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                     };
                     matched.then_some(name)
                 });
-                // Preserve one hit per line, with unwrap first and panic second.
+                // Preserve one hit per line, with unwrap/expect first and panic
+                // second.
                 let pattern = match raw_pattern {
-                    Some("unwrap") => raw_pattern,
+                    Some("unwrap" | "expect") => raw_pattern,
                     _ if panic_lines.contains(&line_no) => Some("panic"),
                     _ => raw_pattern,
                 };
@@ -785,6 +793,47 @@ mod tests {
             "println! outside entry point must still count as prod"
         );
         assert_eq!(parsed["cli_intended_hits"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn pattern_scan_reports_rust_expect_like_unwrap_but_not_js_assertions() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/lib.rs",
+                "pub fn f() {}\n",
+                "pub fn f(x: Option<u8>) -> u8 {\n    x.expect(\"x is set\")\n}\n",
+            ),
+            (
+                "web/api.ts",
+                "export {};\n",
+                "export const check = () => request(app).get('/').expect(200);\n",
+            ),
+        ]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("src/lib.rs", FileStatus::Modified, 3, 1),
+                mock_file_change("web/api.ts", FileStatus::Modified, 1, 1),
+            ],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let expect = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pattern"] == "expect")
+            .expect("Rust .expect( is reported");
+        assert_eq!(expect["count"], 1, "{parsed}");
+        assert!(
+            !scan.contains("web/api.ts"),
+            "a JS assertion is not a panic site: {parsed}"
+        );
     }
 
     #[test]

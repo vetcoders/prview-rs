@@ -6790,6 +6790,58 @@ fn ai_index_coverage_signal_says_not_measured_for_zero_of_zero() {
 }
 
 #[test]
+fn ai_index_names_the_preexisting_downgrade_of_inline_findings() {
+    let render = |inline: serde_json::Value| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path();
+        std::fs::create_dir_all(out.join("00_summary")).expect("summary dir");
+        std::fs::write(
+            out.join("00_summary/MERGE_GATE.json"),
+            serde_json::json!({
+                "decision": {"verdict": "CONDITIONAL", "decision_reason": "r", "allow_merge": false},
+                "inline_findings": inline,
+            })
+            .to_string(),
+        )
+        .expect("gate");
+        let config = create_test_config(PolicyConfig::default());
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        generate_ai_index(out, &config, &[], &[], &coverage).expect("ai index");
+        std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md")
+    };
+
+    let downgraded = render(serde_json::json!({
+        "status": "failed", "effective_class": "PASS", "findings_count": 33,
+        "introduced_count": 0, "preexisting_count": 33,
+    }));
+    assert!(
+        downgraded.contains(
+            "- Inline findings: 33 (0 introduced, 33 pre-existing) — raw status `failed`, effective `PASS` after the pre-existing downgrade"
+        ),
+        "{downgraded}"
+    );
+    assert!(!downgraded.contains("`failed` (`PASS`)"));
+
+    // A class that agrees with the raw status keeps the compact row.
+    let failing = render(serde_json::json!({
+        "status": "failed", "effective_class": "FAIL", "findings_count": 3,
+        "introduced_count": 3, "preexisting_count": 0,
+    }));
+    assert!(
+        failing.contains("- Inline findings: `failed` (`FAIL`)"),
+        "{failing}"
+    );
+}
+
+#[test]
 fn generate_ai_index_writes_reading_order_and_verdict() {
     use crate::git::DiffStats;
 

@@ -4792,7 +4792,10 @@ Scans added lines in diff patches for 11 risky patterns:
 - `generate_pattern_scan(dir, diffs, repo)` — produces `PATTERN_SCAN.json` with per-pattern
   aggregation, prod/test split counts, and sample contexts
 
-Scanned patterns: `unwrap`, `println`/`print`/`eprintln`/`eprint`, `dbg`,
+Scanned patterns: `unwrap`, `expect` (Rust files only: `.expect(` is an
+assertion in chai, supertest and pexpect; in Rust it is the same panic site as
+`unwrap`, with the same production/test split and the same priority over a
+`panic!` on the line), `println`/`print`/`eprintln`/`eprint`, `dbg`,
 `todo`/`FIXME`/`HACK`/`XXX`,
 `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `eslint-disable`, `console.log`/`error`/`warn`,
 bare `catch`, `unsafe`, `#[allow(...)]`, `as unknown as`/`as any`.

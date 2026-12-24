@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Smaller misleading signals.** A check's own review signal
+  (`<check> returned <status>…`) is now the message of its `CHECK_FAIL` /
+  `CHECK_WARN` row in `report.json` `gate.reasons` instead of a second,
+  unlinked `REVIEW_SIGNAL` entry for the same fact (the decision's
+  `review_caveats` are unchanged). `AI_INDEX.md` no longer prints
+  "Inline findings: `failed` (`PASS`)": when the pre-existing downgrade changes
+  the class it states the counts and both statuses. `PATTERN_SCAN.json` reports
+  Rust `.expect(` as `expect`, treated like `unwrap`; JS/TS and Python
+  `.expect(` assertions are not matched.
+
 - **A changed script is paired with a changed test that runs it by path.**
   Python and shell scripts were paired only by file name or import, so a
   Python test driving `hooks/*.sh` hooks, or loading a hyphenated script with
