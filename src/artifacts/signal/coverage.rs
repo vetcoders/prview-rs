@@ -7177,4 +7177,84 @@ export function View() {
             assert_eq!(signal.covered_files, expected, "{mock}");
         }
     }
+
+    #[test]
+    fn ts_pairing_regression_unreadable_workspace_globs_leave_membership_unknown() {
+        let src = "packages/clock/src/time.ts";
+        let test = "apps/web/tests/usage.test.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let test_body = "import { formatTime } from \"clock-kit/time\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n";
+        let fillers = |count: usize| -> Vec<String> {
+            (0..count).map(|i| format!("\"tools/t{i:03}\"")).collect()
+        };
+        let long_exclusion = format!("\"!packages/c{}lock\"", "*".repeat(600));
+        let cases: Vec<(String, Option<CoverageMatchTier>)> = vec![
+            // Control: every glob read, 256 in all, no exclusion: a member.
+            (
+                [
+                    vec!["\"packages/*\"".to_string(), "\"apps/*\"".to_string()],
+                    fillers(254),
+                ]
+                .concat()
+                .join(", "),
+                Some(CoverageMatchTier::Medium),
+            ),
+            // Control: the exclusion read in full keeps `clock` out: weak.
+            (
+                "\"packages/*\", \"apps/*\", \"!packages/clock\"".to_string(),
+                Some(CoverageMatchTier::Low),
+            ),
+            // The 257th glob is the exclusion: over the count limit.
+            (
+                [
+                    vec!["\"packages/*\"".to_string(), "\"apps/*\"".to_string()],
+                    fillers(254),
+                    vec!["\"!packages/clock\"".to_string()],
+                ]
+                .concat()
+                .join(", "),
+                Some(CoverageMatchTier::Low),
+            ),
+            // The exclusion is longer than the length limit.
+            (
+                format!("\"packages/*\", \"apps/*\", {long_exclusion}"),
+                Some(CoverageMatchTier::Low),
+            ),
+            // A non-string entry cannot be read.
+            (
+                "\"packages/*\", \"apps/*\", 42".to_string(),
+                Some(CoverageMatchTier::Low),
+            ),
+        ];
+        for (globs, expected) in cases {
+            let root =
+                format!("{{ \"name\": \"repo\", \"private\": true, \"workspaces\": [{globs}] }}\n");
+            let signal = js_ts_pairing_signal(
+                &[
+                    ("package.json", root.as_str()),
+                    (
+                        "packages/clock/package.json",
+                        "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\" }\n",
+                    ),
+                    (
+                        "apps/web/package.json",
+                        "{ \"name\": \"web\", \"dependencies\": { \"clock-kit\": \"^1.0.0\" } }\n",
+                    ),
+                    (src, src_body),
+                    (test, test_body),
+                ],
+                &[src, test],
+            );
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                signal.covered_files,
+                expected,
+                "{}",
+                &globs[..globs.len().min(120)]
+            );
+        }
+    }
 }

@@ -1345,8 +1345,22 @@ struct JsTsPackage {
     /// `index` and `src/index` defaults, then `main`, `module` and `source`
     /// as written, explicit extension included.
     entries: Vec<String>,
-    /// npm/Yarn `workspaces` globs (array or `{ "packages": [...] }` form).
-    workspaces: Vec<String>,
+    /// npm/Yarn `workspaces` declaration (array or `{ "packages": [...] }`).
+    workspaces: JsTsWorkspaces,
+}
+
+/// A manifest's `workspaces` field as far as it can be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsTsWorkspaces {
+    /// No `workspaces` field: not a workspace root.
+    Absent,
+    /// Every glob, read in full.
+    Globs(Vec<String>),
+    /// Declared, but not every entry could be read (a non-string entry, an
+    /// unexpected shape, or a glob beyond [`MAX_WORKSPACE_GLOBS`] or
+    /// [`MAX_WORKSPACE_GLOB_LEN`]): a dropped `!exclusion` could hide that a
+    /// package is not a member, so membership under this root is unknown.
+    Unknown,
 }
 
 fn parse_js_ts_package(raw: &str) -> JsTsPackage {
@@ -1357,7 +1371,7 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
             version: None,
             dependencies: HashMap::new(),
             entries: Vec::new(),
-            workspaces: Vec::new(),
+            workspaces: JsTsWorkspaces::Absent,
         };
     }
     let name = value
@@ -1402,23 +1416,31 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
             }
         }
     }
-    let workspaces = value
-        .get("workspaces")
-        .map(|field| field.get("packages").unwrap_or(field))
-        .and_then(serde_json::Value::as_array)
-        .map(|globs| {
-            globs
-                .iter()
-                .take(MAX_WORKSPACE_GLOBS)
-                .filter_map(serde_json::Value::as_str)
-                .map(|glob| {
-                    glob.trim_start_matches("./")
-                        .trim_end_matches('/')
-                        .to_string()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let workspaces = match value.get("workspaces") {
+        None => JsTsWorkspaces::Absent,
+        Some(field) => {
+            let globs = field
+                .get("packages")
+                .unwrap_or(field)
+                .as_array()
+                .filter(|globs| globs.len() <= MAX_WORKSPACE_GLOBS)
+                .and_then(|globs| {
+                    globs
+                        .iter()
+                        .map(|glob| {
+                            glob.as_str()
+                                .filter(|glob| glob.len() <= MAX_WORKSPACE_GLOB_LEN)
+                                .map(|glob| {
+                                    glob.trim_start_matches("./")
+                                        .trim_end_matches('/')
+                                        .to_string()
+                                })
+                        })
+                        .collect::<Option<Vec<String>>>()
+                });
+            globs.map_or(JsTsWorkspaces::Unknown, JsTsWorkspaces::Globs)
+        }
+    };
     JsTsPackage {
         name,
         version,
@@ -1428,12 +1450,15 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
     }
 }
 
-/// Longest workspace glob and most globs read from one manifest; longer or
-/// further globs are ignored (no membership evidence, so no `Local` link).
+/// Longest workspace glob read from a manifest. A manifest with a longer one
+/// has [`JsTsWorkspaces::Unknown`] membership: no package under it is a
+/// confirmed member, so a registry range there is never `Local`.
 const MAX_WORKSPACE_GLOB_LEN: usize = 512;
+/// Most workspace globs read from one manifest; more makes its membership
+/// [`JsTsWorkspaces::Unknown`], as for [`MAX_WORKSPACE_GLOB_LEN`].
+const MAX_WORKSPACE_GLOBS: usize = 256;
 /// Longest npm version range read from a manifest.
 const MAX_NPM_RANGE_LEN: usize = 1024;
-const MAX_WORKSPACE_GLOBS: usize = 256;
 
 /// One path segment against a pattern whose only wildcard is `*`: the
 /// iterative two-pointer match, O(pattern x segment) in the worst case.
@@ -1971,10 +1996,9 @@ impl JsTsTestIndex {
     ) -> String {
         let mut dir = js_ts_parent_dir(path).to_string();
         loop {
-            if self
-                .manifest(&dir, read_file)
-                .is_some_and(|package| package.name.is_some() || !package.workspaces.is_empty())
-                || dir.is_empty()
+            if self.manifest(&dir, read_file).is_some_and(|package| {
+                package.name.is_some() || package.workspaces != JsTsWorkspaces::Absent
+            }) || dir.is_empty()
             {
                 return dir;
             }
@@ -1991,17 +2015,18 @@ impl JsTsTestIndex {
         package_dir: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
     ) -> Option<String> {
-        if self
+        match self
             .manifest(package_dir, read_file)
-            .is_some_and(|package| !package.workspaces.is_empty())
+            .map(|package| package.workspaces.clone())
         {
-            return Some(package_dir.to_string());
+            Some(JsTsWorkspaces::Globs(_)) => Some(package_dir.to_string()),
+            Some(JsTsWorkspaces::Unknown) => None,
+            _ => self.is_workspace_member(package_dir, read_file),
         }
-        self.is_workspace_member(package_dir, read_file)
     }
 
     /// The nearest ancestor declaring `workspaces`, if its globs cover
-    /// `package_dir`.
+    /// `package_dir`; never when that declaration could not be read in full.
     fn is_workspace_member(
         &mut self,
         package_dir: &str,
@@ -2010,13 +2035,14 @@ impl JsTsTestIndex {
         let mut root = package_dir.to_string();
         while !root.is_empty() {
             root = js_ts_parent_dir(&root).to_string();
-            let globs = self
+            let globs = match self
                 .manifest(&root, read_file)
                 .map(|package| package.workspaces.clone())
-                .unwrap_or_default();
-            if globs.is_empty() {
-                continue;
-            }
+            {
+                Some(JsTsWorkspaces::Globs(globs)) => globs,
+                Some(JsTsWorkspaces::Unknown) => return None,
+                _ => continue,
+            };
             let Some(relative) = js_ts_relative_to(&root, package_dir) else {
                 continue;
             };
