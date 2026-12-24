@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **mypy declared only for another tool no longer turns a missing mypy into
+  an error.** mypy listed only in pre-commit, tox, a Poetry or Hatch
+  environment, another dependency group, an optional extra or a requirements
+  file made the check an `error`, a new false alarm. Only mypy's own
+  configuration, or a dependency `uv run` installs (`[project].dependencies`,
+  the default `dev` group, `[tool.uv].dev-dependencies`), does that now;
+  other declarations only change the skip reason. Without a `.git` above the
+  check directory (a target snapshot), the reason no longer claims to have
+  read up to the repository root.
+
 - **`compile_fail` / `no_run` doctests and nested cargo output no longer skew
   the failed-test count.** libtest marks a failing `compile_fail` doctest
   ` - compile fail` and a `no_run` one ` - compile` on its progress line but

@@ -426,18 +426,23 @@ resolver. When uv is unavailable, direct Ruff, Mypy, and Pytest invocations do
 not parse `uv.toml`, `uv.lock`, `[tool.uv]`, or uv-only environment selectors;
 those inputs cannot affect a process that will not consume them. Generic Python
 metadata and the run's `CARGO_BUILD_JOBS` descendant cap remain in force.
-Mypy that cannot be started is judged against what the project asks for.
-prview reads `mypy.ini`, `.mypy.ini`, `setup.cfg` (`[mypy]` or a dependency),
-`pyproject.toml` (`[tool.mypy]`, `[[tool.mypy.overrides]]`, a quoted `mypy`
-dependency or a `mypy = …` key such as a Poetry group), `setup.py`, `Pipfile`,
-`tox.ini`, `.pre-commit-config.yaml` and requirements files (`*requirements*.txt`
-or `.in`, `requirements/*.txt`) in the check's directory and each parent up to
-the repository root. When one of them asks for mypy, a mypy that fails to start
-is an `error`, not a skip. When none does, the check is skipped as unavailable
-with a one-line reason that names the files read rather than claiming the
-project has no mypy configuration. When one of them could not be read (larger
-than 1 MiB, unreadable), the skip says that the configuration was not checked.
-A bare `mypy` that never started records no command, so the task ledger counts
+Mypy that cannot be started is judged against what the check's own command
+would provide. It is an `error`, not a skip, only when mypy's own
+configuration exists (`mypy.ini`, `.mypy.ini`, `[mypy]` in `setup.cfg`,
+`[tool.mypy]` or `[[tool.mypy.overrides]]` in `pyproject.toml`), or when
+`uv run` would install it: `[project].dependencies`, the default
+`[dependency-groups].dev` group or `[tool.uv].dev-dependencies`. A `[tool.uv]
+default-groups` override is not read. A bare `mypy .` (no uv) installs
+nothing, so a dependency alone never makes it an error. mypy declared only for
+another tool or environment — pre-commit, tox, a Poetry or Hatch environment,
+another dependency group, an optional extra, `setup.py`, a `Pipfile` or a
+requirements file (`*requirements*.txt`/`.in`, `requirements/*.txt`) — keeps
+the check skipped as unavailable, with a one-line reason naming where it is
+declared. With nothing found the reason names the files read and how far: up
+to the repository root, or the check directory only when no `.git` is found
+above it (a target snapshot). A file that could not be read (larger than
+1 MiB, unreadable) makes the reason say the configuration was not checked. A
+bare `mypy` that never started records no command, so the task ledger counts
 it as a skip. The launcher's own message stays in `20_quality/mypy.log`.
 Pytest also receives `PYTEST_XDIST_AUTO_NUM_WORKERS`; when project or inherited addopts request
 xdist (`-n auto`, `logical`, or explicit `-n N`), prview caps only a dynamic or
