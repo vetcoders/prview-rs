@@ -11,6 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS source-test pairing reads imports instead of guessing (#121).**
+  Changed JS/TS tests are parsed once with `oxc_parser` and their import links
+  are indexed, so relative imports (multiline, `require`, dynamic `import()`,
+  NodeNext `.js`→`.ts`, directory `index.*`, 1-hop barrels) pair a source with
+  medium confidence, type-only imports and imports inside comments or strings
+  do not, and a weak cross-module filename match is upgraded when the test
+  imports the source. Path aliases (`@/`, `~/`, `#`, `$`, `@name/`) still pair
+  without `tsconfig.json` resolution but no longer reach into another
+  `apps/*`/`packages/*` workspace, and a package import such as
+  `@tauri-apps/api/core` no longer pairs with a local `api/core.ts`. A weak
+  filename match is dropped only when the test demonstrably imports another
+  local module or fully mocks the source; unresolvable imports, such as a
+  Playwright spec importing only `@playwright/test`, keep it. Vitest
+  `importOriginal` partial mocks count as loading the original module, barrel
+  and package mocks no longer hide direct imports, `__mocks__/` and
+  `__fixtures__/` files are never import evidence, and a strict 1-hop indirect
+  link can pair a remaining source at low confidence. For every language, a
+  same-module stem match now wins over an earlier cross-module one. The
+  test-change matching fingerprint advances to
+  `source_test_change_match/ts-import-v9`.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added

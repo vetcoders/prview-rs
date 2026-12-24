@@ -1517,9 +1517,16 @@ test stem suffixes, changed Rust inline test hunks for inline `#[cfg(test)]`
 recovery, Rust internal test-module and same-crate integration test pairing via
 crate/symbol evidence, and case-insensitive Swift source and XCTest pair
 matching) with comment/string-aware JS/TS import, re-export, and mock
-resolution (multiline ES imports, NodeNext extension mapping, 1-hop barrel
-pass-through, sibling `__tests__` `Low`→`Medium` upgrades, readable false-`Low`
-stem vetoes, and strict 1-hop indirect JS/TS matching at `Low`);
+resolution (multiline ES imports, NodeNext extension mapping, directory
+`index.*` and 1-hop barrel pass-through, path aliases matched as a subpath
+ending the source within the test's own `apps/*`/`packages/*` workspace,
+`Low`→`Medium` upgrades on an import link that is not fully mocked, `Low`
+vetoes only on positive evidence that the test imports another local module or
+fully mocks the source through a relative path, Vitest `importOriginal` partial
+mocks, `__mocks__/`/`__fixtures__/` files excluded as import evidence, and
+strict 1-hop indirect JS/TS matching at `Low`), and, for every language, stem
+and path-mirrored matching that prefers a later same-module (`High`) test over
+an earlier cross-module (`Low`) one;
 v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
 `pwsh-test-v8`) previous runs retain their source and raw ratio but are not
 comparable to v9. A different review range alone does

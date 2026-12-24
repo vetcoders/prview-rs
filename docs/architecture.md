@@ -4499,12 +4499,39 @@ untouched pre-existing inline test modules no longer inflate coverage, Rust
 module-root pairing with internal `tests/*.rs` modules and same-crate
 integration tests via crate/symbol evidence, and Swift's case-insensitive
 extension classification and CamelCase `Tests` matching) with
-comment/string-aware JS/TS import, re-export, and mock resolution (multiline ES
-imports, NodeNext extension mapping, 1-hop barrel pass-through, sibling
-`__tests__` `Low`→`Medium` upgrades, readable false-`Low` stem vetoes, and
-strict 1-hop indirect JS/TS matching at `Low`). It preserves the existing
-confidence rules: a stem match across different modules remains low confidence
-when test content cannot be read to verify or veto it. Previous
+comment/string-aware JS/TS import, re-export, and mock resolution. Each changed
+JS/TS test is parsed once (`oxc_parser`) and its import links are indexed by the
+source paths they can name, so pairing does not scale with sources × tests.
+Relative specifiers resolve exactly (multiline ES imports, CommonJS `require`,
+dynamic `import()`, NodeNext `.js`→`.ts` mapping, directory `index.*`, 1-hop
+barrel re-exports); type-only imports are ignored. Path aliases are read
+without `tsconfig.json` or `package.json` resolution: a specifier with an `@/`,
+`~/`, `#`, `$` or `@name/` prefix, or a `baseUrl`-style multi-segment path, must
+end the source path (`@utils/time` → `src/utils/time.ts`; a single segment only
+below the repository root or a `src`/`app`/`lib`/`source` directory) and must
+not cross into another `apps/*`/`packages/*`/`libs/*` workspace than the test;
+`@scope/pkg/sub` also matches `sub` inside a workspace package directory
+`pkg`. A `Low` JS/TS filename pair is upgraded to `Medium` when a changed test
+imports the source over a link that is not fully mocked. It is vetoed (the
+source moves to the uncovered set) only on positive evidence that the test
+targets another local module: a relative full mock of the source, or relative
+runtime imports that all resolve to other files with no directory import that
+could be its barrel and no package-like specifier that could name it. An
+unresolvable specifier is not evidence of absence, so a Playwright spec
+importing only `@playwright/test`, or a test importing the source through an
+unrecognised alias, keeps the `Low` pair. A `vi.mock(spec, factory)` whose
+factory uses its first (`importOriginal`) parameter is a partial mock like
+`vi.importActual`/`jest.requireActual`; mocking a barrel does not mock a module
+the test imports by its own path, and a package mock such as
+`@tauri-apps/api/core` never marks a local `api/core.ts` as mocked.
+`__mocks__/` and `__fixtures__/` files remain test files for classification and
+filename matching but are never import evidence. Sources still unmatched may
+pair at `Low` through a strict 1-hop indirect link (test → intermediate →
+source, no mocks on the path, and the test referencing an exported symbol of
+the source). For every language, stem and path-mirrored filename matching
+return a later same-module (`High`) test over an earlier cross-module (`Low`)
+one. It preserves the existing confidence rules: a stem match across different
+modules remains low confidence unless import evidence upgrades it. Previous
 v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
 `pwsh-test-v8`) metrics retain their provenance but are not compared to v9. Otherwise
 `comparison_status` is `not_comparable` (fingerprint missing or different, the
