@@ -92,6 +92,12 @@ fn is_running_header(trimmed: &str) -> bool {
 /// a name could not be read.
 pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
     let mut blocks: Vec<BinaryBlock> = vec![BinaryBlock::default()];
+    // Panic locations by test name across the whole output. Captured panics sit
+    // inside their binary's block, but a panic printed to stderr (uncaptured
+    // output, older toolchains) lands outside it — stderr follows all of
+    // stdout in the combined log. A block's own location wins; this is the
+    // fallback.
+    let mut all_panics: HashMap<String, (String, u32, u32)> = HashMap::new();
     let lines: Vec<&str> = output.lines().collect();
     let mut idx = 0;
     // Inside the `---- <name> stdout ----` sections a test's captured output is
@@ -107,6 +113,14 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
         if in_captured_output && trimmed != "failures:" {
             if let Some(caps) = PANIC_RE.captures(line) {
                 let block = blocks.last_mut().expect("at least one block");
+                all_panics.insert(
+                    caps[1].to_string(),
+                    (
+                        caps[2].to_string(),
+                        caps[3].parse().unwrap_or_default(),
+                        caps[4].parse().unwrap_or_default(),
+                    ),
+                );
                 block.panics.insert(
                     caps[1].to_string(),
                     (
@@ -129,6 +143,14 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
         let block = blocks.last_mut().expect("at least one block");
 
         if let Some(caps) = PANIC_RE.captures(line) {
+            all_panics.insert(
+                caps[1].to_string(),
+                (
+                    caps[2].to_string(),
+                    caps[3].parse().unwrap_or_default(),
+                    caps[4].parse().unwrap_or_default(),
+                ),
+            );
             block.panics.insert(
                 caps[1].to_string(),
                 (
@@ -194,7 +216,7 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
         }
         failures.count += failed;
         for name in block.names {
-            let location = block.panics.get(&name);
+            let location = block.panics.get(&name).or_else(|| all_panics.get(&name));
             failures.tests.push(FailedTest {
                 file: location.map(|(file, _, _)| file.clone()),
                 line: location.map(|(_, line, _)| *line).filter(|line| *line > 0),
@@ -512,6 +534,27 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(failures.count, 1);
         assert_eq!(failures.tests[0].name, "runs_cargo");
         assert_eq!(failures.tests[0].file.as_deref(), Some("tests/nested.rs"));
+    }
+
+    #[test]
+    fn a_panic_printed_after_all_binaries_still_locates_its_test() {
+        // stderr follows all of stdout in the combined log, so an uncaptured
+        // panic sits outside its binary's block.
+        let output = "\
+running 1 test
+test tests::fails ... FAILED
+
+failures:
+    tests::fails
+
+test result: FAILED. 0 passed; 1 failed
+
+thread 'tests::fails' panicked at src/changed.rs:7:3:
+boom
+";
+        let failures = parse_cargo_test_failures(output);
+        assert_eq!(failures.tests[0].file.as_deref(), Some("src/changed.rs"));
+        assert_eq!(failures.tests[0].line, Some(7));
     }
 
     #[test]
