@@ -181,6 +181,10 @@ pub struct TaskLedger {
     snapshot_observations: Mutex<Vec<crate::checks::snapshot_integrity::SnapshotObservation>>,
     // One blocking diff at a time per run; waiting never parks an async worker.
     snapshot_observation_gate: Arc<tokio::sync::Mutex<()>>,
+    /// What a check's command had printed before its time limit stopped it,
+    /// rendered for its log. Kept beside the result rather than in it, so no
+    /// parser of check output can ever read it as findings or a verdict.
+    partial_outputs: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl TaskLedger {
@@ -198,6 +202,23 @@ impl TaskLedger {
 
     pub(crate) fn explicit_bases(&self) -> bool {
         self.explicit_bases
+    }
+
+    /// Keep the rendered partial output of a check whose command was stopped.
+    pub(crate) fn record_partial_output(&self, check: &str, rendered: String) {
+        self.partial_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(check.to_string(), rendered);
+    }
+
+    /// The rendered partial output kept for `check`, if its command was stopped.
+    pub(crate) fn partial_output(&self, check: &str) -> Option<String> {
+        self.partial_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(check)
+            .cloned()
     }
 
     pub(crate) fn output_scope(

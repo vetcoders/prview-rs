@@ -6061,6 +6061,42 @@ fn failures_summary_says_a_timed_out_check_has_no_result() {
     assert!(!content.contains("Exit code: None"));
 }
 
+/// A timed-out check's log holds the timeout statement first and then, clearly
+/// labelled, what the command printed before the stop. The result, its status
+/// and the failure parse are untouched by it.
+#[test]
+fn a_timed_out_check_log_appends_its_partial_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let check = timed_out_cargo_check();
+    let partial = "--- stdout captured before the time limit (partial output, not a result) ---\n\
+                   test result: FAILED. 0 passed; 3 failed\n";
+    generate_gate_results_with_partial(tmp.path(), std::slice::from_ref(&check), &|name| {
+        (name == check.name).then(|| partial.to_string())
+    })
+    .expect("gate results");
+    let log = std::fs::read_to_string(tmp.path().join("cargo.log")).unwrap();
+    assert!(log.starts_with(&check.output), "{log}");
+    assert!(log.ends_with(partial), "{log}");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["timed_out_after_secs"], 300);
+    assert!(result.get("failed_test_count").is_none());
+
+    // A check that did not time out never gets partial text appended.
+    let mut passed = timed_out_cargo_check();
+    passed.status = CheckStatus::Passed;
+    passed.output = "clean".to_string();
+    generate_gate_results_with_partial(tmp.path(), &[passed], &|_| Some("x".to_string()))
+        .expect("gate results");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("cargo.log")).unwrap(),
+        "clean"
+    );
+}
+
 #[test]
 fn gate_result_records_the_limit_of_a_timed_out_check() {
     let tmp = tempfile::tempdir().expect("tempdir");

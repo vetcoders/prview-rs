@@ -42,6 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ctrl-C ends the incomplete-evidence write at once.** It was ignored for up
   to 20 seconds while the evidence was written; it now exits 130 immediately.
 
+- **A stopped check keeps what its tool printed.** A check stopped by its
+  time limit or by the run deadline lost all of its output, so nobody could see
+  libtest's "has been running for over 60 seconds" lines. A timed-out check's
+  log now holds the timeout statement and then the captured tail, labelled as
+  partial output; an interrupted check gets `20_quality/<id>.partial.log`,
+  referenced from `checks_interrupted` in `INCOMPLETE.json`, with no
+  `result.json`. Slow `cargo test` tests without a later result are named as
+  still running when stopped. The status and reason are unchanged, partial
+  output is never parsed or cached, and successful output is byte for byte the
+  same.
+
 - **Incomplete runs no longer pile up.** Evidence directories prview allocated
   under `runs/` follow the same count and size retention as published runs,
   counted among themselves and removed through the same reversible staging.

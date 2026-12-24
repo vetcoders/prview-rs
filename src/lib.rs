@@ -197,19 +197,32 @@ impl App {
         &self,
         error: anyhow::Error,
         known: Option<checks::ChecksInterrupted>,
+        ledger: &ledger::TaskLedger,
         run_config: &Config,
         target: &git::ResolvedRef,
     ) -> anyhow::Error {
         if !governor::is_cancellation(&error) || !self.governor.is_cancelled() {
             return error;
         }
-        let (evidence, error) = match known {
+        let (mut evidence, error) = match known {
             Some(evidence) => (evidence, error),
             None => match error.downcast::<checks::ChecksInterrupted>() {
                 Ok(evidence) => (evidence, self.governor.cancellation_error()),
                 Err(error) => return error,
             },
         };
+        // A finished check whose command hit its own limit has its captured
+        // output on the ledger, for its log.
+        for check in &evidence.finished {
+            if checks::timed_out_limit_secs(check).is_some()
+                && let Some(partial) = ledger.partial_output(&check.name)
+            {
+                evidence
+                    .partial_outputs
+                    .entry(check.name.clone())
+                    .or_insert(partial);
+            }
+        }
         *self
             .interrupted_checks
             .lock()
@@ -476,7 +489,13 @@ impl App {
         let (check_results, skipped_checks) = match checks_outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                return Err(self.park_interrupted_checks(error, None, &run_config, &target));
+                return Err(self.park_interrupted_checks(
+                    error,
+                    None,
+                    &ledger,
+                    &run_config,
+                    &target,
+                ));
             }
         };
         // The test scope as the CHECKS saw it. Decided inside `run_all`, at the
@@ -520,10 +539,12 @@ impl App {
                     interrupted: Vec::new(),
                     not_started: Vec::new(),
                     skipped: skipped_checks,
+                    partial_outputs: std::collections::BTreeMap::new(),
                 };
                 return Err(self.park_interrupted_checks(
                     error,
                     Some(finished),
+                    &ledger,
                     &run_config,
                     &target,
                 ));
@@ -2573,6 +2594,7 @@ mod tests {
                     interrupted: vec!["Cargo test".to_string()],
                     not_started: Vec::new(),
                     skipped: Vec::new(),
+                    partial_outputs: std::collections::BTreeMap::new(),
                 },
             ),
             evidence_root.path().join("home"),

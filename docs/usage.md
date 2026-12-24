@@ -362,7 +362,14 @@ The progress line reports this directly:
   (`timed_out_after_secs` in `20_quality/<id>.result.json`, `exit_code: null`),
   and `MERGE_GATE.json` gives `timed out after <N>s, no result` as the check's
   `reason`. It stays `status: error` / `class: FAIL` and is never classified
-  as pre-existing, so a timeout can never make the verdict greener;
+  as pre-existing, so a timeout can never make the verdict greener. Its
+  `20_quality/<id>.log` starts with that statement and then holds what the
+  command printed before the stop, under a heading that says it is partial
+  output and not a result (the last 256 KiB, split between stdout and stderr,
+  invalid UTF-8 replaced). Nothing parses it into findings, counts, a pass or a
+  failure, and nothing caches it. For `cargo test`, tests libtest reported as
+  running for over 60 seconds without a later result are named on stderr as
+  still running when stopped;
 - under `balanced` several checks can be running at once and each carries its
   own counter;
 - queued checks have not started, so they have no elapsed time of their own,
@@ -637,7 +644,10 @@ and `latest` and the run index are never touched:
   genuine and caches like any other. A check whose after-run caller
   verification did not succeed once the run was cancelled is not vouched for
   and counts as interrupted. Checks still settling when the deadline fires get
-  up to 10 seconds to do so. There is no `MERGE_GATE`, `report.json`,
+  up to 10 seconds to do so. What an interrupted check had printed goes to
+  `20_quality/<id>.partial.log`, referenced as `partial_log` in its
+  `checks_interrupted` entry, with `still_running` naming any slow `cargo test`
+  tests that had not reported a result. It has no `result.json`. There is no `MERGE_GATE`, `report.json`,
   `RUN.json`, `SANITY`, `PR_REVIEW.md`, `AI_INDEX.md`, dashboard or ZIP. The
   terminal names the directory and lists the finished, interrupted and
   not-started checks before the deadline line.

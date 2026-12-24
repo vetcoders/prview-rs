@@ -70,6 +70,8 @@ pub struct KeptEvidence {
     pub interrupted: Vec<String>,
     /// Checks that never started.
     pub not_started: Vec<String>,
+    /// Interrupted checks with the slow tests they were still running.
+    pub still_running: Vec<(String, Vec<String>)>,
 }
 
 impl KeptEvidence {
@@ -98,6 +100,13 @@ impl KeptEvidence {
             format!("  interrupted: {}", list(&self.interrupted)),
             format!("  not started: {}", list(&self.not_started)),
         ]
+        .into_iter()
+        .chain(
+            self.still_running
+                .iter()
+                .map(|(name, tests)| format!("  {name} was still running: {}", tests.join(", "))),
+        )
+        .collect()
     }
 }
 
@@ -224,7 +233,19 @@ fn write(
 
     let quality_dir = out_dir.join("20_quality");
     std::fs::create_dir_all(&quality_dir)?;
-    super::generate_gate_results(&quality_dir, &checks.finished)?;
+    super::generate_gate_results_with_partial(&quality_dir, &checks.finished, &|name| {
+        checks.partial_outputs.get(name).cloned()
+    })?;
+    // An interrupted check gets its partial output in a log of its own and no
+    // result.json, so nothing can read it as a finished check.
+    for name in &checks.interrupted {
+        if let Some(partial) = checks.partial_outputs.get(name) {
+            std::fs::write(
+                quality_dir.join(partial_log_name(name)),
+                partial_log(name, partial),
+            )?;
+        }
+    }
 
     Ok(KeptEvidence {
         dir: out_dir,
@@ -235,7 +256,46 @@ fn write(
             .collect(),
         interrupted: checks.interrupted.clone(),
         not_started: checks.not_started.clone(),
+        still_running: checks
+            .interrupted
+            .iter()
+            .filter_map(|name| {
+                let running = still_running(checks, name);
+                (!running.is_empty()).then(|| (name.clone(), running))
+            })
+            .collect(),
     })
+}
+
+fn partial_log_name(name: &str) -> String {
+    format!("{}.partial.log", check_id_from_name(name))
+}
+
+/// The partial log of a check the deadline stopped: a heading that says what
+/// it is, which slow tests were still running, then the captured tail.
+fn partial_log(name: &str, partial: &str) -> String {
+    let mut log = format!(
+        "{name} was stopped by the run deadline before it finished. \
+         This is the output it printed until then: partial, not a result.\n"
+    );
+    let running = crate::checks::tests_still_running(partial, 3);
+    if !running.is_empty() {
+        log.push_str(&format!(
+            "Tests still running when stopped: {}\n",
+            running.join(", ")
+        ));
+    }
+    log.push('\n');
+    log.push_str(partial);
+    log
+}
+
+fn still_running(checks: &ChecksInterrupted, name: &str) -> Vec<String> {
+    checks
+        .partial_outputs
+        .get(name)
+        .map(|partial| crate::checks::tests_still_running(partial, 3))
+        .unwrap_or_default()
 }
 
 /// `INCOMPLETE.json` for a run stopped before artifact generation.
@@ -278,7 +338,17 @@ fn marker(
                 "log": format!("20_quality/{gate}.log"),
             })
         }).collect::<Vec<_>>(),
-        "checks_interrupted": named(&checks.interrupted),
+        "checks_interrupted": checks.interrupted.iter().map(|name| {
+            let mut entry = serde_json::json!({ "gate": check_id_from_name(name), "name": name });
+            if checks.partial_outputs.contains_key(name) {
+                entry["partial_log"] = serde_json::json!(format!("20_quality/{}", partial_log_name(name)));
+                let running = still_running(checks, name);
+                if !running.is_empty() {
+                    entry["still_running"] = serde_json::json!(running);
+                }
+            }
+            entry
+        }).collect::<Vec<_>>(),
         "checks_not_started": named(&checks.not_started),
         "checks_skipped": checks.skipped.iter().map(|skipped| serde_json::json!({
             "gate": skipped.id,
@@ -327,6 +397,16 @@ mod tests {
                     name: "ESLint".to_string(),
                     reason: "no JavaScript".to_string(),
                 }],
+                partial_outputs: [(
+                    "Cargo test".to_string(),
+                    crate::checks::render_partial_text(
+                        "test api::slow has been running for over 60 seconds\n",
+                        "the run was stopped",
+                    )
+                    .unwrap(),
+                )]
+                .into_iter()
+                .collect(),
             },
         )
     }
@@ -387,6 +467,22 @@ mod tests {
             "an interrupted check has no result"
         );
         assert!(!out.join("20_quality/cargo_test.log").exists());
+        // Its output before the stop is kept apart, referenced and labelled.
+        let partial =
+            std::fs::read_to_string(out.join("20_quality/cargo_test.partial.log")).unwrap();
+        assert!(partial.contains("partial, not a result"), "{partial}");
+        assert!(
+            partial.contains("Tests still running when stopped: api::slow"),
+            "{partial}"
+        );
+        assert_eq!(
+            marker["checks_interrupted"][0]["partial_log"],
+            "20_quality/cargo_test.partial.log"
+        );
+        assert_eq!(
+            marker["checks_interrupted"][0]["still_running"][0],
+            "api::slow"
+        );
 
         for surface in super::super::CANCELLED_GENERATION_SUCCESS_SURFACES {
             assert!(
@@ -399,6 +495,10 @@ mod tests {
         assert!(lines.contains(&out.display().to_string()), "{lines}");
         assert!(lines.contains("Cargo clippy (failed)"), "{lines}");
         assert!(lines.contains("interrupted: Cargo test"), "{lines}");
+        assert!(
+            lines.contains("Cargo test was still running: api::slow"),
+            "{lines}"
+        );
         assert!(
             !lines.contains("Cargo test ("),
             "an interrupted check must not read as finished: {lines}"

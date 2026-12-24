@@ -1023,7 +1023,9 @@ fn generate_guarded(
 
     // 20_quality/ — per-gate result.json + .log, then aggregate logs
     let t = Instant::now();
-    generate_gate_results(&quality_dir, &all_checks)?;
+    generate_gate_results_with_partial(&quality_dir, &all_checks, &|name| {
+        ledger.partial_output(name)
+    })?;
     generate_heuristics_gate_result(&quality_dir, heuristics)?;
     generate_checks_log(&quality_dir, &all_checks)?;
     signal::generate_checks_errors_log(&quality_dir, &all_checks)?;
@@ -2213,7 +2215,20 @@ fn generate_checks_log(dir: &Path, checks: &[CheckResult]) -> Result<()> {
 }
 
 /// Per-gate result.json + .log files (Artifact Pack v1)
+#[cfg(test)]
 fn generate_gate_results(dir: &Path, checks: &[CheckResult]) -> Result<()> {
+    generate_gate_results_with_partial(dir, checks, &|_| None)
+}
+
+/// [`generate_gate_results`], appending to a timed-out check's log what its
+/// command printed before the stop (`partial`, already rendered and labelled).
+/// The output, status and reason are untouched: the partial text only follows
+/// the timeout statement in the log, where nothing parses it.
+fn generate_gate_results_with_partial(
+    dir: &Path,
+    checks: &[CheckResult],
+    partial: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
     use serde_json::json;
 
     for check in checks {
@@ -2286,7 +2301,14 @@ fn generate_gate_results(dir: &Path, checks: &[CheckResult]) -> Result<()> {
             serde_json::to_string_pretty(&result)?,
         )?;
 
-        fs::write(dir.join(format!("{}.log", gate_id)), &check.output)?;
+        let mut log = check.output.clone();
+        if crate::checks::timed_out_limit_secs(check).is_some()
+            && let Some(partial) = partial(&check.name)
+        {
+            log.push_str("\n\n");
+            log.push_str(&partial);
+        }
+        fs::write(dir.join(format!("{}.log", gate_id)), log)?;
     }
 
     Ok(())

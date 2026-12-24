@@ -2490,14 +2490,69 @@ pub async fn run_capture_with_timeout(
     label: &str,
     on_timeout: impl FnOnce() -> anyhow::Error,
 ) -> anyhow::Result<Output> {
+    run_capture_with_timeout_after_spawn(cmd, timeout, label, |_| on_timeout(), |_| {}).await
+}
+
+/// What a command had printed when its time limit stopped it.
+///
+/// Raw bytes, exactly as read from each pipe up to the stop. A command that
+/// was stopped has no result, so this is never a result either: it exists to
+/// be shown, labelled as partial, and must never be parsed into findings,
+/// counts, a pass or a failure, or cached.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapturedBeforeStop {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// [`run_capture_with_timeout`], handing `on_timeout` the output the command
+/// had printed before it was stopped. Everything else — the process-tree
+/// termination, the governor registration order, the single deadline over
+/// wait and drain, and the successful output — is the same function.
+pub async fn run_capture_with_timeout_keeping_partial(
+    cmd: TokioCommand,
+    timeout: Duration,
+    label: &str,
+    on_timeout: impl FnOnce(CapturedBeforeStop) -> anyhow::Error,
+) -> anyhow::Result<Output> {
     run_capture_with_timeout_after_spawn(cmd, timeout, label, on_timeout, |_| {}).await
+}
+
+/// Read `pipe` to its end into `buffer`, chunk by chunk, so that whatever has
+/// arrived is still there if the reader is aborted. Stops at end of file or at
+/// the first read error, like `read_to_end`, keeping what was read.
+async fn drain_pipe_into(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+fn take_captured(buffer: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(
+        &mut *buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
 }
 
 async fn run_capture_with_timeout_after_spawn(
     mut cmd: TokioCommand,
     timeout: Duration,
     label: &str,
-    on_timeout: impl FnOnce() -> anyhow::Error,
+    on_timeout: impl FnOnce(CapturedBeforeStop) -> anyhow::Error,
     after_spawn: impl FnOnce(Option<u32>),
 ) -> anyhow::Result<Output> {
     harden(&mut cmd);
@@ -2530,20 +2585,23 @@ async fn run_capture_with_timeout_after_spawn(
 
     let stdout_pipe = child.stdout().take();
     let stderr_pipe = child.stderr().take();
-    let mut stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
-        }
-        buf
-    });
-    let mut stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
-        }
-        buf
-    });
+    // Shared, so that what a command printed survives aborting its reader:
+    // a command stopped at its limit has no result, but what it said before
+    // the stop is often the only clue to why it ran that long.
+    let stdout_buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut stdout_task = tokio::spawn(drain_pipe_into(
+        stdout_pipe,
+        std::sync::Arc::clone(&stdout_buffer),
+    ));
+    let mut stderr_task = tokio::spawn(drain_pipe_into(
+        stderr_pipe,
+        std::sync::Arc::clone(&stderr_buffer),
+    ));
+    let captured_before_stop = || CapturedBeforeStop {
+        stdout: take_captured(&stdout_buffer),
+        stderr: take_captured(&stderr_buffer),
+    };
 
     if scoped_governor.is_some() && registration.is_none() {
         let _ = terminate_owned_tokio_child(child.as_mut(), pid).await;
@@ -2574,23 +2632,22 @@ async fn run_capture_with_timeout_after_spawn(
             drop(registration);
 
             let drained = tokio::time::timeout_at(deadline, async {
-                let stdout = (&mut stdout_task).await.unwrap_or_else(|_| Vec::new());
-                let stderr = (&mut stderr_task).await.unwrap_or_else(|_| Vec::new());
-                (stdout, stderr)
+                let _ = (&mut stdout_task).await;
+                let _ = (&mut stderr_task).await;
             })
             .await;
             match drained {
-                Ok((stdout, stderr)) => Ok(std::process::Output {
+                Ok(()) => Ok(std::process::Output {
                     status,
-                    stdout,
-                    stderr,
+                    stdout: take_captured(&stdout_buffer),
+                    stderr: take_captured(&stderr_buffer),
                 }),
                 Err(_) => {
                     stdout_task.abort();
                     stderr_task.abort();
                     let _ = stdout_task.await;
                     let _ = stderr_task.await;
-                    Err(on_timeout())
+                    Err(on_timeout(captured_before_stop()))
                 }
             }
         }
@@ -2615,7 +2672,7 @@ async fn run_capture_with_timeout_after_spawn(
             stderr_task.abort();
             let _ = stdout_task.await;
             let _ = stderr_task.await;
-            let timeout_error = on_timeout();
+            let timeout_error = on_timeout(captured_before_stop());
             if tree_reaped {
                 Err(timeout_error)
             } else {
@@ -3502,6 +3559,88 @@ mod tests {
         assert!(err.to_string().contains("slept too long"));
     }
 
+    /// A command stopped at its limit keeps what it printed on both streams;
+    /// the error still comes from `on_timeout`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_hands_back_what_it_printed() {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args(["-c", "printf out-before; printf err-before >&2; sleep 30"]);
+        let mut captured = None;
+        let err = run_capture_with_timeout_keeping_partial(
+            cmd,
+            Duration::from_secs(1),
+            "sh",
+            |partial| {
+                captured = Some(partial);
+                anyhow::anyhow!("stopped")
+            },
+        )
+        .await
+        .expect_err("sleep 30 with a 1s budget must time out");
+        assert_eq!(err.to_string(), "stopped");
+        let captured = captured.expect("on_timeout received the partial output");
+        assert_eq!(captured.stdout, b"out-before");
+        assert_eq!(captured.stderr, b"err-before");
+    }
+
+    /// A descendant that left the group still holds the pipe after the root
+    /// exits. The single drain deadline still ends the wait, and what the root
+    /// printed is handed back as partial output.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_descendant_holding_the_pipe_still_cannot_block_and_keeps_the_output() {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args([
+            "-c",
+            "printf root-said; perl -e 'setpgrp(0, 0); sleep 30' & exit 0",
+        ]);
+        let started = std::time::Instant::now();
+        let mut captured = None;
+        let result = run_capture_with_timeout_keeping_partial(
+            cmd,
+            Duration::from_secs(2),
+            "sh",
+            |partial| {
+                captured = Some(partial);
+                anyhow::anyhow!("drain stopped")
+            },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(10), "no hang");
+        match result {
+            // The escaped holder was reaped by the tree termination: complete.
+            Ok(output) => assert_eq!(output.stdout, b"root-said"),
+            Err(_) => assert_eq!(
+                captured
+                    .expect("partial output on the drain timeout")
+                    .stdout,
+                b"root-said"
+            ),
+        }
+    }
+
+    /// The success path returns exactly the bytes the command wrote — invalid
+    /// UTF-8 and output far larger than any partial-log limit included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_success_path_is_byte_for_byte_unchanged() {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args([
+            "-c",
+            "printf '\\377\\000abc'; head -c 3000000 /dev/zero | tr '\\0' x >&2",
+        ]);
+        let output =
+            run_capture_with_timeout_keeping_partial(cmd, Duration::from_secs(30), "sh", |_| {
+                anyhow::anyhow!("unexpected timeout")
+            })
+            .await
+            .expect("finishes");
+        assert_eq!(output.stdout, b"\xff\x00abc");
+        assert_eq!(output.stderr.len(), 3_000_000);
+        assert!(output.stderr.iter().all(|byte| *byte == b'x'));
+    }
+
     #[tokio::test]
     async fn run_capture_with_timeout_detaches_stdin() {
         // `cat` with an inherited terminal stdin would block forever; with stdin
@@ -3539,7 +3678,7 @@ mod tests {
             cmd,
             Duration::from_secs(3),
             "sh-tree",
-            || anyhow::anyhow!("sh-tree timed out"),
+            |_| anyhow::anyhow!("sh-tree timed out"),
             move |_| {
                 for _ in 0..200 {
                     if let Some(pid) = read_published_unix_pid(&captured_pidfile) {
@@ -3632,7 +3771,7 @@ mod tests {
             cmd,
             Duration::from_secs(3),
             "detached-group-tree",
-            || anyhow::anyhow!("detached group tree timed out"),
+            |_| anyhow::anyhow!("detached group tree timed out"),
             move |_| {
                 for _ in 0..200 {
                     if let Some(pid) = read_published_unix_pid(&captured_pidfile) {
@@ -3814,7 +3953,7 @@ mod tests {
             cmd,
             Duration::from_secs(2),
             "late-async-tree",
-            || anyhow::anyhow!("late async tree timed out"),
+            |_| anyhow::anyhow!("late async tree timed out"),
             move |_| {
                 for _ in 0..100 {
                     if super::read_published_unix_pid(&marker).is_some() {

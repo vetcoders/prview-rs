@@ -488,6 +488,10 @@ pub struct ChecksInterrupted {
     pub not_started: Vec<String>,
     /// Checks ruled out before the stage dispatched anything.
     pub skipped: Vec<SkippedCheck>,
+    /// For a check stopped before it finished, what it had printed by then,
+    /// rendered for a log (labelled partial, tail-bounded). Keyed by check
+    /// name; shown only, never parsed or cached.
+    pub partial_outputs: std::collections::BTreeMap<String, String>,
 }
 
 impl ChecksInterrupted {
@@ -516,6 +520,7 @@ fn checks_interrupted_from_board(
     board: &RunBoard,
     finished: Vec<CheckResult>,
     skipped: Vec<SkippedCheck>,
+    partial_outputs: std::collections::BTreeMap<String, String>,
 ) -> anyhow::Error {
     let names = |running: bool| {
         board
@@ -529,8 +534,20 @@ fn checks_interrupted_from_board(
         interrupted: names(true),
         not_started: names(false),
         skipped,
+        partial_outputs,
     }
     .into_error()
+}
+
+/// What a check the cancel cut short had printed, for its partial log.
+fn keep_cut_short_output(
+    partials: &mut std::collections::BTreeMap<String, String>,
+    name: String,
+    result: &CheckResult,
+) {
+    if let Some(rendered) = render_partial_text(&result.output, "the run was stopped") {
+        partials.insert(name, rendered);
+    }
 }
 
 /// Whether a check's result was cut short by the run's cancellation.
@@ -559,6 +576,7 @@ async fn settle_cancelled_checks<S>(
     futs: &mut S,
     board: &std::sync::Mutex<RunBoard>,
     results: &mut Vec<CheckResult>,
+    partials: &mut std::collections::BTreeMap<String, String>,
     mut on_finished: impl FnMut(&CheckResult),
 ) -> Result<()>
 where
@@ -574,8 +592,10 @@ where
                 on_finished(&result);
                 results.push(result);
             }
-            // Cut short, or refused its budget: stays on the board.
-            Ok(Some(Ok((_, _, true)))) => {}
+            // Cut short: stays on the board, and keeps what it printed.
+            Ok(Some(Ok((queued_name, result, true)))) => {
+                keep_cut_short_output(partials, queued_name, &result);
+            }
             Ok(Some(Err(error))) if crate::governor::is_cancellation(&error) => {}
             Ok(Some(Err(error))) => return Err(error),
         }
@@ -1070,6 +1090,7 @@ async fn run_all_checks_inner(
                         .map(|check| check.name().to_string())
                         .collect(),
                     skipped,
+                    partial_outputs: std::collections::BTreeMap::new(),
                 }
                 .into_error());
             }
@@ -1178,20 +1199,22 @@ async fn run_all_checks_inner(
                 );
             }
         };
-        let interrupted_stage =
-            |results: Vec<CheckResult>, skipped: Vec<SkippedCheck>| -> anyhow::Error {
-                let board = lock_board(&board);
-                if emit {
-                    print!("\r\x1b[2K");
-                    println!(
-                        "  {} Cancelled — {} check(s) stopped, {} never started.",
-                        "✗".red(),
-                        board.names_where(true).len(),
-                        board.names_where(false).len(),
-                    );
-                }
-                checks_interrupted_from_board(&board, results, skipped)
-            };
+        let interrupted_stage = |results: Vec<CheckResult>,
+                                 skipped: Vec<SkippedCheck>,
+                                 partials: std::collections::BTreeMap<String, String>|
+         -> anyhow::Error {
+            let board = lock_board(&board);
+            if emit {
+                print!("\r\x1b[2K");
+                println!(
+                    "  {} Cancelled — {} check(s) stopped, {} never started.",
+                    "✗".red(),
+                    board.names_where(true).len(),
+                    board.names_where(false).len(),
+                );
+            }
+            checks_interrupted_from_board(&board, results, skipped, partials)
+        };
 
         loop {
             tokio::select! {
@@ -1213,13 +1236,16 @@ async fn run_all_checks_inner(
                     // stays "not started" on the board, the late one "running".
                     let (queued_name, result) = match outcome {
                         Ok((queued_name, result, false)) => (queued_name, result),
-                        Ok((_, _, true)) => {
-                            settle_cancelled_checks(&mut futs, &board, &mut results, print_finished).await?;
-                            return Err(interrupted_stage(results, skipped));
+                        Ok((queued_name, result, true)) => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            keep_cut_short_output(&mut partials, queued_name, &result);
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await?;
+                            return Err(interrupted_stage(results, skipped, partials));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
-                            settle_cancelled_checks(&mut futs, &board, &mut results, print_finished).await?;
-                            return Err(interrupted_stage(results, skipped));
+                            let mut partials = std::collections::BTreeMap::new();
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await?;
+                            return Err(interrupted_stage(results, skipped, partials));
                         }
                         Err(error) => return Err(error),
                     };
@@ -1262,8 +1288,9 @@ async fn run_all_checks_inner(
                 // shared worktree snapshot and the analysis snapshots be
                 // dropped — an aborted process leaves both on disk.
                 _ = governor.cancelled() => {
-                    settle_cancelled_checks(&mut futs, &board, &mut results, print_finished).await?;
-                    return Err(interrupted_stage(results, skipped));
+                    let mut partials = std::collections::BTreeMap::new();
+                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await?;
+                    return Err(interrupted_stage(results, skipped, partials));
                 }
 
                 _ = timer.tick(), if (emit || heartbeat_on_stderr) && !lock_board(&board).is_empty() => {
@@ -1745,13 +1772,16 @@ where
                     };
                     let (queued_name, result) = match outcome {
                         Ok((queued_name, result, false)) => (queued_name, result),
-                        Ok((_, _, true)) => {
-                            settle_cancelled_checks(&mut futs, &board, &mut results, completed).await?;
-                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped));
+                        Ok((queued_name, result, true)) => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            keep_cut_short_output(&mut partials, queued_name, &result);
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await?;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
-                            settle_cancelled_checks(&mut futs, &board, &mut results, completed).await?;
-                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped));
+                            let mut partials = std::collections::BTreeMap::new();
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await?;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
                         }
                         Err(error) => return Err(error),
                     };
@@ -1761,8 +1791,9 @@ where
                 }
 
                 _ = governor.cancelled() => {
-                    settle_cancelled_checks(&mut futs, &board, &mut results, completed).await?;
-                    return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped));
+                    let mut partials = std::collections::BTreeMap::new();
+                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await?;
+                    return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
                 }
             }
         }
@@ -2133,6 +2164,24 @@ async fn execute_live_check_inner(
                 let top = e.to_string();
                 if top != timeout.to_string() {
                     output.push_str(&format!("; {top}"));
+                }
+                // What the command printed before the stop goes to its log,
+                // after the timeout statement, and nowhere else: the result
+                // stays "timed out, no result" and nothing parses it.
+                if let Some(rendered) =
+                    render_captured_before_stop(&timeout.captured, "the time limit")
+                {
+                    let still_running = tests_still_running(&rendered, 3);
+                    if !still_running.is_empty() {
+                        eprintln!(
+                            "prview: {name} stopped at its {}s limit; still running when stopped: {}",
+                            timeout.timeout_secs,
+                            still_running.join(", ")
+                        );
+                    }
+                    if let Some(ledger) = ledger {
+                        ledger.record_partial_output(&name, rendered);
+                    }
                 }
                 let provenance = errored_check_provenance(
                     &name,
@@ -2766,7 +2815,102 @@ fn timeout_error(cmd: &str, timeout_secs: u64) -> anyhow::Error {
         program: cmd.to_string(),
         command: cmd.to_string(),
         timeout_secs,
+        captured: crate::proc::CapturedBeforeStop::default(),
     })
+}
+
+/// How much of a stopped command's output a log keeps: the tail, because the
+/// end is where a stuck command says what it was doing.
+pub(crate) const PARTIAL_OUTPUT_LIMIT_BYTES: usize = 256 * 1024;
+
+/// The tail of `bytes` as text: at most `limit` bytes, starting on a UTF-8
+/// character boundary, invalid sequences replaced, and the number of bytes
+/// left out stated rather than hidden.
+fn partial_tail(bytes: &[u8], limit: usize) -> String {
+    if bytes.len() <= limit {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut start = bytes.len() - limit;
+    // Never start inside a multi-byte character: skip its continuation bytes.
+    let boundary = bytes[start..]
+        .iter()
+        .take(3)
+        .take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000)
+        .count();
+    start += boundary;
+    format!(
+        "[... {start} earlier bytes omitted ...]\n{}",
+        String::from_utf8_lossy(&bytes[start..])
+    )
+}
+
+/// A stopped command's output for its log, or `None` when it printed nothing.
+///
+/// Each stream gets half the budget and keeps its tail. The heading says what
+/// this is — output captured before the stop, partial, not a result — so no
+/// reader mistakes it for the outcome of a finished command.
+pub(crate) fn render_captured_before_stop(
+    captured: &crate::proc::CapturedBeforeStop,
+    stopped_by: &str,
+) -> Option<String> {
+    if captured.stdout.is_empty() && captured.stderr.is_empty() {
+        return None;
+    }
+    let half = PARTIAL_OUTPUT_LIMIT_BYTES / 2;
+    let mut rendered = String::new();
+    for (stream, bytes) in [("stdout", &captured.stdout), ("stderr", &captured.stderr)] {
+        if bytes.is_empty() {
+            continue;
+        }
+        rendered.push_str(&format!(
+            "--- {stream} captured before {stopped_by} (partial output, not a result) ---\n"
+        ));
+        rendered.push_str(&partial_tail(bytes, half));
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+    }
+    Some(rendered)
+}
+
+/// [`render_captured_before_stop`] for output a check already holds as text —
+/// the output of a tool the run's cancellation killed.
+pub(crate) fn render_partial_text(text: &str, stopped_by: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut rendered =
+        format!("--- output captured before {stopped_by} (partial output, not a result) ---\n");
+    rendered.push_str(&partial_tail(text.as_bytes(), PARTIAL_OUTPUT_LIMIT_BYTES));
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Some(rendered)
+}
+
+/// Rust tests the libtest harness reported as running for over 60 seconds that
+/// had not reported a result by the time the output stops: still running when
+/// the command was stopped. At most `max` names, in the order reported.
+///
+/// "Still running when stopped", never "hung": libtest only says a test is
+/// slow, and a slow test is not a stuck one.
+pub(crate) fn tests_still_running(output: &str, max: usize) -> Vec<String> {
+    let mut running: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("test ") else {
+            continue;
+        };
+        if let Some(name) = rest.strip_suffix(" has been running for over 60 seconds") {
+            if !running.iter().any(|known| known == name) {
+                running.push(name.to_string());
+            }
+        } else if let Some((name, _)) = rest.split_once(" ... ") {
+            running.retain(|known| known != name);
+        }
+    }
+    running.truncate(max);
+    running
 }
 
 /// Whether an error is a command timeout produced by [`timeout_error`].
@@ -2787,6 +2931,9 @@ pub struct CommandTimedOut {
     /// The full command line, rendered like [`ProvenanceBuilder`] renders it.
     pub command: String,
     pub timeout_secs: u64,
+    /// What the command printed before it was stopped. Shown in the check's
+    /// log, labelled as partial; never parsed and never part of the result.
+    pub captured: crate::proc::CapturedBeforeStop,
 }
 
 impl std::fmt::Display for CommandTimedOut {
@@ -2899,13 +3046,19 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         )
         .collect::<Vec<_>>()
         .join(" ");
-    crate::proc::run_capture_with_timeout(command, Duration::from_secs(timeout_secs), cmd, || {
-        anyhow::Error::new(CommandTimedOut {
-            program: cmd.to_string(),
-            command: command_line,
-            timeout_secs,
-        })
-    })
+    crate::proc::run_capture_with_timeout_keeping_partial(
+        command,
+        Duration::from_secs(timeout_secs),
+        cmd,
+        |captured| {
+            anyhow::Error::new(CommandTimedOut {
+                program: cmd.to_string(),
+                command: command_line,
+                timeout_secs,
+                captured,
+            })
+        },
+    )
     .await
 }
 
@@ -5062,6 +5215,113 @@ test result: ok. 2 passed; 0 failed
         );
     }
 
+    /// What a stopped command printed is labelled, tail-bounded, starts on a
+    /// character boundary, survives invalid UTF-8, and says what was left out.
+    #[test]
+    fn captured_output_is_rendered_as_a_bounded_labelled_tail() {
+        let mut stdout = "é".repeat(PARTIAL_OUTPUT_LIMIT_BYTES); // 2 bytes each
+        stdout.push_str("END");
+        let captured = crate::proc::CapturedBeforeStop {
+            stdout: stdout.into_bytes(),
+            stderr: b"bad \xff\xfe bytes".to_vec(),
+        };
+        let rendered = render_captured_before_stop(&captured, "the time limit").unwrap();
+        assert!(rendered.starts_with(
+            "--- stdout captured before the time limit (partial output, not a result) ---"
+        ));
+        assert!(rendered.contains("earlier bytes omitted"));
+        assert!(rendered.contains("END\n--- stderr captured before the time limit"));
+        assert!(rendered.contains("bad \u{fffd}\u{fffd} bytes"));
+        let stdout_section = rendered.split("--- stderr").next().unwrap();
+        assert!(
+            !stdout_section.contains('\u{fffd}'),
+            "the stdout tail starts on a character boundary"
+        );
+        assert!(rendered.len() < PARTIAL_OUTPUT_LIMIT_BYTES + 1024);
+        assert!(render_captured_before_stop(&Default::default(), "x").is_none());
+    }
+
+    /// libtest names the slow tests; the ones without a later result were
+    /// still running when the command was stopped.
+    #[test]
+    fn slow_tests_without_a_result_are_still_running() {
+        let output = "\
+running 4 tests
+test a::quick ... ok
+test b::slow has been running for over 60 seconds
+test c::slower has been running for over 60 seconds
+test b::slow ... ok
+test d::slowest has been running for over 60 seconds
+test e::other has been running for over 60 seconds
+";
+        assert_eq!(tests_still_running(output, 2), ["c::slower", "d::slowest"]);
+        assert_eq!(tests_still_running(output, 5).len(), 3);
+        assert!(tests_still_running("test x ... ok\n", 3).is_empty());
+    }
+
+    /// A check whose command hit its limit: the result stays "timed out, no
+    /// result" (status, output, reason unchanged), the captured output reaches
+    /// only the ledger — for the log — and nothing is cached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_check_keeps_its_partial_output_for_the_log_only() {
+        struct Chatty(std::path::PathBuf);
+        #[async_trait::async_trait]
+        impl Check for Chatty {
+            fn name(&self) -> &str {
+                "Cargo test"
+            }
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            fn cache_key(&self, _config: &Config) -> Option<String> {
+                Some("chatty-key".to_string())
+            }
+            async fn run(&self, _config: &Config) -> Result<CheckResult> {
+                run_command_with_timeout(
+                    "sh",
+                    &[
+                        "-c",
+                        "echo 'test slow::one has been running for over 60 seconds'; \
+                         echo 'test result: FAILED. 0 passed; 9 failed' >&2; sleep 30",
+                    ],
+                    &self.0,
+                    1,
+                )
+                .await?;
+                unreachable!("the command must time out")
+            }
+        }
+        let (repo, _head) = repo_with_one_commit();
+        let config = rust_config(false, false, false);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+        let ledger = TaskLedger::new();
+        let result = execute_live_check(
+            Box::new(Chatty(repo.path().to_path_buf())),
+            &config,
+            &cache,
+            Some(&ledger),
+        )
+        .await;
+        assert_eq!(result.status, CheckStatus::Error);
+        assert_eq!(
+            result.output,
+            "timed out after 1s, no result: `sh -c echo 'test slow::one has been running for over 60 seconds'; echo 'test result: FAILED. 0 passed; 9 failed' >&2; sleep 30`"
+        );
+        assert!(cache.get("Cargo test", "chatty-key").is_none());
+        let partial = ledger
+            .partial_output("Cargo test")
+            .expect("kept for the log");
+        assert!(
+            partial.contains("partial output, not a result"),
+            "{partial}"
+        );
+        assert!(partial.contains("slow::one has been running"), "{partial}");
+        assert!(partial.contains("9 failed"), "{partial}");
+        assert_eq!(tests_still_running(&partial, 3), ["slow::one"]);
+    }
+
     #[tokio::test]
     async fn test_run_command_with_timeout_success_returns_output() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -7144,6 +7404,8 @@ fi
         /// The first command finishes, the deadline fires, and the check's
         /// next command is refused.
         NextCommandRefused,
+        /// The tool reports progress, then the deadline kills it.
+        PrintsThenKilled,
     }
 
     struct ScriptedCheck(CancelScript, std::path::PathBuf);
@@ -7180,7 +7442,12 @@ fi
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     output
                 }
-                CancelScript::KilledWhileRunning => {
+                CancelScript::KilledWhileRunning | CancelScript::PrintsThenKilled => {
+                    let script = if matches!(self.0, CancelScript::PrintsThenKilled) {
+                        "echo 'test api::slow has been running for over 60 seconds' >&2; sleep 30"
+                    } else {
+                        "sleep 30"
+                    };
                     let governor = crate::governor::current_child_governor()
                         .expect("checks run inside the governor's child scope");
                     let killer = tokio::spawn(async move {
@@ -7189,7 +7456,8 @@ fi
                             budget: Duration::from_secs(1),
                         });
                     });
-                    let output = run_command_with_timeout("sleep", &["30"], &self.1, 60).await?;
+                    let output =
+                        run_command_with_timeout("sh", &["-c", script], &self.1, 60).await?;
                     killer.await.expect("killer task");
                     output
                 }
@@ -7274,6 +7542,22 @@ fi
         assert!(evidence.finished.is_empty(), "{:?}", evidence.finished);
         assert_eq!(evidence.interrupted, ["Scripted"]);
         assert!(!cached, "a killed tool's exit must not be cached");
+    }
+
+    /// What a tool printed before the deadline killed it is kept as partial
+    /// output for the interrupted check — never as a result.
+    #[tokio::test]
+    async fn a_killed_tool_keeps_what_it_printed_as_partial_output() {
+        let (evidence, cached) = run_scripted(CancelScript::PrintsThenKilled).await;
+        assert!(evidence.finished.is_empty());
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        let partial = &evidence.partial_outputs["Scripted"];
+        assert!(
+            partial.contains("partial output, not a result"),
+            "{partial}"
+        );
+        assert_eq!(tests_still_running(partial, 3), ["api::slow"]);
+        assert!(!cached);
     }
 
     /// A check whose later command the cancel refused never finished, even

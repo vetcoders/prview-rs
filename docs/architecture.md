@@ -2953,6 +2953,23 @@ marker where a pack has no `RUN.json`. Only evidence in a directory prview
 allocated records `artifacts_root`, so an explicit `--output-dir` (and an
 artifact-stage incomplete pack, which records none) is never pruned.
 
+**A stopped command keeps what it printed.** `proc::run_capture_with_timeout`
+used to read each pipe with `read_to_end` into a task-local buffer and abort the
+readers on a timeout, so libtest's "has been running for over 60 seconds" line
+died with them. The readers now append each chunk to a shared buffer;
+`run_capture_with_timeout_keeping_partial` hands what was read so far to its
+`on_timeout` (`CapturedBeforeStop`) on the command timeout and on the drain
+timeout. Termination, registration order and the single wait-and-drain deadline
+are unchanged, and the successful `Output` is the same bytes. Checks keep it in
+`CommandTimedOut::captured`; `execute_live_check` renders it
+(`render_captured_before_stop`: tail-bounded, UTF-8 safe, labelled partial) onto
+the ledger, and only the log writer reads it back, appending it after the
+timeout statement. A check the run's cancel killed keeps its output in
+`ChecksInterrupted::partial_outputs`, written as `<id>.partial.log`. The
+result, its output field and every parser stay untouched, so partial text never
+becomes findings, counts or a verdict, and timed-out or cut-short results are
+never cached.
+
 **Per-command caps follow an explicit budget.** `CHECK_TIMEOUT_SECS` (300),
 `COMPILE_TIMEOUT_SECS` (900, `cargo check` and Clippy), `TEST_TIMEOUT_SECS`
 (900) and geiger's 600 were the only bound a run had before
