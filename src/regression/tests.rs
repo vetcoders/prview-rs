@@ -54,11 +54,13 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// integration test pairing) with comment/string-aware JS/TS import, re-export, and mock
 /// resolution (multiline ES imports, NodeNext `.js`/`.jsx`/`.mjs`/`.cjs` extension mapping,
 /// 1-hop barrel pass-through, aliases confirmed inside the nearest named `package.json`,
-/// package imports matched by real `package.json` names, weak `Low` pairs for blocked aliases
-/// and unresolved specifiers naming the source unless proven external (Node.js built-in or
-/// declared dependency), `Low` vetoes only for relative full mocks and same-named twin imports,
-/// Vitest `importOriginal`/`spy` partial mocks, `__mocks__`/`__fixtures__` excluded as import
-/// evidence, and strict 1-hop indirect JS/TS matching at `Low`), plus same-module filename
+/// package imports matched by real `package.json` names (entries resolved with their explicit
+/// extension), the same mock, extension, package-boundary and external checks on every hop of
+/// every route, weak `Low` pairs for blocked aliases, registry dependencies a workspace may link
+/// locally, and unresolved non-relative specifiers naming the source unless proven external
+/// (Node.js built-in or declared dependency), `Low` vetoes only for relative full mocks and
+/// same-named twin imports, Vitest `importOriginal`/`spy` partial mocks, `__mocks__`/
+/// `__fixtures__` excluded as import evidence, and strict 1-hop indirect JS/TS matching at `Low`), plus same-module filename
 /// matches preferred over earlier cross-module ones in every language. Earlier `pwsh-test-v8`,
 /// `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no
 /// longer comparable.

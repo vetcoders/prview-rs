@@ -1428,10 +1428,15 @@ fn is_js_ts_browser_e2e_spec(test_path: &str, refs: &JsTsModuleRefs) -> bool {
 /// one still contributes the dependencies it declares.
 struct JsTsPackage {
     name: Option<String>,
+    /// The manifest's `version`, if it is a string.
+    version: Option<String>,
     /// Declared dependencies that are not local (`workspace:`, `file:`,
-    /// `link:` or `portal:` versions point into the repository).
-    dependencies: HashSet<String>,
-    /// Extension-less entry modules relative to the package directory.
+    /// `link:` or `portal:` versions point into the repository), with the
+    /// declared version range.
+    dependencies: HashMap<String, String>,
+    /// Entry modules relative to the package directory: the extension-less
+    /// `index` and `src/index` defaults, then `main`, `module` and `source`
+    /// as written, explicit extension included.
     entries: Vec<String>,
 }
 
@@ -1440,7 +1445,8 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
     if !value.is_object() {
         return JsTsPackage {
             name: None,
-            dependencies: HashSet::new(),
+            version: None,
+            dependencies: HashMap::new(),
             entries: Vec::new(),
         };
     }
@@ -1449,7 +1455,11 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
         .and_then(serde_json::Value::as_str)
         .filter(|name| !name.is_empty())
         .map(str::to_string);
-    let mut dependencies = HashSet::new();
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let mut dependencies = HashMap::new();
     for key in [
         "dependencies",
         "devDependencies",
@@ -1459,17 +1469,18 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
         if let Some(deps) = value.get(key).and_then(serde_json::Value::as_object) {
             // `workspace:`, `file:`, `link:` and `portal:` point into the
             // repository: such a dependency is local, not proven external.
-            dependencies.extend(
-                deps.iter()
-                    .filter(|(_, version)| {
-                        !version.as_str().is_some_and(|version| {
-                            ["workspace:", "file:", "link:", "portal:"]
-                                .iter()
-                                .any(|protocol| version.starts_with(protocol))
-                        })
-                    })
-                    .map(|(name, _)| name.clone()),
-            );
+            for (dep_name, range) in deps {
+                let range = range.as_str().unwrap_or("");
+                if ["workspace:", "file:", "link:", "portal:"]
+                    .iter()
+                    .any(|protocol| range.starts_with(protocol))
+                {
+                    continue;
+                }
+                dependencies
+                    .entry(dep_name.clone())
+                    .or_insert_with(|| range.to_string());
+            }
         }
     }
     let mut entries = vec!["index".to_string(), "src/index".to_string()];
@@ -1477,21 +1488,93 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
         if let Some(entry) = value.get(key).and_then(serde_json::Value::as_str) {
             let entry = entry.trim_start_matches("./").trim_end_matches('/');
             if !entry.is_empty() && !entry.split('/').any(|seg| seg == "..") {
-                entries.push(without_js_ts_extension(entry).to_string());
+                entries.push(entry.to_string());
             }
         }
     }
     JsTsPackage {
         name,
+        version,
         dependencies,
         entries,
     }
 }
 
+/// Whether the npm version range `range` admits `version`. `Some(false)` only
+/// when it provably does not (including a git, URL or tarball source, which
+/// never installs a local copy); `None` when the range cannot be read (dist
+/// tags, `npm:` aliases, hyphen ranges, unparseable versions).
+fn npm_range_admits(range: &str, version: &str) -> Option<bool> {
+    let range = range.trim();
+    if range.contains("://")
+        || ["git+", "git:", "github:", "gitlab:", "bitbucket:"]
+            .iter()
+            .any(|prefix| range.starts_with(prefix))
+    {
+        return Some(false);
+    }
+    let version = semver::Version::parse(version.trim().trim_start_matches(['v', '='])).ok()?;
+    let mut undecided = false;
+    for alternative in range.split("||") {
+        match npm_comparator_set_admits(alternative.trim(), &version) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => undecided = true,
+        }
+    }
+    (!undecided).then_some(false)
+}
+
+/// One `||` alternative of an npm range, translated to Cargo's `semver`
+/// syntax: a bare version is exact in npm (`1.2.3` is `=1.2.3`, while a
+/// partial `1.2` and `=1.2` both mean `1.2.x`), and `x`/`X` are wildcards.
+fn npm_comparator_set_admits(set: &str, version: &semver::Version) -> Option<bool> {
+    if set.is_empty() || set == "*" || set.eq_ignore_ascii_case("x") {
+        return Some(true);
+    }
+    if set.contains(" - ") {
+        return None;
+    }
+    let mut comparators = Vec::new();
+    for token in set.split_whitespace() {
+        let op_len = token
+            .find(|ch: char| !matches!(ch, '^' | '~' | '>' | '<' | '='))
+            .unwrap_or(token.len());
+        let (op, raw) = token.split_at(op_len);
+        let raw = raw.trim_start_matches('v');
+        if raw.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = raw.split('.').collect();
+        let wildcard = parts
+            .iter()
+            .position(|part| matches!(*part, "x" | "X" | "*"));
+        if let Some(position) = wildcard {
+            if !op.is_empty() && op != "=" {
+                return None;
+            }
+            if position == 0 {
+                continue;
+            }
+            comparators.push(format!("={}", parts[..position].join(".")));
+        } else if op.is_empty() {
+            comparators.push(format!("={raw}"));
+        } else {
+            comparators.push(format!("{op}{raw}"));
+        }
+    }
+    if comparators.is_empty() {
+        return Some(true);
+    }
+    semver::VersionReq::parse(&comparators.join(", "))
+        .ok()
+        .map(|req| req.matches(version))
+}
+
 /// How an aliased specifier relates to a source file. Without reading
 /// `tsconfig.json` `paths` an alias can be blocked but never disproved; only a
-/// specifier proven external (a Node.js built-in or a declared dependency)
-/// rules the alias reading out.
+/// specifier proven external (see [`JsTsDependency`]) rules it out, and that
+/// is decided before any reading in [`JsTsTestIndex::hop_reach`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JsTsAliasVerdict {
     /// No alias reading of the specifier ends at the source path.
@@ -1503,9 +1586,45 @@ enum JsTsAliasVerdict {
     /// subpath exists as another module under one of the importer's own
     /// directories (and the importer does not import that module itself).
     Blocked,
-    /// The specifier is external: a Node.js built-in or a dependency the
-    /// importer's manifests declare.
+}
+
+/// Whether a non-relative specifier, written in an importer, is a package
+/// installed from outside the repository rather than a module of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsTsDependency {
+    /// Not a Node.js built-in and not a declared non-local dependency.
+    Local,
+    /// A declared registry dependency named like the target's own package:
+    /// an npm or Yarn workspace links it to the local package when the local
+    /// version satisfies the range, pnpm only with `link-workspace-packages`,
+    /// so the import may or may not load the target.
+    Ambiguous,
+    /// A Node.js built-in, or a declared dependency that cannot be the
+    /// target's package: another name, a git/URL source, or a range the
+    /// local version does not satisfy.
     External,
+}
+
+/// How strongly one import hop (or a chain of hops) reaches a module.
+/// Ordered: a chain is as strong as its weakest hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JsTsReach {
+    None,
+    /// May reach the module but cannot be confirmed (`Low`).
+    Weak,
+    /// Reaches the module (`Medium`).
+    Sound,
+}
+
+/// `(test index, link index)` pairs found for one source by
+/// [`JsTsTestIndex::route_links`].
+struct JsTsRouteLinks {
+    /// Lead to the source soundly, mocked or not.
+    resolved: Vec<(usize, usize)>,
+    /// Sound and not mocked on the way.
+    sound: Vec<(usize, usize)>,
+    /// Weak and not mocked on the way.
+    weak: Vec<(usize, usize)>,
 }
 
 struct JsTsImportLink {
@@ -1547,8 +1666,9 @@ pub(super) struct JsTsTestIndex {
     tests_by_ident: HashMap<String, Vec<usize>>,
     package_dir_of: HashMap<String, Option<String>>,
     manifests: HashMap<String, Option<JsTsPackage>>,
-    declared_by_dir: HashMap<String, HashSet<String>>,
+    declared_by_dir: HashMap<String, HashMap<String, String>>,
     direct_by_source: HashMap<String, Vec<usize>>,
+    weak_by_source: HashMap<String, Vec<usize>>,
     resolved_links: HashSet<(usize, usize)>,
 }
 
@@ -1570,6 +1690,7 @@ impl JsTsTestIndex {
             manifests: HashMap::new(),
             declared_by_dir: HashMap::new(),
             direct_by_source: HashMap::new(),
+            weak_by_source: HashMap::new(),
             resolved_links: HashSet::new(),
         };
 
@@ -1654,7 +1775,7 @@ impl JsTsTestIndex {
                         .or_default()
                         .push((test_idx, link_idx));
                 }
-                if link.importer != test.path || is_relative_js_ts_specifier(&link.spec) {
+                if is_relative_js_ts_specifier(&link.spec) {
                     continue;
                 }
                 if let Some((package_name, _)) = js_ts_package_specifier(&link.spec) {
@@ -1663,6 +1784,9 @@ impl JsTsTestIndex {
                         .entry(package_name.to_string())
                         .or_default()
                         .push((test_idx, link_idx));
+                }
+                if link.importer != test.path {
+                    continue;
                 }
                 if let Some(name) = js_ts_specifier_tail_name(&link.spec) {
                     index
@@ -1740,24 +1864,28 @@ impl JsTsTestIndex {
         self.manifest(&dir, read_file)?.name.clone()
     }
 
-    /// Dependencies declared by every `package.json` from the directory of
-    /// `path` up to and including its package boundary (or the repository
-    /// root), named or not.
+    /// Dependencies (name -> declared range) declared by every `package.json`
+    /// from the directory of `path` up to and including its package boundary
+    /// (or the repository root), named or not; the nearest declaration wins.
     fn declared_dependencies(
         &mut self,
         path: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
-    ) -> HashSet<String> {
+    ) -> HashMap<String, String> {
         let start = js_ts_parent_dir(path).to_string();
         if let Some(cached) = self.declared_by_dir.get(&start) {
             return cached.clone();
         }
         let boundary = self.package_dir(path, read_file);
-        let mut declared = HashSet::new();
+        let mut declared = HashMap::new();
         let mut dir = start.clone();
         loop {
             if let Some(manifest) = self.manifest(&dir, read_file) {
-                declared.extend(manifest.dependencies.iter().cloned());
+                for (name, range) in &manifest.dependencies {
+                    declared
+                        .entry(name.clone())
+                        .or_insert_with(|| range.clone());
+                }
             }
             if dir.is_empty() || boundary.as_deref() == Some(dir.as_str()) {
                 break;
@@ -1768,21 +1896,140 @@ impl JsTsTestIndex {
         declared
     }
 
-    /// The specifier is proven external for `importer`: a Node.js built-in,
-    /// or a package its manifests declare as a dependency.
-    fn is_external_specifier(
+    /// Classify a non-relative `spec` written in `importer` against `target`
+    /// (see [`JsTsDependency`]). The one external check of every route.
+    fn dependency_status(
         &mut self,
         importer: &str,
         spec: &str,
+        target: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> JsTsDependency {
+        if is_node_builtin_specifier(spec) {
+            return JsTsDependency::External;
+        }
+        let Some((package_name, _)) = js_ts_package_specifier(spec) else {
+            return JsTsDependency::Local;
+        };
+        let Some(range) = self
+            .declared_dependencies(importer, read_file)
+            .get(package_name)
+            .cloned()
+        else {
+            return JsTsDependency::Local;
+        };
+        let Some(target_dir) = self.package_dir(target, read_file) else {
+            return JsTsDependency::External;
+        };
+        let local_version = match self.manifest(&target_dir, read_file) {
+            Some(package) if package.name.as_deref() == Some(package_name) => {
+                package.version.clone()
+            }
+            _ => return JsTsDependency::External,
+        };
+        match local_version.and_then(|version| npm_range_admits(&range, &version)) {
+            Some(false) => JsTsDependency::External,
+            _ => JsTsDependency::Ambiguous,
+        }
+    }
+
+    /// Parsed module references of a changed test or of a file read at the
+    /// reviewed revision.
+    fn file_refs(
+        &mut self,
+        path: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<JsTsModuleRefs> {
+        if let Some(&idx) = self.by_path.get(path) {
+            return Some(self.tests[idx].refs.clone());
+        }
+        if !self.cache.ensure_loaded(path, read_file) {
+            return None;
+        }
+        self.cache.get(path).map(|file| file.refs.clone())
+    }
+
+    /// The one test for a single import hop: `spec`, written in `importer`,
+    /// loads `target`. Every route (direct, barrel, package, package barrel,
+    /// indirect) is a chain of these hops, so each applies, in order:
+    /// - mocks: `importer` fully mocking `spec` (same specifier or relative
+    ///   resolution) or `target` (relative mock resolving to it), unless a
+    ///   partial mock or `importActual` keeps the original;
+    /// - a relative specifier: resolution at the reviewed revision (an
+    ///   existing file before a directory index, NodeNext extensions);
+    /// - a non-relative one: external classification ([`JsTsDependency`]),
+    ///   then the alias reading inside the importer's package and the
+    ///   package-name reading (entries and subpaths, explicit extensions
+    ///   honoured; the entry barrel only when `follow_package_barrel`).
+    fn hop_reach(
+        &mut self,
+        importer: &str,
+        spec: &str,
+        target: &str,
+        follow_package_barrel: bool,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> JsTsReach {
+        if self.hop_mocked(importer, spec, target, read_file) {
+            return JsTsReach::None;
+        }
+        self.hop_resolution(importer, spec, target, follow_package_barrel, read_file)
+    }
+
+    /// The mock check of [`Self::hop_reach`].
+    fn hop_mocked(
+        &mut self,
+        importer: &str,
+        spec: &str,
+        target: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        if is_node_builtin_specifier(spec) {
-            return true;
-        }
-        js_ts_package_specifier(spec).is_some_and(|(package_name, _)| {
-            self.declared_dependencies(importer, read_file)
-                .contains(package_name)
+        self.file_refs(importer, read_file).is_some_and(|refs| {
+            is_js_ts_specifier_fully_mocked(importer, &refs, spec, &mut self.cache, read_file)
+                || js_ts_mocks_target(importer, &refs, target, true, &mut self.cache, read_file)
         })
+    }
+
+    /// [`Self::hop_reach`] without the mock check: where the specifier leads.
+    fn hop_resolution(
+        &mut self,
+        importer: &str,
+        spec: &str,
+        target: &str,
+        follow_package_barrel: bool,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> JsTsReach {
+        if is_relative_js_ts_specifier(spec) {
+            return if js_ts_relative_spec_reaches(
+                importer,
+                spec,
+                target,
+                &mut self.cache,
+                read_file,
+            ) {
+                JsTsReach::Sound
+            } else {
+                JsTsReach::None
+            };
+        }
+        let dependency = self.dependency_status(importer, spec, target, read_file);
+        if dependency == JsTsDependency::External {
+            return JsTsReach::None;
+        }
+        let mut reach = match self.alias_verdict(importer, spec, target, read_file) {
+            JsTsAliasVerdict::Sound => JsTsReach::Sound,
+            JsTsAliasVerdict::Blocked => JsTsReach::Weak,
+            JsTsAliasVerdict::NoMatch => JsTsReach::None,
+        };
+        if reach < JsTsReach::Sound
+            && let Some((package_name, _)) = js_ts_package_specifier(spec)
+            && self.package_name_of(target, read_file).as_deref() == Some(package_name)
+        {
+            reach = reach.max(self.package_reach(spec, target, follow_package_barrel, read_file));
+        }
+        if dependency == JsTsDependency::Ambiguous {
+            reach = reach.min(JsTsReach::Weak);
+        }
+        reach
     }
 
     fn existing_js_ts_module(
@@ -1811,9 +2058,6 @@ impl JsTsTestIndex {
         let subpaths = js_ts_alias_matches(spec, source_path);
         if subpaths.is_empty() {
             return JsTsAliasVerdict::NoMatch;
-        }
-        if self.is_external_specifier(importer, spec, read_file) {
-            return JsTsAliasVerdict::External;
         }
         if self.package_dir(importer, read_file) != self.package_dir(source_path, read_file) {
             return JsTsAliasVerdict::Blocked;
@@ -1874,84 +2118,105 @@ impl JsTsTestIndex {
         JsTsAliasVerdict::Blocked
     }
 
-    /// `spec` imports `source_path` as a package resolved by its real
-    /// `package.json` name (entry module, entry barrel, or a subpath that is
-    /// the source relative to the package directory or its `src/`).
-    fn package_link_matches(
+    /// How `spec`, a package specifier whose name is the real `package.json`
+    /// `name` of `source_path`'s package, reaches it: a bare name through an
+    /// entry (`index`, `src/index`, `main`, `module`, `source`, resolved like
+    /// a relative import from the package directory, so an explicit extension
+    /// is kept) or, when `follow_barrel`, through one hop of an entry barrel;
+    /// a subpath as the source path relative to the package directory or its
+    /// `src/`.
+    fn package_reach(
         &mut self,
         spec: &str,
         source_path: &str,
+        follow_barrel: bool,
         read_file: &dyn Fn(&str) -> Option<String>,
-    ) -> bool {
+    ) -> JsTsReach {
         let Some((_, subpath)) = js_ts_package_specifier(spec) else {
-            return false;
+            return JsTsReach::None;
         };
         let Some(package_dir) = self.package_dir(source_path, read_file) else {
-            return false;
+            return JsTsReach::None;
         };
         let Some(relative) = js_ts_relative_to(&package_dir, source_path) else {
-            return false;
+            return JsTsReach::None;
         };
-        let entries = self
-            .manifest(&package_dir, read_file)
-            .map(|package| package.entries.clone())
-            .unwrap_or_default();
 
         if subpath.is_empty() {
-            if entries
-                .iter()
-                .any(|entry| js_ts_module_paths_compatible(entry, relative))
-            {
-                return true;
+            let entries = self
+                .manifest(&package_dir, read_file)
+                .map(|package| package.entries.clone())
+                .unwrap_or_default();
+            let manifest_path = js_ts_join(&package_dir, "package.json");
+            let entry_specs: Vec<String> =
+                entries.iter().map(|entry| format!("./{entry}")).collect();
+            for entry_spec in &entry_specs {
+                if js_ts_relative_spec_reaches(
+                    &manifest_path,
+                    entry_spec,
+                    source_path,
+                    &mut self.cache,
+                    read_file,
+                ) {
+                    return JsTsReach::Sound;
+                }
             }
-            return entries.iter().any(|entry| {
-                let entry_base = js_ts_join(&package_dir, entry);
-                let entry_path = if strip_js_ts_extension(entry).is_some() {
-                    self.cache
-                        .ensure_loaded(&entry_base, read_file)
-                        .then_some(entry_base)
-                } else {
-                    self.existing_js_ts_module(&entry_base, read_file)
-                };
-                let Some(entry_path) = entry_path else {
-                    return false;
+            if !follow_barrel {
+                return JsTsReach::None;
+            }
+            let mut reach = JsTsReach::None;
+            for entry_spec in &entry_specs {
+                let Some(entry_path) = resolve_existing_relative_js_ts_file(
+                    &manifest_path,
+                    entry_spec,
+                    &mut self.cache,
+                    read_file,
+                ) else {
+                    continue;
                 };
                 if !is_js_ts_barrel_path(&entry_path) {
-                    return false;
+                    continue;
                 }
                 let reexports = self
                     .cache
                     .get(&entry_path)
                     .map(|barrel| barrel.refs.reexports.clone())
                     .unwrap_or_default();
-                reexports.iter().any(|re_spec| {
-                    js_ts_relative_spec_reaches(
+                for re_spec in reexports {
+                    reach = reach.max(self.hop_reach(
                         &entry_path,
-                        re_spec,
+                        &re_spec,
                         source_path,
-                        &mut self.cache,
+                        false,
                         read_file,
-                    )
-                })
-            });
+                    ));
+                }
+            }
+            return reach;
         }
 
         // An explicit extension must be compatible with the source's and never
         // names a directory index; an extensionless subpath may.
-        if strip_js_ts_extension(subpath).is_some() {
-            return js_ts_module_paths_compatible(subpath, relative)
+        let matches = if strip_js_ts_extension(subpath).is_some() {
+            js_ts_module_paths_compatible(subpath, relative)
                 || relative
                     .strip_prefix("src/")
-                    .is_some_and(|relative| js_ts_module_paths_compatible(subpath, relative));
+                    .is_some_and(|relative| js_ts_module_paths_compatible(subpath, relative))
+        } else {
+            let relative = without_js_ts_extension(relative);
+            let relative_dir = target_dir_if_index(relative);
+            [Some(relative), relative_dir]
+                .into_iter()
+                .flatten()
+                .any(|candidate| {
+                    candidate == subpath || candidate.strip_prefix("src/") == Some(subpath)
+                })
+        };
+        if matches {
+            JsTsReach::Sound
+        } else {
+            JsTsReach::None
         }
-        let relative = without_js_ts_extension(relative);
-        let relative_dir = target_dir_if_index(relative);
-        [Some(relative), relative_dir]
-            .into_iter()
-            .flatten()
-            .any(|candidate| {
-                candidate == subpath || candidate.strip_prefix("src/") == Some(subpath)
-            })
     }
 
     /// The unresolved specifier of `test_idx`'s link plausibly names
@@ -1973,6 +2238,16 @@ impl JsTsTestIndex {
         if js_ts_specifier_tail_name(&spec) != Some(js_ts_module_name(source_path)) {
             return false;
         }
+        // An explicit extension on the last segment must be one the source's
+        // can satisfy, as on every other route.
+        let last = spec.rsplit('/').next().unwrap_or(&spec);
+        if let (Some((_, spec_ext)), Some((_, source_ext))) = (
+            strip_js_ts_extension(last),
+            strip_js_ts_extension(source_path),
+        ) && !js_ts_extensions_match_nodenext(spec_ext, source_ext)
+        {
+            return false;
+        }
         // A specifier that soundly names another changed source still names
         // this one when an alias reading reaches it but is only blocked: an
         // alias cannot be disproved without tsconfig paths.
@@ -1984,29 +2259,61 @@ impl JsTsTestIndex {
         }
         // Only a specifier proven external rules the hint out; a blocked
         // alias or an undeclared package stays a weak hint.
-        !self.is_external_specifier(&test_path, &spec, read_file)
+        self.dependency_status(&test_path, &spec, source_path, read_file)
+            != JsTsDependency::External
     }
 
+    /// Tests with weak evidence for `source_path`: a route whose weakest hop
+    /// is [`JsTsReach::Weak`], or an unresolved specifier naming it. A test
+    /// that fully mocks the source has neither.
     fn unresolved_candidates(
         &mut self,
         source_path: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<usize> {
+        self.direct_matches(source_path, read_file);
+        let mut matched = self
+            .weak_by_source
+            .get(source_path)
+            .cloned()
+            .unwrap_or_default();
         let entries = self
             .unresolved_by_name
             .get(js_ts_module_name(source_path))
             .cloned()
             .unwrap_or_default();
-        let mut matched: Vec<usize> = entries
-            .into_iter()
-            .filter(|&(test_idx, link_idx)| {
-                self.unresolved_link_names_source(test_idx, link_idx, source_path, read_file)
-            })
-            .map(|(test_idx, _)| test_idx)
-            .collect();
+        for (test_idx, link_idx) in entries {
+            if self.unresolved_link_names_source(test_idx, link_idx, source_path, read_file)
+                && !self.test_mocks_source(test_idx, source_path, read_file)
+            {
+                matched.push(test_idx);
+            }
+        }
         matched.sort_unstable();
         matched.dedup();
         matched
+    }
+
+    /// The test itself fully mocks `source_path` (relative mock resolving to
+    /// it, no partial mock or `importActual`): no route of it is evidence.
+    fn test_mocks_source(
+        &mut self,
+        test_idx: usize,
+        source_path: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        let (test_path, test_refs) = (
+            self.tests[test_idx].path.clone(),
+            self.tests[test_idx].refs.clone(),
+        );
+        js_ts_mocks_target(
+            &test_path,
+            &test_refs,
+            source_path,
+            true,
+            &mut self.cache,
+            read_file,
+        )
     }
 
     fn pick<'a>(
@@ -2027,64 +2334,59 @@ impl JsTsTestIndex {
         test_files.get(self.tests[chosen].position).copied()
     }
 
-    /// Sound, not fully mocked import links of the changed tests to
-    /// `source_path`: a relative import or 1-hop barrel resolving to it, an
-    /// alias naming it inside the test's own package, or a package import
-    /// resolved by the real `package.json` name.
-    fn sound_links(
+    /// Import links of the changed tests to `source_path`, by route strength:
+    /// each candidate link (found by path key or by package name) is one hop
+    /// from the test, or the second hop from a 1-hop relative barrel the test
+    /// imports, judged by [`Self::hop_reach`].
+    fn route_links(
         &mut self,
         source_path: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
-    ) -> Vec<(usize, usize)> {
+    ) -> JsTsRouteLinks {
         let mut entries: Vec<(usize, usize)> = Vec::new();
         for key in js_ts_target_index_keys(source_path) {
             if let Some(found) = self.links_by_key.get(key) {
                 entries.extend(found.iter().copied());
             }
         }
-        let mut linked = Vec::new();
+        if let Some(package_name) = self.package_name_of(source_path, read_file)
+            && let Some(found) = self.package_links.get(&package_name)
+        {
+            entries.extend(found.iter().copied());
+        }
+        entries.sort_unstable();
+        entries.dedup();
+        let mut resolved = Vec::new();
+        let mut sound = Vec::new();
+        let mut weak = Vec::new();
         for (test_idx, link_idx) in entries {
             let link = &self.tests[test_idx].links[link_idx];
             if !link.usable {
                 continue;
             }
+            let from_test = link.importer == self.tests[test_idx].path;
             let (importer, spec) = (link.importer.clone(), link.spec.clone());
-            let sound = if is_relative_js_ts_specifier(&spec) {
-                js_ts_relative_spec_reaches(
-                    &importer,
-                    &spec,
-                    source_path,
-                    &mut self.cache,
-                    read_file,
-                )
+            let reach = self.hop_resolution(&importer, &spec, source_path, from_test, read_file);
+            if reach == JsTsReach::None {
+                continue;
+            }
+            if reach == JsTsReach::Sound {
+                resolved.push((test_idx, link_idx));
+            }
+            if self.hop_mocked(&importer, &spec, source_path, read_file) {
+                continue;
+            }
+            if reach == JsTsReach::Sound {
+                sound.push((test_idx, link_idx));
             } else {
-                self.alias_verdict(&importer, &spec, source_path, read_file)
-                    == JsTsAliasVerdict::Sound
-            };
-            if sound {
-                linked.push((test_idx, link_idx));
+                weak.push((test_idx, link_idx));
             }
         }
-        if let Some(package_name) = self.package_name_of(source_path, read_file) {
-            let entries = self
-                .package_links
-                .get(&package_name)
-                .cloned()
-                .unwrap_or_default();
-            for (test_idx, link_idx) in entries {
-                let link = &self.tests[test_idx].links[link_idx];
-                if !link.usable {
-                    continue;
-                }
-                let spec = link.spec.clone();
-                if self.package_link_matches(&spec, source_path, read_file) {
-                    linked.push((test_idx, link_idx));
-                }
-            }
+        JsTsRouteLinks {
+            resolved,
+            sound,
+            weak,
         }
-        linked.sort_unstable();
-        linked.dedup();
-        linked
     }
 
     fn direct_matches(
@@ -2095,26 +2397,25 @@ impl JsTsTestIndex {
         if let Some(cached) = self.direct_by_source.get(source_path) {
             return cached.clone();
         }
-        let links = self.sound_links(source_path, read_file);
-        self.resolved_links.extend(links.iter().copied());
-        let mut matched: Vec<usize> = links.into_iter().map(|(test_idx, _)| test_idx).collect();
-        matched.dedup();
-        let mut unmocked = Vec::with_capacity(matched.len());
-        for idx in matched {
-            let (test_path, test_refs) =
-                (self.tests[idx].path.clone(), self.tests[idx].refs.clone());
-            if !js_ts_mocks_target(
-                &test_path,
-                &test_refs,
-                source_path,
-                true,
-                &mut self.cache,
-                read_file,
-            ) {
-                unmocked.push(idx);
+        let JsTsRouteLinks {
+            resolved,
+            sound,
+            weak,
+        } = self.route_links(source_path, read_file);
+        self.resolved_links.extend(resolved);
+        let mut matched = Vec::new();
+        let mut weak_matched = Vec::new();
+        for (links, out) in [(sound, &mut matched), (weak, &mut weak_matched)] {
+            let mut tests: Vec<usize> = links.into_iter().map(|(test_idx, _)| test_idx).collect();
+            tests.dedup();
+            for idx in tests {
+                if !self.test_mocks_source(idx, source_path, read_file) {
+                    out.push(idx);
+                }
             }
         }
-        let matched = unmocked;
+        self.weak_by_source
+            .insert(source_path.to_string(), weak_matched);
         self.direct_by_source
             .insert(source_path.to_string(), matched.clone());
         matched
@@ -2138,8 +2439,8 @@ impl JsTsTestIndex {
         }
     }
 
-    /// Find a changed JS/TS test with a sound import link to `source.path`
-    /// that is not fully mocked (see [`Self::sound_links`]). Prefers a test
+    /// Find a changed JS/TS test with a sound import route to `source.path`
+    /// that is not fully mocked (see [`Self::route_links`]). Prefers a test
     /// whose stem matches `source.path` over incidental importers.
     pub(super) fn find_direct_or_barrel_test<'a>(
         &mut self,
@@ -2151,11 +2452,13 @@ impl JsTsTestIndex {
         self.pick(matched, &source.path, test_files)
     }
 
-    /// Weak fallback: a changed test whose runtime, not fully mocked,
-    /// non-relative specifier has no sound link to any changed source but
-    /// ends in the source's module name (a last-segment match, not a
-    /// resolution). Only specifiers proven external (Node.js built-ins and
-    /// declared dependencies) are excluded; a blocked alias stays a hint.
+    /// Weak fallback: a changed test with a weak route to the source (a
+    /// blocked alias, or a package import that a workspace may or may not
+    /// link locally), or whose runtime, not fully mocked, non-relative
+    /// specifier has no sound link to any changed source but ends in the
+    /// source's module name (a last-segment match, not a resolution; relative
+    /// specifiers never enter it). Only specifiers proven external are
+    /// excluded, and a test that fully mocks the source never matches.
     pub(super) fn find_unresolved_import_test<'a>(
         &mut self,
         source: &FileChange,
@@ -2176,8 +2479,10 @@ impl JsTsTestIndex {
     ///   browser E2E spec, same-named page objects and helpers in the test tree
     ///   are not twins.
     ///
-    /// Helpers, page objects, assets and packages never veto, and an
-    /// unresolved specifier that could name the source blocks the veto.
+    /// Differently named helpers, assets and packages never veto; a
+    /// same-named helper does, except in a browser E2E spec. Weak evidence
+    /// that the test may load the source (a weak route or an unresolved
+    /// specifier naming it) blocks the veto.
     pub(super) fn should_veto_low_filename_match(
         &mut self,
         source_path: &str,
@@ -2312,8 +2617,12 @@ impl JsTsTestIndex {
                 continue;
             }
 
-            // (a) & (b) test -> intermediate -> source (strictly 1 hop, neither link mocked)
-            let links_via_intermediate = intermediates.iter().any(|intermediate_path| {
+            // (a) & (b) test -> intermediate -> source (strictly 1 hop, neither
+            // link mocked); the intermediate's import is judged like any other
+            // hop, so an external specifier is no link. The route is `Low`
+            // already, so a weak hop (a blocked alias) still counts.
+            let mut links_via_intermediate = false;
+            for intermediate_path in &intermediates {
                 if js_ts_mocks_target_directly_or_via_barrel(
                     &test_path,
                     &test_refs,
@@ -2322,12 +2631,12 @@ impl JsTsTestIndex {
                     &mut self.cache,
                     read_file,
                 ) {
-                    return false;
+                    continue;
                 }
                 let Some(intermediate_refs) =
                     self.cache.get(intermediate_path).map(|a| a.refs.clone())
                 else {
-                    return false;
+                    continue;
                 };
                 if js_ts_mocks_target_directly_or_via_barrel(
                     intermediate_path,
@@ -2337,24 +2646,20 @@ impl JsTsTestIndex {
                     &mut self.cache,
                     read_file,
                 ) {
-                    return false;
+                    continue;
                 }
-                intermediate_refs.runtime_imports.iter().any(|int_spec| {
-                    js_ts_spec_reaches(
-                        intermediate_path,
-                        int_spec,
-                        &source.path,
-                        &mut self.cache,
-                        read_file,
-                    ) && !is_js_ts_specifier_fully_mocked(
-                        intermediate_path,
-                        &intermediate_refs,
-                        int_spec,
-                        &mut self.cache,
-                        read_file,
-                    )
-                })
-            });
+                for int_spec in &intermediate_refs.runtime_imports {
+                    if self.hop_reach(intermediate_path, int_spec, &source.path, false, read_file)
+                        >= JsTsReach::Weak
+                    {
+                        links_via_intermediate = true;
+                        break;
+                    }
+                }
+                if links_via_intermediate {
+                    break;
+                }
+            }
 
             if links_via_intermediate {
                 matched.push(test_idx);
@@ -2628,5 +2933,39 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
         assert!(analyzed.refs.reexports.is_empty());
         assert!(analyzed.refs.mocked_modules.is_empty());
         assert!(analyzed.exported_symbols.is_empty());
+    }
+
+    #[test]
+    fn npm_range_admits_reads_npm_syntax_and_refuses_to_guess() {
+        for (range, version, expected) in [
+            ("^1.2.0", "1.4.0", Some(true)),
+            ("^1.2.0", "2.0.0", Some(false)),
+            ("~1.2.3", "1.2.9", Some(true)),
+            ("~1.2.3", "1.3.0", Some(false)),
+            ("1.2.3", "1.2.3", Some(true)),
+            ("1.2.3", "1.2.4", Some(false)),
+            ("1.2", "1.2.7", Some(true)),
+            ("1.x", "1.9.0", Some(true)),
+            ("1.x", "2.0.0", Some(false)),
+            (">=1.0.0 <2", "1.5.0", Some(true)),
+            (">=1.0.0 <2", "2.1.0", Some(false)),
+            ("^0.2.0 || ^1.0.0", "1.1.0", Some(true)),
+            ("^0.2.0 || ^1.0.0", "3.0.0", Some(false)),
+            ("*", "9.9.9", Some(true)),
+            ("", "0.1.0", Some(true)),
+            ("github:acme/clock", "1.0.0", Some(false)),
+            ("https://example.com/clock.tgz", "1.0.0", Some(false)),
+            ("latest", "1.0.0", None),
+            ("npm:other@^1", "1.0.0", None),
+            ("1.0.0 - 2.0.0", "1.5.0", None),
+            ("^1.0.0", "not-a-version", None),
+            ("^2.0.0 || latest", "1.0.0", None),
+        ] {
+            assert_eq!(
+                npm_range_admits(range, version),
+                expected,
+                "{range} admits {version}"
+            );
+        }
     }
 }
