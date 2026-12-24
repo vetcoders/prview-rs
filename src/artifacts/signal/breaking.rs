@@ -572,9 +572,16 @@ pub fn write_breaking_changes_with_api(
                     ApiDeltaConfidence::Confirmed => "confirmed",
                     ApiDeltaConfidence::Unknown => "unknown",
                 };
+                // The same unresolved fact on both revisions is two findings;
+                // without the side they read as a duplicate.
+                let side = match finding.unknown_source.as_ref().map(|source| &source.side) {
+                    Some(super::api_delta::ApiSnapshotSide::Base) => ", base snapshot",
+                    Some(super::api_delta::ApiSnapshotSide::Target) => ", target snapshot",
+                    None => "",
+                };
                 let _ = writeln!(
                     md,
-                    "- `{}` `{}` ({confidence}) — {}",
+                    "- `{}` `{}` ({confidence}{side}) — {}",
                     finding.id,
                     finding.identity.name,
                     finding.evidence.join("; ")

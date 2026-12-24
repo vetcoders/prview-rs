@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unknown Rust API findings name their snapshot.** `BREAKING_CHANGES.md`
+  listed the same unresolved fact on the base and the target revision as two
+  identical lines. Each unknown now says whether it comes from the base or the
+  target snapshot; both stay visible and keep requiring review.
+
 - **An environment variable the base already required is not reported as
   new.** Environment requirements are read from diff hunks, so a hunk that
   only rewrote an existing line (here a log message naming the variable beside
