@@ -102,6 +102,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runtime prints beside or after them, or that cuts a document short, is still
   detected.
 
+- **A green Cargo check no longer hides an uncovered workspace member.** At a
+  workspace root that is also a package, `cargo check`, `cargo clippy` and a
+  full `cargo test` ran without a package flag, so cargo covered only the root
+  package and its dependencies: a changed member the root does not depend on
+  was never compiled, linted or tested, yet all three checks were green — and a
+  "full" test run (for example after a `Cargo.lock` change) was narrower than a
+  `-p` narrowing. These three commands now add `--workspace` whenever the
+  manifest cargo reads declares `[workspace]` (or cannot be parsed); a
+  single-package repository keeps the same commands and a change-scoped run
+  keeps only its `-p` list. `default-members` is no longer honoured by these
+  checks, so a member that does not build on the reviewing host now fails them
+  instead of being skipped. Cached Cargo check and Clippy results from the
+  narrower command are invalidated.
+
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links
   are indexed. A medium-confidence match now needs a sound link that is not
