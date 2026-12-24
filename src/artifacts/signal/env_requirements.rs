@@ -108,6 +108,53 @@ pub fn deduplicate_env_requirements(findings: &mut Vec<BreakingFinding>) {
     *findings = deduped;
 }
 
+/// Environment variables the base revision already requires, read by the same
+/// analyzer from whole base files.
+///
+/// The requirement analyzer reads diff hunks, so a hunk that only moves or
+/// re-indents an existing read — or rewrites a log line that names the
+/// variable beside a `.env` marker — looks like a new requirement. Run over the
+/// complete base contents of the changed files, the analyzer reports what the
+/// program already required before the change; a variable it finds there is
+/// not new to anyone deploying it, whichever file reads it now.
+pub fn env_requirements_required_at_base<'a>(
+    base_files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> HashSet<String> {
+    let mut required = HashSet::new();
+    for (path, content) in base_files {
+        if env_dialect_for_path(path).is_none() {
+            continue;
+        }
+        let mut patch = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            content.lines().count()
+        );
+        for line in content.lines() {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        for finding in analyze_env_requirements_in_patch(&patch, EnvScanScope::AllCodeAndScripts) {
+            if let BreakingKind::NewEnvRequirement { variable } = finding.kind {
+                required.insert(variable);
+            }
+        }
+    }
+    required
+}
+
+/// Drop `NewEnvRequirement` findings for variables the base already required
+/// (see [`env_requirements_required_at_base`]). Other findings are untouched.
+pub fn drop_env_requirements_required_at_base(
+    findings: &mut Vec<BreakingFinding>,
+    required_at_base: &HashSet<String>,
+) {
+    findings.retain(|finding| match &finding.kind {
+        BreakingKind::NewEnvRequirement { variable } => !required_at_base.contains(variable),
+        _ => true,
+    });
+}
+
 fn risk_rank(risk: &BreakingRisk) -> u8 {
     match risk {
         BreakingRisk::Low => 0,
@@ -3262,6 +3309,49 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn a_variable_the_base_already_required_is_not_new() {
+        // The base logs the variable beside a `.env` marker; the change only
+        // rewrites that log line. The hunk analyzer alone flags it.
+        let base = "pub fn load() -> bool {\n    if let Err(e) = apply(\"APP_DEV_KEY\") {\n        warn!(error = %e, \"Failed to load APP_DEV_KEY (.env b64)\");\n        return false;\n    }\n    true\n}\n";
+        let mut findings = analyze_rust_env_requirements(&[patch(
+            "src/env.rs",
+            &["        warn!(error = ?e, \"Failed to load APP_DEV_KEY (.env b64)\");"],
+        )]);
+        assert_eq!(
+            env_vars(&findings),
+            vec!["APP_DEV_KEY"],
+            "the hunk alone reads as new"
+        );
+
+        let at_base = env_requirements_required_at_base([("src/env.rs", base)]);
+        assert!(at_base.contains("APP_DEV_KEY"), "{at_base:?}");
+        drop_env_requirements_required_at_base(&mut findings, &at_base);
+        assert!(env_vars(&findings).is_empty());
+    }
+
+    #[test]
+    fn a_variable_new_to_the_base_or_newly_required_stays_reported() {
+        let mut findings = analyze_rust_env_requirements(&[patch(
+            "src/env.rs",
+            &[
+                "    let token = std::env::var(\"NEW_TOKEN\").expect(\"NEW_TOKEN must be set\");",
+                "    let other = std::env::var(\"OPT_TO_REQ\").expect(\"now required\");",
+            ],
+        )]);
+        // The base read OPT_TO_REQ only optionally, and never NEW_TOKEN.
+        let base = "pub fn f() {\n    let other = std::env::var(\"OPT_TO_REQ\").ok();\n}\n";
+        let at_base = env_requirements_required_at_base([("src/env.rs", base)]);
+        assert!(
+            at_base.is_empty(),
+            "an optional read is not a requirement: {at_base:?}"
+        );
+        drop_env_requirements_required_at_base(&mut findings, &at_base);
+        let mut vars = env_vars(&findings);
+        vars.sort();
+        assert_eq!(vars, vec!["NEW_TOKEN", "OPT_TO_REQ"]);
     }
 
     fn env_vars(findings: &[BreakingFinding]) -> Vec<String> {

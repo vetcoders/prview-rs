@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An environment variable the base already required is not reported as
+  new.** Environment requirements are read from diff hunks, so a hunk that
+  only rewrote an existing line (here a log message naming the variable beside
+  a `.env` marker) produced "New env requirement" in `BREAKING_CHANGES.md` and
+  counted toward "breaking API change detected". The changed files are now
+  also read whole at every base with the same analyzer, and a variable
+  required at all of them is dropped; a variable that is new, or that was only
+  read optionally before, is still reported.
+
 - **Smaller misleading signals.** A check's own review signal
   (`<check> returned <status>…`) is now the message of its `CHECK_FAIL` /
   `CHECK_WARN` row in `report.json` `gate.reasons` instead of a second,

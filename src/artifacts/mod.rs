@@ -73,7 +73,7 @@ use signal::{
     BreakingFinding, BreakingKind, CoverageDelta, ProvenanceConsistency, ReviewFileCategory,
     RunProvenance, classify_review_file, detect_provenance_contradictions,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 #[cfg(unix)]
 use std::fs::File;
@@ -1033,6 +1033,39 @@ fn generate_guarded(
         &patch_texts,
     ));
     signal::deduplicate_env_requirements(&mut breaking_findings);
+    // A variable is a new requirement only if no base of the review already
+    // required it: read each changed file whole at every base, and keep a
+    // variable unless all of them did.
+    if breaking_findings
+        .iter()
+        .any(|finding| matches!(finding.kind, signal::BreakingKind::NewEnvRequirement { .. }))
+    {
+        let mut required_at_every_base: Option<HashSet<String>> = None;
+        for diff in diffs {
+            let base_files: Vec<(String, String)> = diff
+                .files
+                .iter()
+                .filter(|file| file.status != crate::git::FileStatus::Added)
+                .filter_map(|file| {
+                    repo.file_at_commit(&diff.base_commit_id, &file.path)
+                        .ok()
+                        .map(|content| (file.path.clone(), content))
+                })
+                .collect();
+            let required = signal::env_requirements_required_at_base(
+                base_files
+                    .iter()
+                    .map(|(path, content)| (path.as_str(), content.as_str())),
+            );
+            required_at_every_base = Some(match required_at_every_base {
+                None => required,
+                Some(previous) => previous.intersection(&required).cloned().collect(),
+            });
+        }
+        if let Some(required) = required_at_every_base {
+            signal::drop_env_requirements_required_at_base(&mut breaking_findings, &required);
+        }
+    }
     signal::write_breaking_changes_with_api(
         &quality_dir,
         rust_breaking_view.as_ref(),
