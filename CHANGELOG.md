@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A base marker no longer hides a new environment requirement read in code.**
+  The base-revision check added in this release built its suppression set
+  with the same `.env` / `REQUIRED_ENV` marker heuristic that caused the false
+  positive, so a base comment or log line naming a variable hid a new
+  `.expect(...)` read of it. Base evidence is now split: a requirement the
+  target reads in code is dropped only if the base read it in code too; a
+  base marker can drop only a target finding that is itself just a marker.
+
 - **A Rust source is paired with the test module it declares.** A source with
   `#[cfg(test)] #[path = "engine_expiry_tests.rs"] mod expiry_tests;` was
   paired with an unrelated changed test that merely imported it, while its own
