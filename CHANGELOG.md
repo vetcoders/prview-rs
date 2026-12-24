@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still passes), and the deadline message says a rerun needs a new
   `--output-dir`.
 
+- **`prview runs --rebuild` registers only runs with a report.** A directory
+  without `report.json` — an empty allocation, a crash, an evidence writer
+  stopped before its marker — came back as a run with merge status N/A, which
+  MCP `state` reported as completed.
+
 - **Incomplete runs no longer pile up.** Evidence directories prview allocated
   under `runs/` follow the same count and size retention as published runs,
   counted among themselves and removed through the same reversible staging.

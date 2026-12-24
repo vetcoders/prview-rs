@@ -2926,7 +2926,9 @@ success-shaped surface,
 so every reader that keys on one treats it as unfinished: MCP `run_status`
 needs `SANITY.json` plus the index row, `--update` needs `RUN.json`, history and
 regression baselines read `report.json`. The one reader that used to admit any
-directory, `RunIndex::rebuild`, now skips a directory marked `INCOMPLETE.json`.
+directory, `RunIndex::rebuild`, now registers only a directory with a readable
+`report.json` — an evidence writer stopped before its marker, or an empty
+allocation, never comes back as a run — and skips one marked `INCOMPLETE.json`.
 Ctrl-C keeps the old behaviour — no evidence, exit 130: the operator is watching
 each finished check print, can press Ctrl-C again to exit at once, and the MCP
 server's quick-budget cleanup is itself a Ctrl-C.

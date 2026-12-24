@@ -649,7 +649,8 @@ and `latest` and the run index are never touched:
 Writing the evidence is bounded (20 s) and best effort: if it fails or the
 filesystem stalls, stderr says so and the run still exits 3. Every reader treats
 such a directory as what it is — `--update` never reuses it, `prview runs
---rebuild` never indexes it, the MCP `verdict` tool reports it as a run that did
+--rebuild` registers only directories that carry a `report.json`, so neither
+evidence nor a directory left without any marker comes back as a run, the MCP `verdict` tool reports it as a run that did
 not complete, and `findings` / `read_artifact` refuse it like any unfinished
 run. A Ctrl-C during the checks still leaves nothing: the operator is present,
 has watched each finished check print its own line, and may press Ctrl-C again

@@ -1369,24 +1369,12 @@ fn entry_from_disk(run_dir: &Path, id: &str, repo: &str, branch: &str) -> Option
         });
     }
 
-    // Fallback: no report.json, use minimal data from filesystem
-    let created_at = id_to_iso(id).unwrap_or_default();
-    Some(RunEntry {
-        id: id.to_string(),
-        repo: repo.to_string(),
-        branch: branch.to_string(),
-        commit: String::new(),
-        path: run_dir.to_path_buf(),
-        created_at,
-        quality_pass: false,
-        merge_status: "N/A".to_string(),
-        policy_mode: "shadow".to_string(),
-        checks_passed: 0,
-        checks_failed: 0,
-        files_changed: 0,
-        size_bytes: size,
-        has_dashboard,
-    })
+    // No readable report.json: not a published run. A directory that died
+    // before it wrote one — a crash, an evidence writer stopped by Ctrl-C or
+    // its time limit before its marker, an empty allocation — must not come
+    // back from a rebuild as a run, because every index row reads as a
+    // completed one (the MCP `state` tool says so outright).
+    None
 }
 
 /// Calculate total directory size in bytes.
@@ -3080,6 +3068,22 @@ mod tests {
         .unwrap();
 
         assert!(entry_from_disk(&run_dir, "20260305-022829-abc1234", "repo", "main").is_none());
+    }
+
+    /// A directory with no completion marker at all — an evidence writer that
+    /// died between allocating its directory and writing INCOMPLETE.json — used
+    /// to come back from a rebuild as a run with merge status N/A.
+    #[test]
+    fn a_rebuilt_index_never_registers_an_unmarked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("20260305-022829-abc1234");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(entry_from_disk(&empty, "20260305-022829-abc1234", "repo", "main").is_none());
+
+        let partial = tmp.path().join("20260305-022830-abc1234");
+        fs::create_dir_all(partial.join("20_quality")).unwrap();
+        fs::write(partial.join("20_quality/cargo.log"), "partial").unwrap();
+        assert!(entry_from_disk(&partial, "20260305-022830-abc1234", "repo", "main").is_none());
     }
 
     #[test]
