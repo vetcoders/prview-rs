@@ -302,9 +302,9 @@ pub trait Check: Send + Sync {
 Implementations:
 - `TypeScriptCheck` - `tsc --noEmit`
 - `VitestCheck` - `vitest`
-- `CargoCheck` - `cargo check`
-- `ClippyCheck` - `cargo clippy`
-- `CargoTestCheck` - `cargo test`
+- `CargoCheck` - `cargo check [--workspace]`
+- `ClippyCheck` - `cargo clippy [--workspace] -- -D warnings`
+- `CargoTestCheck` - `cargo test [--workspace] --all-targets --no-fail-fast`
 - `CargoAuditCheck` - `cargo audit`
 - `SemgrepCheck` - Semgrep JSON scan; default is diff-scoped with
   `--baseline-commit <merge-base>` when the git baseline is clean and available,
@@ -316,6 +316,28 @@ Implementations:
 - `RuffCheck` - `ruff check`
 - `MypyCheck` - `mypy`
 - `PytestCheck` - `pytest`
+
+**Cargo workspace coverage.** Without a package flag, cargo selects only the
+package in the directory it runs in — at a workspace root whose manifest also
+has a `[package]`, that is the root package alone, and `default-members` narrows
+any root the same way. A changed member the root package does not depend on was
+then never compiled, linted or tested while all three checks reported green.
+`CargoCheck`, `ClippyCheck` and a full `CargoTestCheck` therefore read the
+manifest in the directory cargo runs in (`checks::cargo::cargo_selection`) and
+add `--workspace` whenever it declares `[workspace]` or cannot be read and
+parsed. A plain package (no `[workspace]` table) keeps the unchanged command,
+and so does a configured `cargo_root` that is a member of a larger workspace:
+the operator scoped the review to it. `--workspace` selects every member
+(`exclude`d paths are not members) and deliberately ignores `default-members`,
+so a member that does not build on the host or with default features now fails
+these checks; the failure is reported as it is, and cargo check, clippy and
+cargo test are not baseline signals, so the gate does not discount it as
+pre-existing. A change-scoped test run never carries the flag — cargo lets
+`--workspace` override `-p`. The check and clippy cache keys carry the
+selection contract (`CARGO_SELECTION_KEY`), so a green cached under the
+narrower command is never replayed. `cargo fmt --check` already covers every
+member from the workspace root and `cargo audit` reads the shared
+`Cargo.lock`, so neither changed.
 
 Cargo-audit baseline comparison covers vulnerability findings and the
 informational warning families (`unmaintained`, `unsound`, `yanked`, `notice`,
@@ -774,7 +796,7 @@ advisory review caveat that never moves the verdict. See
 
 | Decision | `Cargo test` | `Vitest` |
 |---|---|---|
-| `Full { reason }`, or no decision at all | `cargo test --all-targets --no-fail-fast [<literal filter>]` — today's command, unchanged | `vitest run --maxWorkers 1 [--testNamePattern <p>]` — today's command, unchanged |
+| `Full { reason }`, or no decision at all | `cargo test [--workspace] --all-targets --no-fail-fast [<literal filter>]` — `--workspace` whenever the manifest the command reads declares `[workspace]` (see *Cargo workspace coverage*), so a full run covers every member | `vitest run --maxWorkers 1 [--testNamePattern <p>]` — today's command, unchanged |
 | `ChangeScoped`, non-empty selection | the same command plus `-p <pkg>` per selected package, inserted **before** the positional filter | `vitest related --run --maxWorkers 1 --passWithNoTests [--testNamePattern <p>] <selector inputs>`, followed by `--reporter=default --reporter=json --outputFile.json=<temp>/vitest-scope.json` |
 | `ChangeScoped`, empty selection | nothing is spawned: `Skipped` with `no tests related to the change`, and provenance whose `command` is `<no command recorded>` and whose `executed_scope` is `nothing-selected` | the same |
 

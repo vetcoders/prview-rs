@@ -496,6 +496,14 @@ config, a deletion or rename, a file under `tools/` or `fixtures/`, more than on
 diff base, a file type neither selector can see — any of these runs everything
 and says which fact widened it. A narrowing is never a guess.
 
+**A full Cargo run is the whole workspace.** When the manifest at the cargo root
+declares `[workspace]`, `Cargo check`, `Clippy` and a full `Cargo test` run with
+`--workspace`, so a changed member that the root package does not depend on is
+compiled, linted and tested — not skipped behind a green row. `default-members`
+is ignored on purpose: a member that does not build on the reviewing host fails
+these checks and is reported as a failure. A single-package repository keeps the
+same commands; a narrowed run uses only its `-p` list.
+
 **Blind spots, stated rather than hidden.** Vitest selects by the STATIC import
 graph: dynamic imports with computed paths, files read through `fs`, templates,
 JSON assets and env-driven branches are invisible to it. Cargo selects by package
