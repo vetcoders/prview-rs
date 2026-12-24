@@ -83,7 +83,15 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// it (a process or loader call in the statement, through a variable, or
 /// through a helper defined in the test; a shell command word or interpreter
 /// argument), otherwise `Low`. `rust-mod-v11` runs are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/run-evidence-v12";
+///
+/// `script-argv-v13`: narrows `run-evidence-v12`. A script path runs only in
+/// command position (first argv item, the script after an interpreter, the
+/// first argument of a runner call or a test helper); a variable carrying it
+/// counts only in its own function, or anywhere for a module or class
+/// constant. Runners imported from `subprocess`/`os`/`runpy`, annotated
+/// assignments and shell `run`/`env`/`timeout`/`uv run` prefixes are read.
+/// `run-evidence-v12` runs are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/script-argv-v13";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -978,12 +986,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn run_evidence_v12_rejects_v11_and_older_history() {
+    fn script_argv_v13_rejects_v12_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/run-evidence-v12"
+            "source_test_change_match/script-argv-v13"
         );
         for prior in [
+            "source_test_change_match/run-evidence-v12",
             "source_test_change_match/rust-mod-v11",
             "source_test_change_match/script-path-v10",
             "source_test_change_match/ts-import-v9",

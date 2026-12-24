@@ -4499,7 +4499,7 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/run-evidence-v12` definition extends `script-path-v10`
+`source_test_change_match/script-argv-v13` definition extends `script-path-v10`
 with Rust declared test modules: a changed Rust source is paired at `High` with
 a changed test file it declares as one of its own out-of-line modules — `mod
 name;` or `#[path = "file.rs"] mod name;` at the file's top level (not inside an
@@ -4513,7 +4513,15 @@ in the test must start a process or load a module (`subprocess`, `os.system`,
 `exec*`, `spec_from_file_location`, `run_path`, …); in a shell test the path
 must be the command word or the script handed to an interpreter. A path the
 test only names or checks (`assert … in listed`, `.exists()`, `[ -x … ]`) is
-`Low`. A test that reaches a sibling module only through `use super::*` is not
+`Low`. Only command position counts — the first argv item, the script after
+an interpreter, the first argument of a runner call or test helper — so
+`subprocess.run(["git", "add", path])` does not run the script; a variable
+counts only in the function that assigns it, or anywhere for a module- or
+class-level constant. Runners imported from `subprocess`/`os`/`runpy`,
+annotated assignments and the shell prefixes `run` (bats), `env`, `timeout`,
+`exec` and `uv run` are read. Not followed, so those pairs stay `Low`: a
+pytest fixture or parametrize argument that carries the path, and a path
+passed through more than one helper parameter. A test that reaches a sibling module only through `use super::*` is not
 paired this way. The `script-path-v10` definition extends `ts-import-v9`
 with script pairing through explicit paths: a changed Python or shell script is
 paired with a changed Python or shell test whose code (not a comment or

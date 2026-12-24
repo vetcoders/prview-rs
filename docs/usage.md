@@ -1691,13 +1691,14 @@ indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers
 without a declaring manifest, and `exports` subpath maps (not read) stay
 heuristic. In every language, a same-module stem match wins over an earlier
 cross-module one. This definition uses
-fingerprint `source_test_change_match/run-evidence-v12`, which also pairs a
+fingerprint `source_test_change_match/script-argv-v13`, which also pairs a
 changed Python or shell script with a changed Python or shell test that spells
 out its path in code (`Medium` only when the test runs or loads it), and a
 changed Rust source with a changed test module it declares (see
-`docs/architecture.md`); previous v2–v11 (`selftest-v6`, `rust-hunk-v6`,
+`docs/architecture.md`); previous v2–v12 (`selftest-v6`, `rust-hunk-v6`,
 `rust-hunk-v7`, `pwsh-test-v8`, `ts-import-v9`, `script-path-v10`,
-`rust-mod-v11`) metrics retain provenance and are not compared to v12.
+`rust-mod-v11`, `run-evidence-v12`) metrics retain provenance and are not
+compared to v13.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

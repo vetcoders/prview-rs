@@ -25,6 +25,13 @@
 //!   "event-router.py"` inside `spec_from_file_location`).
 //! - Any other path that resolves to the script is `Low`.
 //!
+//! Where a variable carries the path, it counts where it is used in the same
+//! function, or anywhere for a module- or class-level constant; only the
+//! command position counts (`subprocess.run(["git", "add", path])` runs git).
+//! Not followed, so those pairs stay `Low`: a pytest fixture or parametrize
+//! argument that carries the path, and a variable passed through more than one
+//! helper parameter.
+//!
 //! A string that is merely equal to a file name, with no path join at all, is
 //! no evidence: tests assert on file names in output all the time.
 
@@ -66,8 +73,14 @@ const PYTHON_RUNNERS: &[&str] = &[
 ];
 /// Shell words that run the script given to them.
 const SHELL_INTERPRETERS: &[&str] = &[
-    "bash", "sh", "zsh", "dash", "ksh", "python", "python3", "python2", "source", ".", "exec",
-    "node", "perl", "ruby", "uv", "run",
+    "bash", "sh", "zsh", "dash", "ksh", "python", "python3", "python2", "source", ".", "node",
+    "perl", "ruby",
+];
+/// Words that run the command after them: bats `run`, `env`, `timeout` (after
+/// its duration), `exec`, `uv run`, …. The command position moves on to the
+/// next word.
+const SHELL_PREFIXES: &[&str] = &[
+    "run", "env", "timeout", "command", "time", "nice", "nohup", "exec", "uv",
 ];
 
 fn extension(path: &str) -> Option<String> {
@@ -192,8 +205,15 @@ enum Token {
 /// dropped, and triple-quoted strings (docstrings, embedded text) are dropped
 /// too — a path written there is prose, not something the test runs.
 fn python_tokens(source: &str) -> Vec<Token> {
+    python_tokens_with_lines(source).0
+}
+
+/// Tokens and, for each, the 0-based source line it starts on.
+fn python_tokens_with_lines(source: &str) -> (Vec<Token>, Vec<usize>) {
     let chars: Vec<char> = source.chars().collect();
     let mut tokens = Vec::new();
+    let mut lines = Vec::new();
+    let mut line = 0usize;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -205,6 +225,8 @@ fn python_tokens(source: &str) -> Vec<Token> {
         }
         if c == '\n' {
             tokens.push(Token::Newline);
+            lines.push(line);
+            line += 1;
             i += 1;
             continue;
         }
@@ -237,7 +259,13 @@ fn python_tokens(source: &str) -> Vec<Token> {
             if triple {
                 let mut j = prefix_end + 3;
                 while j < chars.len() {
+                    if chars[j] == '\n' {
+                        line += 1;
+                    }
                     if chars[j] == '\\' {
+                        if chars.get(j + 1) == Some(&'\n') {
+                            line += 1;
+                        }
                         j += 2;
                         continue;
                     }
@@ -282,6 +310,7 @@ fn python_tokens(source: &str) -> Vec<Token> {
             } else {
                 Some(text)
             }));
+            lines.push(line);
             continue;
         }
         if is_ident_char(Some(c)) {
@@ -290,13 +319,15 @@ fn python_tokens(source: &str) -> Vec<Token> {
                 j += 1;
             }
             tokens.push(Token::Ident(chars[i..j].iter().collect()));
+            lines.push(line);
             i = j;
             continue;
         }
         tokens.push(Token::Punct(c));
+        lines.push(line);
         i += 1;
     }
-    tokens
+    (tokens, lines)
 }
 
 fn is_ident_char(c: Option<char>) -> bool {
@@ -363,28 +394,214 @@ fn python_runner_helpers(source: &str) -> Vec<String> {
     helpers
 }
 
-fn python_path_literals(source: &str) -> Vec<PathLiteral> {
-    let tokens = python_tokens(source);
-    let helpers = python_runner_helpers(source);
-    let runs = |range: &[Token]| {
-        range.iter().any(|token| {
-            matches!(token, Token::Ident(name)
-                if PYTHON_RUNNERS.contains(&name.as_str()) || helpers.contains(name))
-        })
+/// Names a test imports from a process or loader module, so a bare call to
+/// them runs something: `from subprocess import run` makes `run(...)` a runner.
+fn python_imported_runners(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in source.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("from ") else {
+            continue;
+        };
+        let Some((module, imported)) = rest.split_once(" import ") else {
+            continue;
+        };
+        let module = module.trim();
+        if !matches!(
+            module,
+            "subprocess" | "os" | "runpy" | "importlib.util" | "asyncio"
+        ) {
+            continue;
+        }
+        for item in imported.trim_matches(['(', ')', ' ']).split(',') {
+            let mut parts = item.split_whitespace();
+            let Some(name) = parts.next() else { continue };
+            let bound = match (parts.next(), parts.next()) {
+                (Some("as"), Some(alias)) => alias,
+                _ => name,
+            };
+            // Everything `subprocess` exports runs a process; from the other
+            // modules only the names already known to run or load count.
+            if module == "subprocess" || PYTHON_RUNNERS.contains(&name) {
+                names.push(bound.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// For each source line, the line of the function it belongs to; `None` at
+/// module or class level, where an assignment is a constant shared by tests.
+fn python_function_of_lines(source: &str) -> Vec<Option<usize>> {
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut of_line = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            of_line.push(stack.last().map(|&(_, def)| def));
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        while stack
+            .last()
+            .is_some_and(|&(def_indent, _)| def_indent >= indent)
+        {
+            stack.pop();
+        }
+        of_line.push(stack.last().map(|&(_, def)| def));
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+            stack.push((indent, idx));
+        }
+    }
+    of_line
+}
+
+/// Programs that run the script handed to them as their first argument.
+const PYTHON_INTERPRETER_WORDS: &[&str] = &["bash", "sh", "zsh", "python", "python3", "python2"];
+/// Calls that only convert a path; the argument stays where the call stands.
+const PATH_WRAPPERS: &[&str] = &["str", "Path", "PurePath", "fspath", "abspath", "realpath"];
+
+/// Whether the token at `k` is what a runner call executes: the first item of
+/// an argv list, the script after an interpreter in that list, the first
+/// argument of a runner call, or any argument of a by-path module loader.
+/// `subprocess.run(["git", "add", "scripts/deploy.sh"])` runs git, not the
+/// script.
+fn in_command_position(
+    tokens: &[Token],
+    statement_start: usize,
+    mut k: usize,
+    is_runner: &dyn Fn(&str) -> bool,
+) -> bool {
+    loop {
+        let mut depth = 0usize;
+        let mut commas = 0usize;
+        let mut opener = None;
+        for idx in (statement_start..k).rev() {
+            match &tokens[idx] {
+                Token::Punct(')' | ']' | '}') => depth += 1,
+                Token::Punct(c @ ('(' | '[' | '{')) => {
+                    if depth == 0 {
+                        opener = Some((idx, *c));
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Token::Punct(',') if depth == 0 => commas += 1,
+                _ => {}
+            }
+        }
+        let Some((open, kind)) = opener else {
+            return false;
+        };
+        let callee = match open.checked_sub(1).map(|p| &tokens[p]) {
+            Some(Token::Ident(name)) if kind == '(' => Some(name.as_str()),
+            _ => None,
+        };
+        match (kind, callee) {
+            ('(', Some(name)) if PATH_WRAPPERS.contains(&name) => {
+                // `str(HOOK)` stands where the call stands.
+                k = open - 1;
+            }
+            ('(', Some(name)) if PATH_LOADERS.contains(&name) => return true,
+            ('(', Some(name)) if is_runner(name) => return commas == 0,
+            ('[', _) => {
+                if commas == 0 {
+                    return true;
+                }
+                if commas != 1 {
+                    return false;
+                }
+                // `["bash", script]`, `[sys.executable, script]`.
+                let first: Vec<&Token> = tokens[open + 1..k]
+                    .iter()
+                    .take_while(|token| !matches!(token, Token::Punct(',')))
+                    .collect();
+                return first.iter().any(|token| match token {
+                    Token::Str(Some(text)) => {
+                        let program = text.rsplit('/').next().unwrap_or(text);
+                        PYTHON_INTERPRETER_WORDS.contains(&program)
+                    }
+                    Token::Ident(name) => name == "executable",
+                    _ => false,
+                });
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// `NAME = …` or `NAME: annotation = …` at the start of a statement.
+fn assigned_name(statement: &[Token]) -> Option<&str> {
+    let Some(Token::Ident(name)) = statement.first() else {
+        return None;
     };
-    // Statements (token ranges) that run something, for variable uses.
+    match statement.get(1) {
+        Some(Token::Punct('=')) if statement.get(2) != Some(&Token::Punct('=')) => Some(name),
+        Some(Token::Punct(':')) => {
+            let mut depth = 0i32;
+            for (idx, token) in statement.iter().enumerate().skip(2) {
+                match token {
+                    Token::Punct('(' | '[' | '{') => depth += 1,
+                    Token::Punct(')' | ']' | '}') => depth -= 1,
+                    Token::Punct('=')
+                        if depth == 0
+                            && statement.get(idx + 1) != Some(&Token::Punct('='))
+                            && !matches!(
+                                statement.get(idx - 1),
+                                Some(Token::Punct('!' | '<' | '>' | '='))
+                            ) =>
+                    {
+                        return Some(name);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn python_path_literals(source: &str) -> Vec<PathLiteral> {
+    let (tokens, token_lines) = python_tokens_with_lines(source);
+    let helpers = python_runner_helpers(source);
+    let imported = python_imported_runners(source);
+    let function_of_line = python_function_of_lines(source);
+    let scope_of = |token: usize| -> Option<usize> {
+        token_lines
+            .get(token)
+            .and_then(|line| function_of_line.get(*line).copied().flatten())
+    };
+    let is_runner = |name: &str| {
+        PYTHON_RUNNERS.contains(&name)
+            || helpers.iter().any(|helper| helper == name)
+            || imported.iter().any(|bound| bound == name)
+    };
+    let runs = |range: &[Token]| {
+        range
+            .iter()
+            .any(|token| matches!(token, Token::Ident(name) if is_runner(name)))
+    };
     let mut statements: Vec<(usize, usize)> = Vec::new();
     let mut start = 0;
     while start < tokens.len() {
         let end = statement_end(&tokens, start);
-        statements.push((start, end));
+        statements.push((start, end.min(tokens.len())));
         start = end + 1;
     }
-    let running_statements: Vec<&[Token]> = statements
-        .iter()
-        .map(|&(from, to)| &tokens[from..to.min(tokens.len())])
-        .filter(|range| runs(range))
-        .collect();
+    // A variable runs where a running statement in the same function (or
+    // anywhere, for a module- or class-level constant) puts it in command
+    // position.
+    let variable_runs = |name: &str, scope: Option<usize>| {
+        statements.iter().any(|&(from, to)| {
+            runs(&tokens[from..to])
+                && (from..to).any(|idx| {
+                    matches!(&tokens[idx], Token::Ident(used) if used == name)
+                        && (scope.is_none() || scope_of(idx) == scope)
+                        && in_command_position(&tokens, from, idx, &is_runner)
+                })
+        })
+    };
     let mut literals = Vec::new();
     // Callee of each open parenthesis, so arguments of `os.path.join(…)` can
     // be chained like `/` joins.
@@ -438,22 +655,10 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
                             matches!(token, Token::Ident(name) if PATH_LOADERS.contains(&name.as_str()))
                         });
                         // `NAME = <path>`: the path runs where NAME is used to run.
-                        let assigned = match statement {
-                            [Token::Ident(name), Token::Punct('='), next, ..]
-                                if *next != Token::Punct('=') =>
-                            {
-                                Some(name)
-                            }
-                            _ => None,
-                        };
-                        let run = runs(statement)
-                            || assigned.is_some_and(|name| {
-                                running_statements.iter().any(|range| {
-                                    range.iter().any(
-                                        |token| matches!(token, Token::Ident(used) if used == name),
-                                    )
-                                })
-                            });
+                        let run = (runs(statement)
+                            && in_command_position(&tokens, statement_start, i, &is_runner))
+                            || assigned_name(statement)
+                                .is_some_and(|name| variable_runs(name, scope_of(i)));
                         literals.push(PathLiteral {
                             path,
                             has_dir,
@@ -515,11 +720,13 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
         // to its first non-flag argument.
         let mut command_seen = false;
         let mut interpreter = false;
+        let mut skip_duration = false;
         while !rest.is_empty() {
             rest = rest.trim_start_matches([' ', '\t']);
             if rest.starts_with([';', '&', '|', '(', ')']) {
                 command_seen = false;
                 interpreter = false;
+                skip_duration = false;
             }
             rest = rest.trim_start_matches([' ', '\t', ';', '&', '|', '(', ')', '<', '>']);
             if rest.is_empty() || rest.starts_with('#') {
@@ -537,11 +744,21 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                 Some((name, value)) => (value.as_str(), Some(name.clone())),
                 None => (word.as_str(), None),
             };
-            let run_position = assignment.is_none() && (!command_seen || interpreter);
+            // `timeout 10 bash x.sh`: the duration is not the command.
+            if skip_duration {
+                skip_duration = false;
+                if value.starts_with(|c: char| c.is_ascii_digit()) {
+                    continue;
+                }
+            }
+            let prefix = !command_seen && assignment.is_none() && SHELL_PREFIXES.contains(&value);
+            let run_position = assignment.is_none() && !prefix && (!command_seen || interpreter);
             if run_position && let Some(name) = shell_variable_use(value) {
                 run_variables.push(name.to_string());
             }
-            if assignment.is_none() {
+            if prefix {
+                skip_duration = value == "timeout";
+            } else if assignment.is_none() {
                 if command_seen {
                     interpreter = false;
                 } else {
@@ -721,6 +938,101 @@ mod tests {
                 "DEPLOY=\"$ROOT/scripts/deploy.sh\"\nbash \"$DEPLOY\" --dry-run\n"
             ),
             Some(CoverageMatchTier::Medium)
+        );
+    }
+
+    #[test]
+    fn a_variable_runs_only_in_its_own_function_or_as_a_constant() {
+        // test_b runs its own `script`; test_a only asserts on the path.
+        let test = "import subprocess\n\ndef test_a():\n    script = ROOT / \"scripts\" / \"deploy.sh\"\n    assert script.exists()\n\ndef test_b():\n    script = make_script()\n    subprocess.run([script], check=True)\n";
+        assert_eq!(
+            pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+            Some(CoverageMatchTier::Low)
+        );
+        // The same path as a module constant, run in a test: Medium.
+        let constant = "import subprocess\nSCRIPT = ROOT / \"scripts\" / \"deploy.sh\"\n\ndef test_b():\n    subprocess.run([SCRIPT], check=True)\n";
+        assert_eq!(
+            pair("scripts/deploy.sh", "tests/test_deploy.py", constant),
+            Some(CoverageMatchTier::Medium)
+        );
+        // Assigned and run inside the same function: Medium.
+        let local = "import subprocess\n\ndef test_a():\n    script = ROOT / \"scripts\" / \"deploy.sh\"\n    subprocess.run([\"bash\", str(script)], check=True)\n";
+        assert_eq!(
+            pair("scripts/deploy.sh", "tests/test_deploy.py", local),
+            Some(CoverageMatchTier::Medium)
+        );
+    }
+
+    #[test]
+    fn a_path_handed_to_another_program_is_not_run() {
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/test_deploy.py",
+                "subprocess.run([\"git\", \"add\", \"scripts/deploy.sh\"], check=True)\n"
+            ),
+            Some(CoverageMatchTier::Low)
+        );
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/test_deploy.py",
+                "subprocess.run([\"bash\", \"scripts/deploy.sh\"], check=True)\n"
+            ),
+            Some(CoverageMatchTier::Medium)
+        );
+        assert_eq!(
+            pair(
+                "scripts/deploy.py",
+                "tests/test_deploy.py",
+                "subprocess.run([sys.executable, \"scripts/deploy.py\"], check=True)\n"
+            ),
+            Some(CoverageMatchTier::Medium)
+        );
+    }
+
+    #[test]
+    fn imported_runners_and_annotated_constants_count() {
+        let imported = "from subprocess import run\nHOOK = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_hook():\n    run([str(HOOK)], check=True)\n";
+        assert_eq!(
+            pair("hooks/notify.sh", "tests/test_hooks.py", imported),
+            Some(CoverageMatchTier::Medium)
+        );
+        let annotated = "import subprocess\nfrom pathlib import Path\nHOOK: Path = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_hook():\n    subprocess.run([HOOK], check=True)\n";
+        assert_eq!(
+            pair("hooks/notify.sh", "tests/test_hooks.py", annotated),
+            Some(CoverageMatchTier::Medium)
+        );
+        // Documented limit: a pytest fixture or parametrize argument that
+        // carries the path is not followed, so the pair stays Low.
+        let fixture = "import subprocess, pytest\n\n@pytest.fixture\ndef hook():\n    return ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_hook(hook):\n    subprocess.run([hook], check=True)\n";
+        assert_eq!(
+            pair("hooks/notify.sh", "tests/test_hooks.py", fixture),
+            Some(CoverageMatchTier::Low)
+        );
+    }
+
+    #[test]
+    fn shell_prefixes_keep_the_command_position() {
+        for line in [
+            "run bash \"$ROOT/scripts/deploy.sh\"\n",
+            "env MODE=dry \"$ROOT/scripts/deploy.sh\"\n",
+            "timeout 10 \"$ROOT/scripts/deploy.sh\" --check\n",
+            "uv run \"$ROOT/scripts/deploy.sh\"\n",
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/deploy.bats", line),
+                Some(CoverageMatchTier::Medium),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/deploy.bats",
+                "run git add \"$ROOT/scripts/deploy.sh\"\n"
+            ),
+            Some(CoverageMatchTier::Low)
         );
     }
 

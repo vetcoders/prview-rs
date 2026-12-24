@@ -13,6 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A script path is run only in command position, within its own test.** A
+  variable was matched by bare name across the file, so one test running its
+  own `script` made another test's asserted `script` path a `Medium` pair, and
+  `subprocess.run(["git", "add", "scripts/deploy.sh"])` counted as running the
+  script. A path now runs only as the command (first argv item, the script
+  after an interpreter, the first argument of a runner call or test helper),
+  and a variable counts only in its own function or as a module/class
+  constant. Real runners that were `Low` are read: `from subprocess import
+  run`, annotated assignments, and the shell prefixes `run` (bats), `env`,
+  `timeout`, `exec` and `uv run`. A path carried by a pytest fixture or
+  parametrize argument stays `Low` (documented). The coverage metric
+  fingerprint moves to `source_test_change_match/script-argv-v13`.
+
 - **mypy declared only for another tool no longer turns a missing mypy into
   an error.** mypy listed only in pre-commit, tox, a Poetry or Hatch
   environment, another dependency group, an optional extra or a requirements
