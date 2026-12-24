@@ -20,19 +20,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   NodeNext `.js`→`.ts`, directory `index.*`) or 1-hop barrel resolving to the
   source, a path alias (`@/`, `~/`, `#`, `$`, `@name/`) naming it inside the
   test's own package, or a package import whose name equals the source
-  package's real `package.json` `name`. Package boundaries are the nearest
+  package's real `package.json` `name` (its `index`, `src/index`, `main`,
+  `module` or `source` entry, an explicit entry extension kept, or a module its
+  entry barrel re-exports). Every route, direct, barrel, package, package
+  barrel and indirect, applies the same checks to each hop: mocks (also a
+  barrel mocking the source under another specifier), extensions, package
+  boundaries and external classification. Package boundaries are the nearest
   `package.json` with a non-empty `name`, read at the reviewed revision;
   nameless or malformed manifests only contribute declared dependencies.
   Because `tsconfig.json` `paths` are not read, an alias into another package
   or shadowed by a same-path module in the test's own directories becomes a
-  weak match rather than none, and an import that cannot be resolved but
-  whose last segment names the source is a weak match too; only Node.js
-  built-ins and declared non-local dependencies are excluded as external. Type-only
+  weak match rather than none, and a non-relative import that cannot be
+  resolved but whose last segment names the source is a weak match too
+  (relative imports never give this hint). Node.js built-ins and declared
+  non-local dependencies are excluded as external, except a registry
+  dependency named like the source's own package whose range the local
+  version satisfies or that cannot be read: a workspace may link it, so it is
+  a weak match. Type-only
   imports and imports inside comments or strings no longer count. A weak
   filename match is dropped only when the test fully mocks the source by
-  relative path or imports a different existing module with the same name;
-  helpers, assets and packages, and the page objects of Playwright or Cypress
-  specs, keep it. Vitest partial mocks (a factory that calls its
+  relative path or imports a different existing module with the same name,
+  including a same-named helper; differently named helpers, assets and
+  packages keep it, and so do same-named page objects and helpers of
+  Playwright or Cypress specs. Vitest partial mocks (a factory that calls its
   `importOriginal` parameter or passes it on, ignoring shadowing local
   bindings, or `{ spy: true }`) count as loading the original module, each
   same-named test is tried before a weak match is dropped, an existing file

@@ -1523,7 +1523,10 @@ with a non-empty `name`), or package import matched by the real
 `package.json` name; aliases blocked by another package or a same-subpath
 module in the test's directories, and unresolved non-relative specifiers ending
 in the source's module name, give `Low` unless proven external (Node.js
-built-in or declared dependency); `Low` filename pairs vetoed only by a
+built-in or declared dependency; a registry dependency named like the source's
+own package whose range admits the local version gives `Low`), with mocks,
+extensions, package boundaries and external classification applied to every
+hop of every route; `Low` filename pairs vetoed only by a
 relative full mock of the source or an import of a different existing
 same-named module, not by a page object or helper of a Playwright or Cypress
 spec; Vitest `importOriginal` calls or hand-offs and `{ spy: true }` as partial
