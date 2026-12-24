@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Failed-test counting no longer reads a replayed nested run or misses an
+  unlisted target.** A clean `failures:` list inside a test's captured output
+  (a nested libtest run the test replays) was taken as the binary's own and
+  counted names that never ran in this run; a list is now this binary's only
+  if it names tests the binary reported failing. A target cargo reports as
+  failed (`error: test failed, to rerun pass ...`, `doctest failed`) that
+  printed no libtest block — a `harness = false` target, or one stopped before
+  its tests ran — now makes the count "at least" and is named in the hint.
+
 - **A base marker no longer hides a new environment requirement read in code.**
   The base-revision check added in this release built its suppression set
   with the same `.env` / `REQUIRED_ENV` marker heuristic that caused the false
