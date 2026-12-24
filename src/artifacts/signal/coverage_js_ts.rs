@@ -2233,9 +2233,16 @@ impl JsTsTestIndex {
         read_file: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
         for spec in &refs.actual_imports {
-            if self.spec_names_file(importer, spec, file, read_file)
-                || (!is_relative_js_ts_specifier(spec)
-                    && js_ts_specifier_matches_target(importer, spec, file))
+            if self.spec_names_file(importer, spec, file, read_file) {
+                return true;
+            }
+            // The alias fallback gets the external classification every
+            // import gets first: `vi.importActual("fs/promises")` loads
+            // Node's module, never a local `fs/promises.ts`.
+            if !is_relative_js_ts_specifier(spec)
+                && self.dependency_status(importer, spec, file, read_file)
+                    != JsTsDependency::External
+                && js_ts_specifier_matches_target(importer, spec, file)
             {
                 return true;
             }

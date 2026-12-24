@@ -7257,4 +7257,62 @@ export function View() {
             );
         }
     }
+
+    #[test]
+    fn ts_pairing_regression_external_import_actual_never_unmocks_a_local_file() {
+        let test = "tests/fs.test.ts";
+        let src_body = "export async function readFile(p: string) { return p; }\n";
+        for (src, import, manifest, actual, expected) in [
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "fs/promises",
+                None,
+            ),
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "node:fs/promises",
+                None,
+            ),
+            (
+                "src/lodash/debounce.ts",
+                "../src/lodash/debounce",
+                Some("{ \"name\": \"app\", \"dependencies\": { \"lodash\": \"^4.17.0\" } }\n"),
+                "lodash/debounce",
+                None,
+            ),
+            // Controls: a path alias, and the relative path itself, keep it.
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "@/fs/promises",
+                Some(CoverageMatchTier::Medium),
+            ),
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "../src/fs/promises",
+                Some(CoverageMatchTier::Medium),
+            ),
+        ] {
+            let body = format!(
+                "import {{ vi, test, expect }} from \"vitest\";\nimport {{ readFile }} from \"{import}\";\nvi.mock(\"{import}\");\nawait vi.importActual(\"{actual}\");\ntest('t', async () => {{ expect(await readFile('a')).toBe('a'); }});\n"
+            );
+            let mut files = vec![(src, src_body), (test, body.as_str())];
+            if let Some(manifest) = manifest {
+                files.push(("package.json", manifest));
+            }
+            let signal = js_ts_pairing_signal(&files, &[src, test]);
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(signal.covered_files, expected, "importActual {actual}");
+        }
+    }
 }
