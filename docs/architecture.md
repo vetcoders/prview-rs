@@ -1649,7 +1649,8 @@ place. The error path now reconstructs the directory the check was about to read
 without materialising anything: the run-wide shared snapshot is already on disk,
 and only an ambient local review reads the repo root. Two
 absences stay absences rather than being filled: `command` is an explicit
-`<no command recorded>`, and an off-`HEAD` check with no shared snapshot keeps a
+`<no command recorded>` (except after a timeout, whose error carries the
+command line that was stopped and the limit it hit), and an off-`HEAD` check with no shared snapshot keeps a
 `None` provenance, because its own worktree is gone by then and naming the local
 checkout would name the one tree it was *not* reading.
 

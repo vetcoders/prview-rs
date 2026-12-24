@@ -943,7 +943,10 @@ fn describe_policy_advisory(eval: &crate::policy::engine::CheckEvaluation) -> St
     }
 
     match eval.execution_state {
-        CheckExecutionState::Executed => format!("{} returned {}", eval.name, eval.raw_status),
+        CheckExecutionState::Executed => match &eval.reason {
+            Some(reason) => format!("{} returned {}: {reason}", eval.name, eval.raw_status),
+            None => format!("{} returned {}", eval.name, eval.raw_status),
+        },
         CheckExecutionState::Skipped => format!("{} was skipped", eval.name),
         CheckExecutionState::Unavailable => format!("{} was unavailable for this run", eval.name),
         CheckExecutionState::Unknown => format!("{} needs manual review", eval.name),

@@ -1662,17 +1662,22 @@ fn errored_check_scan_dir(name: &str, config: &Config) -> Option<std::path::Path
 /// A timeout or a crash produces exactly the rows a reviewer most needs to place
 /// — "which tree produced this error" — and those were the rows the manifest
 /// left entirely null.
+///
+/// `command` is the command line when the error itself carries it — a
+/// [`CommandTimedOut`] knows exactly what was running when it was stopped.
+/// Any other error keeps the explicit [`NO_COMMAND_RECORDED`].
 fn errored_check_provenance(
     name: &str,
     config: &Config,
     cache_key: Option<String>,
     output: &str,
     started_at: String,
+    command: Option<&str>,
 ) -> Option<CheckProvenance> {
     let scan_dir = errored_check_scan_dir(name, config)?;
     Some(
         CheckProvenance {
-            command: NO_COMMAND_RECORDED.to_string(),
+            command: command.unwrap_or(NO_COMMAND_RECORDED).to_string(),
             tool_version: None,
             cwd: scan_dir.display().to_string(),
             exit_code: None,
@@ -1827,6 +1832,33 @@ async fn execute_live_check(
             result
         }
         Err(e) => {
+            // A timeout is a run with no result: say so, with the command that
+            // was stopped and the limit it hit. It stays an Error — never a
+            // pass, never a skip — so the verdict is exactly as strict as for
+            // any other check that could not finish.
+            if let Some(timeout) = e.downcast_ref::<CommandTimedOut>() {
+                let mut output = timed_out_output(timeout);
+                let top = e.to_string();
+                if top != timeout.to_string() {
+                    output.push_str(&format!("; {top}"));
+                }
+                let provenance = errored_check_provenance(
+                    &name,
+                    config,
+                    cache_key,
+                    &output,
+                    started_at,
+                    Some(&timeout.command),
+                );
+                return CheckResult {
+                    name,
+                    status: CheckStatus::Error,
+                    duration: start.elapsed(),
+                    output,
+                    cached: false,
+                    provenance,
+                };
+            }
             let msg = e.to_string();
             // A missing/unlaunchable tool is a setup gap, not a quality failure,
             // so downgrade to Skipped to avoid poisoning the gate. EXCEPTION:
@@ -1838,7 +1870,8 @@ async fn execute_live_check(
             } else {
                 CheckStatus::Error
             };
-            let provenance = errored_check_provenance(&name, config, cache_key, &msg, started_at);
+            let provenance =
+                errored_check_provenance(&name, config, cache_key, &msg, started_at, None);
             CheckResult {
                 name,
                 status,
@@ -2409,14 +2442,75 @@ impl ProvenanceBuilder<'_> {
 /// truth instead of coupling to free text that a reword could silently break.
 const TIMEOUT_MARKER: &str = "timed out after";
 
-/// Build the error for a command that exceeded its timeout.
+/// Build the error for a command that exceeded its timeout. Production
+/// timeouts are a [`CommandTimedOut`] carrying the full command line; this is
+/// the same message for tests that only know the program.
+#[cfg(test)]
 fn timeout_error(cmd: &str, timeout_secs: u64) -> anyhow::Error {
-    anyhow::anyhow!("{} {} {}s", cmd, TIMEOUT_MARKER, timeout_secs)
+    anyhow::Error::new(CommandTimedOut {
+        program: cmd.to_string(),
+        command: cmd.to_string(),
+        timeout_secs,
+    })
 }
 
 /// Whether an error is a command timeout produced by [`timeout_error`].
 pub fn is_timeout_error(err: &anyhow::Error) -> bool {
     err.to_string().contains(TIMEOUT_MARKER)
+}
+
+/// A check command stopped at its time limit.
+///
+/// Typed so the error path can still name the command that was running and
+/// the limit it hit: a timeout is a run that produced no result, and a row
+/// reading `<no command recorded>` with no exit code looked like a check that
+/// never started.
+#[derive(Debug)]
+pub struct CommandTimedOut {
+    /// The program, as in [`timeout_error`]'s message.
+    pub program: String,
+    /// The full command line, rendered like [`ProvenanceBuilder`] renders it.
+    pub command: String,
+    pub timeout_secs: u64,
+}
+
+impl std::fmt::Display for CommandTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} {}s",
+            self.program, TIMEOUT_MARKER, self.timeout_secs
+        )
+    }
+}
+
+impl std::error::Error for CommandTimedOut {}
+
+/// The words a timed-out check's output starts with, after the limit.
+const NO_RESULT: &str = "no result";
+
+/// The output recorded for a check whose command hit its time limit.
+fn timed_out_output(timeout: &CommandTimedOut) -> String {
+    format!(
+        "{TIMEOUT_MARKER} {}s, {NO_RESULT}: `{}`",
+        timeout.timeout_secs, timeout.command
+    )
+}
+
+/// The time limit a check hit, when its command timed out and it has no
+/// result. Read from the output [`execute_live_check`] records, so every
+/// consumer (policy reason, root cause, result.json) agrees on one fact.
+pub fn timed_out_limit_secs(result: &CheckResult) -> Option<u64> {
+    if result.status != CheckStatus::Error {
+        return None;
+    }
+    let rest = result
+        .output
+        .strip_prefix(TIMEOUT_MARKER)?
+        .strip_prefix(' ')?;
+    let (secs, tail) = rest.split_once("s, ")?;
+    tail.starts_with(NO_RESULT).then_some(())?;
+    secs.parse().ok()
 }
 
 /// Helper to run a command with timeout
@@ -2481,8 +2575,21 @@ pub async fn run_command_with_timeout_and_env(
 async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -> Result<Output> {
     // Shared rails (stdin-null, kill_on_drop, own process group) + concurrent
     // output drain + group-SIGKILL on timeout live in crate::proc.
+    let command_line = std::iter::once(cmd.to_string())
+        .chain(
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
     crate::proc::run_capture_with_timeout(command, Duration::from_secs(timeout_secs), cmd, || {
-        timeout_error(cmd, timeout_secs)
+        anyhow::Error::new(CommandTimedOut {
+            program: cmd.to_string(),
+            command: command_line,
+            timeout_secs,
+        })
     })
     .await
 }
@@ -4722,6 +4829,7 @@ test result: ok. 2 passed; 0 failed
                 None,
                 launcher_error,
                 chrono::Local::now().to_rfc3339(),
+                None,
             ),
         };
         let pre_spawn_key = TaskKey::new(
@@ -7264,6 +7372,61 @@ fi
         assert_eq!(
             prov.command, NO_COMMAND_RECORDED,
             "the absence of a command must be stated, not invented",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_check_records_its_command_and_limit_and_no_result() {
+        use async_trait::async_trait;
+
+        struct SlowCheck(std::path::PathBuf);
+
+        #[async_trait]
+        impl Check for SlowCheck {
+            fn name(&self) -> &str {
+                "Ruff"
+            }
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, _config: &Config) -> Result<CheckResult> {
+                run_command_with_timeout("sleep", &["30"], &self.0, 1).await?;
+                unreachable!("the command must time out")
+            }
+            fn cache_key(&self, _config: &Config) -> Option<String> {
+                Some("ruff-key".to_string())
+            }
+        }
+
+        let (repo, _head) = repo_with_one_commit();
+        let mut config = rust_config(true, true, true);
+        config.repo_root = repo.path().to_path_buf();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+
+        let result = execute_live_check(
+            Box::new(SlowCheck(repo.path().to_path_buf())),
+            &config,
+            &cache,
+            None,
+        )
+        .await;
+        assert_eq!(
+            result.status,
+            CheckStatus::Error,
+            "a timeout is never green"
+        );
+        assert_eq!(
+            result.output, "timed out after 1s, no result: `sleep 30`",
+            "the output says plainly that there is no result"
+        );
+        assert_eq!(timed_out_limit_secs(&result), Some(1));
+        let prov = result.provenance.expect("substrate kept");
+        assert_eq!(prov.command, "sleep 30", "the command that was stopped");
+        assert_eq!(prov.exit_code, None, "a stopped command has no exit code");
+        assert!(
+            cache.get("Ruff", "ruff-key").is_none(),
+            "a run with no result is never cached"
         );
     }
 

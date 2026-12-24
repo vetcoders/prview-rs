@@ -14,6 +14,21 @@ pub(crate) fn extract_root_cause(check: &CheckResult) -> Option<RootCause> {
     let output = &check.output;
     let name_lower = check.name.to_lowercase();
 
+    // A check stopped at its time limit produced no result at all. Say that,
+    // with the limit and the command, before any parser reads the (absent)
+    // output as a failure of its own kind.
+    if let Some(secs) = crate::checks::timed_out_limit_secs(check) {
+        return Some(RootCause {
+            cause: format!("Timed out after {secs}s, no result"),
+            evidence: check
+                .provenance
+                .as_ref()
+                .map(|prov| format!("Limit: {secs}s; command: {}", prov.command))
+                .unwrap_or_else(|| format!("Limit: {secs}s")),
+            hint: "The command was stopped at its time limit, so this check has no result: it is neither a pass nor a quality finding. Re-run with more time, or find what makes it slow".into(),
+        });
+    }
+
     if name_lower.contains("cargo test")
         && let Some(root_cause) = extract_cargo_test_root_cause(output)
     {

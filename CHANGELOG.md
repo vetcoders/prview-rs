@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A timeout says "timed out, no result" instead of reading as a failure of
+  unknown origin.** A check stopped at its time limit was recorded with
+  `<no command recorded>`, no exit code and a bare `error`, and the failures
+  summary guessed "Process timed out" from `Exit code: None`. The stopped
+  command and its limit are now recorded (`command`, additive
+  `timed_out_after_secs` in `<id>.result.json`), the check's `reason` in
+  `MERGE_GATE.json` and its review signal read `timed out after <N>s, no
+  result`, and the failures summary states the limit and the command. The
+  verdict is unchanged: a timeout stays `status: error` / `class: FAIL`, is
+  never classified as pre-existing, and is never cached. No contract enum or
+  schema version changes; `reason` was already a free-text field.
+
 - **Failed Rust tests are counted in every test binary.** The `cargo test`
   parser read only the first binary's failure list, so a run failing 66 tests
   across 7 binaries reported 33 in `cargo_test.result.json`, the failures

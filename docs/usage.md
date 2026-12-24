@@ -356,6 +356,12 @@ The progress line reports this directly:
   `cargo geiger` a `cargo metadata` call). Printing the two as a ratio would
   show impossible values such as `931s/900s` for a check whose command is still
   inside its limit;
+- a check that reaches its limit is stopped and reported as **timed out, no
+  result**: the row keeps the command that was stopped and its limit
+  (`timed_out_after_secs` in `20_quality/<id>.result.json`, `exit_code: null`),
+  and `MERGE_GATE.json` gives `timed out after <N>s, no result` as the check's
+  `reason`. It stays `status: error` / `class: FAIL` and is never classified
+  as pre-existing, so a timeout can never make the verdict greener;
 - under `balanced` several checks can be running at once and each carries its
   own counter;
 - queued checks have not started, so they have no elapsed time of their own,

@@ -2185,6 +2185,12 @@ fn generate_gate_results(dir: &Path, checks: &[CheckResult]) -> Result<()> {
                 result["cache_key"] = json!(key);
             }
         }
+        // Additive: present only on a check whose command was stopped at its
+        // time limit. `exit_code` stays null — there was no exit — and this
+        // field says why.
+        if let Some(secs) = crate::checks::timed_out_limit_secs(check) {
+            result["timed_out_after_secs"] = json!(secs);
+        }
 
         if gate_id == "cargo_test"
             && matches!(check.status, CheckStatus::Failed | CheckStatus::Error)

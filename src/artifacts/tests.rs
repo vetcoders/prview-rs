@@ -5981,6 +5981,75 @@ fn gate_result_counts_failed_tests_across_test_binaries() {
     );
 }
 
+fn timed_out_cargo_check() -> CheckResult {
+    CheckResult {
+        name: "Cargo check".to_string(),
+        status: CheckStatus::Error,
+        duration: Duration::from_secs(300),
+        output: "timed out after 300s, no result: `cargo check --message-format=short`".to_string(),
+        cached: false,
+        provenance: Some(CheckProvenance {
+            command: "cargo check --message-format=short".to_string(),
+            tool_version: None,
+            cwd: "/tmp/repo".to_string(),
+            exit_code: None,
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            finished_at: "2026-01-01T00:05:00Z".to_string(),
+            hard_fail_signatures: Vec::new(),
+            cache_key: None,
+            target_sha: None,
+            tree_state: None,
+            executed_scope: None,
+        }),
+    }
+}
+
+#[test]
+fn failures_summary_says_a_timed_out_check_has_no_result() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let summary_dir = tmp.path().join("00_summary");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+    generate_failures_summary(&summary_dir, &[timed_out_cargo_check()]).expect("summary");
+    let content = std::fs::read_to_string(summary_dir.join("FAILURES_SUMMARY.md")).expect("read");
+
+    assert!(
+        content.contains("**Command:** `cargo check --message-format=short`"),
+        "{content}"
+    );
+    assert!(
+        content.contains("Timed out after 300s, no result"),
+        "{content}"
+    );
+    assert!(content.contains("Limit: 300s; command: cargo check --message-format=short"));
+    assert!(!content.contains("<no command recorded>"));
+    assert!(!content.contains("Exit code: None"));
+}
+
+#[test]
+fn gate_result_records_the_limit_of_a_timed_out_check() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_gate_results(tmp.path(), &[timed_out_cargo_check()]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert_eq!(result["timed_out_after_secs"], 300);
+    assert_eq!(result["command"], "cargo check --message-format=short");
+    assert!(result["exit_code"].is_null());
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["class"], "FAIL");
+
+    // Any other error has no limit to report.
+    let mut crashed = timed_out_cargo_check();
+    crashed.output = "cargo exited unexpectedly".to_string();
+    generate_gate_results(tmp.path(), &[crashed]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert!(result.get("timed_out_after_secs").is_none());
+}
+
 #[test]
 fn root_cause_for_unlaunchable_mypy_reports_missing_tool() {
     // PV-02: when mypy could not be launched (uv spawn-fail), the root cause
