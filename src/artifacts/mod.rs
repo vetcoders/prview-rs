@@ -2189,10 +2189,18 @@ fn generate_gate_results(dir: &Path, checks: &[CheckResult]) -> Result<()> {
         if gate_id == "cargo_test"
             && matches!(check.status, CheckStatus::Failed | CheckStatus::Error)
         {
-            let failed_tests = parsers::cargo_test::extract_failed_test_names(&check.output);
-            if !failed_tests.is_empty() {
-                result["failed_tests"] = json!(failed_tests);
-                result["failed_test_count"] = json!(failed_tests.len());
+            // Counted per test binary: the same name failing in two binaries
+            // is two failures, and a binary's own `N failed` summary counts a
+            // failure whose name the log does not carry.
+            let failures = parsers::cargo_test::parse_cargo_test_failures(&check.output);
+            if failures.count > 0 {
+                let names: Vec<&str> = failures
+                    .tests
+                    .iter()
+                    .map(|test| test.name.as_str())
+                    .collect();
+                result["failed_tests"] = json!(names);
+                result["failed_test_count"] = json!(failures.count);
             }
         }
 
@@ -3099,18 +3107,19 @@ fn generate_failures_summary_with_skips(
         } else {
             Vec::new()
         };
-        let failed_tests = if check.name.eq_ignore_ascii_case("cargo test") {
-            parsers::cargo_test::extract_failed_tests_with_locations(&check.output)
+        let cargo_test_failures = if check.name.eq_ignore_ascii_case("cargo test") {
+            parsers::cargo_test::parse_cargo_test_failures(&check.output)
         } else {
-            Vec::new()
+            parsers::cargo_test::CargoTestFailures::default()
         };
+        let failed_tests = &cargo_test_failures.tests;
 
         if !cargo_audit_findings.is_empty() {
             md.push_str("\n### Advisories\n\n");
             append_cargo_audit_findings(&mut md, &cargo_audit_findings, None, cargo_tree.as_ref());
         } else if !failed_tests.is_empty() {
             md.push_str("\n### Failed Tests\n\n");
-            for failed_test in &failed_tests {
+            for failed_test in failed_tests {
                 if let Some(file) = &failed_test.file {
                     let line = failed_test.line.unwrap_or_default();
                     match failed_test.column {
@@ -3125,6 +3134,13 @@ fn generate_failures_summary_with_skips(
                 } else {
                     md.push_str(&format!("- `{}`\n", failed_test.name));
                 }
+            }
+            let unnamed = cargo_test_failures.count.saturating_sub(failed_tests.len());
+            if unnamed > 0 {
+                md.push_str(&format!(
+                    "- … and {unnamed} more failed test{} not named in the log\n",
+                    if unnamed == 1 { "" } else { "s" }
+                ));
             }
             md.push('\n');
         } else if !check.name.to_ascii_lowercase().contains("pytest") {

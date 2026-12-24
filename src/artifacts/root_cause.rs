@@ -218,7 +218,12 @@ pub(crate) fn extract_rust_compiler_root_cause(output: &str) -> Option<RootCause
 }
 
 pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
-    let failed_tests = parsers::cargo_test::extract_failed_test_names(output);
+    let failures = parsers::cargo_test::parse_cargo_test_failures(output);
+    let failed_tests: Vec<&str> = failures
+        .tests
+        .iter()
+        .map(|test| test.name.as_str())
+        .collect();
 
     // Find the summary line with FAILED (not the passing "test result: ok" lines)
     let failed_summary = output
@@ -233,7 +238,7 @@ pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
         }
     });
 
-    if failed_tests.is_empty() {
+    if failures.count == 0 {
         let error_line = output.lines().find(|line| {
             let trimmed = line.trim();
             trimmed.starts_with("error:")
@@ -251,28 +256,69 @@ pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
         });
     }
 
-    let cause = if failed_tests.len() == 1 {
-        format!("1 test failed: {}", failed_tests[0])
+    let at_least = if failures.is_lower_bound() {
+        "at least "
     } else {
-        format!("{} tests failed", failed_tests.len().max(1))
+        ""
+    };
+    let cause = if failures.count == 1 && failed_tests.len() == 1 {
+        format!("{at_least}1 test failed: {}", failed_tests[0])
+    } else if failures.count == 1 {
+        format!("{at_least}1 test failed")
+    } else {
+        format!("{at_least}{} tests failed", failures.count)
     };
 
-    let hint = failed_summary
-        .or(last_summary)
-        .unwrap_or("Run cargo test to reproduce")
-        .to_string();
+    // Each test binary prints its own summary; quoting only the first one
+    // under a multi-binary failure read as the whole run's total.
+    let hint = if failures.failed_binaries > 1 {
+        format!(
+            "{} test binaries reported failures; each binary's `test result:` line is in cargo_test.log",
+            failures.failed_binaries
+        )
+    } else {
+        failed_summary
+            .or(last_summary)
+            .unwrap_or("Run cargo test to reproduce")
+            .to_string()
+    };
+    let hint = if failures.is_lower_bound() {
+        format!(
+            "{hint}; {} test binar{} stopped before printing its result, so its failures may be uncounted",
+            failures.unfinished_binaries,
+            if failures.unfinished_binaries == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        )
+    } else {
+        hint
+    };
+
+    let unnamed = failures.count.saturating_sub(failed_tests.len());
+    let mut evidence = if failed_tests.len() <= 3 {
+        failed_tests.join(", ")
+    } else {
+        format!(
+            "{}, ... and {} more",
+            failed_tests[..3].join(", "),
+            failed_tests.len() - 3
+        )
+    };
+    if unnamed > 0 {
+        if !evidence.is_empty() {
+            evidence.push_str("; ");
+        }
+        evidence.push_str(&format!(
+            "{unnamed} failed test{} not named in the log",
+            if unnamed == 1 { "" } else { "s" }
+        ));
+    }
 
     Some(RootCause {
         cause,
-        evidence: if failed_tests.len() <= 3 {
-            failed_tests.join(", ")
-        } else {
-            format!(
-                "{}, ... and {} more",
-                failed_tests[..3].join(", "),
-                failed_tests.len() - 3
-            )
-        },
+        evidence,
         hint,
     })
 }

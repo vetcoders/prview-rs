@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Failed Rust tests are counted in every test binary.** The `cargo test`
+  parser read only the first binary's failure list, so a run failing 66 tests
+  across 7 binaries reported 33 in `cargo_test.result.json`, the failures
+  summary and `report.json`. Failures are now collected per binary from both
+  the `... FAILED` progress lines and the clean `failures:` list, including
+  doc tests and the same name failing in two binaries; a binary's own
+  `N failed` summary keeps the count when a name is missing, a binary that
+  stops before its result makes the count "at least", and panic locations are
+  read again from toolchains that print a thread id.
+
 - **A tool's JSON result no longer reads as a crash of the tool.**
   Hard-fail signatures (panic, segfault, stack overflow, sanitizers…) were
   matched against every line of a check's output, including the JSON document

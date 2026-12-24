@@ -5908,6 +5908,79 @@ test result: FAILED. 0 passed; 1 failed
     assert!(!content.contains("Hard failure detected: SIGABRT"));
 }
 
+/// Two failing test binaries, the same test name failing in both.
+fn two_binary_cargo_test_check() -> CheckResult {
+    CheckResult {
+        name: "Cargo test".to_string(),
+        status: CheckStatus::Failed,
+        duration: Duration::from_secs(1),
+        output: "\
+running 2 tests
+test shared::name ... FAILED
+test unit::bad ... FAILED
+
+failures:
+
+---- shared::name stdout ----
+thread 'shared::name' (11) panicked at src/lib.rs:1:1:
+x
+
+failures:
+    shared::name
+    unit::bad
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 1 test
+test shared::name ... FAILED
+
+failures:
+    shared::name
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+"
+        .to_string(),
+        cached: false,
+        provenance: None,
+    }
+}
+
+#[test]
+fn failures_summary_counts_failed_tests_across_test_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let summary_dir = tmp.path().join("00_summary");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+
+    generate_failures_summary(&summary_dir, &[two_binary_cargo_test_check()])
+        .expect("failures summary");
+    let content = std::fs::read_to_string(summary_dir.join("FAILURES_SUMMARY.md")).expect("read");
+
+    assert!(content.contains("3 tests failed"), "{content}");
+    assert!(
+        content.contains("2 test binaries reported failures"),
+        "the first binary's summary is not the run's total: {content}"
+    );
+    assert!(!content.contains("- **Hint:** test result: FAILED. 0 passed; 2 failed"));
+    assert_eq!(content.matches("- `shared::name`").count(), 2, "{content}");
+}
+
+#[test]
+fn gate_result_counts_failed_tests_across_test_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_gate_results(tmp.path(), &[two_binary_cargo_test_check()]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo_test.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert_eq!(result["failed_test_count"], 3);
+    assert_eq!(
+        result["failed_tests"],
+        serde_json::json!(["shared::name", "unit::bad", "shared::name"])
+    );
+}
+
 #[test]
 fn root_cause_for_unlaunchable_mypy_reports_missing_tool() {
     // PV-02: when mypy could not be launched (uv spawn-fail), the root cause
