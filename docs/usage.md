@@ -1681,9 +1681,12 @@ indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers
 without a declaring manifest, and `exports` subpath maps (not read) stay
 heuristic. In every language, a same-module stem match wins over an earlier
 cross-module one. This definition uses
-fingerprint `source_test_change_match/ts-import-v9`; previous
-v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
-`pwsh-test-v8`) metrics retain provenance and are not compared to v9.
+fingerprint `source_test_change_match/script-path-v10`, which also pairs a
+changed Python or shell script with a changed Python or shell test that spells
+out its path in code (see `docs/architecture.md`); previous
+v2/v3/v4/v5/v6/v7/v8/v9 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
+`pwsh-test-v8`, `ts-import-v9`) metrics retain provenance and are not compared
+to v10.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

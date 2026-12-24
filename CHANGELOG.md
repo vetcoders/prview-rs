@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A changed script is paired with a changed test that runs it by path.**
+  Python and shell scripts were paired only by file name or import, so a
+  Python test driving `hooks/*.sh` hooks, or loading a hyphenated script with
+  `spec_from_file_location`, left the script listed as changed without tests.
+  A changed Python or shell test now pairs with a changed script when its code
+  (not a comment or docstring) spells out a path resolving to the script from
+  the test's directory, an ancestor or the repository root: a path with a
+  directory component, or a bare file name loaded as a module by path, is
+  `Medium`; a bare file name joined onto an unresolved base is `Low`; a string
+  that only equals a file name is not evidence. The coverage metric
+  fingerprint moves to `source_test_change_match/script-path-v10`.
+
 - **A missing mypy is skipped only when the project does not ask for it, and
   tool text no longer breaks review-signal Markdown.** `uv run mypy` in a
   project without mypy was skipped with the raw launcher error as its reason,

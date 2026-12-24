@@ -4,6 +4,7 @@ use super::common::{
     contains_token_match, is_non_code_file, parse_diff_git_target_path, parse_plus_header_path,
 };
 use super::coverage_js_ts::{JsTsTestIndex, is_js_ts_file};
+use super::coverage_script_paths::find_script_path_test;
 use crate::git::{Diff, FileChange, Repository};
 use crate::owned_output::fs;
 use crate::paths::normalize_path_display;
@@ -252,6 +253,7 @@ pub fn compute_coverage_signal_with_patches(
     let mut used_js_ts_indirect_recovery = false;
     let mut used_js_ts_unresolved_recovery = false;
     let mut used_rust_integration_recovery = false;
+    let mut used_script_path_recovery = false;
     if repo_root.is_some() || repo.is_some() {
         let mut test_contents: HashMap<String, String> = HashMap::new();
         let mut rust_test_code_only: HashMap<String, String> = HashMap::new();
@@ -325,6 +327,14 @@ pub fn compute_coverage_signal_with_patches(
             }
             if let Some((test, tier)) = find_test_by_import(src, &test_files, &test_contents) {
                 used_import_recovery = true;
+                import_recovered.push((*src, test, tier));
+                continue;
+            }
+            // A changed test that names the script by path drives it even
+            // without importing it (a hook run by a Python test, a hyphenated
+            // module loaded with `spec_from_file_location`).
+            if let Some((test, tier)) = find_script_path_test(src, &test_files, &test_contents) {
+                used_script_path_recovery = true;
                 import_recovered.push((*src, test, tier));
                 continue;
             }
@@ -520,9 +530,14 @@ pub fn compute_coverage_signal_with_patches(
             "Rust integration test pairing links crate/symbol references heuristically and does not prove full execution coverage",
         );
     }
+    if used_script_path_recovery {
+        limitations.push(
+            "Script path matching pairs a changed script with a changed test that spells out its path in code; it does not prove the test runs it",
+        );
+    }
     if has_low {
         limitations.push(
-            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, 1-hop indirect JS/TS link, unresolved JS/TS import naming the source, or Rust integration crate/symbol reference; verify manually)",
+            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, 1-hop indirect JS/TS link, unresolved JS/TS import naming the source, script file name joined onto an unresolved base, or Rust integration crate/symbol reference; verify manually)",
         );
     }
 
@@ -531,6 +546,7 @@ pub fn compute_coverage_signal_with_patches(
         || used_js_ts_import_recovery
         || used_js_ts_indirect_recovery
         || used_js_ts_unresolved_recovery
+        || used_script_path_recovery
         || has_medium
         || has_low
     {
@@ -1866,7 +1882,7 @@ fn extract_shell_source_target(trimmed: &str) -> Option<String> {
     }
 }
 
-fn parse_shell_word(input: &str) -> Option<(String, &str)> {
+pub(super) fn parse_shell_word(input: &str) -> Option<(String, &str)> {
     if input.is_empty() || input.starts_with('#') {
         return None;
     }
@@ -3149,6 +3165,61 @@ mod tests {
                 .limitations
                 .iter()
                 .any(|item| item.contains("Inline #[cfg(test)] modules"))
+        );
+    }
+
+    #[test]
+    fn changed_tests_that_spell_out_a_script_path_pair_with_the_script() {
+        let hook_test = "from pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\nNOTIFY = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_notify():\n    run(NOTIFY)\n";
+        let loader_test = "import importlib.util\nfrom pathlib import Path\nSPEC = importlib.util.spec_from_file_location(\"router\", Path(__file__).resolve().parents[1] / \"event-router.py\")\n";
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            ("hooks/notify.sh", "echo a\n", "echo b\n"),
+            ("hooks/untested.sh", "echo a\n", "echo b\n"),
+            ("tests/test_hooks.py", "# placeholder\n", hook_test),
+            ("scripts/event-router.py", "A = 1\n", "A = 2\n"),
+            (
+                "scripts/tests/test_router.py",
+                "# placeholder\n",
+                loader_test,
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("hooks/notify.sh", FileStatus::Modified, 1, 1),
+                mock_file_change("hooks/untested.sh", FileStatus::Modified, 1, 1),
+                mock_file_change("tests/test_hooks.py", FileStatus::Modified, 5, 1),
+                mock_file_change("scripts/event-router.py", FileStatus::Modified, 1, 1),
+                mock_file_change("scripts/tests/test_router.py", FileStatus::Modified, 3, 1),
+            ],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+
+        assert_eq!(
+            signal.covered_files,
+            vec![
+                (
+                    "hooks/notify.sh".to_string(),
+                    "tests/test_hooks.py".to_string(),
+                    CoverageMatchTier::Medium
+                ),
+                (
+                    "scripts/event-router.py".to_string(),
+                    "scripts/tests/test_router.py".to_string(),
+                    CoverageMatchTier::Medium
+                ),
+            ]
+        );
+        // A script no changed test names stays uncovered.
+        assert_eq!(signal.uncovered_files, vec!["hooks/untested.sh"]);
+        assert_eq!(signal.confidence, "medium");
+        assert!(
+            signal
+                .limitations
+                .iter()
+                .any(|limitation| limitation.starts_with("Script path matching"))
         );
     }
 

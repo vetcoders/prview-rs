@@ -14944,7 +14944,7 @@ fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_ts_
     );
     assert_eq!(
         report["regression"]["tests"]["metric_fingerprint"],
-        "source_test_change_match/ts-import-v9",
+        "source_test_change_match/script-path-v10",
         "{report}"
     );
     assert_eq!(

@@ -62,7 +62,15 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// matches preferred over earlier cross-module ones in every language. Earlier `pwsh-test-v8`,
 /// `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no
 /// longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/ts-import-v9";
+///
+/// `script-path-v10`: extends `ts-import-v9` by pairing a changed Python or
+/// shell script with a changed Python or shell test that spells out its path in
+/// code (a `/`- or `os.path.join`-joined literal, an f-string tail, or a shell
+/// word after `$VAR/`) resolving from the test's directory, an ancestor, or the
+/// repository root; `Medium` with a directory component or a by-path module
+/// load, `Low` for a bare file name on an unresolved base. `ts-import-v9` runs
+/// are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/script-path-v10";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -957,12 +965,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn ts_import_v9_rejects_v8_and_older_history() {
+    fn script_path_v10_rejects_v9_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/ts-import-v9"
+            "source_test_change_match/script-path-v10"
         );
         for prior in [
+            "source_test_change_match/ts-import-v9",
             "source_test_change_match/pwsh-test-v8",
             "source_test_change_match/rust-hunk-v7",
             "source_test_change_match/rust-hunk-v6",

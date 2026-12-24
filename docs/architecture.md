@@ -4499,7 +4499,17 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/ts-import-v9` definition extends `pwsh-test-v8`
+`source_test_change_match/script-path-v10` definition extends `ts-import-v9`
+with script pairing through explicit paths: a changed Python or shell script is
+paired with a changed Python or shell test whose code (not a comment or
+docstring) spells out a path that resolves to it from the test's directory, one
+of its ancestors, or the repository root — a `/`-joined or `os.path.join`
+literal chain, an f-string tail after its last placeholder, or a shell word
+after a leading `$VAR/`. A path with a directory component, or a bare file name
+loaded as a module by path (`spec_from_file_location`, `run_path`,
+`SourceFileLoader`), is `Medium`; a bare file name joined onto an unresolved
+base is `Low`; a string merely equal to a file name is no evidence. The
+`ts-import-v9` definition extends `pwsh-test-v8`
 (PowerShell `.ps1` test classification `*.Tests.ps1` Pester specs and
 `test-*.ps1` test scripts keeping `.ps1` outside `CODE_EXTENSIONS`, `.sh`
 scripts in source code classification, `-selftest`/`_selftest`/`.selftest` test
