@@ -4513,12 +4513,16 @@ directory up to and including its boundary (or the repository root), named or
 not. A `Medium` (`HAS_TEST_CHANGE`) pair needs a sound link that is not fully
 mocked: a relative import (multiline ES, CommonJS `require`, dynamic
 `import()`, NodeNext `.js`→`.ts`, directory `index.*`) or 1-hop barrel
-re-export resolving to the source; a path alias (`@/`, `~/`, `#`, `$`,
+re-export resolving to the source, where an existing file takes precedence over
+a directory index and a barrel that itself fully mocks what it re-exports is no
+link; a path alias (`@/`, `~/`, `#`, `$`,
 `@name/`, or a `baseUrl`-style multi-segment path) whose subpath ends the
 source path inside the test's own package; or a package import (`name`,
 `name/sub`) whose `name` equals the source package's `package.json` `name`,
 with `sub` being the source path relative to the package directory or its
-`src/` (a bare `name` pairs with the `index`, `src/index`, `main`, `module` or
+`src/` (an explicit extension must be NodeNext-compatible with the source's,
+`.mjs`/`.mts` never matching `.cjs`/`.cts`, and never names a directory index;
+mock comparisons keep the same distinction; a bare `name` pairs with the `index`, `src/index`, `main`, `module` or
 `source` entry and the modules its entry barrel re-exports). Without reading
 `tsconfig.json` `paths` an alias cannot be disproved, only blocked: an alias
 into another named package, or one whose subpath also exists as a different
@@ -4531,7 +4535,10 @@ points into the repository and is not external). When no sound link exists, a te
 fully mocked, non-relative specifier that resolves to no changed source, is
 not proven external, and ends in the source's module name (stem, or directory
 for `index.*`) gives a `Low` (`WEAK_TEST_MATCH`) pair. This is a match on the last path segment only, not a resolution. A `Low` JS/TS
-filename pair is upgraded to `Medium` by a sound link and vetoed only when the
+filename pair is upgraded to `Medium` by a sound link; otherwise each filename
+candidate (stem and path-mirrored matches in test order, then keyword overlap)
+is tried in turn and the first that is not vetoed is kept, so the result does
+not depend on the order of the changed tests. A candidate is vetoed only when the
 test fully mocks the source through a relative specifier, or relatively
 imports a different existing JS/TS module with the same module name (directly
 or through a resolved 1-hop barrel) without importing the source; for a
@@ -4542,7 +4549,9 @@ packages never veto, and a weak hint naming the source blocks the veto, so an
 alias verdict never weakens an existing weak pair. A `vi.mock(spec, factory)`
 is a partial mock, which keeps the module loaded, when the factory calls its
 first (`importOriginal`) parameter, or passes it as a call argument, in a scope
-where it is not rebound, or when its options are `{ spy: true }`;
+where it is not rebound (nested function parameters, block `let`/`const`,
+function and class declarations, loop heads, `catch` parameters and `switch`
+cases shadow it), or when its options are `{ spy: true }`;
 `vi.importActual`/`jest.requireActual` of the path likewise override a mock.
 Mocking a barrel does not mock a module the test imports by its own path, and a
 package mock never marks a local file as mocked. `__mocks__/` and

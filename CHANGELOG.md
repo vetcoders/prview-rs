@@ -33,8 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   relative path or imports a different existing module with the same name;
   helpers, assets and packages, and the page objects of Playwright or Cypress
   specs, keep it. Vitest partial mocks (a factory that calls its
-  `importOriginal` parameter or passes it on, or `{ spy: true }`) count as
-  loading the original module, barrel and package mocks no longer hide direct
+  `importOriginal` parameter or passes it on, ignoring shadowing local
+  bindings, or `{ spy: true }`) count as loading the original module, each
+  same-named test is tried before a weak match is dropped, an existing file
+  wins over a directory index, `.mjs`/`.mts` and `.cjs`/`.cts` stay distinct,
+  a barrel that mocks what it re-exports is no link, barrel and package mocks no longer hide direct
   imports, `__mocks__/` and `__fixtures__/` files are never import evidence,
   and a strict 1-hop indirect link can pair a remaining source at low
   confidence. Still heuristic: alias suffix matching (a local `api/core.ts`

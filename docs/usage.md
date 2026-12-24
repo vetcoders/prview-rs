@@ -1651,12 +1651,14 @@ An import that cannot be resolved but whose last segment names the source
 (for example `@acme/ui/button` for `button.ts` with no `package.json` to decide)
 also gives a weak match instead of none; only Node.js built-ins and declared
 dependencies (other than `workspace:`, `file:`, `link:` or `portal:` ones) are
-excluded as proven external. A weak filename match is dropped
-only when the test fully mocks the source through a relative path or imports a
+excluded as proven external. When several tests match by filename, each is tried in
+turn, so the order of changed tests does not matter. A weak filename match is
+dropped only when the test fully mocks the source through a relative path or imports a
 different existing module with the same name (for Playwright or Cypress specs,
 not a same-named page object or helper in the test tree); helpers, assets and
 packages never drop it. Vitest partial mocks (a factory that calls its
-`importOriginal` parameter, under any name, or passes it to a helper, or
+`importOriginal` parameter, under any name and not shadowed by a local binding,
+or passes it to a helper, or
 `{ spy: true }`) keep the original module, a barrel mock does not hide a direct
 import, and a package mock never marks a local file as mocked. `__mocks__/` and
 `__fixtures__/` files still count as test files but never serve as import
