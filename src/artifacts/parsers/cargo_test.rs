@@ -168,9 +168,19 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             continue;
         }
         if trimmed.starts_with("test result:") {
-            block.finished = true;
-            if let Some(caps) = RESULT_FAILED_RE.captures(trimmed) {
-                block.summary_failed = caps[1].parse().ok();
+            // A test that runs a nested, uncaptured libtest prints a whole
+            // `running …` / `test result:` pair inside its own binary's block.
+            // A result line closes the innermost block still open, so the
+            // outer binary's own result is not credited to the nested one.
+            let summary_failed = RESULT_FAILED_RE
+                .captures(trimmed)
+                .and_then(|caps| caps[1].parse().ok());
+            let open = blocks.iter_mut().rev().find(|block| !block.finished);
+            if let Some(open) = open {
+                open.finished = true;
+                if summary_failed.is_some() {
+                    open.summary_failed = summary_failed;
+                }
             }
             continue;
         }
@@ -555,6 +565,36 @@ boom
         let failures = parse_cargo_test_failures(output);
         assert_eq!(failures.tests[0].file.as_deref(), Some("src/changed.rs"));
         assert_eq!(failures.tests[0].line, Some(7));
+    }
+
+    #[test]
+    fn a_nested_uncaptured_run_does_not_leave_its_binary_unfinished() {
+        let output = "\
+running 1 test
+test spawns_child ... \nrunning 1 test
+test child_case ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+running 1 test
+test real::bad ... FAILED
+
+failures:
+    real::bad
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let failures = parse_cargo_test_failures(output);
+        assert_eq!(failures.count, 1);
+        assert_eq!(
+            failures.unfinished_binaries, 0,
+            "every binary printed its result"
+        );
+        assert!(!failures.is_lower_bound());
     }
 
     #[test]
