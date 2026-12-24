@@ -819,8 +819,8 @@ pub(super) fn extract_js_ts_patch_data(
         }
 
         // Start a context-based multi-line export pair when an incomplete
-        // export header starts on a context line (e.g. `export function useTaskCounts(`
-        // or `export function CompanionRecord({`).
+        // export header starts on a context line (e.g. `export function useItemCounts(`
+        // or `export function ProfileCard({`).
         if !fed_side_pending
             && scan_old
             && scan_new
@@ -1336,7 +1336,7 @@ pub(super) fn js_ts_export_contracts_equivalent(
 ///   parameters (single-line or multi-line).
 /// - Loosening an existing parameter from required to optional/defaulted.
 /// - Adding default values (`limitReached = false`, `uiLanguage = 'pl'`) or
-///   optional properties (`onDeleteWeight?: ...`) in destructured component
+///   optional properties (`onDeleteItem?: ...`) in destructured component
 ///   props (named `Props` interface/type or inline object type literal).
 /// - Refactoring exported arrow expression ↔ async arrow block ↔
 ///   `export async function` when parameter & `Promise<...>` return contract
@@ -1978,8 +1978,8 @@ fn is_existing_param_compatible(
                 return false;
             }
             match (b_ty, a_ty) {
-                // Inline object type: `{ summary: WeightSummary }` ->
-                // `{ summary: WeightSummary; onDeleteWeight?: (id: string) => void }`.
+                // Inline object type: `{ summary: TrendSummary }` ->
+                // `{ summary: TrendSummary; onDeleteItem?: (id: string) => void }`.
                 (
                     Some(ParamType::InlineObject {
                         members: b_members,
@@ -2002,7 +2002,7 @@ fn is_existing_param_compatible(
                         .values()
                         .all(|prop| a_members.contains_key(&prop.key) || prop.has_default)
                 }
-                // Named `Props` type: `: CompanionRecordProps` or `: WeightTrendChartProps`.
+                // Named `Props` type: `: ProfileCardProps` or `: TrendChartProps`.
                 (Some(ParamType::Named(b_name)), Some(ParamType::Named(a_name)))
                     if b_name == a_name =>
                 {
@@ -2121,28 +2121,28 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Case 1: CompanionRecord — destructured default props on exported component
+    // Case 1: ProfileCard — destructured default props on exported component
     // -----------------------------------------------------------------------
 
     #[test]
-    fn companion_record_destructured_default_props_with_optional_interface_is_non_breaking() {
+    fn profile_card_destructured_default_props_with_optional_interface_is_non_breaking() {
         let patch = "\
-diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
---- a/apps/pwa/src/screens/CompanionRecord.tsx
-+++ b/apps/pwa/src/screens/CompanionRecord.tsx
-@@ -12,6 +12,8 @@ interface CompanionRecordProps {
-   companion: Companion;
+diff --git a/apps/pwa/src/screens/ProfileCard.tsx b/apps/pwa/src/screens/ProfileCard.tsx
+--- a/apps/pwa/src/screens/ProfileCard.tsx
++++ b/apps/pwa/src/screens/ProfileCard.tsx
+@@ -12,6 +12,8 @@ interface ProfileCardProps {
+   profile: Profile;
    onBack: () => void;
 +  limitReached?: boolean;
 +  uiLanguage?: 'pl' | 'en';
  }
-@@ -64,6 +66,8 @@ export function CompanionRecord({
- export function CompanionRecord({
-   companion,
+@@ -64,6 +66,8 @@ export function ProfileCard({
+ export function ProfileCard({
+   profile,
    onBack,
 +  limitReached = false,
 +  uiLanguage = 'pl',
- }: CompanionRecordProps) {
+ }: ProfileCardProps) {
    return <div />;
  }
 ";
@@ -2154,19 +2154,19 @@ diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/Com
     }
 
     #[test]
-    fn companion_record_destructured_defaults_single_to_multiline_without_interface_hunk() {
+    fn profile_card_destructured_defaults_single_to_multiline_without_interface_hunk() {
         let patch = "\
-diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
---- a/apps/pwa/src/screens/CompanionRecord.tsx
-+++ b/apps/pwa/src/screens/CompanionRecord.tsx
+diff --git a/apps/pwa/src/screens/ProfileCard.tsx b/apps/pwa/src/screens/ProfileCard.tsx
+--- a/apps/pwa/src/screens/ProfileCard.tsx
++++ b/apps/pwa/src/screens/ProfileCard.tsx
 @@ -64,2 +64,7 @@
--export function CompanionRecord({ companion, onBack }: CompanionRecordProps) {
-+export function CompanionRecord({
-+  companion,
+-export function ProfileCard({ profile, onBack }: ProfileCardProps) {
++export function ProfileCard({
++  profile,
 +  onBack,
 +  limitReached = false,
 +  uiLanguage = 'pl',
-+}: CompanionRecordProps) {
++}: ProfileCardProps) {
    return <div />;
  }
 ";
@@ -2184,18 +2184,18 @@ diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/Com
     }
 
     #[test]
-    fn companion_record_arrow_and_react_fc_variants_are_non_breaking() {
+    fn profile_card_arrow_and_react_fc_variants_are_non_breaking() {
         let arrow_patch = "\
-diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
---- a/apps/pwa/src/screens/CompanionRecord.tsx
-+++ b/apps/pwa/src/screens/CompanionRecord.tsx
+diff --git a/apps/pwa/src/screens/ProfileCard.tsx b/apps/pwa/src/screens/ProfileCard.tsx
+--- a/apps/pwa/src/screens/ProfileCard.tsx
++++ b/apps/pwa/src/screens/ProfileCard.tsx
 @@ -64,4 +64,6 @@
- export const CompanionRecord = ({
-   companion,
+ export const ProfileCard = ({
+   profile,
    onBack,
 +  limitReached = false,
 +  uiLanguage = 'pl',
- }: CompanionRecordProps) => {
+ }: ProfileCardProps) => {
    return <div />;
  };
 ";
@@ -2205,12 +2205,12 @@ diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/Com
         );
 
         let fc_patch = "\
-diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/CompanionRecord.tsx
---- a/apps/pwa/src/screens/CompanionRecord.tsx
-+++ b/apps/pwa/src/screens/CompanionRecord.tsx
+diff --git a/apps/pwa/src/screens/ProfileCard.tsx b/apps/pwa/src/screens/ProfileCard.tsx
+--- a/apps/pwa/src/screens/ProfileCard.tsx
++++ b/apps/pwa/src/screens/ProfileCard.tsx
 @@ -64,4 +64,6 @@
- export const CompanionRecord: React.FC<CompanionRecordProps> = ({
-   companion,
+ export const ProfileCard: React.FC<ProfileCardProps> = ({
+   profile,
    onBack,
 +  limitReached = false,
 +  uiLanguage = 'pl',
@@ -2225,21 +2225,21 @@ diff --git a/apps/pwa/src/screens/CompanionRecord.tsx b/apps/pwa/src/screens/Com
     }
 
     // -----------------------------------------------------------------------
-    // Case 2: useTaskCounts — multiline function adding optional trailing param
+    // Case 2: useItemCounts — multiline function adding optional trailing param
     // -----------------------------------------------------------------------
 
     #[test]
-    fn use_task_counts_multiline_optional_trailing_parameter_is_non_breaking() {
+    fn use_item_counts_multiline_optional_trailing_parameter_is_non_breaking() {
         let context_opener_patch = "\
-diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
---- a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
-+++ b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+diff --git a/apps/desktop/src/support-panel/useItemCounts.ts b/apps/desktop/src/support-panel/useItemCounts.ts
+--- a/apps/desktop/src/support-panel/useItemCounts.ts
++++ b/apps/desktop/src/support-panel/useItemCounts.ts
 @@ -10,5 +10,6 @@
- export function useTaskCounts(
+ export function useItemCounts(
    a: Foo,
    b: Bar,
 +  refreshTrigger?: string,
- ): TaskCounts {
+ ): ItemCounts {
    return { pending: 0 };
  }
 ";
@@ -2256,16 +2256,16 @@ diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/des
         );
 
         let single_to_multiline_patch = "\
-diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
---- a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
-+++ b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+diff --git a/apps/desktop/src/support-panel/useItemCounts.ts b/apps/desktop/src/support-panel/useItemCounts.ts
+--- a/apps/desktop/src/support-panel/useItemCounts.ts
++++ b/apps/desktop/src/support-panel/useItemCounts.ts
 @@ -10,2 +10,6 @@
--export function useTaskCounts(a: Foo, b: Bar): TaskCounts {
-+export function useTaskCounts(
+-export function useItemCounts(a: Foo, b: Bar): ItemCounts {
++export function useItemCounts(
 +  a: Foo,
 +  b: Bar,
 +  refreshTrigger?: string,
-+): TaskCounts {
++): ItemCounts {
    return { pending: 0 };
  }
 ";
@@ -2275,15 +2275,15 @@ diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/des
         );
 
         let default_param_patch = "\
-diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
---- a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
-+++ b/apps/desktop/src/vista-clinical-support/useTaskCounts.ts
+diff --git a/apps/desktop/src/support-panel/useItemCounts.ts b/apps/desktop/src/support-panel/useItemCounts.ts
+--- a/apps/desktop/src/support-panel/useItemCounts.ts
++++ b/apps/desktop/src/support-panel/useItemCounts.ts
 @@ -10,5 +10,6 @@
- export function useTaskCounts(
+ export function useItemCounts(
    a: Foo,
    b: Bar,
 +  refreshTrigger = '',
- ): TaskCounts {
+ ): ItemCounts {
    return { pending: 0 };
  }
 ";
@@ -2300,9 +2300,9 @@ diff --git a/apps/desktop/src/vista-clinical-support/useTaskCounts.ts b/apps/des
     #[test]
     fn portal_logout_arrow_to_async_arrow_and_async_function_is_non_breaking() {
         let to_async_arrow = "\
-diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
---- a/apps/desktop/src/vista-auth/ipc.ts
-+++ b/apps/desktop/src/vista-auth/ipc.ts
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
 @@ -137,2 +137,4 @@
 -export const portalLogout = (): Promise<PortalStatus> =>
 -  invoke<PortalStatus>('portal_logout');
@@ -2324,9 +2324,9 @@ diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ip
         );
 
         let to_async_function = "\
-diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
---- a/apps/desktop/src/vista-auth/ipc.ts
-+++ b/apps/desktop/src/vista-auth/ipc.ts
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
 @@ -137,2 +137,4 @@
 -export const portalLogout = (): Promise<PortalStatus> =>
 -  invoke<PortalStatus>('portal_logout');
@@ -2347,54 +2347,54 @@ diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ip
     }
 
     // -----------------------------------------------------------------------
-    // Case 4: WeightTrendChart — optional callback property in Props / inline type
+    // Case 4: TrendChart — optional callback property in Props / inline type
     // -----------------------------------------------------------------------
 
     #[test]
-    fn weight_trend_chart_optional_prop_in_interface_and_inline_type_is_non_breaking() {
+    fn trend_chart_optional_prop_in_interface_and_inline_type_is_non_breaking() {
         let same_file_interface = "\
-diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/components/WeightTrendChart.tsx
---- a/apps/pwa/src/components/WeightTrendChart.tsx
-+++ b/apps/pwa/src/components/WeightTrendChart.tsx
+diff --git a/apps/pwa/src/components/TrendChart.tsx b/apps/pwa/src/components/TrendChart.tsx
+--- a/apps/pwa/src/components/TrendChart.tsx
++++ b/apps/pwa/src/components/TrendChart.tsx
 @@ -8,4 +8,5 @@
- interface WeightTrendChartProps {
-   summary: WeightSummary;
-+  onDeleteWeight?: (weightId: string) => void;
+ interface TrendChartProps {
+   summary: TrendSummary;
++  onDeleteItem?: (itemId: string) => void;
  }
 @@ -30,2 +31,2 @@
--export function WeightTrendChart({ summary }: WeightTrendChartProps) {
-+export function WeightTrendChart({ summary, onDeleteWeight }: WeightTrendChartProps) {
+-export function TrendChart({ summary }: TrendChartProps) {
++export function TrendChart({ summary, onDeleteItem }: TrendChartProps) {
    return <svg />;
  }
 ";
         let findings = analyze_js_ts_breaking_changes(&[same_file_interface.to_owned()]);
         assert!(
             findings.is_empty(),
-            "adding optional callback to WeightTrendChartProps + destructuring must not alarm: {findings:#?}"
+            "adding optional callback to TrendChartProps + destructuring must not alarm: {findings:#?}"
         );
 
         let exported_interface = same_file_interface.replace(
-            " interface WeightTrendChartProps {",
-            " export interface WeightTrendChartProps {",
+            " interface TrendChartProps {",
+            " export interface TrendChartProps {",
         );
         let findings = analyze_js_ts_breaking_changes(&[exported_interface]);
         assert!(
             findings.is_empty(),
-            "adding optional callback to exported WeightTrendChartProps + component must not alarm: {findings:#?}"
+            "adding optional callback to exported TrendChartProps + component must not alarm: {findings:#?}"
         );
 
         let inline_type = "\
-diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/components/WeightTrendChart.tsx
---- a/apps/pwa/src/components/WeightTrendChart.tsx
-+++ b/apps/pwa/src/components/WeightTrendChart.tsx
+diff --git a/apps/pwa/src/components/TrendChart.tsx b/apps/pwa/src/components/TrendChart.tsx
+--- a/apps/pwa/src/components/TrendChart.tsx
++++ b/apps/pwa/src/components/TrendChart.tsx
 @@ -30,2 +30,9 @@
--export function WeightTrendChart({ summary }: { summary: WeightSummary }) {
-+export function WeightTrendChart({
+-export function TrendChart({ summary }: { summary: TrendSummary }) {
++export function TrendChart({
 +  summary,
-+  onDeleteWeight,
++  onDeleteItem,
 +}: {
-+  summary: WeightSummary;
-+  onDeleteWeight?: (weightId: string) => void;
++  summary: TrendSummary;
++  onDeleteItem?: (itemId: string) => void;
 +}) {
    return <svg />;
  }
@@ -2405,32 +2405,33 @@ diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/compone
             "adding optional property to inline Props type literal must not alarm: {findings:#?}"
         );
 
-        // Cross-file Props interface in `types.ts` + component in `WeightTrendChart.tsx`
+        // Cross-file Props interface in `types.ts` + component in `TrendChart.tsx`
         let types_patch = "\
 diff --git a/apps/pwa/src/components/types.ts b/apps/pwa/src/components/types.ts
 --- a/apps/pwa/src/components/types.ts
 +++ b/apps/pwa/src/components/types.ts
 @@ -1,3 +1,4 @@
- export interface WeightTrendChartProps {
-   summary: WeightSummary;
-+  onDeleteWeight?: (weightId: string) => void;
+ export interface TrendChartProps {
+   summary: TrendSummary;
++  onDeleteItem?: (itemId: string) => void;
  }
 "
         .to_owned();
         let comp_patch = "\
-diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/components/WeightTrendChart.tsx
---- a/apps/pwa/src/components/WeightTrendChart.tsx
-+++ b/apps/pwa/src/components/WeightTrendChart.tsx
+diff --git a/apps/pwa/src/components/TrendChart.tsx b/apps/pwa/src/components/TrendChart.tsx
+--- a/apps/pwa/src/components/TrendChart.tsx
++++ b/apps/pwa/src/components/TrendChart.tsx
 @@ -10,2 +10,2 @@
--export function WeightTrendChart({ summary }: WeightTrendChartProps) {
-+export function WeightTrendChart({ summary, onDeleteWeight }: WeightTrendChartProps) {
+-export function TrendChart({ summary }: TrendChartProps) {
++export function TrendChart({ summary, onDeleteItem }: TrendChartProps) {
    return <svg />;
  }
-".to_owned();
+"
+        .to_owned();
         let findings = analyze_js_ts_breaking_changes(&[types_patch, comp_patch]);
         assert!(
             findings.is_empty(),
-            "cross-file optional WeightTrendChartProps + component destructuring must not alarm: {findings:#?}"
+            "cross-file optional TrendChartProps + component destructuring must not alarm: {findings:#?}"
         );
     }
 
@@ -2441,12 +2442,12 @@ diff --git a/apps/pwa/src/components/WeightTrendChart.tsx b/apps/pwa/src/compone
     #[test]
     fn positive_control_adding_required_parameter_single_and_multiline_is_breaking() {
         let single_line = "\
-diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
---- a/src/useTaskCounts.ts
-+++ b/src/useTaskCounts.ts
+diff --git a/src/useItemCounts.ts b/src/useItemCounts.ts
+--- a/src/useItemCounts.ts
++++ b/src/useItemCounts.ts
 @@ -1,3 +1,3 @@
--export function useTaskCounts(a: Foo, b: Bar): TaskCounts {
-+export function useTaskCounts(a: Foo, b: Bar, requiredFlag: boolean): TaskCounts {
+-export function useItemCounts(a: Foo, b: Bar): ItemCounts {
++export function useItemCounts(a: Foo, b: Bar, requiredFlag: boolean): ItemCounts {
    return { pending: 0 };
  }
 ";
@@ -2456,15 +2457,15 @@ diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
         );
 
         let multiline_context_opener = "\
-diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
---- a/src/useTaskCounts.ts
-+++ b/src/useTaskCounts.ts
+diff --git a/src/useItemCounts.ts b/src/useItemCounts.ts
+--- a/src/useItemCounts.ts
++++ b/src/useItemCounts.ts
 @@ -1,5 +1,6 @@
- export function useTaskCounts(
+ export function useItemCounts(
    a: Foo,
    b: Bar,
 +  requiredFlag: boolean,
- ): TaskCounts {
+ ): ItemCounts {
    return { pending: 0 };
  }
 ";
@@ -2474,16 +2475,16 @@ diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
         );
 
         let multiline_replaced = "\
-diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
---- a/src/useTaskCounts.ts
-+++ b/src/useTaskCounts.ts
+diff --git a/src/useItemCounts.ts b/src/useItemCounts.ts
+--- a/src/useItemCounts.ts
++++ b/src/useItemCounts.ts
 @@ -1,4 +1,5 @@
--export function useTaskCounts(a: Foo, b: Bar): TaskCounts {
-+export function useTaskCounts(
+-export function useItemCounts(a: Foo, b: Bar): ItemCounts {
++export function useItemCounts(
 +  a: Foo,
 +  b: Bar,
 +  requiredFlag: boolean,
-+): TaskCounts {
++): ItemCounts {
    return { pending: 0 };
  }
 ";
@@ -2496,17 +2497,17 @@ diff --git a/src/useTaskCounts.ts b/src/useTaskCounts.ts
     #[test]
     fn positive_control_adding_required_prop_to_component_is_breaking() {
         let inline_required = "\
-diff --git a/src/WeightTrendChart.tsx b/src/WeightTrendChart.tsx
---- a/src/WeightTrendChart.tsx
-+++ b/src/WeightTrendChart.tsx
+diff --git a/src/TrendChart.tsx b/src/TrendChart.tsx
+--- a/src/TrendChart.tsx
++++ b/src/TrendChart.tsx
 @@ -1,2 +1,9 @@
--export function WeightTrendChart({ summary }: { summary: WeightSummary }) {
-+export function WeightTrendChart({
+-export function TrendChart({ summary }: { summary: TrendSummary }) {
++export function TrendChart({
 +  summary,
-+  onDeleteWeight,
++  onDeleteItem,
 +}: {
-+  summary: WeightSummary;
-+  onDeleteWeight: (weightId: string) => void;
++  summary: TrendSummary;
++  onDeleteItem: (itemId: string) => void;
 +}) {
    return <svg />;
  }
@@ -2517,17 +2518,17 @@ diff --git a/src/WeightTrendChart.tsx b/src/WeightTrendChart.tsx
         );
 
         let interface_required = "\
-diff --git a/src/WeightTrendChart.tsx b/src/WeightTrendChart.tsx
---- a/src/WeightTrendChart.tsx
-+++ b/src/WeightTrendChart.tsx
+diff --git a/src/TrendChart.tsx b/src/TrendChart.tsx
+--- a/src/TrendChart.tsx
++++ b/src/TrendChart.tsx
 @@ -1,4 +1,5 @@
- interface WeightTrendChartProps {
-   summary: WeightSummary;
-+  onDeleteWeight: (weightId: string) => void;
+ interface TrendChartProps {
+   summary: TrendSummary;
++  onDeleteItem: (itemId: string) => void;
  }
 @@ -10,2 +11,2 @@
--export function WeightTrendChart({ summary }: WeightTrendChartProps) {
-+export function WeightTrendChart({ summary, onDeleteWeight }: WeightTrendChartProps) {
+-export function TrendChart({ summary }: TrendChartProps) {
++export function TrendChart({ summary, onDeleteItem }: TrendChartProps) {
    return <svg />;
  }
 ";
@@ -2537,17 +2538,17 @@ diff --git a/src/WeightTrendChart.tsx b/src/WeightTrendChart.tsx
         );
 
         let interface_required_even_with_default = "\
-diff --git a/src/CompanionRecord.tsx b/src/CompanionRecord.tsx
---- a/src/CompanionRecord.tsx
-+++ b/src/CompanionRecord.tsx
+diff --git a/src/ProfileCard.tsx b/src/ProfileCard.tsx
+--- a/src/ProfileCard.tsx
++++ b/src/ProfileCard.tsx
 @@ -1,4 +1,5 @@
- interface CompanionRecordProps {
-   companion: Companion;
+ interface ProfileCardProps {
+   profile: Profile;
 +  limitReached: boolean;
  }
 @@ -10,2 +11,2 @@
--export function CompanionRecord({ companion }: CompanionRecordProps) {
-+export function CompanionRecord({ companion, limitReached = false }: CompanionRecordProps) {
+-export function ProfileCard({ profile }: ProfileCardProps) {
++export function ProfileCard({ profile, limitReached = false }: ProfileCardProps) {
    return <div />;
  }
 ";
@@ -2668,9 +2669,9 @@ diff --git a/src/api.ts b/src/api.ts
             (
                 "Promise<PortalStatus> -> Promise<void>",
                 "\
-diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
---- a/apps/desktop/src/vista-auth/ipc.ts
-+++ b/apps/desktop/src/vista-auth/ipc.ts
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
 @@ -1,2 +1,3 @@
 -export const portalLogout = (): Promise<PortalStatus> =>
 -  invoke<PortalStatus>('portal_logout');
@@ -2682,9 +2683,9 @@ diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ip
             (
                 "Promise<PortalStatus> -> Promise<string>",
                 "\
-diff --git a/apps/desktop/src/vista-auth/ipc.ts b/apps/desktop/src/vista-auth/ipc.ts
---- a/apps/desktop/src/vista-auth/ipc.ts
-+++ b/apps/desktop/src/vista-auth/ipc.ts
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
 @@ -1,2 +1,3 @@
 -export const portalLogout = (): Promise<PortalStatus> =>
 -  invoke<PortalStatus>('portal_logout');
