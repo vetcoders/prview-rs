@@ -628,10 +628,16 @@ and `latest` and the run index are never touched:
   (running when the deadline fired), `checks_not_started` and
   `checks_skipped`. Each finished check also has its
   `20_quality/<id>.result.json` and `<id>.log`, exactly as a full pack writes
-  them, so a check that finished FAILED reads failed. An interrupted check is
-  never reported as finished, failed or passed — a result that came back after
-  the deadline, typically from a tool the deadline itself killed, counts as
-  interrupted and is not cached. There is no `MERGE_GATE`, `report.json`,
+  them, so a check that finished FAILED reads failed. What counts is what the
+  deadline did to each check: one whose tool it killed, or whose next command
+  it refused, is *interrupted* — never reported as finished, failed or passed,
+  and never cached, because a killed tool exits like a failing one. A check
+  whose tool exited on its own before the deadline keeps its result, even if
+  the check was still processing it when the deadline fired; that result is
+  genuine and caches like any other. A check whose after-run caller
+  verification did not succeed once the run was cancelled is not vouched for
+  and counts as interrupted. Checks still settling when the deadline fires get
+  up to 10 seconds to do so. There is no `MERGE_GATE`, `report.json`,
   `RUN.json`, `SANITY`, `PR_REVIEW.md`, `AI_INDEX.md`, dashboard or ZIP. The
   terminal names the directory and lists the finished, interrupted and
   not-started checks before the deadline line.

@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A check is interrupted only when the cancel cut it short.** A check counted
+  as interrupted whenever the run was cancelled by the time its result was
+  collected, so a tool that had genuinely exited FAILED just before the
+  deadline lost its result if its check was still processing it. A check is
+  now interrupted when the cancel killed one of its tools or refused one of its
+  commands (or its caller verification did not succeed once the run was
+  cancelled); checks still settling get up to 10 seconds. A killed tool is
+  still never finished or cached. The TUI uses the same classification and no
+  longer shows a killed check as completed.
+
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published
   nothing, so every finished `tsc`, Vitest or Clippy result was lost, with no

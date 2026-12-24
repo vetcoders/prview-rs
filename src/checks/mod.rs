@@ -498,6 +498,78 @@ impl std::fmt::Display for ChecksInterrupted {
     }
 }
 
+/// The stage's cancellation error, built from what the board still holds:
+/// admitted rows are the checks the cancel cut short, the rest never started.
+fn checks_interrupted_from_board(
+    board: &RunBoard,
+    finished: Vec<CheckResult>,
+    skipped: Vec<SkippedCheck>,
+) -> anyhow::Error {
+    let names = |running: bool| {
+        board
+            .names_where(running)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+    ChecksInterrupted {
+        finished,
+        interrupted: names(true),
+        not_started: names(false),
+        skipped,
+    }
+    .into_error()
+}
+
+/// Whether a check's result was cut short by the run's cancellation.
+///
+/// Decided by what the cancel did to THIS check, not by whether the run is
+/// cancelled by the time its future returns: `stopped` says the cancel took one
+/// of its processes to kill it or refused one of its commands. A check that
+/// finished all its commands before the cancel keeps its result, even if its
+/// own post-processing ran past the deadline. One exception is conservative:
+/// a check whose after-run caller verification did not succeed in a cancelled
+/// run is not vouched for — the cancel may be what stopped the verification —
+/// so it counts as interrupted rather than finished.
+fn cut_short_by_cancel(stopped: bool, caller_verified: bool, run_cancelled: bool) -> bool {
+    stopped || (run_cancelled && !caller_verified)
+}
+
+/// How long a cancelled checks stage waits for checks that were still
+/// outstanding. Their processes have just been killed and their admissions
+/// refused, so they settle in moments; the limit only bounds a check that
+/// does long in-process work with no process to kill.
+const CANCEL_SETTLE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Let the checks still outstanding at a cancel finish settling, keeping the
+/// ones that genuinely finished and leaving the rest on the board.
+async fn settle_cancelled_checks<S>(
+    futs: &mut S,
+    board: &std::sync::Mutex<RunBoard>,
+    results: &mut Vec<CheckResult>,
+    mut on_finished: impl FnMut(&CheckResult),
+) -> Result<()>
+where
+    S: futures::Stream<Item = Result<(String, CheckResult, bool)>> + Unpin,
+{
+    use futures::StreamExt;
+    let limit = tokio::time::Instant::now() + CANCEL_SETTLE_LIMIT;
+    loop {
+        match tokio::time::timeout_at(limit, futs.next()).await {
+            Err(_) | Ok(None) => return Ok(()),
+            Ok(Some(Ok((queued_name, result, false)))) => {
+                lock_board(board).finish(&queued_name);
+                on_finished(&result);
+                results.push(result);
+            }
+            // Cut short, or refused its budget: stays on the board.
+            Ok(Some(Ok((_, _, true)))) => {}
+            Ok(Some(Err(error))) if crate::governor::is_cancellation(&error) => {}
+            Ok(Some(Err(error))) => return Err(error),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckEligibility {
     Run,
@@ -1035,19 +1107,20 @@ async fn run_all_checks_inner(
                     ledger
                         .verify_caller("before-check", Some(&queued_name))
                         .await?;
-                    let result = crate::governor::with_child_scope(
-                        Arc::clone(&governor),
-                        &queued_name,
-                        execute_live_check(check, config.as_ref(), cache.as_ref(), Some(ledger)),
-                    )
-                    .await;
-                    // A result that came back after the run was cancelled is
-                    // not a finished check: its process may have been killed
-                    // by the cancellation itself, and a SIGKILLed `cargo test`
-                    // reads exactly like a failing one. Asked here, at the
-                    // moment the check returned, rather than when the
-                    // dispatcher gets round to it.
-                    let interrupted = governor.is_cancelled();
+                    let ((result, caller_verified), stopped) =
+                        crate::governor::with_child_scope_observed(
+                            Arc::clone(&governor),
+                            &queued_name,
+                            execute_live_check_verified(
+                                check,
+                                config.as_ref(),
+                                cache.as_ref(),
+                                Some(ledger),
+                            ),
+                        )
+                        .await;
+                    let interrupted =
+                        cut_short_by_cancel(stopped, caller_verified, governor.is_cancelled());
                     ledger.ensure_caller_valid()?;
                     if !interrupted {
                         record_completed_check(&result, ledger, queued_at, started_at);
@@ -1077,9 +1150,22 @@ async fn run_all_checks_inner(
         let heartbeat_on_stderr = !emit && caps.is_unbounded();
 
         // How the stage ends when the run is cancelled — by Ctrl-C or by its
-        // deadline. The board still knows which checks were running and which
-        // never started; `results` holds every check that finished before the
-        // cancel. The caller decides whether that becomes evidence on disk.
+        // deadline. Checks still outstanding are settled first
+        // (`settle_cancelled_checks`): one whose tool exited on its own just
+        // before the cancel keeps its result. Then the board knows which were
+        // cut short and which never started, and `results` holds every check
+        // that finished. The caller decides whether that becomes evidence.
+        let print_finished = |result: &CheckResult| {
+            if emit {
+                print!("\r\x1b[2K");
+                println!(
+                    "  {} {} ({:.1}s)",
+                    format_status(result.status),
+                    result.name,
+                    result.duration.as_secs_f32(),
+                );
+            }
+        };
         let interrupted_stage =
             |results: Vec<CheckResult>, skipped: Vec<SkippedCheck>| -> anyhow::Error {
                 let board = lock_board(&board);
@@ -1092,21 +1178,7 @@ async fn run_all_checks_inner(
                         board.names_where(false).len(),
                     );
                 }
-                ChecksInterrupted {
-                    finished: results,
-                    interrupted: board
-                        .names_where(true)
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
-                    not_started: board
-                        .names_where(false)
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
-                    skipped,
-                }
-                .into_error()
+                checks_interrupted_from_board(&board, results, skipped)
             };
 
         loop {
@@ -1128,9 +1200,13 @@ async fn run_all_checks_inner(
                     // is over, and neither is a finished check. The refused one
                     // stays "not started" on the board, the late one "running".
                     let (queued_name, result) = match outcome {
-                        Ok((_, _, true)) => return Err(interrupted_stage(results, skipped)),
                         Ok((queued_name, result, false)) => (queued_name, result),
+                        Ok((_, _, true)) => {
+                            settle_cancelled_checks(&mut futs, &board, &mut results, print_finished).await?;
+                            return Err(interrupted_stage(results, skipped));
+                        }
                         Err(error) if crate::governor::is_cancellation(&error) => {
+                            settle_cancelled_checks(&mut futs, &board, &mut results, print_finished).await?;
                             return Err(interrupted_stage(results, skipped));
                         }
                         Err(error) => return Err(error),
@@ -1174,6 +1250,7 @@ async fn run_all_checks_inner(
                 // shared worktree snapshot and the analysis snapshots be
                 // dropped — an aborted process leaves both on disk.
                 _ = governor.cancelled() => {
+                    settle_cancelled_checks(&mut futs, &board, &mut results, print_finished).await?;
                     return Err(interrupted_stage(results, skipped));
                 }
 
@@ -1581,6 +1658,11 @@ where
             runnable_checks.iter().map(|c| c.name()),
         )));
         let on_event = &on_event;
+        let completed = |result: &CheckResult| {
+            on_event(CheckEvent::Completed {
+                result: Box::new(result.clone()),
+            });
+        };
         let mut futs: FuturesUnordered<_> = runnable_checks
             .into_iter()
             .map(|check| {
@@ -1603,15 +1685,27 @@ where
                     on_event(CheckEvent::Running {
                         name: queued_name.clone(),
                     });
-                    let result = crate::governor::with_child_scope(
-                        governor,
-                        &queued_name,
-                        execute_live_check(check, config.as_ref(), cache.as_ref(), Some(ledger)),
-                    )
-                    .await;
+                    let ((result, caller_verified), stopped) =
+                        crate::governor::with_child_scope_observed(
+                            Arc::clone(&governor),
+                            &queued_name,
+                            execute_live_check_verified(
+                                check,
+                                config.as_ref(),
+                                cache.as_ref(),
+                                Some(ledger),
+                            ),
+                        )
+                        .await;
+                    // The same classification as the headless dispatcher: a
+                    // check the cancel cut short is never shown as completed.
+                    let interrupted =
+                        cut_short_by_cancel(stopped, caller_verified, governor.is_cancelled());
                     ledger.ensure_caller_valid()?;
-                    record_completed_check(&result, ledger, queued_at, started_at);
-                    Ok::<_, anyhow::Error>((queued_name, result))
+                    if !interrupted {
+                        record_completed_check(&result, ledger, queued_at, started_at);
+                    }
+                    Ok::<_, anyhow::Error>((queued_name, result, interrupted))
                 }
             })
             .collect();
@@ -1637,16 +1731,26 @@ where
                         }
                         break;
                     };
-                    let (queued_name, result) = outcome?;
+                    let (queued_name, result) = match outcome {
+                        Ok((queued_name, result, false)) => (queued_name, result),
+                        Ok((_, _, true)) => {
+                            settle_cancelled_checks(&mut futs, &board, &mut results, completed).await?;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped));
+                        }
+                        Err(error) if crate::governor::is_cancellation(&error) => {
+                            settle_cancelled_checks(&mut futs, &board, &mut results, completed).await?;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     lock_board(&board).finish(&queued_name);
-                    on_event(CheckEvent::Completed {
-                        result: Box::new(result.clone()),
-                    });
+                    completed(&result);
                     results.push(result);
                 }
 
                 _ = governor.cancelled() => {
-                    return Err(Cancelled.into());
+                    settle_cancelled_checks(&mut futs, &board, &mut results, completed).await?;
+                    return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped));
                 }
             }
         }
@@ -1875,11 +1979,38 @@ fn record_completed_check(
     });
 }
 
+#[cfg(test)]
 async fn execute_live_check(
     check: Box<dyn Check>,
     config: &Config,
     cache: &Cache,
     ledger: Option<&TaskLedger>,
+) -> CheckResult {
+    execute_live_check_verified(check, config, cache, ledger)
+        .await
+        .0
+}
+
+/// [`execute_live_check`], also saying whether the caller was verified after
+/// the check ran. A run cancelled while that verification was still owed
+/// cannot vouch for the result, so the dispatcher treats it as interrupted.
+async fn execute_live_check_verified(
+    check: Box<dyn Check>,
+    config: &Config,
+    cache: &Cache,
+    ledger: Option<&TaskLedger>,
+) -> (CheckResult, bool) {
+    let mut caller_verified = false;
+    let result = execute_live_check_inner(check, config, cache, ledger, &mut caller_verified).await;
+    (result, caller_verified)
+}
+
+async fn execute_live_check_inner(
+    check: Box<dyn Check>,
+    config: &Config,
+    cache: &Cache,
+    ledger: Option<&TaskLedger>,
+    caller_verified: &mut bool,
 ) -> CheckResult {
     let start = std::time::Instant::now();
     let started_at = chrono::Local::now().to_rfc3339();
@@ -1925,6 +2056,7 @@ async fn execute_live_check(
     } else {
         true
     };
+    *caller_verified = caller_stable;
     let source_stable =
         caller_stable && initial_epoch == ledger.map(TaskLedger::snapshot_integrity_epoch);
     match outcome {
@@ -1942,14 +2074,15 @@ async fn execute_live_check(
             // the source-hash key (e.g. `mypy-<python_hash>`) would pin the
             // transient miss for the whole hash lifetime, so a later run with
             // the tool present still reports Skipped (PR #12 review #14).
-            // Nor a result that returned after the run was cancelled: the
-            // cancel kills the check's process group, and a killed tool's exit
-            // reads like a real failure. Cached, it would be replayed as one by
-            // the very re-run an expired deadline asks for.
-            let run_cancelled = crate::governor::current_child_governor()
-                .is_some_and(|governor| governor.is_cancelled());
+            // Nor a result the cancellation cut short: a tool the cancel
+            // killed exits like a real failure, and a check whose next command
+            // the cancel refused never finished. Cached, either would be
+            // replayed as a result by the very re-run an expired deadline asks
+            // for. A tool that exited on its own before the cancel is genuine
+            // and caches like any other.
+            let cut_short = crate::governor::current_child_scope_stopped();
             if source_stable
-                && !run_cancelled
+                && !cut_short
                 && ledger.is_none_or(|ledger| ledger.ensure_caller_valid().is_ok())
                 && result.status != CheckStatus::Skipped
                 && check.replays_cached(result.status)
@@ -6986,47 +7119,92 @@ fi
         assert_eq!(evidence.not_started, ["Waiting"]);
     }
 
-    /// A check whose process the cancel itself killed returns a result that
-    /// reads exactly like a real failure. It must be reported interrupted —
-    /// never finished, failed or passed — and it must not be cached, or the
-    /// re-run the expired deadline asks for would replay it.
-    #[tokio::test]
-    async fn a_result_returned_after_the_cancel_is_interrupted_and_never_cached() {
-        struct KilledByTheCancel;
+    /// A check whose commands follow `script` against a cancel that arrives
+    /// at a chosen moment. `CacheKey` makes every result cacheable, so a test
+    /// can see which ones were (wrongly) stored.
+    #[derive(Clone, Copy)]
+    enum CancelScript {
+        /// The tool exits FAILED on its own, then the deadline fires while the
+        /// check is still post-processing.
+        ExitsThenDeadline,
+        /// The tool is still running when the deadline kills it.
+        KilledWhileRunning,
+        /// The first command finishes, the deadline fires, and the check's
+        /// next command is refused.
+        NextCommandRefused,
+    }
 
-        #[async_trait::async_trait]
-        impl Check for KilledByTheCancel {
-            fn name(&self) -> &str {
-                "Killed"
-            }
-            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
-                CheckEligibility::Run
-            }
-            fn resource_weight(&self) -> crate::governor::Weight {
-                crate::governor::Weight::Light
-            }
-            async fn run(&self, _config: &Config) -> Result<CheckResult> {
-                // The deadline fires while the tool is running, and the tool
-                // then exits non-zero because it was killed.
+    struct ScriptedCheck(CancelScript, std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl Check for ScriptedCheck {
+        fn name(&self) -> &str {
+            "Scripted"
+        }
+        fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+            CheckEligibility::Run
+        }
+        fn resource_weight(&self) -> crate::governor::Weight {
+            crate::governor::Weight::Light
+        }
+        fn cache_key(&self, _config: &Config) -> Option<String> {
+            Some("scripted-key".to_string())
+        }
+        async fn run(&self, _config: &Config) -> Result<CheckResult> {
+            let deadline = || {
                 crate::governor::current_child_governor()
                     .expect("checks run inside the governor's child scope")
                     .cancel_with(crate::governor::CancelReason::Deadline {
                         budget: Duration::from_secs(1),
                     });
-                Ok(CheckResult {
-                    name: "Killed".to_string(),
-                    status: CheckStatus::Failed,
-                    duration: Duration::from_millis(5),
-                    output: "signal: 9 (SIGKILL)\n".to_string(),
-                    cached: false,
-                    provenance: None,
-                })
-            }
-            fn cache_key(&self, _config: &Config) -> Option<String> {
-                Some("killed-key".to_string())
-            }
+            };
+            let output = match self.0 {
+                CancelScript::ExitsThenDeadline => {
+                    let output =
+                        run_command_with_timeout("sh", &["-c", "exit 1"], &self.1, 30).await?;
+                    deadline();
+                    // Parsing, snapshot observation — work after the tool
+                    // exited that runs past the deadline.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    output
+                }
+                CancelScript::KilledWhileRunning => {
+                    let governor = crate::governor::current_child_governor()
+                        .expect("checks run inside the governor's child scope");
+                    let killer = tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        governor.cancel_with(crate::governor::CancelReason::Deadline {
+                            budget: Duration::from_secs(1),
+                        });
+                    });
+                    let output = run_command_with_timeout("sleep", &["30"], &self.1, 60).await?;
+                    killer.await.expect("killer task");
+                    output
+                }
+                CancelScript::NextCommandRefused => {
+                    run_command_with_timeout("true", &[], &self.1, 30).await?;
+                    deadline();
+                    run_command_with_timeout("true", &[], &self.1, 30).await?
+                }
+            };
+            Ok(CheckResult {
+                name: "Scripted".to_string(),
+                status: if output.status.success() {
+                    CheckStatus::Passed
+                } else {
+                    CheckStatus::Failed
+                },
+                duration: Duration::from_millis(5),
+                output: String::from_utf8_lossy(&output.stderr).into_owned(),
+                cached: false,
+                provenance: None,
+            })
         }
+    }
 
+    /// Run one scripted check through the headless dispatcher and return its
+    /// classification plus whether it reached the cache.
+    async fn run_scripted(script: CancelScript) -> (ChecksInterrupted, bool) {
         let (repo, _head) = repo_with_one_commit();
         let mut config = rust_config(false, false, false);
         config.repo_root = repo.path().to_path_buf();
@@ -7035,47 +7213,147 @@ fi
         let cache = Cache::with_dir(cache_dir.path().to_path_buf(), true);
         let ledger = TaskLedger::new();
         let governor = Arc::new(ResourceGovernor::with_budget(4, 2));
-
-        let checks: Vec<Box<dyn Check>> = vec![Box::new(KilledByTheCancel)];
+        let checks: Vec<Box<dyn Check>> =
+            vec![Box::new(ScriptedCheck(script, repo.path().to_path_buf()))];
         let err = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(20),
             run_all_checks(checks, cache, &config, &ledger, &governor),
         )
         .await
-        .expect("the stage ends at the cancel")
+        .expect("the stage ends after the cancel")
         .expect_err("a cancelled run does not produce results");
-
+        assert!(crate::governor::is_cancellation(&err), "{err:#}");
+        let cached = Cache::with_dir(cache_dir.path().to_path_buf(), true)
+            .get("Scripted", "scripted-key")
+            .is_some();
         let evidence = err
-            .downcast_ref::<ChecksInterrupted>()
+            .downcast::<ChecksInterrupted>()
             .expect("the stage carries what it had done");
-        assert!(
-            evidence.finished.iter().all(|check| check.name != "Killed"),
-            "a killed check must never read as finished: {:?}",
-            evidence.finished
-        );
-        assert_eq!(evidence.interrupted, ["Killed"]);
-        assert!(
-            Cache::with_dir(cache_dir.path().to_path_buf(), true)
-                .get("Killed", "killed-key")
-                .is_none(),
-            "a result returned after the cancel must not be cached"
-        );
+        (evidence, cached)
+    }
 
-        // The cache guard on its own, without the dispatcher around it.
-        let direct_dir = tempfile::tempdir().expect("tempdir");
-        let direct_cache = Cache::with_dir(direct_dir.path().to_path_buf(), true);
-        let direct_governor = Arc::new(ResourceGovernor::with_budget(4, 2));
-        let result = crate::governor::with_child_scope(
-            Arc::clone(&direct_governor),
-            "Killed",
-            execute_live_check(Box::new(KilledByTheCancel), &config, &direct_cache, None),
-        )
-        .await;
-        assert_eq!(result.status, CheckStatus::Failed);
+    /// A tool that really exited FAILED before the deadline reached a result.
+    /// The deadline firing while the check was still post-processing must not
+    /// erase it: it stays FAILED, is kept as finished, and caches like any
+    /// genuine result.
+    #[tokio::test]
+    async fn a_tool_that_exited_before_the_deadline_keeps_its_result() {
+        let (evidence, cached) = run_scripted(CancelScript::ExitsThenDeadline).await;
+        let finished: Vec<(&str, CheckStatus)> = evidence
+            .finished
+            .iter()
+            .map(|check| (check.name.as_str(), check.status))
+            .collect();
+        assert_eq!(finished, [("Scripted", CheckStatus::Failed)]);
         assert!(
-            direct_cache.get("Killed", "killed-key").is_none(),
-            "a result returned after the cancel must not be cached"
+            evidence.interrupted.is_empty(),
+            "{:?}",
+            evidence.interrupted
         );
+        assert!(cached, "a genuine result caches like any other");
+    }
+
+    /// A tool the deadline killed exits like a failing one. It must be
+    /// reported interrupted — never finished, failed or passed — and must not
+    /// be cached, or the re-run the deadline asks for would replay it.
+    #[tokio::test]
+    async fn a_tool_killed_by_the_deadline_is_interrupted_and_never_cached() {
+        let (evidence, cached) = run_scripted(CancelScript::KilledWhileRunning).await;
+        assert!(evidence.finished.is_empty(), "{:?}", evidence.finished);
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        assert!(!cached, "a killed tool's exit must not be cached");
+    }
+
+    /// A check whose later command the cancel refused never finished, even
+    /// though its first command did.
+    #[tokio::test]
+    async fn a_check_whose_next_command_was_refused_is_interrupted() {
+        let (evidence, cached) = run_scripted(CancelScript::NextCommandRefused).await;
+        assert!(evidence.finished.is_empty(), "{:?}", evidence.finished);
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        assert!(!cached);
+    }
+
+    /// The cache guard on its own, without the dispatcher around it: the
+    /// scope's own record of what the cancel did decides, both ways.
+    #[tokio::test]
+    async fn the_cache_follows_what_the_cancel_did_to_the_check() {
+        let (repo, _head) = repo_with_one_commit();
+        let config = rust_config(false, false, false);
+        for (script, expect_stopped) in [
+            (CancelScript::ExitsThenDeadline, false),
+            (CancelScript::KilledWhileRunning, true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cache = Cache::with_dir(dir.path().to_path_buf(), true);
+            let governor = Arc::new(ResourceGovernor::with_budget(4, 2));
+            let (result, stopped) = crate::governor::with_child_scope_observed(
+                Arc::clone(&governor),
+                "Scripted",
+                execute_live_check(
+                    Box::new(ScriptedCheck(script, repo.path().to_path_buf())),
+                    &config,
+                    &cache,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(result.status, CheckStatus::Failed);
+            assert_eq!(stopped, expect_stopped);
+            assert_eq!(
+                cache.get("Scripted", "scripted-key").is_some(),
+                !expect_stopped,
+                "only a result the cancel did not cut short is cached"
+            );
+        }
+    }
+
+    /// The TUI dispatcher classifies the same way: a check the deadline killed
+    /// is never shown as completed, and one whose tool exited before it is.
+    #[tokio::test]
+    async fn the_tui_never_shows_a_killed_check_as_completed() {
+        for (script, expect_completed) in [
+            (CancelScript::KilledWhileRunning, false),
+            (CancelScript::ExitsThenDeadline, true),
+        ] {
+            let (repo, _head) = repo_with_one_commit();
+            let mut config = rust_config(false, false, false);
+            config.repo_root = repo.path().to_path_buf();
+            config.quiet = true;
+            let cache_dir = tempfile::tempdir().expect("tempdir");
+            let cache = Cache::with_dir(cache_dir.path().to_path_buf(), true);
+            let ledger = TaskLedger::new();
+            let governor = Arc::new(ResourceGovernor::with_budget(4, 2));
+            let completed = std::sync::Mutex::new(Vec::new());
+            let checks: Vec<Box<dyn Check>> =
+                vec![Box::new(ScriptedCheck(script, repo.path().to_path_buf()))];
+            let err = tokio::time::timeout(
+                Duration::from_secs(20),
+                run_all_checks_with_events(checks, cache, &config, &ledger, &governor, |event| {
+                    if let CheckEvent::Completed { result } = event {
+                        completed.lock().unwrap().push(result.status);
+                    }
+                }),
+            )
+            .await
+            .expect("the stage ends after the cancel")
+            .expect_err("a cancelled TUI run does not produce results");
+            assert!(crate::governor::is_cancellation(&err), "{err:#}");
+            let completed = completed.into_inner().unwrap();
+            if expect_completed {
+                assert_eq!(completed, [CheckStatus::Failed]);
+            } else {
+                assert!(completed.is_empty(), "{completed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unverified_result_in_a_cancelled_run_is_interrupted() {
+        assert!(!cut_short_by_cancel(false, true, true));
+        assert!(cut_short_by_cancel(false, false, true));
+        assert!(!cut_short_by_cancel(false, false, false));
+        assert!(cut_short_by_cancel(true, true, false));
     }
 
     /// The TUI dispatcher is the same loop behind a different front end, and it

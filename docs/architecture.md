@@ -2904,12 +2904,25 @@ main::keep_interrupted_checks (deadline only) ── artifacts::interrupted::wri
           and <id>.log for each finished check; exit 3 either way
 ```
 
-Three rules keep the evidence honest. A result whose future returns after the
-governor was cancelled is *interrupted*, not finished: the cancel SIGKILLs the
-tool, and a killed `cargo test` exits like a failing one. The same fact keeps it
-out of the check cache (`execute_live_check` refuses to store a result once the
-current child scope's governor is cancelled), or the re-run the expired deadline
-asks for would replay it. And the directory carries no success-shaped surface,
+Three rules keep the evidence honest. A check is *interrupted* exactly when the
+cancel cut it short: every child a check spawns registers in its own child
+scope, and the governor raises that scope's `stopped` flag when the cancel
+drains one of its live children to kill it or refuses a new one
+(`with_child_scope_observed`). A killed `cargo test` exits like a failing one,
+so it must never read as finished; a tool that exited on its own a moment
+before the deadline reached a real result, and must not be lost because its
+check was still parsing it — whether the run *is* cancelled by the time the
+future is polled decides nothing. One conservative exception: a check whose
+after-run caller verification did not succeed in a cancelled run is not
+vouched for, so it counts as interrupted (`cut_short_by_cancel`). On a cancel
+the dispatcher does not drop the checks still outstanding; it gives them up to
+10 s to settle (`settle_cancelled_checks`) — their processes are already dead
+and their admissions refused — keeps the genuine results, and leaves the rest
+on the board as interrupted or not started. The same `stopped` flag keeps a
+cut-short result out of the check cache, or the re-run the expired deadline
+asks for would replay it. The TUI dispatcher shares the classification and
+never shows a cut-short check as completed. And the directory carries no
+success-shaped surface,
 so every reader that keys on one treats it as unfinished: MCP `run_status`
 needs `SANITY.json` plus the index row, `--update` needs `RUN.json`, history and
 regression baselines read `report.json`. The one reader that used to admit any

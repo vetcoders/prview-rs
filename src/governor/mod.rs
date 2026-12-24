@@ -421,6 +421,9 @@ impl GovernorPermit {
 struct InflightChild {
     pid: u32,
     external_birth_identity: Option<String>,
+    /// Set when a cancellation takes this child to terminate it, so the task
+    /// that spawned it knows its result was cut short rather than reached.
+    stopped: Option<Arc<AtomicBool>>,
 }
 
 /// The process-tree half of a cancellation after the run has already been
@@ -605,9 +608,26 @@ impl ResourceGovernor {
     /// its process group is killed immediately; it must never enter a registry
     /// that the completed cancellation pass has already drained.
     pub fn register_child(&self, key: impl Into<String>, pid: u32) -> bool {
+        self.register_child_observed(key, pid, None)
+    }
+
+    /// [`ResourceGovernor::register_child`], also raising `stopped` if a
+    /// cancellation refuses this child or later takes it to terminate it.
+    fn register_child_observed(
+        &self,
+        key: impl Into<String>,
+        pid: u32,
+        stopped: Option<Arc<AtomicBool>>,
+    ) -> bool {
+        let refuse = |stopped: &Option<Arc<AtomicBool>>| {
+            if let Some(stopped) = stopped {
+                stopped.store(true, Ordering::SeqCst);
+            }
+        };
         let mut inflight = self.lock_inflight();
         if self.cancelled.load(Ordering::SeqCst) {
             drop(inflight);
+            refuse(&stopped);
             let external_birth_identity = crate::proc::report_external_child_group_started(pid);
             if crate::proc::terminate_hardened_process_tree(pid)
                 && let Ok(start) = external_birth_identity
@@ -640,6 +660,7 @@ impl ResourceGovernor {
                     eprintln!(
                         "prview: failed to close exited-before-mirror child group {pid}: {error}"
                     );
+                    refuse(&stopped);
                     self.cancel();
                     let _ = crate::proc::terminate_hardened_process_tree(pid);
                     return false;
@@ -653,6 +674,7 @@ impl ResourceGovernor {
                 eprintln!(
                     "prview: failed to register child group {pid} with its external owner: {error}"
                 );
+                refuse(&stopped);
                 self.cancel();
                 crate::proc::terminate_hardened_process_tree(pid);
                 return false;
@@ -663,6 +685,7 @@ impl ResourceGovernor {
             InflightChild {
                 pid,
                 external_birth_identity,
+                stopped,
             },
         );
         true
@@ -765,6 +788,11 @@ impl ResourceGovernor {
         self.cancel_tx.send_replace(true);
 
         let children = std::mem::take(&mut *self.lock_inflight());
+        for child in children.values() {
+            if let Some(stopped) = &child.stopped {
+                stopped.store(true, Ordering::SeqCst);
+            }
+        }
         CancellationBatch(children.into_values().collect())
     }
 
@@ -962,6 +990,9 @@ tokio::task_local! {
 struct ChildScope {
     governor: Arc<ResourceGovernor>,
     label: Arc<str>,
+    /// Raised when a cancellation refused one of this scope's children or
+    /// took one to terminate it: the scope's work did not run to its end.
+    stopped: Arc<AtomicBool>,
 }
 
 /// Distinguishes concurrent children of ONE labelled task.
@@ -987,15 +1018,46 @@ pub async fn with_child_scope<F>(
 where
     F: std::future::Future,
 {
-    CHILD_SCOPE
+    with_child_scope_observed(governor, label, future).await.0
+}
+
+/// [`with_child_scope`], also answering whether a cancellation cut this
+/// scope's work short: it refused one of the scope's children, or took a live
+/// one to terminate it.
+///
+/// That — not whether the run is cancelled by the time anybody looks — is what
+/// separates an interrupted check from a finished one. A tool that exited on
+/// its own a moment before the deadline reached a real result, and a check
+/// still parsing it when the deadline fires must keep it; a tool the deadline
+/// killed exits exactly like a failing one, and must never be read as one.
+pub async fn with_child_scope_observed<F>(
+    governor: Arc<ResourceGovernor>,
+    label: &str,
+    future: F,
+) -> (F::Output, bool)
+where
+    F: std::future::Future,
+{
+    let stopped = Arc::new(AtomicBool::new(false));
+    let output = CHILD_SCOPE
         .scope(
             ChildScope {
                 governor,
                 label: Arc::from(label),
+                stopped: Arc::clone(&stopped),
             },
             future,
         )
-        .await
+        .await;
+    (output, stopped.load(Ordering::SeqCst))
+}
+
+/// Whether a cancellation has already cut the current child scope's work
+/// short (see [`with_child_scope_observed`]). `false` outside a scope.
+pub(crate) fn current_child_scope_stopped() -> bool {
+    CHILD_SCOPE
+        .try_with(|scope| scope.stopped.load(Ordering::SeqCst))
+        .unwrap_or(false)
 }
 
 /// The governor attached to the current child scope, when one exists.
@@ -1040,7 +1102,7 @@ pub fn register_active_child(pid: u32) -> Option<ChildRegistration> {
             );
             scope
                 .governor
-                .register_child(key.clone(), pid)
+                .register_child_observed(key.clone(), pid, Some(Arc::clone(&scope.stopped)))
                 .then(|| ChildRegistration {
                     governor: Arc::clone(&scope.governor),
                     key,
