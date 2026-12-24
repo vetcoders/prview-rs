@@ -9,15 +9,21 @@
 //! ancestors, or the repository root.
 //!
 //! Strength follows the JS/TS matcher's rule that a resolved link is `Medium`
-//! and a name-only hint is `Low`:
+//! and a name-only hint is `Low`, and adds one more condition: naming a path
+//! is not running it. A test that asserts a file exists or lists it in output
+//! spells the path out too.
 //!
-//! - a literal path with a directory component (`"hooks/notify.sh"`,
-//!   `ROOT / "hooks" / "notify.sh"`, `os.path.join(ROOT, "hooks", "notify.sh")`,
-//!   `"$ROOT/hooks/notify.sh"`) that resolves to the source is `Medium`;
-//! - a bare file name joined onto a computed base (`base / "event-router.py"`) is
-//!   `Medium` only when the same statement loads it as a module by path
-//!   (`spec_from_file_location`, `run_path`, `SourceFileLoader`), and `Low`
-//!   otherwise — the base is not resolved, so only the name is known.
+//! - `Medium` needs evidence that the test runs or loads the script: the
+//!   statement that spells the path (or a statement using the variable the
+//!   path was assigned to) calls a process or module loader — `subprocess`,
+//!   `os.system`, `exec*`, `spec_from_file_location`, `run_path`, … — or a
+//!   helper defined in the same test file that does. In a shell test the path
+//!   is the command word, or the script handed to an interpreter (`bash`,
+//!   `python3`, `source`, …). The path must also have a directory component
+//!   of its own (`ROOT / "hooks" / "notify.sh"`, `"$ROOT/hooks/notify.sh"`),
+//!   except a bare file name loaded as a module by path (`base /
+//!   "event-router.py"` inside `spec_from_file_location`).
+//! - Any other path that resolves to the script is `Low`.
 //!
 //! A string that is merely equal to a file name, with no path join at all, is
 //! no evidence: tests assert on file names in output all the time.
@@ -32,6 +38,37 @@ const PYTHON_TEST_EXTENSIONS: &[&str] = &["py"];
 const SHELL_TEST_EXTENSIONS: &[&str] = &["sh", "bash", "zsh", "bats"];
 /// Calls that load a Python file as a module from a path.
 const PATH_LOADERS: &[&str] = &["spec_from_file_location", "run_path", "SourceFileLoader"];
+/// Names whose presence in a statement means it starts a process or loads a
+/// module: the `subprocess` module and its calls, `os.system`/`exec*`/
+/// `spawn*`, asyncio's process helpers, and the by-path loaders above.
+const PYTHON_RUNNERS: &[&str] = &[
+    "subprocess",
+    "Popen",
+    "check_output",
+    "check_call",
+    "system",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "execl",
+    "execle",
+    "execlp",
+    "spawnv",
+    "spawnl",
+    "create_subprocess_exec",
+    "create_subprocess_shell",
+    "exec_module",
+    "load_source",
+    "spec_from_file_location",
+    "run_path",
+    "SourceFileLoader",
+];
+/// Shell words that run the script given to them.
+const SHELL_INTERPRETERS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "ksh", "python", "python3", "python2", "source", ".", "exec",
+    "node", "perl", "ruby", "uv", "run",
+];
 
 fn extension(path: &str) -> Option<String> {
     Path::new(path)
@@ -57,11 +94,13 @@ struct PathLiteral {
     has_dir: bool,
     /// The statement loads the file as a Python module by path.
     loaded: bool,
+    /// The test runs or loads what the path names (see the module docs).
+    run: bool,
 }
 
 impl PathLiteral {
     fn tier(&self) -> Option<CoverageMatchTier> {
-        if self.has_dir || self.loaded {
+        if self.loaded || (self.has_dir && self.run) {
             Some(CoverageMatchTier::Medium)
         } else {
             Some(CoverageMatchTier::Low)
@@ -274,8 +313,78 @@ fn f_string_literal_tail(text: &str) -> Option<String> {
     tail.strip_prefix('/').map(str::to_string)
 }
 
+/// Functions defined in the test file whose body starts a process or loads a
+/// module, directly or through another such helper.
+fn python_runner_helpers(source: &str) -> Vec<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut bodies: Vec<(String, String)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed
+            .strip_prefix("def ")
+            .or_else(|| trimmed.strip_prefix("async def "))
+        else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let body = lines[idx + 1..]
+            .iter()
+            .take_while(|body| {
+                body.trim().is_empty() || body.len() - body.trim_start().len() > indent
+            })
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        bodies.push((name, body));
+    }
+    let mentions = |body: &str, names: &[String]| {
+        python_tokens(body).iter().any(|token| {
+            matches!(token, Token::Ident(ident)
+                if PYTHON_RUNNERS.contains(&ident.as_str()) || names.contains(ident))
+        })
+    };
+    let mut helpers: Vec<String> = Vec::new();
+    // A helper that calls a helper: a few rounds reach a fixed point.
+    for _ in 0..4 {
+        let found: Vec<String> = bodies
+            .iter()
+            .filter(|(name, body)| !helpers.contains(name) && mentions(body, &helpers))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        helpers.extend(found);
+    }
+    helpers
+}
+
 fn python_path_literals(source: &str) -> Vec<PathLiteral> {
     let tokens = python_tokens(source);
+    let helpers = python_runner_helpers(source);
+    let runs = |range: &[Token]| {
+        range.iter().any(|token| {
+            matches!(token, Token::Ident(name)
+                if PYTHON_RUNNERS.contains(&name.as_str()) || helpers.contains(name))
+        })
+    };
+    // Statements (token ranges) that run something, for variable uses.
+    let mut statements: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    while start < tokens.len() {
+        let end = statement_end(&tokens, start);
+        statements.push((start, end));
+        start = end + 1;
+    }
+    let running_statements: Vec<&[Token]> = statements
+        .iter()
+        .map(|&(from, to)| &tokens[from..to.min(tokens.len())])
+        .filter(|range| runs(range))
+        .collect();
     let mut literals = Vec::new();
     // Callee of each open parenthesis, so arguments of `os.path.join(…)` can
     // be chained like `/` joins.
@@ -324,13 +433,32 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
                     let has_dir = path.trim_matches('/').contains('/');
                     if has_dir || preceded_by_join {
                         let statement_end = statement_end(&tokens, i);
-                        let loaded = tokens[statement_start..statement_end].iter().any(|token| {
+                        let statement = &tokens[statement_start..statement_end];
+                        let loaded = statement.iter().any(|token| {
                             matches!(token, Token::Ident(name) if PATH_LOADERS.contains(&name.as_str()))
                         });
+                        // `NAME = <path>`: the path runs where NAME is used to run.
+                        let assigned = match statement {
+                            [Token::Ident(name), Token::Punct('='), next, ..]
+                                if *next != Token::Punct('=') =>
+                            {
+                                Some(name)
+                            }
+                            _ => None,
+                        };
+                        let run = runs(statement)
+                            || assigned.is_some_and(|name| {
+                                running_statements.iter().any(|range| {
+                                    range.iter().any(
+                                        |token| matches!(token, Token::Ident(used) if used == name),
+                                    )
+                                })
+                            });
                         literals.push(PathLiteral {
                             path,
                             has_dir,
                             loaded,
+                            run,
                         });
                     }
                 }
@@ -373,15 +501,28 @@ fn statement_end(tokens: &[Token], index: usize) -> usize {
 // ── Shell ────────────────────────────────────────────────────────────
 
 fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
-    let mut literals = Vec::new();
+    // (literal, run, assigned variable)
+    let mut found: Vec<(PathLiteral, Option<String>)> = Vec::new();
+    // Variables used where a script is run: `"$X" args`, `bash "$X"`.
+    let mut run_variables: Vec<String> = Vec::new();
     for line in source.lines() {
         let mut rest = line.trim_start();
         if rest.starts_with('#') {
             continue;
         }
+        // Position inside the current simple command: assignments before the
+        // command word do not count, an interpreter hands the run position on
+        // to its first non-flag argument.
+        let mut command_seen = false;
+        let mut interpreter = false;
         while !rest.is_empty() {
+            rest = rest.trim_start_matches([' ', '\t']);
+            if rest.starts_with([';', '&', '|', '(', ')']) {
+                command_seen = false;
+                interpreter = false;
+            }
             rest = rest.trim_start_matches([' ', '\t', ';', '&', '|', '(', ')', '<', '>']);
-            if rest.starts_with('#') {
+            if rest.is_empty() || rest.starts_with('#') {
                 break;
             }
             let Some((word, remainder)) = super::coverage::parse_shell_word(rest) else {
@@ -391,22 +532,73 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
             if word.starts_with('-') {
                 continue;
             }
-            let (expanded_base, literal) = strip_shell_expansion_prefix(&word);
+            let assignment = (!command_seen).then(|| shell_assignment(&word)).flatten();
+            let (value, assigned) = match &assignment {
+                Some((name, value)) => (value.as_str(), Some(name.clone())),
+                None => (word.as_str(), None),
+            };
+            let run_position = assignment.is_none() && (!command_seen || interpreter);
+            if run_position {
+                if let Some(name) = shell_variable_use(value) {
+                    run_variables.push(name.to_string());
+                }
+            }
+            if assignment.is_none() {
+                if command_seen {
+                    interpreter = false;
+                } else {
+                    command_seen = true;
+                    interpreter = SHELL_INTERPRETERS.contains(&value);
+                }
+            }
+            let (expanded_base, literal) = strip_shell_expansion_prefix(value);
             let literal = literal.trim_start_matches("./");
             if literal.contains('$') || literal.contains('`') || literal.is_empty() {
                 continue;
             }
             let has_dir = literal.trim_matches('/').contains('/');
             if has_dir || expanded_base {
-                literals.push(PathLiteral {
-                    path: literal.to_string(),
-                    has_dir,
-                    loaded: false,
-                });
+                found.push((
+                    PathLiteral {
+                        path: literal.to_string(),
+                        has_dir,
+                        loaded: false,
+                        run: run_position,
+                    },
+                    assigned,
+                ));
             }
         }
     }
-    literals
+    found
+        .into_iter()
+        .map(|(mut literal, assigned)| {
+            if assigned.is_some_and(|name| run_variables.contains(&name)) {
+                literal.run = true;
+            }
+            literal
+        })
+        .collect()
+}
+
+/// `NAME=value` → (`NAME`, `value`).
+fn shell_assignment(word: &str) -> Option<(String, String)> {
+    let (name, value) = word.split_once('=')?;
+    let valid = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then(|| (name.to_string(), value.to_string()))
+}
+
+/// `$NAME` or `${NAME}` as a whole word → `NAME`.
+fn shell_variable_use(word: &str) -> Option<&str> {
+    let name = word.strip_prefix('$')?;
+    let name = name
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(name);
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(name)
 }
 
 /// `$ROOT/hooks/x.sh`, `${ROOT}/x.sh`, `$(dirname "$0")/x.sh` → the literal part
@@ -466,7 +658,9 @@ mod tests {
 
     #[test]
     fn a_pathlib_join_from_the_repo_root_pairs_the_hook() {
-        let test = "from pathlib import Path\nREPO = Path(__file__).resolve().parents[1]\nNOTIFY = REPO / \"hooks\" / \"notify.sh\"\n";
+        // The path goes into a variable, and a helper defined in the test
+        // runs it through subprocess.
+        let test = "import subprocess\nfrom pathlib import Path\nREPO = Path(__file__).resolve().parents[1]\nNOTIFY = REPO / \"hooks\" / \"notify.sh\"\n\ndef _run_hook(hook, payload):\n    return subprocess.run(\n        [\"bash\", str(hook)], input=payload, text=True\n    )\n\ndef test_notify():\n    proc = _run_hook(\n        NOTIFY,\n        \"{}\",\n    )\n    assert proc.returncode == 0\n";
         assert_eq!(
             pair("hooks/notify.sh", "tests/test_hooks.py", test),
             Some(CoverageMatchTier::Medium)
@@ -499,6 +693,40 @@ mod tests {
     }
 
     #[test]
+    fn a_path_the_test_only_names_or_checks_is_a_weak_match() {
+        for test in [
+            "def test_listing(listed):\n    assert \"scripts/deploy.sh\" in listed\n",
+            "def test_exists(tmp_path):\n    assert (tmp_path / \"scripts\" / \"deploy.sh\").exists()\n",
+            // Assigned, but the variable is never run.
+            "import subprocess\nDEPLOY = ROOT / \"scripts\" / \"deploy.sh\"\nassert DEPLOY.exists()\nsubprocess.run([\"true\"])\n",
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(CoverageMatchTier::Low),
+                "{test}"
+            );
+        }
+        // Shell: a path that is only tested for, not run.
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/deploy-test.sh",
+                "[ -x \"$ROOT/scripts/deploy.sh\" ] || exit 1\n"
+            ),
+            Some(CoverageMatchTier::Low)
+        );
+        // Shell: assigned, then run through the variable.
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/deploy-test.sh",
+                "DEPLOY=\"$ROOT/scripts/deploy.sh\"\nbash \"$DEPLOY\" --dry-run\n"
+            ),
+            Some(CoverageMatchTier::Medium)
+        );
+    }
+
+    #[test]
     fn comments_docstrings_and_bare_names_are_not_evidence() {
         let test = "\"\"\"Drives hooks/notify.sh end to end.\"\"\"\n# ROOT / \"hooks\" / \"notify.sh\"\nassert \"notify.sh\" in out\nassert name == \"hooks\"\n";
         assert_eq!(pair("hooks/notify.sh", "tests/test_hooks.py", test), None);
@@ -507,7 +735,7 @@ mod tests {
     #[test]
     fn a_literal_resolves_only_from_the_test_dir_its_ancestors_or_the_root() {
         // `fixtures/notify.sh` under the test directory is not hooks/notify.sh.
-        let test = "P = HERE / \"fixtures\" / \"notify.sh\"\n";
+        let test = "subprocess.run([HERE / \"fixtures\" / \"notify.sh\"])\n";
         assert_eq!(pair("hooks/notify.sh", "tests/test_hooks.py", test), None);
         assert_eq!(
             pair("tests/fixtures/notify.sh", "tests/test_hooks.py", test),
@@ -518,7 +746,7 @@ mod tests {
             pair(
                 "hooks/notify.sh",
                 "tests/test_hooks.py",
-                "P = HERE / \"../hooks/notify.sh\"\n"
+                "subprocess.run([HERE / \"../hooks/notify.sh\"])\n"
             ),
             Some(CoverageMatchTier::Medium)
         );
@@ -538,7 +766,7 @@ mod tests {
             pair(
                 "hooks/notify.sh",
                 "tests/test_hooks.py",
-                "P = os.path.join(ROOT, \"hooks\", \"notify.sh\")\n"
+                "P = os.path.join(ROOT, \"hooks\", \"notify.sh\")\nos.system(P)\n"
             ),
             Some(CoverageMatchTier::Medium)
         );

@@ -289,6 +289,7 @@ pub fn compute_coverage_signal_with_patches(
                     src,
                     &test_files,
                     cached_src_contents.get(&src.path).map(String::as_str),
+                    &rust_test_code_only,
                 ) {
                     covered.push((src, test, CoverageMatchTier::High));
                     continue;
@@ -352,6 +353,7 @@ pub fn compute_coverage_signal_with_patches(
                     src,
                     &test_files,
                     cached_src_contents.get(&src.path).map(String::as_str),
+                    &rust_test_code_only,
                 ) {
                     import_recovered.push((*src, test, CoverageMatchTier::High));
                     continue;
@@ -1397,7 +1399,7 @@ static RUST_PATH_ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
 ///
 /// A declared module is the compiler's own link between two files, so a
 /// changed test file declared here is the test module of this source.
-fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<String> {
+fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<DeclaredModule> {
     let mut scanner = SourceScanner::default();
     let mut top_level = String::new();
     let mut depth = 0usize;
@@ -1486,22 +1488,32 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Strin
     for caps in RUST_FILE_MOD_DECL.captures_iter(&top_level) {
         let attributes = caps.get(1).map_or("", |m| m.as_str());
         let name = &caps[2];
+        let cfg_test = is_cfg_test_attribute(attributes);
+        let mut push = |path: String| files.push(DeclaredModule { path, cfg_test });
         if let Some(path) = RUST_PATH_ATTR.captures(attributes) {
             let relative = &path[1];
             if !relative.starts_with('/') && !relative.contains('\\') {
-                files.push(normalize_relative_path(&join(relative)));
+                push(normalize_relative_path(&join(relative)));
             }
             continue;
         }
         if is_mod_rs {
-            files.push(join(&format!("{name}.rs")));
-            files.push(join(&format!("{name}/mod.rs")));
+            push(join(&format!("{name}.rs")));
+            push(join(&format!("{name}/mod.rs")));
         } else {
-            files.push(join(&format!("{stem}/{name}.rs")));
-            files.push(join(&format!("{stem}/{name}/mod.rs")));
+            push(join(&format!("{stem}/{name}.rs")));
+            push(join(&format!("{stem}/{name}/mod.rs")));
         }
     }
     files
+}
+
+/// An out-of-line module a source file declares, and whether the declaration
+/// itself is compiled only for tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeclaredModule {
+    path: String,
+    cfg_test: bool,
 }
 
 /// `a/b/../c.rs` → `a/c.rs`; `.` segments are dropped.
@@ -1519,20 +1531,31 @@ fn normalize_relative_path(path: &str) -> String {
     parts.join("/")
 }
 
-/// A changed test file that `source` declares as one of its own modules.
+/// A changed test file that `source` declares as one of its own test modules.
+///
+/// A file name that merely looks like a test (`test_filter.rs`, `ab_test.rs`,
+/// `spec.rs`) is not enough: a production child module can be named that way.
+/// The declaration must be `#[cfg(test)]`, or the declared file must hold a
+/// test of its own.
 fn find_declared_test_module<'a>(
     source: &FileChange,
     test_files: &[&'a FileChange],
     src_content: Option<&str>,
+    rust_test_code_only: &HashMap<String, String>,
 ) -> Option<&'a FileChange> {
     if !source.path.ends_with(".rs") {
         return None;
     }
     let declared = rust_declared_module_files(&source.path, src_content?);
-    test_files
-        .iter()
-        .copied()
-        .find(|test| declared.contains(&test.path))
+    test_files.iter().copied().find(|test| {
+        declared.iter().any(|module| {
+            module.path == test.path
+                && (module.cfg_test
+                    || rust_test_code_only
+                        .get(&test.path)
+                        .is_some_and(|code| code.lines().any(is_rust_test_attribute)))
+        })
+    })
 }
 
 fn rust_source_declares_tests_mod(src_content: &str) -> bool {
@@ -3358,32 +3381,87 @@ mod tests {
 
     #[test]
     fn rust_declared_module_files_follow_rustc_resolution() {
+        let declared = |source: &str, content: &str| -> Vec<(String, bool)> {
+            rust_declared_module_files(source, content)
+                .into_iter()
+                .map(|module| (module.path, module.cfg_test))
+                .collect()
+        };
         let engine = "pub fn run() {}\n\n#[cfg(test)]\nmod tests {\n    #[path = \"inner_tests.rs\"]\n    mod inner;\n}\n\n// #[path = \"commented_tests.rs\"] mod commented;\n#[cfg(test)]\n#[path = \"engine_expiry_tests.rs\"]\nmod expiry_tests;\n#[cfg(test)] mod plain_tests;\nconst NOTE: &str = \"mod fake_tests;\";\n";
         assert_eq!(
-            rust_declared_module_files("src/engines/recordings/engine.rs", engine),
+            declared("src/engines/recordings/engine.rs", engine),
             vec![
-                "src/engines/recordings/engine_expiry_tests.rs".to_string(),
-                "src/engines/recordings/engine/plain_tests.rs".to_string(),
-                "src/engines/recordings/engine/plain_tests/mod.rs".to_string(),
+                (
+                    "src/engines/recordings/engine_expiry_tests.rs".to_string(),
+                    true
+                ),
+                (
+                    "src/engines/recordings/engine/plain_tests.rs".to_string(),
+                    true
+                ),
+                (
+                    "src/engines/recordings/engine/plain_tests/mod.rs".to_string(),
+                    true
+                ),
             ],
             "top-level declarations only: not inside an inline module, a comment or a string"
         );
         assert_eq!(
-            rust_declared_module_files(
+            declared(
                 "src/store/mod.rs",
                 "mod target_tests;\npub(crate) mod io;\n"
             ),
             vec![
-                "src/store/target_tests.rs".to_string(),
-                "src/store/target_tests/mod.rs".to_string(),
-                "src/store/io.rs".to_string(),
-                "src/store/io/mod.rs".to_string(),
+                ("src/store/target_tests.rs".to_string(), false),
+                ("src/store/target_tests/mod.rs".to_string(), false),
+                ("src/store/io.rs".to_string(), false),
+                ("src/store/io/mod.rs".to_string(), false),
             ]
         );
         assert_eq!(
-            rust_declared_module_files("src/a.rs", "#[path = \"../shared/a_tests.rs\"] mod t;\n"),
-            vec!["shared/a_tests.rs".to_string()]
+            declared("src/a.rs", "#[path = \"../shared/a_tests.rs\"] mod t;\n"),
+            vec![("shared/a_tests.rs".to_string(), false)]
         );
+    }
+
+    #[test]
+    fn a_production_module_named_like_a_test_is_not_a_test_module() {
+        for (module, has_test, paired) in [
+            ("pub fn split() -> u8 { 1 }\n", false, false),
+            (
+                "pub fn split() -> u8 { 1 }\n\n#[test]\nfn splits() { assert_eq!(split(), 1); }\n",
+                true,
+                true,
+            ),
+        ] {
+            let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+                (
+                    "src/lib.rs",
+                    "pub fn a() {}\n",
+                    "pub fn a() -> u8 { 2 }\nmod ab_test;\n",
+                ),
+                ("src/ab_test.rs", "pub fn split() {}\n", module),
+            ]);
+            let diff = make_diff_with_ids(
+                base_id,
+                target_id,
+                vec![
+                    mock_file_change("src/lib.rs", FileStatus::Modified, 2, 1),
+                    mock_file_change("src/ab_test.rs", FileStatus::Modified, 2, 1),
+                ],
+            );
+            let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+            let high_pair = signal.covered_files.contains(&(
+                "src/lib.rs".to_string(),
+                "src/ab_test.rs".to_string(),
+                CoverageMatchTier::High,
+            ));
+            assert_eq!(
+                high_pair, paired,
+                "has_test={has_test}: {:?}",
+                signal.covered_files
+            );
+        }
     }
 
     #[test]
@@ -3444,7 +3522,7 @@ mod tests {
 
     #[test]
     fn changed_tests_that_spell_out_a_script_path_pair_with_the_script() {
-        let hook_test = "from pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\nNOTIFY = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_notify():\n    run(NOTIFY)\n";
+        let hook_test = "import subprocess\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\nNOTIFY = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_notify():\n    subprocess.run([NOTIFY], check=True)\n";
         let loader_test = "import importlib.util\nfrom pathlib import Path\nSPEC = importlib.util.spec_from_file_location(\"router\", Path(__file__).resolve().parents[1] / \"event-router.py\")\n";
         let (_tmp, repo, base_id, target_id) = make_test_repo(&[
             ("hooks/notify.sh", "echo a\n", "echo b\n"),

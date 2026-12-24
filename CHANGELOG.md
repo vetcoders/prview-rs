@@ -13,6 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Test pairing no longer treats a name or a mention as a test.** A Rust
+  source declaring a production child module named like a test
+  (`mod ab_test;`, `mod spec;`) was paired with it at `High`; a declared module
+  now pairs only when the declaration is `#[cfg(test)]` or the module holds a
+  `#[test]`. A changed test that only names or checks a script's path
+  (`assert "scripts/deploy.sh" in listed`, `.exists()`, `[ -x … ]`) was a
+  `Medium` match; `Medium` now needs evidence that the test runs or loads the
+  script — a process or loader call in the statement, through the variable the
+  path was assigned to, or through a helper defined in the test, or the
+  command/interpreter position in a shell test — and anything else is `Low`.
+  The coverage metric fingerprint moves to
+  `source_test_change_match/run-evidence-v12`.
+
 - **A missing mypy is no longer skipped on a claim wider than what was read.**
   The configured-mypy check read only a few root files and then reported "the
   project does not configure it". It now also reads Poetry/Pipfile

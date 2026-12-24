@@ -76,7 +76,14 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// (`mod name;` or `#[path = "file.rs"] mod name;` at the file's top level,
 /// resolved as rustc resolves them) at `High`, ahead of any filename or import
 /// guess. `script-path-v10` runs are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/rust-mod-v11";
+///
+/// `run-evidence-v12`: tightens `rust-mod-v11`. A declared Rust module pairs
+/// only when the declaration is `#[cfg(test)]` or the declared file holds a
+/// test; a script path is `Medium` only with evidence the test runs or loads
+/// it (a process or loader call in the statement, through a variable, or
+/// through a helper defined in the test; a shell command word or interpreter
+/// argument), otherwise `Low`. `rust-mod-v11` runs are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/run-evidence-v12";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -971,12 +978,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn rust_mod_v11_rejects_v10_and_older_history() {
+    fn run_evidence_v12_rejects_v11_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/rust-mod-v11"
+            "source_test_change_match/run-evidence-v12"
         );
         for prior in [
+            "source_test_change_match/rust-mod-v11",
             "source_test_change_match/script-path-v10",
             "source_test_change_match/ts-import-v9",
             "source_test_change_match/pwsh-test-v8",
