@@ -450,7 +450,7 @@ pub(super) fn build_heuristics_check(
                 provenance: heuristics_provenance(heuristics, config),
             }
         }
-        _ => CheckResult {
+        other => CheckResult {
             name: "heuristics_loctree".to_string(),
             status: crate::checks::CheckStatus::Skipped,
             duration: std::time::Duration::ZERO,
@@ -458,6 +458,12 @@ pub(super) fn build_heuristics_check(
                 "fast remote-only preset".to_string()
             } else if !config.run_heuristics {
                 "heuristics disabled".to_string()
+            } else if let Some(cause) =
+                other.and_then(|heuristics| heuristics.loctree_error.as_deref())
+            {
+                // The cause, already one bounded line, so the check row, its
+                // log and the gate caveat all say why.
+                format!("heuristics unavailable: {cause}")
             } else {
                 "heuristics unavailable".to_string()
             },

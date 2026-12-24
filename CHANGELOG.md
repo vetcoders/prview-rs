@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An unavailable Loctree says why.** When the Loctree scan failed, the
+  terminal printed only the outermost error context ("snapshot load/create
+  failed") and the check row, its log and the gate caveat said only
+  "heuristics unavailable". The whole cause chain — a worker timeout with its
+  limit, the worker's stderr, a snapshot that could not be read or parsed —
+  is now kept as one bounded line, with the analysis root and the temporary
+  directory replaced by placeholders, in the terminal, `heuristics_loctree`
+  (`heuristics unavailable: <cause>`) and the review signal.
+
 - **A script path is run only in command position, within its own test.** A
   variable was matched by bare name across the file, so one test running its
   own `script` made another test's asserted `script` path a `Medium` pair, and

@@ -6790,6 +6790,26 @@ fn ai_index_coverage_signal_says_not_measured_for_zero_of_zero() {
 }
 
 #[test]
+fn an_unavailable_loctree_says_why_in_the_check_row() {
+    use crate::heuristics::HeuristicsResult;
+    let mut config = create_test_config(PolicyConfig::default());
+    config.run_heuristics = true;
+    let heuristics = HeuristicsResult {
+        loctree_error: Some("loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s".to_string()),
+        ..Default::default()
+    };
+    let check = build_heuristics_check(Some(&heuristics), &config);
+    assert_eq!(check.status, CheckStatus::Skipped);
+    assert_eq!(
+        check.output,
+        "heuristics unavailable: loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s"
+    );
+    // Without a recorded cause the old wording stays.
+    let check = build_heuristics_check(Some(&HeuristicsResult::default()), &config);
+    assert_eq!(check.output, "heuristics unavailable");
+}
+
+#[test]
 fn ai_index_names_the_preexisting_downgrade_of_inline_findings() {
     let render = |inline: serde_json::Value| {
         let tmp = tempfile::tempdir().expect("tempdir");
