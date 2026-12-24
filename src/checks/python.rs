@@ -1,8 +1,8 @@
 //! Python checks (ruff, mypy, pytest)
 
 use super::{
-    Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS, exact_target_commit,
-    find_hard_fail_signatures, plan_check_run, run_command_with_env,
+    CHECK_TIMEOUT_SECS, Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS,
+    command_cap_secs, exact_target_commit, find_hard_fail_signatures, plan_check_run,
     run_command_with_timeout_and_env, tool_spawn_failure_in_output,
 };
 use crate::Config;
@@ -1460,9 +1460,23 @@ impl Check for RuffCheck {
         let plan = plan_python_tool_run(config, use_uv)?;
         let run_dir = &plan.cwd;
         let output = if use_uv {
-            run_command_with_env("uv", &["run", "ruff", "check", "."], run_dir, &plan.env).await?
+            run_command_with_timeout_and_env(
+                "uv",
+                &["run", "ruff", "check", "."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await?
         } else {
-            run_command_with_env("ruff", &["check", "."], run_dir, &plan.env).await?
+            run_command_with_timeout_and_env(
+                "ruff",
+                &["check", "."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await?
         };
         let finished_at = Local::now().to_rfc3339();
 
@@ -1648,9 +1662,23 @@ impl Check for MypyCheck {
         let plan = plan_python_tool_run(config, use_uv)?;
         let run_dir = &plan.cwd;
         let run = if use_uv {
-            run_command_with_env("uv", &["run", "mypy", "."], run_dir, &plan.env).await
+            run_command_with_timeout_and_env(
+                "uv",
+                &["run", "mypy", "."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await
         } else {
-            run_command_with_env("mypy", &["."], run_dir, &plan.env).await
+            run_command_with_timeout_and_env(
+                "mypy",
+                &["."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await
         };
         let configuration = mypy_configuration(run_dir);
         let (success, exit_code, combined) = match run {
@@ -1792,7 +1820,7 @@ impl Check for PytestCheck {
                 "uv",
                 &uv_args,
                 run_dir,
-                TEST_TIMEOUT_SECS,
+                command_cap_secs(TEST_TIMEOUT_SECS),
                 &pytest_env,
             )
             .await?
@@ -1801,7 +1829,7 @@ impl Check for PytestCheck {
                 "pytest",
                 &pytest_arg_refs,
                 run_dir,
-                TEST_TIMEOUT_SECS,
+                command_cap_secs(TEST_TIMEOUT_SECS),
                 &pytest_env,
             )
             .await?

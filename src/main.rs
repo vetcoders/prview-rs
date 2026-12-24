@@ -71,7 +71,8 @@ fn run_on_root_thread() {
         if let Some(budget) = deadline_exceeded(&err) {
             eprintln!(
                 "{} run deadline of {} exceeded — no verdict was reached; \
-                 re-run with --deadline <time> for a longer budget or --no-deadline for none",
+                 re-run with --deadline <time> for a longer budget or --no-deadline for none \
+                 (a budget longer than the default, or none, also lifts the per-command check and test time limits)",
                 "⏱".yellow().bold(),
                 format_budget(budget),
             );
@@ -238,7 +239,9 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let app = App::from_config(config)?.with_explicit_bases(explicit_bases);
+    let app = App::from_config(config)?
+        .with_explicit_bases(explicit_bases)
+        .with_command_caps(prview::config::resolve_command_caps(&cli));
     let governor = app.governor();
 
     // Watch mode. Deliberately unbounded: the deadline bounds ONE review, and
@@ -475,7 +478,8 @@ async fn run_gate_command(cli: &Cli, args: &GateArgs) -> Result<i32> {
     );
     config.apply_gate_profile(enforcement_mode, prview::config::resolve_gate_deadline(cli));
     let mut app = App::from_config(config)?
-        .with_explicit_bases(!run_cli.bases.is_empty() || run_cli.pr.is_some());
+        .with_explicit_bases(!run_cli.bases.is_empty() || run_cli.pr.is_some())
+        .with_command_caps(prview::config::resolve_gate_command_caps(cli));
     if let Some(base) = &args.base {
         pin_explicit_gate_base(&mut app, base, args.exact_base)?;
     }

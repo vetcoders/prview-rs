@@ -356,8 +356,9 @@ The progress line reports this directly:
   `cargo geiger` a `cargo metadata` call). Printing the two as a ratio would
   show impossible values such as `931s/900s` for a check whose command is still
   inside its limit;
-- a check that reaches its limit is stopped and reported as **timed out, no
-  result**: the row keeps the command that was stopped and its limit
+- a check that reaches its limit (a fixed default per command, raised by an
+  explicit longer `--deadline` or lifted by `--no-deadline`, see *Run
+  deadline*) is stopped and reported as **timed out, no result**: the row keeps the command that was stopped and its limit
   (`timed_out_after_secs` in `20_quality/<id>.result.json`, `exit_code: null`),
   and `MERGE_GATE.json` gives `timed out after <N>s, no result` as the check's
   `reason`. It stays `status: error` / `class: FAIL` and is never classified
@@ -648,6 +649,24 @@ run. A Ctrl-C during the checks still leaves nothing: the operator is present,
 has watched each finished check print its own line, and may press Ctrl-C again
 to exit at once (the MCP server also stops a quick review with Ctrl-C when its
 own budget runs out).
+
+**An explicit budget also governs per-command limits.** Long commands have
+fixed default caps — 300 s for a check command (`cargo check`, Clippy,
+TypeScript, ESLint, Ruff, Mypy, Semgrep, `uv sync`…), 900 s for a test command
+(`cargo test`, Vitest, Pytest), 600 s for `cargo geiger`. The rule is: **when
+you set a budget longer than the mode's default (`--deadline` above 30 minutes
+locally, above 60 minutes for `--ci` and `prview gate`), no check or test
+command is capped below that budget, and with `--no-deadline` none is capped at
+all.** Without those flags, and with a budget at or below the default, the
+default caps apply unchanged, so a tighter deadline never loosens anything. A
+command that does hit its cap still reports the limit it actually ran under
+(`timed out after <N>s, no result`). Under `--no-deadline` nothing but you stops
+a hung command, so the "still running" notice repeats every 15 minutes for as
+long as a check runs — on stderr when stdout is reserved for `--json` or
+silenced by `--quiet`. Short bounded probes (tool version checks, `cargo
+metadata`) and the loctree heuristics keep their own limits. The MCP server's
+120-second quick budget is a budget of its own and leaves the caps at their
+defaults.
 
 **Exit 3, not 130.** An expired run exits `3`, prview's existing "could not
 reach a trustworthy verdict" code, and prints the budget it spent plus how to

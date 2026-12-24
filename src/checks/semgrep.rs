@@ -124,7 +124,7 @@ impl Check for SemgrepCheck {
             executable,
             &args_ref,
             cwd,
-            super::CHECK_TIMEOUT_SECS,
+            super::command_cap_secs(super::CHECK_TIMEOUT_SECS),
         )
         .await
         {

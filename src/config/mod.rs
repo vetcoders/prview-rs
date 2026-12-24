@@ -101,6 +101,73 @@ pub const DEFAULT_RUN_DEADLINE: std::time::Duration = std::time::Duration::from_
 /// ever fires after the runner has already killed the job would be decoration.
 pub const DEFAULT_CI_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// What may stop one check or test command before the run deadline does.
+///
+/// Each long command carries a fixed default cap (`CHECK_TIMEOUT_SECS`,
+/// `TEST_TIMEOUT_SECS`, Cargo geiger's own). Those caps were the only bound a
+/// run had before the run deadline existed, and they stayed even when the
+/// operator deliberately bought more time: `--deadline 2h` still lost `cargo
+/// test` at 900 s. The rule is one sentence: **when the operator sets a run
+/// budget longer than the default for the mode, or removes it with
+/// `--no-deadline`, no check or test command is capped below that budget.**
+/// Without those flags, and with a budget at or below the default, the default
+/// caps apply unchanged — a shorter deadline never loosens anything.
+///
+/// Resolved from the command line ([`resolve_command_caps`],
+/// [`resolve_gate_command_caps`]) and handed to the run by its owner
+/// (`App::with_command_caps`); the checks read it through
+/// `checks::with_command_caps`. The MCP server's own quick budget and the
+/// gate's 60-minute default are budgets of their own and leave the caps at
+/// their defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommandCaps {
+    /// The default per-command caps.
+    #[default]
+    Default,
+    /// An explicit run budget longer than the mode's default: each capped
+    /// command may run for the larger of its default cap and this budget.
+    Budget(std::time::Duration),
+    /// `--no-deadline`: no per-command cap. A command that runs past its
+    /// default cap keeps the run alive, and the checks stage keeps saying so.
+    Unbounded,
+}
+
+/// The cap applied under [`CommandCaps::Unbounded`]: thirty years, the same
+/// "far future" the async runtime itself uses, so the timer arithmetic stays
+/// in range while no real command can ever reach it.
+pub const UNBOUNDED_COMMAND_CAP_SECS: u64 = 30 * 365 * 24 * 60 * 60;
+
+impl CommandCaps {
+    /// The caps for a run with `deadline`, given the mode's default deadline.
+    #[must_use]
+    pub fn for_run(
+        deadline: Option<std::time::Duration>,
+        default_deadline: std::time::Duration,
+    ) -> Self {
+        match deadline {
+            None => Self::Unbounded,
+            Some(budget) if budget > default_deadline => Self::Budget(budget),
+            Some(_) => Self::Default,
+        }
+    }
+
+    /// The cap, in seconds, for a command whose default cap is `default_secs`.
+    #[must_use]
+    pub fn cap_secs(self, default_secs: u64) -> u64 {
+        match self {
+            Self::Default => default_secs,
+            Self::Budget(budget) => default_secs.max(budget.as_secs()),
+            Self::Unbounded => UNBOUNDED_COMMAND_CAP_SECS,
+        }
+    }
+
+    /// Whether no per-command cap applies at all.
+    #[must_use]
+    pub fn is_unbounded(self) -> bool {
+        self == Self::Unbounded
+    }
+}
+
 /// Resolve the whole-run deadline the operator asked for.
 ///
 /// CLI beats preset, and an explicit `--no-deadline` beats both.
@@ -117,15 +184,37 @@ pub fn resolve_gate_deadline(cli: &Cli) -> Option<std::time::Duration> {
     resolve_deadline(cli, true)
 }
 
+/// The per-command caps of a review run started from `cli`.
+///
+/// Resolved from the command line rather than stored on [`Config`]: only the
+/// command line knows whether a budget was asked for or is the mode's default,
+/// and `Config` is an exhaustive public struct that does not grow fields.
+#[must_use]
+pub fn resolve_command_caps(cli: &Cli) -> CommandCaps {
+    CommandCaps::for_run(resolve_run_deadline(cli), default_deadline(cli.ci))
+}
+
+/// The per-command caps of `prview gate`, which runs on the automation budget.
+#[must_use]
+pub fn resolve_gate_command_caps(cli: &Cli) -> CommandCaps {
+    CommandCaps::for_run(resolve_gate_deadline(cli), default_deadline(true))
+}
+
+fn default_deadline(automation: bool) -> std::time::Duration {
+    if automation {
+        DEFAULT_CI_DEADLINE
+    } else {
+        DEFAULT_RUN_DEADLINE
+    }
+}
+
 fn resolve_deadline(cli: &Cli, automation: bool) -> Option<std::time::Duration> {
     if cli.no_deadline {
         None
     } else if let Some(deadline) = cli.deadline {
         Some(deadline)
-    } else if automation {
-        Some(DEFAULT_CI_DEADLINE)
     } else {
-        Some(DEFAULT_RUN_DEADLINE)
+        Some(default_deadline(automation))
     }
 }
 
@@ -2280,6 +2369,76 @@ mod tests {
         let unbounded =
             Cli::try_parse_from(["prview", "--no-deadline", "gate"]).expect("--no-deadline parses");
         assert_eq!(resolve_gate_deadline(&unbounded), None);
+    }
+
+    /// Problem 2 of the keep-finished-checks fix: `--deadline 2h` still lost
+    /// `cargo test` at its fixed 900 s cap. A budget the operator bought must
+    /// govern the per-command caps too — and only a LONGER one, so neither the
+    /// defaults nor a tighter deadline loosen anything.
+    #[test]
+    fn an_explicit_longer_budget_governs_per_command_caps() {
+        let caps = |args: &[&str]| resolve_command_caps(&Cli::parse_from(args));
+
+        let defaults: [&[&str]; 6] = [
+            &["prview"],
+            &["prview", "--deep"],
+            &["prview", "--ci"],
+            &["prview", "--deadline", "10m"],
+            &["prview", "--deadline", "30m"],
+            &["prview", "--ci", "--deadline", "45m"],
+        ];
+        for args in defaults {
+            let caps = caps(args);
+            assert_eq!(caps, CommandCaps::Default, "{args:?}");
+            assert_eq!(
+                caps.cap_secs(900),
+                900,
+                "{args:?} must not loosen the test cap"
+            );
+            assert_eq!(
+                caps.cap_secs(300),
+                300,
+                "{args:?} must not loosen the check cap"
+            );
+        }
+
+        let widened = caps(&["prview", "--deep", "--deadline", "2h"]);
+        assert_eq!(
+            widened,
+            CommandCaps::Budget(std::time::Duration::from_secs(7200))
+        );
+        assert_eq!(widened.cap_secs(900), 7200);
+        assert_eq!(widened.cap_secs(300), 7200);
+        assert_eq!(
+            caps(&["prview", "--ci", "--deadline", "90m"]).cap_secs(900),
+            5400
+        );
+
+        let unbounded = caps(&["prview", "--no-deadline"]);
+        assert!(unbounded.is_unbounded());
+        assert_eq!(unbounded.cap_secs(900), UNBOUNDED_COMMAND_CAP_SECS);
+        // The far-future cap must still be a representable timer deadline.
+        assert!(
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(UNBOUNDED_COMMAND_CAP_SECS))
+                .is_some()
+        );
+
+        // The gate: its own 60-minute default keeps the default caps; a
+        // longer budget typed before the subcommand widens them.
+        let gate = |args: &[&str]| {
+            resolve_gate_command_caps(&Cli::try_parse_from(args).expect("gate parses"))
+        };
+        assert_eq!(gate(&["prview", "gate"]), CommandCaps::Default);
+        assert_eq!(
+            gate(&["prview", "--deadline", "45m", "gate"]),
+            CommandCaps::Default
+        );
+        assert_eq!(
+            gate(&["prview", "--deadline", "2h", "gate"]).cap_secs(900),
+            7200
+        );
+        assert!(gate(&["prview", "--no-deadline", "gate"]).is_unbounded());
     }
 
     #[cfg(unix)]

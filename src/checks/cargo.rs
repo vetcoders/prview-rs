@@ -1,9 +1,9 @@
 //! Rust/Cargo checks
 
 use super::{
-    Check, CheckResult, CheckStatus, ProvenanceBuilder, ReviewSubstrate, TEST_TIMEOUT_SECS,
-    bounded_descendant_limit, exact_target_commit, has_tool_crash, plan_check_run,
-    review_substrate, run_command_with_env, run_command_with_timeout_and_env,
+    CHECK_TIMEOUT_SECS, Check, CheckResult, CheckStatus, ProvenanceBuilder, ReviewSubstrate,
+    TEST_TIMEOUT_SECS, bounded_descendant_limit, command_cap_secs, exact_target_commit,
+    has_tool_crash, plan_check_run, review_substrate, run_command_with_timeout_and_env,
 };
 use crate::Config;
 use crate::cache;
@@ -1787,7 +1787,14 @@ impl Check for CargoCheck {
         let owned_args =
             cargo_args_with_selection("check", cargo_selection(cwd), &["--message-format=short"]);
         let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        let output = run_command_with_env("cargo", &args, cwd, &run.env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            &args,
+            cwd,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1885,7 +1892,14 @@ impl Check for ClippyCheck {
             &["--message-format=short", "--", "-D", "warnings"],
         );
         let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        let output = run_command_with_env("cargo", &args, cwd, &run.env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            &args,
+            cwd,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2044,8 +2058,14 @@ impl Check for CargoTestCheck {
         let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
         let mut env = run.env.clone();
         env.push(cargo_test_thread_env(config));
-        let output =
-            run_command_with_timeout_and_env("cargo", &args, cwd, TEST_TIMEOUT_SECS, &env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            &args,
+            cwd,
+            command_cap_secs(TEST_TIMEOUT_SECS),
+            &env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2138,7 +2158,14 @@ impl Check for RustfmtCheck {
         let cwd = run.cwd.as_path();
 
         let args = &["fmt", "--check"];
-        let output = run_command_with_env("cargo", args, cwd, &run.env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            args,
+            cwd,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2286,7 +2313,14 @@ impl Check for CargoAuditCheck {
         let cwd = run.cwd.as_path();
 
         let args = &["audit", "--json"];
-        let output = run_command_with_env("cargo", args, cwd, &run.env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            args,
+            cwd,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2489,7 +2523,7 @@ impl Check for CargoGeigerCheck {
             "cargo",
             args,
             cwd,
-            GEIGER_TIMEOUT_SECS,
+            command_cap_secs(GEIGER_TIMEOUT_SECS),
             &run.env,
         )
         .await

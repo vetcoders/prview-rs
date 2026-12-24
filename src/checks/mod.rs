@@ -24,6 +24,37 @@ pub const CHECK_TIMEOUT_SECS: u64 = 300;
 /// Timeout for test commands (15 minutes - ML projects with model loading need this)
 pub const TEST_TIMEOUT_SECS: u64 = 900;
 
+tokio::task_local! {
+    /// The run's per-command caps, for the commands its checks spawn.
+    ///
+    /// Task-local for the same reason as the governor's child scope: the caps
+    /// are known where the run starts and needed at the call sites five frames
+    /// below `Check::run(&self, config)`, and `Config` is an exhaustive public
+    /// struct that does not grow fields. The checks stage polls every check in
+    /// one task, so the scope reaches all of them.
+    static COMMAND_CAPS: crate::config::CommandCaps;
+}
+
+/// Run `future` with `caps` governing the per-command caps of the check and
+/// test commands it spawns. Outside such a scope the default caps apply.
+pub async fn with_command_caps<F: std::future::Future>(
+    caps: crate::config::CommandCaps,
+    future: F,
+) -> F::Output {
+    COMMAND_CAPS.scope(caps, future).await
+}
+
+/// The caps in force for the current task.
+fn command_caps() -> crate::config::CommandCaps {
+    COMMAND_CAPS.try_with(|caps| *caps).unwrap_or_default()
+}
+
+/// The cap, in seconds, for a check or test command whose default cap is
+/// `default_secs` — the default unless the operator bought a longer budget.
+pub(crate) fn command_cap_secs(default_secs: u64) -> u64 {
+    command_caps().cap_secs(default_secs)
+}
+
 /// Stable reason shared by check, context and policy projections.
 pub const PROJECT_EXECUTION_NOT_AUTHORIZED: &str =
     "project execution not authorized; use --allow-project-execution (NOT_RUN)";
@@ -1031,12 +1062,19 @@ async fn run_all_checks_inner(
         let mut timer = tokio::time::interval(tokio::time::Duration::from_secs(1));
         timer.tick().await; // consume immediate first tick
 
-        // PV-18: soft thresholds at which we print a one-time "still running"
-        // notice, so a slow run informs the user instead of hanging silently.
-        // We never abort the run here — each check self-terminates at its own
-        // timeout (PV-16); this only keeps the operator informed.
+        // PV-18: soft thresholds at which we print a "still running" notice, so
+        // a slow run informs the user instead of hanging silently. We never
+        // abort the run here — each check self-terminates at its own timeout
+        // (PV-16); this only keeps the operator informed. Past the last
+        // threshold the notice repeats at that interval, which matters once an
+        // explicit budget has lifted the per-command caps: with `--no-deadline`
+        // nothing else would ever stop a hung command, so it must at least
+        // never go quiet. That one case speaks on stderr even when stdout is
+        // reserved (`--json`, `--quiet`).
         const SLOW_NOTICE_THRESHOLDS_SECS: [u64; 3] = [60, 300, 900];
         let mut next_slow_notice = 0usize;
+        let caps = command_caps();
+        let heartbeat_on_stderr = !emit && caps.is_unbounded();
 
         // How the stage ends when the run is cancelled — by Ctrl-C or by its
         // deadline. The board still knows which checks were running and which
@@ -1139,25 +1177,27 @@ async fn run_all_checks_inner(
                     return Err(interrupted_stage(results, skipped));
                 }
 
-                _ = timer.tick(), if emit && !lock_board(&board).is_empty() => {
+                _ = timer.tick(), if (emit || heartbeat_on_stderr) && !lock_board(&board).is_empty() => {
                     let now = std::time::Instant::now();
                     let board = lock_board(&board);
                     // PV-18: when a check has been RUNNING past a soft threshold,
-                    // print a one-time note naming it and how to bail. Measured
-                    // from admission, not from enqueue: a check still waiting for
-                    // the budget is not slow, and saying so would blame the tool
-                    // for the queue. We inform, we do not abort — the checks own
+                    // print a note naming it and how to bail. Measured from
+                    // admission, not from enqueue: a check still waiting for the
+                    // budget is not slow, and saying so would blame the tool for
+                    // the queue. We inform, we do not abort — the checks own
                     // their timeouts.
                     let running_secs = board.longest_running_secs(now).unwrap_or(0);
-                    if next_slow_notice < SLOW_NOTICE_THRESHOLDS_SECS.len()
-                        && running_secs >= SLOW_NOTICE_THRESHOLDS_SECS[next_slow_notice]
-                    {
+                    if running_secs >= slow_notice_threshold(next_slow_notice, &SLOW_NOTICE_THRESHOLDS_SECS) {
                         next_slow_notice += 1;
-                        println!("\r\x1b[2K  {} {}", "ℹ".cyan(),
-                            slow_check_notice(running_secs, &board.names_where(true)));
+                        let notice = slow_check_notice(running_secs, &board.names_where(true), caps);
+                        if emit {
+                            println!("\r\x1b[2K  {} {}", "ℹ".cyan(), notice);
+                        } else {
+                            eprintln!("prview: {notice}");
+                        }
                     }
                     // Refresh each running check's own elapsed time.
-                    if let Some(line) = board.progress_line(now) {
+                    if emit && let Some(line) = board.progress_line(now) {
                         print!("\r\x1b[2K  {} {}", "●".blue(), line);
                         let _ = std::io::stdout().flush();
                     }
@@ -1250,7 +1290,7 @@ async fn presync_python_venv_guarded(
             "uv",
             &["sync", "--quiet"],
             &plan.cwd,
-            CHECK_TIMEOUT_SECS,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
             &plan.env,
         ),
     )
@@ -2375,11 +2415,34 @@ pub(crate) fn is_security_check(name: &str) -> bool {
     matches!(name, "Semgrep scan" | "Cargo audit" | "Cargo geiger")
 }
 
-fn slow_check_notice(running_secs: u64, active_names: &[&str]) -> String {
+fn slow_check_notice(
+    running_secs: u64,
+    active_names: &[&str],
+    caps: crate::config::CommandCaps,
+) -> String {
+    let limit = if caps.is_unbounded() {
+        "No per-command time limit applies (--no-deadline)."
+    } else {
+        "Each check has its own timeout."
+    };
     format!(
-        "Still running after {running_secs}s: {}. Each check has its own timeout. Press Ctrl-C to abort.",
+        "Still running after {running_secs}s: {}. {limit} Press Ctrl-C to abort.",
         active_names.join(", ")
     )
+}
+
+/// The running time at which notice number `index` is due: the fixed
+/// thresholds first, then one more every last-threshold interval for as long
+/// as something is still running.
+fn slow_notice_threshold(index: usize, thresholds: &[u64]) -> u64 {
+    match thresholds.get(index) {
+        Some(&threshold) => threshold,
+        None => {
+            let last = thresholds.last().copied().unwrap_or(900);
+            let beyond = (index + 1 - thresholds.len()) as u64;
+            last.saturating_add(last.saturating_mul(beyond))
+        }
+    }
 }
 
 /// The lines of `output` that are not part of a complete JSON document.
@@ -2979,13 +3042,30 @@ mod tests {
             vec!["Cargo test"],
             vec!["Pytest", "Cargo check"],
         ] {
-            let notice = slow_check_notice(60, &names);
+            let notice = slow_check_notice(60, &names, crate::config::CommandCaps::Default);
             assert!(notice.contains("Still running after 60s"));
             assert!(notice.contains(&names.join(", ")));
             assert!(notice.contains("own timeout"));
             assert!(!notice.contains("compile"));
             assert!(!notice.contains("whole workspace"));
         }
+    }
+
+    /// With `--no-deadline` nothing stops a hung command, so the notice must
+    /// neither claim a timeout that no longer exists nor go quiet after its
+    /// last fixed threshold.
+    #[test]
+    fn an_unbounded_run_keeps_announcing_a_long_check() {
+        let notice =
+            slow_check_notice(1800, &["Cargo test"], crate::config::CommandCaps::Unbounded);
+        assert!(notice.contains("No per-command time limit"), "{notice}");
+        assert!(!notice.contains("own timeout"), "{notice}");
+
+        let thresholds = [60, 300, 900];
+        let due: Vec<u64> = (0..6)
+            .map(|index| slow_notice_threshold(index, &thresholds))
+            .collect();
+        assert_eq!(due, [60, 300, 900, 1800, 2700, 3600]);
     }
 
     #[test]
@@ -4789,6 +4869,52 @@ test result: ok. 2 passed; 0 failed
         let result = run_command_with_timeout("sleep", &["30"], tmp.path(), 1).await;
         let err = result.expect_err("sleep 30 with 1s timeout must error");
         assert!(is_timeout_error(&err), "error should be a timeout: {err}");
+    }
+
+    /// An explicit budget raises the cap a check command runs under, and a
+    /// command that still hits it is reported with the limit that was actually
+    /// applied, not the default it replaced.
+    #[tokio::test]
+    async fn an_explicit_budget_widens_a_command_cap_and_the_timeout_names_it() {
+        use crate::config::CommandCaps;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Outside a run's scope, and inside one on the defaults, a command
+        // keeps its default cap.
+        assert_eq!(command_cap_secs(TEST_TIMEOUT_SECS), TEST_TIMEOUT_SECS);
+        assert_eq!(
+            with_command_caps(CommandCaps::Default, async {
+                command_cap_secs(TEST_TIMEOUT_SECS)
+            })
+            .await,
+            TEST_TIMEOUT_SECS
+        );
+
+        // A 1 s default cap would stop `sleep 2`; inside a 4 s budget the call
+        // site's cap is the budget and the command finishes.
+        let output = with_command_caps(CommandCaps::Budget(Duration::from_secs(4)), async {
+            run_command_with_timeout("sleep", &["2"], tmp.path(), command_cap_secs(1)).await
+        })
+        .await
+        .expect("the widened cap lets the command finish");
+        assert!(output.status.success());
+
+        // A command that still outruns the widened cap reports the limit that
+        // was actually applied, not the default it replaced.
+        let err = with_command_caps(CommandCaps::Budget(Duration::from_secs(2)), async {
+            run_command_with_timeout("sleep", &["30"], tmp.path(), command_cap_secs(1)).await
+        })
+        .await
+        .expect_err("a command past the widened cap still times out");
+        let timeout = err
+            .downcast_ref::<CommandTimedOut>()
+            .expect("a typed timeout");
+        assert_eq!(timeout.timeout_secs, 2);
+        assert!(
+            timed_out_output(timeout).starts_with(&format!("{TIMEOUT_MARKER} 2s, {NO_RESULT}")),
+            "{}",
+            timed_out_output(timeout)
+        );
     }
 
     #[tokio::test]

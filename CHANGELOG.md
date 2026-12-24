@@ -31,6 +31,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure. `prview runs --rebuild` no longer indexes a directory marked
   incomplete. Ctrl-C is unchanged: no evidence, exit 130.
 
+- **An explicit budget governs per-command time limits.** `--deadline 2h` or
+  `--no-deadline` did not help a big workspace, because `cargo test` still died
+  at its fixed 900 s cap (and check commands at 300 s, `cargo geiger` at 600 s).
+  When the budget is longer than the mode's default (30 minutes locally, 60 for
+  `--ci` and `prview gate`), no check or test command — Cargo, Clippy, Vitest,
+  Pytest, TypeScript, ESLint, Stylelint, Ruff, Mypy, Semgrep, `cargo geiger`,
+  `uv sync` — is capped below that budget; with `--no-deadline` none is capped
+  and the "still running" notice repeats every 15 minutes, on stderr when stdout
+  is reserved. Default runs and budgets at or below the default keep the
+  default caps. A timeout reports the limit that actually applied.
+
 - **A Rust source is paired with the test module it declares.** A source with
   `#[cfg(test)] #[path = "engine_expiry_tests.rs"] mod expiry_tests;` was
   paired with an unrelated changed test that merely imported it, while its own

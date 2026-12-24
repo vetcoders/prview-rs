@@ -2918,6 +2918,24 @@ Ctrl-C keeps the old behaviour — no evidence, exit 130: the operator is watchi
 each finished check print, can press Ctrl-C again to exit at once, and the MCP
 server's quick-budget cleanup is itself a Ctrl-C.
 
+**Per-command caps follow an explicit budget.** `CHECK_TIMEOUT_SECS` (300),
+`TEST_TIMEOUT_SECS` (900) and geiger's 600 were the only bound a run had before
+the deadline, and they kept killing work the operator had bought time for.
+`config::CommandCaps` encodes the one rule: a budget longer than the mode's
+default (`--deadline` above 30 min locally, above 60 min for `--ci` / `gate`)
+makes each capped command's limit `max(default, budget)`; `--no-deadline` lifts
+the caps (a far-future 30-year cap keeps the timer arithmetic in range); every
+other case keeps the defaults. Only the command line knows whether a budget was
+asked for, and `Config` is an exhaustive public struct, so the caps are resolved
+by `config::resolve_command_caps` / `resolve_gate_command_caps`, handed to
+`App::with_command_caps`, and reach the call sites through the
+`checks::with_command_caps` task-local the checks stage is polled under —
+the same mechanism, and the same one-task limitation, as the governor's child
+scope. Call sites ask `command_cap_secs(DEFAULT)`, so a timeout still reports
+the limit that actually applied. With no cap left, the dispatcher's "still
+running" notice repeats every 900 s after its fixed thresholds and goes to
+stderr when stdout is reserved.
+
 **The number comes from measurement, not taste.** A full
 `prview --deep --no-cache --local-only` of prview-rs itself is the heaviest
 workload the project runs on itself — `cargo check` and the whole `cargo test`

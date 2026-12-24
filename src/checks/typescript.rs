@@ -1,8 +1,9 @@
 //! TypeScript and JavaScript checks (tsc, eslint, vitest)
 
 use super::{
-    Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS, find_hard_fail_signatures,
-    js_tool_unavailable_reason, plan_check_run, run_js_command, run_js_command_with_timeout,
+    CHECK_TIMEOUT_SECS, Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS,
+    command_cap_secs, find_hard_fail_signatures, js_tool_unavailable_reason, plan_check_run,
+    run_js_command_with_timeout,
 };
 use crate::Config;
 use anyhow::Result;
@@ -614,7 +615,13 @@ impl Check for TypeScriptCheck {
         let run_dir = &plan.scan_dir;
 
         let args = ["--noEmit"];
-        let run = run_js_command("tsc", &args, run_dir).await?;
+        let run = run_js_command_with_timeout(
+            "tsc",
+            &args,
+            run_dir,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 
@@ -703,7 +710,13 @@ impl Check for ESLintCheck {
 
         let args = eslint_args(config);
         let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let run = run_js_command("eslint", &args_ref, run_dir).await?;
+        let run = run_js_command_with_timeout(
+            "eslint",
+            &args_ref,
+            run_dir,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 
@@ -870,8 +883,13 @@ impl Check for VitestCheck {
         let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
 
         // Use longer timeout for tests
-        let run =
-            run_js_command_with_timeout("vitest", &args_ref, run_dir, TEST_TIMEOUT_SECS).await?;
+        let run = run_js_command_with_timeout(
+            "vitest",
+            &args_ref,
+            run_dir,
+            command_cap_secs(TEST_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 
@@ -969,7 +987,13 @@ impl Check for StylelintCheck {
 
         let args = stylelint_args(config);
         let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let run = run_js_command("stylelint", &args_ref, run_dir).await?;
+        let run = run_js_command_with_timeout(
+            "stylelint",
+            &args_ref,
+            run_dir,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 

@@ -112,6 +112,10 @@ pub struct App {
     /// remote run executes in, and taken by `main` once the interrupt
     /// supervisor has stopped — after the run's process groups are gone.
     interrupted_checks: InterruptedChecksSlot,
+    /// The per-command caps this run's check and test commands run under.
+    /// Resolved from the command line by the caller (`with_command_caps`):
+    /// only it knows whether a budget was asked for or is the default.
+    command_caps: config::CommandCaps,
 }
 
 type InterruptedChecksSlot =
@@ -130,7 +134,8 @@ impl App {
     pub fn new(cli: &Cli) -> Result<Self> {
         let config = Config::from_cli(cli)?;
         Ok(Self::from_config(config)?
-            .with_explicit_bases(!cli.bases.is_empty() || cli.pr.is_some()))
+            .with_explicit_bases(!cli.bases.is_empty() || cli.pr.is_some())
+            .with_command_caps(config::resolve_command_caps(cli)))
     }
 
     /// Create new App instance from Config
@@ -147,6 +152,7 @@ impl App {
             governor,
             execution_repo: None,
             interrupted_checks: InterruptedChecksSlot::default(),
+            command_caps: config::CommandCaps::Default,
         })
     }
 
@@ -158,6 +164,14 @@ impl App {
     #[must_use]
     pub fn with_explicit_bases(mut self, explicit_bases: bool) -> Self {
         self.explicit_bases = explicit_bases;
+        self
+    }
+
+    /// Run the check and test commands under `caps` instead of the default
+    /// per-command caps (see [`config::CommandCaps`]).
+    #[must_use]
+    pub fn with_command_caps(mut self, caps: config::CommandCaps) -> Self {
+        self.command_caps = caps;
         self
     }
 
@@ -280,6 +294,7 @@ impl App {
             explicit_bases: self.explicit_bases,
             execution_repo: Some(workspace),
             interrupted_checks: std::sync::Arc::clone(&self.interrupted_checks),
+            command_caps: self.command_caps,
         })
     }
 
@@ -438,9 +453,17 @@ impl App {
             if emit_human_stdout && any_skipped {
                 println!("{}", "  Skipping heavy checks (--update mode)".yellow());
             }
-            checks::run_all(&update_config, &ledger, &self.governor).await
+            checks::with_command_caps(
+                self.command_caps,
+                checks::run_all(&update_config, &ledger, &self.governor),
+            )
+            .await
         } else {
-            checks::run_all(&check_config, &ledger, &self.governor).await
+            checks::with_command_caps(
+                self.command_caps,
+                checks::run_all(&check_config, &ledger, &self.governor),
+            )
+            .await
         };
         // A deadline that stops the checks keeps what they finished: the
         // stage's cancellation carries it, and `main` writes it once the
