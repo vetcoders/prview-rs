@@ -701,9 +701,24 @@ pub(super) fn append_review_signals<'a>(
     }
     let _ = writeln!(md, "## Review signals ({})\n", caveats.len());
     for caveat in caveats {
-        let _ = writeln!(md, "- {}", caveat.replace('\n', "\n  "));
+        let _ = writeln!(md, "- {}", markdown_list_item_text(caveat));
     }
     md.push('\n');
+}
+
+/// One review signal as the text of a single Markdown list item.
+///
+/// Signals carry tool text — a launcher error with a leading newline, a
+/// `Caused by:` line, trailing blanks — and a blank line inside a list item
+/// splits it into a loose list or ends it outright. Blank lines are dropped,
+/// trailing whitespace is trimmed, and every remaining line after the first is
+/// indented into the same item, whatever check produced the text.
+pub(super) fn markdown_list_item_text(text: &str) -> String {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n  ")
 }
 
 /// Merge-gate axes and issue lists after the pre-existing downgrade has been
@@ -937,7 +952,13 @@ fn describe_policy_advisory(eval: &crate::policy::engine::CheckEvaluation) -> St
 
     if eval.raw_status == "skipped" {
         if let Some(reason) = &eval.reason {
-            return format!("{} skipped: {}", eval.name, reason);
+            // The same one-line reason the check row carries; the full tool
+            // text stays in the check's log.
+            return format!(
+                "{} skipped: {}",
+                eval.name,
+                crate::artifacts::verdict::normalize_skip_reason(reason)
+            );
         }
         return format!("{} was skipped", eval.name);
     }
@@ -1438,10 +1459,33 @@ mod tests {
         for document in [gate, index] {
             assert!(document.contains("## Review signals (13)\n\n"));
             for caveat in &caveats {
-                let entry = format!("- {}\n", caveat.replace('\n', "\n  "));
+                let entry = format!("- {}\n", markdown_list_item_text(caveat));
                 assert!(document.contains(&entry), "missing signal: {caveat}");
             }
         }
+    }
+
+    #[test]
+    fn a_multi_line_signal_stays_one_markdown_list_item() {
+        let mut md = String::new();
+        append_review_signals(
+            &mut md,
+            [
+                "Tool skipped: \nerror: Failed to spawn: `tool`\n  Caused by: No such file or directory (os error 2)\n",
+                "next signal",
+            ],
+        );
+        assert_eq!(
+            md,
+            "\n## Review signals (2)\n\n- Tool skipped:\n  error: Failed to spawn: `tool`\n    Caused by: No such file or directory (os error 2)\n- next signal\n\n"
+        );
+        // No blank or whitespace-only line can split the list.
+        assert!(
+            md.lines()
+                .skip(3)
+                .take_while(|line| !line.is_empty())
+                .all(|line| line.starts_with("- ") || line.starts_with("  "))
+        );
     }
 
     #[test]

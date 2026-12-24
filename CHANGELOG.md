@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A missing mypy is skipped only when the project does not ask for it, and
+  tool text no longer breaks review-signal Markdown.** `uv run mypy` in a
+  project without mypy was skipped with the raw launcher error as its reason,
+  so the gate row read `outcome: unknown` and the multi-line text (leading
+  newline, `Caused by:` line, trailing blank) split the `Review signals` list
+  in `MERGE_GATE.md` and `AI_INDEX.md`. It is now skipped as unavailable with
+  a one-line reason, while a project that configures mypy (config file,
+  `[tool.mypy]`, `[mypy]` in `setup.cfg`, or a `mypy` dependency) gets an
+  `error` when mypy cannot start. The skip caveat uses the same one-line
+  reason as the check row, and every review signal is rendered as a single
+  Markdown list item without blank lines, whichever check produced it.
+
 - **A timeout says "timed out, no result" instead of reading as a failure of
   unknown origin.** A check stopped at its time limit was recorded with
   `<no command recorded>`, no exit code and a bare `error`, and the failures

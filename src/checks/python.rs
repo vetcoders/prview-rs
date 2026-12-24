@@ -1507,8 +1507,11 @@ impl Check for RuffCheck {
 ///
 /// A missing tool is a setup gap, not a type error: uv emits
 /// "error: Failed to spawn: `mypy` / No such file or directory" when mypy is
-/// not installed, which would otherwise be misread as a type error -> Skipped.
-fn mypy_status(success: bool, combined: &str) -> CheckStatus {
+/// not installed, which would otherwise be misread as a type error. Whether
+/// that gap is a skip depends on the project: one that does not configure mypy
+/// never asked for it (Skipped), one that does expected it to run, so a mypy
+/// that cannot start is a broken check (Error), not an invisible pass.
+fn mypy_status(success: bool, combined: &str, configured: bool) -> CheckStatus {
     if success {
         CheckStatus::Passed
     } else if tool_spawn_failure_in_output(combined) {
@@ -1516,13 +1519,95 @@ fn mypy_status(success: bool, combined: &str) -> CheckStatus {
         // Match only that unambiguous launcher marker — never a bare "no such
         // file or directory", which mypy itself prints in real diagnostics
         // (matching it would turn a genuine failure into an invisible pass).
-        CheckStatus::Skipped
+        if configured {
+            CheckStatus::Error
+        } else {
+            CheckStatus::Skipped
+        }
     } else if combined.contains("error:") {
         CheckStatus::Failed
     } else {
         CheckStatus::Warnings
     }
 }
+
+/// Where the reviewed project asks for mypy, if it does: a mypy config file, a
+/// `[mypy]` section in `setup.cfg`, `[tool.mypy]` in `pyproject.toml`, or
+/// `mypy` declared as a dependency in `pyproject.toml` or a `requirements*.txt`.
+fn mypy_configuration(run_dir: &Path) -> Option<String> {
+    for file in ["mypy.ini", ".mypy.ini"] {
+        if run_dir.join(file).is_file() {
+            return Some(file.to_string());
+        }
+    }
+    let read = |name: &str| {
+        let path = run_dir.join(name);
+        let len = std::fs::metadata(&path).ok()?.len();
+        (len <= MAX_PYTHON_CONFIG_BYTES)
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+    };
+    if read("setup.cfg").is_some_and(|text| {
+        text.lines()
+            .any(|line| line.trim_start().starts_with("[mypy"))
+    }) {
+        return Some("setup.cfg [mypy]".to_string());
+    }
+    if let Some(text) = read("pyproject.toml") {
+        if text
+            .lines()
+            .any(|line| line.trim_start().starts_with("[tool.mypy"))
+        {
+            return Some("pyproject.toml [tool.mypy]".to_string());
+        }
+        if declares_mypy_dependency(&text, true) {
+            return Some("pyproject.toml dependency".to_string());
+        }
+    }
+    let mut requirement_files: Vec<String> = std::fs::read_dir(run_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("requirements") && name.ends_with(".txt"))
+        .collect();
+    requirement_files.sort();
+    requirement_files
+        .into_iter()
+        .find(|name| read(name).is_some_and(|text| declares_mypy_dependency(&text, false)))
+}
+
+/// Whether a dependency list names the `mypy` distribution itself — not
+/// `mypy-extensions`, `types-mypy`, or a comment. In TOML the name is a quoted
+/// string; a requirements file has it at the start of a line.
+fn declares_mypy_dependency(text: &str, quoted: bool) -> bool {
+    let ends_name = |rest: &str| {
+        rest.chars().next().is_none_or(|c| {
+            matches!(
+                c,
+                '<' | '>' | '=' | '!' | '~' | ';' | '[' | ' ' | '"' | '\''
+            )
+        })
+    };
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        if line.starts_with('#') {
+            return false;
+        }
+        if quoted {
+            ["\"mypy", "'mypy"].iter().any(|needle| {
+                line.match_indices(needle)
+                    .any(|(at, _)| ends_name(&line[at + needle.len()..]))
+            })
+        } else {
+            line.strip_prefix("mypy").is_some_and(ends_name)
+        }
+    })
+}
+
+/// The skip reason for a mypy the project neither installs nor configures.
+/// One line: it is a gate reason and a Markdown list item, not a log.
+pub(crate) const MYPY_NOT_INSTALLED: &str =
+    "mypy is not installed in the project environment, and the project does not configure it";
 
 #[async_trait]
 impl Check for MypyCheck {
@@ -1562,32 +1647,56 @@ impl Check for MypyCheck {
         let use_uv = which::which("uv").is_ok();
         let plan = plan_python_tool_run(config, use_uv)?;
         let run_dir = &plan.cwd;
-        let output = if use_uv {
-            run_command_with_env("uv", &["run", "mypy", "."], run_dir, &plan.env).await?
+        let run = if use_uv {
+            run_command_with_env("uv", &["run", "mypy", "."], run_dir, &plan.env).await
         } else {
-            run_command_with_env("mypy", &["."], run_dir, &plan.env).await?
+            run_command_with_env("mypy", &["."], run_dir, &plan.env).await
+        };
+        let configuration = mypy_configuration(run_dir);
+        let (success, exit_code, combined) = match run {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                (
+                    output.status.success(),
+                    output.status.code(),
+                    format!("{}\n{}", stdout, stderr),
+                )
+            }
+            // A bare `mypy` that is not on PATH never spawns at all; that is
+            // the same gap uv reports as "failed to spawn".
+            Err(err) if super::tool_unavailable_signature(&err.to_string()) => {
+                (false, None, format!("failed to spawn: {err}"))
+            }
+            Err(err) => return Err(err),
         };
         let finished_at = Local::now().to_rfc3339();
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{}\n{}", stdout, stderr);
-
-        let status = mypy_status(output.status.success(), &combined);
+        let status = mypy_status(success, &combined, configuration.is_some());
+        // The first line is the reason every surface shows; the tool's own
+        // (often multi-line) text follows for the log.
+        let output = match (status, &configuration) {
+            (CheckStatus::Skipped, _) => format!("{MYPY_NOT_INSTALLED}\n\n{}", combined.trim()),
+            (CheckStatus::Error, Some(source)) => format!(
+                "mypy is configured by this project ({source}) but could not be started\n\n{}",
+                combined.trim()
+            ),
+            _ => combined.clone(),
+        };
 
         let cmd_str = if use_uv { "uv run mypy ." } else { "mypy ." };
         Ok(CheckResult {
             name: self.name().to_string(),
             status,
             duration: start.elapsed(),
-            output: combined.clone(),
+            output,
             cached: false,
             provenance: Some(
                 CheckProvenance {
                     command: cmd_str.to_string(),
                     tool_version: None,
                     cwd: run_dir.display().to_string(),
-                    exit_code: output.status.code(),
+                    exit_code,
                     started_at,
                     finished_at,
                     hard_fail_signatures: find_hard_fail_signatures(&combined),
@@ -3852,7 +3961,7 @@ mod tests {
         let combined =
             "\nerror: Failed to spawn: `mypy`\n  Caused by: No such file or directory (os error 2)";
         assert_eq!(
-            mypy_status(false, combined),
+            mypy_status(false, combined, false),
             CheckStatus::Skipped,
             "uv spawn-fail must classify as Skipped, not Failed"
         );
@@ -3862,7 +3971,7 @@ mod tests {
     fn test_mypy_status_real_type_error_is_failed() {
         let combined = "src/x.py:3: error: Incompatible return value type\nFound 1 error in 1 file";
         assert_eq!(
-            mypy_status(false, combined),
+            mypy_status(false, combined, false),
             CheckStatus::Failed,
             "a real ': error:' line must classify as Failed"
         );
@@ -3874,16 +3983,110 @@ mod tests {
         // file or directory" must stay Failed, not be misread as a missing tool.
         let combined = "src/a.py:10: error: Cannot find module: No such file or directory\nFound 1 error in 1 file";
         assert_eq!(
-            mypy_status(false, combined),
+            mypy_status(false, combined, false),
             CheckStatus::Failed,
             "a real failure containing 'no such file or directory' must stay Failed"
         );
     }
 
     #[test]
+    fn a_configured_mypy_that_cannot_start_is_an_error_not_a_skip() {
+        let combined =
+            "\nerror: Failed to spawn: `mypy`\n  Caused by: No such file or directory (os error 2)";
+        assert_eq!(mypy_status(false, combined, true), CheckStatus::Error);
+        assert_eq!(mypy_status(false, combined, false), CheckStatus::Skipped);
+        // A configured mypy that ran and found errors is still a failure.
+        assert_eq!(
+            mypy_status(false, "a.py:1: error: bad\nFound 1 error", true),
+            CheckStatus::Failed
+        );
+    }
+
+    #[test]
+    fn mypy_configuration_reads_only_what_asks_for_mypy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert_eq!(mypy_configuration(root), None);
+
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\ndependencies = [\"mypy-extensions>=1\", \"types-mypy-boto\"]\n# \"mypy\" in a comment\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mypy_configuration(root),
+            None,
+            "a lookalike name is not mypy"
+        );
+
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[dependency-groups]\ndev = [\"pytest\", \"mypy>=1.10\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mypy_configuration(root).as_deref(),
+            Some("pyproject.toml dependency")
+        );
+
+        std::fs::write(root.join("pyproject.toml"), "[tool.mypy]\nstrict = true\n").unwrap();
+        assert_eq!(
+            mypy_configuration(root).as_deref(),
+            Some("pyproject.toml [tool.mypy]")
+        );
+
+        let other = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            other.path().join("requirements-dev.txt"),
+            "pytest\nmypy==1.5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mypy_configuration(other.path()).as_deref(),
+            Some("requirements-dev.txt")
+        );
+        let ini = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            ini.path().join("setup.cfg"),
+            "[metadata]\nname = x\n[mypy]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mypy_configuration(ini.path()).as_deref(),
+            Some("setup.cfg [mypy]")
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_missing_mypy_reads_as_unavailable_in_one_line() {
+        assert!(!MYPY_NOT_INSTALLED.contains('\n'));
+        let config = crate::config::test_config();
+        let skipped = CheckResult {
+            name: "Mypy".to_string(),
+            status: CheckStatus::Skipped,
+            duration: Duration::from_millis(80),
+            output: format!(
+                "{MYPY_NOT_INSTALLED}\n\nerror: Failed to spawn: `mypy`\n  Caused by: No such file or directory (os error 2)"
+            ),
+            cached: false,
+            provenance: None,
+        };
+        let eval = crate::policy::engine::PolicyEngine::new(&config).evaluate_run(&skipped);
+        assert_eq!(
+            eval.execution_state,
+            crate::policy::engine::CheckExecutionState::Unavailable
+        );
+        // Every surface shows the first non-empty line as the reason.
+        assert_eq!(
+            skipped.output.lines().find(|line| !line.trim().is_empty()),
+            Some(MYPY_NOT_INSTALLED)
+        );
+    }
+
+    #[test]
     fn test_mypy_status_success_is_passed() {
         assert_eq!(
-            mypy_status(true, "Success: no issues found"),
+            mypy_status(true, "Success: no issues found", false),
             CheckStatus::Passed
         );
     }
