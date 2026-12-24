@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still never finished or cached. The TUI uses the same classification and no
   longer shows a killed check as completed.
 
+- **The TUI applies the per-command limits of an explicit budget.** It honoured
+  `--deadline` and `--no-deadline`, but its checks still stopped at the default
+  caps.
+
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published
   nothing, so every finished `tsc`, Vitest or Clippy result was lost, with no

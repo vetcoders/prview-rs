@@ -2941,7 +2941,8 @@ the caps (a far-future 30-year cap keeps the timer arithmetic in range); every
 other case keeps the defaults. Only the command line knows whether a budget was
 asked for, and `Config` is an exhaustive public struct, so the caps are resolved
 by `config::resolve_command_caps` / `resolve_gate_command_caps`, handed to
-`App::with_command_caps`, and reach the call sites through the
+`App::with_command_caps` (the TUI derives them from its `Config` with
+`config::command_caps_for_config`), and reach the call sites through the
 `checks::with_command_caps` task-local the checks stage is polled under —
 the same mechanism, and the same one-task limitation, as the governor's child
 scope. Call sites ask `command_cap_secs(DEFAULT)`, so a timeout still reports

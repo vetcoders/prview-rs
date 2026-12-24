@@ -654,7 +654,8 @@ not complete, and `findings` / `read_artifact` refuse it like any unfinished
 run. A Ctrl-C during the checks still leaves nothing: the operator is present,
 has watched each finished check print its own line, and may press Ctrl-C again
 to exit at once (the MCP server also stops a quick review with Ctrl-C when its
-own budget runs out).
+own budget runs out). The TUI honours `--deadline` and the per-command limits
+below, but keeps no incomplete evidence when its deadline fires.
 
 **An explicit budget also governs per-command limits.** Long commands have
 fixed default caps — 300 s for a check command (`cargo check`, Clippy,

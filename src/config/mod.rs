@@ -200,6 +200,17 @@ pub fn resolve_gate_command_caps(cli: &Cli) -> CommandCaps {
     CommandCaps::for_run(resolve_gate_deadline(cli), default_deadline(true))
 }
 
+/// The per-command caps for a front end that only holds a resolved [`Config`]
+/// — the TUI. `--ci` is the only automation mode a TUI can be started in, so
+/// the mode's default follows the execution mode; the gate never gets here.
+#[must_use]
+pub fn command_caps_for_config(config: &Config) -> CommandCaps {
+    CommandCaps::for_run(
+        config.deadline,
+        default_deadline(config.execution_mode == ExecutionMode::Ci),
+    )
+}
+
 fn default_deadline(automation: bool) -> std::time::Duration {
     if automation {
         DEFAULT_CI_DEADLINE
@@ -2439,6 +2450,15 @@ mod tests {
             7200
         );
         assert!(gate(&["prview", "--no-deadline", "gate"]).is_unbounded());
+
+        // The TUI holds only a Config, and must reach the same caps from it.
+        let mut config = test_config();
+        config.deadline = Some(std::time::Duration::from_secs(7200));
+        assert_eq!(command_caps_for_config(&config).cap_secs(900), 7200);
+        config.deadline = Some(DEFAULT_RUN_DEADLINE);
+        assert_eq!(command_caps_for_config(&config), CommandCaps::Default);
+        config.deadline = None;
+        assert!(command_caps_for_config(&config).is_unbounded());
     }
 
     #[cfg(unix)]
