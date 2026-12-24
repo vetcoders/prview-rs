@@ -1,9 +1,10 @@
 //! Rust/Cargo checks
 
 use super::{
-    CHECK_TIMEOUT_SECS, Check, CheckResult, CheckStatus, ProvenanceBuilder, ReviewSubstrate,
-    TEST_TIMEOUT_SECS, bounded_descendant_limit, command_cap_secs, exact_target_commit,
-    has_tool_crash, plan_check_run, review_substrate, run_command_with_timeout_and_env,
+    CHECK_TIMEOUT_SECS, COMPILE_TIMEOUT_SECS, Check, CheckResult, CheckStatus, ProvenanceBuilder,
+    ReviewSubstrate, TEST_TIMEOUT_SECS, bounded_descendant_limit, command_cap_secs,
+    exact_target_commit, has_tool_crash, plan_check_run, review_substrate,
+    run_command_with_timeout_and_env,
 };
 use crate::Config;
 use crate::cache;
@@ -1791,7 +1792,7 @@ impl Check for CargoCheck {
             "cargo",
             &args,
             cwd,
-            command_cap_secs(CHECK_TIMEOUT_SECS),
+            command_cap_secs(COMPILE_TIMEOUT_SECS),
             &run.env,
         )
         .await?;
@@ -1896,7 +1897,7 @@ impl Check for ClippyCheck {
             "cargo",
             &args,
             cwd,
-            command_cap_secs(CHECK_TIMEOUT_SECS),
+            command_cap_secs(COMPILE_TIMEOUT_SECS),
             &run.env,
         )
         .await?;

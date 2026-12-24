@@ -18,8 +18,20 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-/// Default timeout for checks (5 minutes — large Rust workspaces need this)
+/// Default timeout for check commands that do not compile the project —
+/// linters and scanners (5 minutes).
 pub const CHECK_TIMEOUT_SECS: u64 = 300;
+
+/// Default timeout for the Cargo checks that compile the project (`cargo
+/// check`, Clippy): 15 minutes, like a test command.
+///
+/// Measured: a large workspace under the default `safe` budget (one Cargo
+/// job) needed 212 s for a cold `cargo check` on one run and was stopped at
+/// 300 s on another, against 39 s warm — the first review of a big repository
+/// failed on the cache, not the code. The run deadline is the safety net; the
+/// compile is serialized on the shared `target/` lock and warms it for the
+/// checks after it, so a longer cap moves that cost rather than adding to it.
+pub const COMPILE_TIMEOUT_SECS: u64 = 900;
 
 /// Timeout for test commands (15 minutes - ML projects with model loading need this)
 pub const TEST_TIMEOUT_SECS: u64 = 900;

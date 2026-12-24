@@ -204,6 +204,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `set` tag that could allow XSS via `javascript:` `href` URLs. The requirement
   stays on the patched 4.1 line (`~4.1.11`).
 
+### Changed
+
+- **Compiling Cargo checks get a 900 s default cap.** `cargo check` and Clippy
+  were capped at 300 s like linters, and a cold large workspace under the
+  default `safe` budget measured 212 s on one run and was stopped at 300 s on
+  another (39 s warm). Linters and scanners keep 300 s.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added

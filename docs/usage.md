@@ -665,9 +665,13 @@ terminal says a rerun needs a new `--output-dir`; rerunning with the same one
 fails at once instead of after the checks.
 
 **An explicit budget also governs per-command limits.** Long commands have
-fixed default caps — 300 s for a check command (`cargo check`, Clippy,
-TypeScript, ESLint, Ruff, Mypy, Semgrep, `uv sync`…), 900 s for a test command
-(`cargo test`, Vitest, Pytest), 600 s for `cargo geiger`. The rule is: **when
+fixed default caps — 900 s for the Cargo checks that compile the project
+(`cargo check`, Clippy), 300 s for other check commands (TypeScript, ESLint,
+Stylelint, Ruff, Mypy, Semgrep, `cargo audit`, `cargo fmt`, `uv sync`…), 900 s
+for a test command (`cargo test`, Vitest, Pytest), 600 s for `cargo geiger`.
+The compile cap is 900 s because a cold large workspace under the default
+`safe` budget (one Cargo job) measured 212 s on one run and was stopped at
+300 s on another, against 39 s warm. The rule is: **when
 you set a budget longer than the mode's default (`--deadline` above 30 minutes
 locally, above 60 minutes for `--ci` and `prview gate`), no check or test
 command is capped below that budget, and with `--no-deadline` none is capped at

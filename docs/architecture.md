@@ -2940,7 +2940,8 @@ stage in both `App::run` and the TUI. A rerun into a directory the evidence occu
 immediately, and the deadline message says that a rerun needs a new one.
 
 **Per-command caps follow an explicit budget.** `CHECK_TIMEOUT_SECS` (300),
-`TEST_TIMEOUT_SECS` (900) and geiger's 600 were the only bound a run had before
+`COMPILE_TIMEOUT_SECS` (900, `cargo check` and Clippy), `TEST_TIMEOUT_SECS`
+(900) and geiger's 600 were the only bound a run had before
 the deadline, and they kept killing work the operator had bought time for.
 `config::CommandCaps` encodes the one rule: a budget longer than the mode's
 default (`--deadline` above 30 min locally, above 60 min for `--ci` / `gate`)
