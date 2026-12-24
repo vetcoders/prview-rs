@@ -56,8 +56,8 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// 1-hop barrel pass-through, aliases confirmed inside the nearest named `package.json`,
 /// package imports matched by real `package.json` names (entries resolved with their explicit
 /// extension), the same mock, extension, package-boundary and external checks on every hop of
-/// every route, weak `Low` pairs for blocked aliases, registry dependencies a workspace may link
-/// locally, and unresolved non-relative specifiers naming the source unless proven external
+/// every route, weak `Low` pairs for blocked aliases, registry dependencies that may or may not
+/// be linked locally (outside npm/Yarn `workspaces`), and unresolved non-relative specifiers naming the source unless proven external
 /// (Node.js built-in or declared dependency), `Low` vetoes only for relative full mocks and
 /// same-named twin imports, Vitest `importOriginal`/`spy` partial mocks, `__mocks__`/
 /// `__fixtures__` excluded as import evidence, and strict 1-hop indirect JS/TS matching at `Low`), plus same-module filename

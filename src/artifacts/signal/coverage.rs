@@ -6857,8 +6857,17 @@ export function View() {
         let src = "packages/clock/src/time.ts";
         let src_body = "export function formatTime(x: number) { return String(x); }\n";
         let test = "apps/web/tests/usage.test.ts";
-        let local = |version: &str| {
-            format!("{{ \"name\": \"@acme/clock\", \"version\": \"{version}\" }}\n")
+        let local = |version: &str| match version {
+            "" => "{ \"name\": \"@acme/clock\" }\n".to_string(),
+            version => {
+                format!("{{ \"name\": \"@acme/clock\", \"version\": \"{version}\" }}\n")
+            }
+        };
+        let root = |workspaces: bool| match workspaces {
+            true => {
+                "{ \"name\": \"repo\", \"private\": true, \"workspaces\": [\"apps/*\", \"packages/*\"] }\n"
+            }
+            false => "{ \"private\": true }\n",
         };
         let consumer = |range: Option<&str>| match range {
             Some(range) => format!(
@@ -6870,27 +6879,41 @@ export function View() {
             let test_body = format!(
                 "import {{ formatTime }} from \"{spec}\";\ntest('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
             );
-            for (version, range, expected) in [
+            for (workspaces, version, range, expected) in [
                 // Not declared, or declared as a workspace dependency: local.
-                ("1.0.0", None, Some(CoverageMatchTier::Medium)),
+                (false, "1.0.0", None, Some(CoverageMatchTier::Medium)),
                 (
+                    false,
                     "1.0.0",
                     Some("workspace:*"),
                     Some(CoverageMatchTier::Medium),
                 ),
-                // A registry range the local version satisfies: an npm or Yarn
-                // workspace links it, pnpm may not. Weak, not Medium.
-                ("1.4.0", Some("^1.2.0"), Some(CoverageMatchTier::Low)),
-                ("1.4.0", Some("latest"), Some(CoverageMatchTier::Low)),
+                // A registry range the local version satisfies: without an
+                // npm/Yarn `workspaces` glob covering the package it may be the
+                // registry copy (pnpm). Weak, not Medium.
+                (false, "1.4.0", Some("^1.2.0"), Some(CoverageMatchTier::Low)),
+                (false, "1.4.0", Some("latest"), Some(CoverageMatchTier::Low)),
+                // Inside declared workspaces npm and Yarn link a satisfied range;
+                // `*` admits a package without a `version`.
+                (
+                    true,
+                    "1.4.0",
+                    Some("^1.2.0"),
+                    Some(CoverageMatchTier::Medium),
+                ),
+                (true, "", Some("*"), Some(CoverageMatchTier::Medium)),
+                (true, "1.4.0", Some("latest"), Some(CoverageMatchTier::Low)),
                 // A range the local version cannot satisfy, or a git source:
-                // the registry copy is loaded.
-                ("2.0.0", Some("^1.2.0"), None),
-                ("1.4.0", Some("github:acme/clock"), None),
+                // the registry copy is loaded, workspaces or not.
+                (false, "2.0.0", Some("^1.2.0"), None),
+                (true, "2.0.0", Some("^1.2.0"), None),
+                (false, "1.4.0", Some("github:acme/clock"), None),
             ] {
                 let local_json = local(version);
                 let consumer_json = consumer(range);
                 let signal = js_ts_pairing_signal(
                     &[
+                        ("package.json", root(workspaces)),
                         ("packages/clock/package.json", local_json.as_str()),
                         ("packages/clock/src/index.ts", "export * from \"./time\";\n"),
                         ("apps/web/package.json", consumer_json.as_str()),
@@ -6899,7 +6922,8 @@ export function View() {
                     ],
                     &[src, test],
                 );
-                let context = format!("{spec} local {version} declared {range:?}");
+                let context =
+                    format!("{spec} workspaces {workspaces} local {version:?} declared {range:?}");
                 match expected {
                     Some(tier) => assert_eq!(
                         signal.covered_files,

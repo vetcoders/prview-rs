@@ -1524,7 +1524,8 @@ with a non-empty `name`), or package import matched by the real
 module in the test's directories, and unresolved non-relative specifiers ending
 in the source's module name, give `Low` unless proven external (Node.js
 built-in or declared dependency; a registry dependency named like the source's
-own package whose range admits the local version gives `Low`), with mocks,
+own package whose range admits the local version is local inside npm/Yarn
+`workspaces` and gives `Low` otherwise), with mocks,
 extensions, package boundaries and external classification applied to every
 hop of every route; `Low` filename pairs vetoed only by a
 relative full mock of the source or an import of a different existing

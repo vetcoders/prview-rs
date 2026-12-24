@@ -1438,6 +1438,8 @@ struct JsTsPackage {
     /// `index` and `src/index` defaults, then `main`, `module` and `source`
     /// as written, explicit extension included.
     entries: Vec<String>,
+    /// npm/Yarn `workspaces` globs (array or `{ "packages": [...] }` form).
+    workspaces: Vec<String>,
 }
 
 fn parse_js_ts_package(raw: &str) -> JsTsPackage {
@@ -1448,6 +1450,7 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
             version: None,
             dependencies: HashMap::new(),
             entries: Vec::new(),
+            workspaces: Vec::new(),
         };
     }
     let name = value
@@ -1492,19 +1495,70 @@ fn parse_js_ts_package(raw: &str) -> JsTsPackage {
             }
         }
     }
+    let workspaces = value
+        .get("workspaces")
+        .map(|field| field.get("packages").unwrap_or(field))
+        .and_then(serde_json::Value::as_array)
+        .map(|globs| {
+            globs
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|glob| {
+                    glob.trim_start_matches("./")
+                        .trim_end_matches('/')
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     JsTsPackage {
         name,
         version,
         dependencies,
         entries,
+        workspaces,
     }
+}
+
+/// `path` (a directory relative to the workspace root) matches a workspace
+/// glob: `*` is one path segment, `**` any number of them.
+fn js_ts_workspace_glob_matches(glob: &str, path: &str) -> bool {
+    fn segment_matches(pattern: &str, segment: &str) -> bool {
+        match pattern.split_once('*') {
+            None => pattern == segment,
+            Some((prefix, rest)) => {
+                let Some(after) = segment.strip_prefix(prefix) else {
+                    return false;
+                };
+                (0..=after.len())
+                    .filter(|&cut| after.is_char_boundary(cut))
+                    .any(|cut| segment_matches(rest, &after[cut..]))
+            }
+        }
+    }
+    fn matches(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern.split_first() {
+            None => path.is_empty(),
+            Some((&"**", rest)) => (0..=path.len()).any(|skip| matches(rest, &path[skip..])),
+            Some((first, rest)) => path.split_first().is_some_and(|(segment, tail)| {
+                segment_matches(first, segment) && matches(rest, tail)
+            }),
+        }
+    }
+    let pattern: Vec<&str> = glob
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    let path: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
+    !pattern.is_empty() && matches(&pattern, &path)
 }
 
 /// Whether the npm version range `range` admits `version`. `Some(false)` only
 /// when it provably does not (including a git, URL or tarball source, which
 /// never installs a local copy); `None` when the range cannot be read (dist
-/// tags, `npm:` aliases, hyphen ranges, unparseable versions).
-fn npm_range_admits(range: &str, version: &str) -> Option<bool> {
+/// tags, `npm:` aliases, hyphen ranges, a missing or unparseable version,
+/// which only a wildcard range admits).
+fn npm_range_admits(range: &str, version: Option<&str>) -> Option<bool> {
     let range = range.trim();
     if range.contains("://")
         || ["git+", "git:", "github:", "gitlab:", "bitbucket:"]
@@ -1513,7 +1567,10 @@ fn npm_range_admits(range: &str, version: &str) -> Option<bool> {
     {
         return Some(false);
     }
-    let version = semver::Version::parse(version.trim().trim_start_matches(['v', '='])).ok()?;
+    if range.is_empty() || range == "*" || range.eq_ignore_ascii_case("x") {
+        return Some(true);
+    }
+    let version = semver::Version::parse(version?.trim().trim_start_matches(['v', '='])).ok()?;
     let mut undecided = false;
     for alternative in range.split("||") {
         match npm_comparator_set_admits(alternative.trim(), &version) {
@@ -1592,12 +1649,14 @@ enum JsTsAliasVerdict {
 /// installed from outside the repository rather than a module of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JsTsDependency {
-    /// Not a Node.js built-in and not a declared non-local dependency.
+    /// Not a Node.js built-in and not a declared non-local dependency, or a
+    /// declared range the local package satisfies while it is a member of
+    /// an npm/Yarn `workspaces` glob, which links it locally.
     Local,
-    /// A declared registry dependency named like the target's own package:
-    /// an npm or Yarn workspace links it to the local package when the local
-    /// version satisfies the range, pnpm only with `link-workspace-packages`,
-    /// so the import may or may not load the target.
+    /// A declared registry dependency named like the target's own package
+    /// that may be the local copy: the range admits the local version (or
+    /// cannot be read) but no npm/Yarn `workspaces` glob covers the package
+    /// (pnpm links a semver range only with `link-workspace-packages`).
     Ambiguous,
     /// A Node.js built-in, or a declared dependency that cannot be the
     /// target's package: another name, a git/URL source, or a range the
@@ -1927,10 +1986,44 @@ impl JsTsTestIndex {
             }
             _ => return JsTsDependency::External,
         };
-        match local_version.and_then(|version| npm_range_admits(&range, &version)) {
+        match npm_range_admits(&range, local_version.as_deref()) {
             Some(false) => JsTsDependency::External,
+            Some(true) if self.is_workspace_member(&target_dir, read_file) => JsTsDependency::Local,
             _ => JsTsDependency::Ambiguous,
         }
+    }
+
+    /// `package_dir` is covered by the `workspaces` globs of an ancestor
+    /// `package.json` (npm and Yarn link a satisfied range to it).
+    fn is_workspace_member(
+        &mut self,
+        package_dir: &str,
+        read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        let mut root = package_dir.to_string();
+        while !root.is_empty() {
+            root = js_ts_parent_dir(&root).to_string();
+            let globs = self
+                .manifest(&root, read_file)
+                .map(|package| package.workspaces.clone())
+                .unwrap_or_default();
+            if globs.is_empty() {
+                continue;
+            }
+            let Some(relative) = js_ts_relative_to(&root, package_dir) else {
+                continue;
+            };
+            let included = globs
+                .iter()
+                .filter(|glob| !glob.starts_with('!'))
+                .any(|glob| js_ts_workspace_glob_matches(glob, relative));
+            let excluded = globs
+                .iter()
+                .filter_map(|glob| glob.strip_prefix('!'))
+                .any(|glob| js_ts_workspace_glob_matches(glob, relative));
+            return included && !excluded;
+        }
+        false
     }
 
     /// Parsed module references of a changed test or of a file read at the
@@ -2962,9 +3055,28 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
             ("^2.0.0 || latest", "1.0.0", None),
         ] {
             assert_eq!(
-                npm_range_admits(range, version),
+                npm_range_admits(range, Some(version)),
                 expected,
                 "{range} admits {version}"
+            );
+        }
+        // A wildcard admits a package without a `version`; nothing else does.
+        assert_eq!(npm_range_admits("*", None), Some(true));
+        assert_eq!(npm_range_admits("^1.0.0", None), None);
+        assert_eq!(npm_range_admits("github:acme/clock", None), Some(false));
+
+        for (glob, path, expected) in [
+            ("packages/*", "packages/clock", true),
+            ("packages/*", "packages/clock/sub", false),
+            ("packages/**", "packages/clock/sub", true),
+            ("apps/web-*", "apps/web-admin", true),
+            ("apps/web-*", "apps/api", false),
+            ("libs/clock", "libs/clock", true),
+        ] {
+            assert_eq!(
+                js_ts_workspace_glob_matches(glob, path),
+                expected,
+                "{glob} ~ {path}"
             );
         }
     }

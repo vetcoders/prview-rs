@@ -4541,9 +4541,12 @@ weak hint. Only a specifier proven external is ruled out: a Node.js built-in
 declare as a dependency (a `workspace:`, `file:`, `link:` or `portal:` version
 points into the repository and is not external). A declared registry
 dependency named like the source's own package is external only when its
-range provably excludes the local `version` or it comes from git or a URL;
-otherwise an npm or Yarn workspace may link it locally (pnpm only with
-`link-workspace-packages`), so the hop is weak. When no sound link exists, a
+range provably excludes the local `version` or it comes from git or a URL.
+When the range admits the local version (`*` admits a package without one)
+and an ancestor `package.json` `workspaces` glob covers the package, npm and
+Yarn link it locally and the hop is judged like a local one; otherwise (no
+workspace glob, as with pnpm, which links a semver range only with
+`link-workspace-packages`, or an unreadable range) the hop is weak. When no sound link exists, a
 weak route, or a test's runtime, not fully mocked, non-relative specifier
 that resolves to no changed source, is not proven external, carries no
 incompatible explicit extension, and ends in the source's module name (stem,

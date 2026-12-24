@@ -35,8 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (relative imports never give this hint). Node.js built-ins and declared
   non-local dependencies are excluded as external, except a registry
   dependency named like the source's own package whose range the local
-  version satisfies or that cannot be read: a workspace may link it, so it is
-  a weak match. Type-only
+  version satisfies: inside npm/Yarn `workspaces` it is linked locally and
+  counts like a local import, otherwise (or when the range cannot be read) it
+  is a weak match. Type-only
   imports and imports inside comments or strings no longer count. A weak
   filename match is dropped only when the test fully mocks the source by
   relative path or imports a different existing module with the same name,

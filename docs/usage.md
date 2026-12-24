@@ -1662,8 +1662,10 @@ this fallback, so a missing `./button` does not pair with `src/button.ts`. Node.
 built-ins and declared dependencies (other than `workspace:`, `file:`, `link:`
 or `portal:` ones) are excluded as proven external, except a registry
 dependency named like the source's own package whose range admits the local
-`version` or cannot be read (a dist tag, an `npm:` alias): a workspace may link
-it to the local package, so it gives a weak match, never a medium one. When several tests match by filename, each is tried in
+`version` (`*` also admits a package without one): when an npm/Yarn
+`workspaces` glob covers that package it is linked locally and counts like a
+local import; otherwise, or when the range cannot be read (a dist tag, an
+`npm:` alias), it gives a weak match, never a medium one. When several tests match by filename, each is tried in
 turn, so the order of changed tests does not matter. A weak filename match is
 dropped only when the test fully mocks the source through a relative path or imports a
 different existing module with the same name, a same-named helper included (for
