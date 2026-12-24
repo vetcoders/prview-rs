@@ -4499,7 +4499,14 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/script-path-v10` definition extends `ts-import-v9`
+`source_test_change_match/rust-mod-v11` definition extends `script-path-v10`
+with Rust declared test modules: a changed Rust source is paired at `High` with
+a changed test file it declares as one of its own out-of-line modules — `mod
+name;` or `#[path = "file.rs"] mod name;` at the file's top level (not inside an
+inline module, a comment or a string), resolved as rustc resolves them — before
+any filename or import guess, because the declaration is the compiler's own
+link. A test that reaches a sibling module only through `use super::*` is not
+paired this way. The `script-path-v10` definition extends `ts-import-v9`
 with script pairing through explicit paths: a changed Python or shell script is
 paired with a changed Python or shell test whose code (not a comment or
 docstring) spells out a path that resolves to it from the test's directory, one

@@ -70,7 +70,13 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// repository root; `Medium` with a directory component or a by-path module
 /// load, `Low` for a bare file name on an unresolved base. `ts-import-v9` runs
 /// are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/script-path-v10";
+///
+/// `rust-mod-v11`: extends `script-path-v10` by pairing a changed Rust source
+/// with a changed test file it declares as one of its own out-of-line modules
+/// (`mod name;` or `#[path = "file.rs"] mod name;` at the file's top level,
+/// resolved as rustc resolves them) at `High`, ahead of any filename or import
+/// guess. `script-path-v10` runs are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/rust-mod-v11";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -965,12 +971,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn script_path_v10_rejects_v9_and_older_history() {
+    fn rust_mod_v11_rejects_v10_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/script-path-v10"
+            "source_test_change_match/rust-mod-v11"
         );
         for prior in [
+            "source_test_change_match/script-path-v10",
             "source_test_change_match/ts-import-v9",
             "source_test_change_match/pwsh-test-v8",
             "source_test_change_match/rust-hunk-v7",

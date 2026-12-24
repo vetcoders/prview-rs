@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Rust source is paired with the test module it declares.** A source with
+  `#[cfg(test)] #[path = "engine_expiry_tests.rs"] mod expiry_tests;` was
+  paired with an unrelated changed test that merely imported it, while its own
+  changed test module was ignored. A changed test file the source declares as
+  an out-of-line module (`mod name;` or `#[path]`, top level only, resolved as
+  rustc does) is now its `High` match, ahead of filename and import guesses.
+  The coverage metric fingerprint moves to
+  `source_test_change_match/rust-mod-v11`.
+
 - **Unknown Rust API findings name their snapshot.** `BREAKING_CHANGES.md`
   listed the same unresolved fact on the base and the target revision as two
   identical lines. Each unknown now says whether it comes from the base or the

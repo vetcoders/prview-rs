@@ -277,6 +277,23 @@ pub fn compute_coverage_signal_with_patches(
         //   source or imports a same-named twin module instead; an unresolvable
         //   specifier is never that evidence.
         for (src, matched_test, tier) in filename_covered {
+            // A test module the source itself declares outranks any name or
+            // import guess.
+            if src.path.ends_with(".rs") {
+                if !cached_src_contents.contains_key(&src.path)
+                    && let Some(content) = read_file(&src.path)
+                {
+                    cached_src_contents.insert(src.path.clone(), content);
+                }
+                if let Some(test) = find_declared_test_module(
+                    src,
+                    &test_files,
+                    cached_src_contents.get(&src.path).map(String::as_str),
+                ) {
+                    covered.push((src, test, CoverageMatchTier::High));
+                    continue;
+                }
+            }
             if is_js_ts_file(&src.path) && tier == CoverageMatchTier::Low {
                 if let Some(best_test) =
                     js_ts_index.find_direct_or_barrel_test(src, &test_files, &read_file)
@@ -324,6 +341,21 @@ pub fn compute_coverage_signal_with_patches(
                     import_recovered.push((*src, test, CoverageMatchTier::Low));
                 }
                 continue;
+            }
+            if src.path.ends_with(".rs") {
+                if !cached_src_contents.contains_key(&src.path)
+                    && let Some(content) = read_file(&src.path)
+                {
+                    cached_src_contents.insert(src.path.clone(), content);
+                }
+                if let Some(test) = find_declared_test_module(
+                    src,
+                    &test_files,
+                    cached_src_contents.get(&src.path).map(String::as_str),
+                ) {
+                    import_recovered.push((*src, test, CoverageMatchTier::High));
+                    continue;
+                }
             }
             if let Some((test, tier)) = find_test_by_import(src, &test_files, &test_contents) {
                 used_import_recovery = true;
@@ -1347,6 +1379,162 @@ fn parse_cargo_crate_ident(cargo_toml: &str) -> Option<String> {
 
 /// Match an external top-level `mod tests;` declaration (with optional `pub`/`pub(...)`
 /// visibility and attributes, NEVER an inline `mod tests { ... }` block).
+static RUST_FILE_MOD_DECL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
+    )
+    .expect("module declaration regex")
+});
+static RUST_PATH_ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]"#).expect("path attribute regex")
+});
+
+/// Files `source_path` declares as its own out-of-line modules
+/// (`mod name;`, `#[path = "file.rs"] mod name;`), resolved the way rustc
+/// resolves them. Only declarations at the file's top level are read: one
+/// inside an inline `mod { … }` resolves against a nested directory, and
+/// guessing it would pair the wrong file.
+///
+/// A declared module is the compiler's own link between two files, so a
+/// changed test file declared here is the test module of this source.
+fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<String> {
+    let mut scanner = SourceScanner::default();
+    let mut top_level = String::new();
+    let mut depth = 0usize;
+    // Bracket depth inside a `#[…]` attribute: only there is a string kept,
+    // so `"mod fake;"` in a constant cannot read as a declaration.
+    let mut attr_depth = 0usize;
+    let mut prev = '\0';
+    for line in src_content.lines() {
+        let code = scanner.code_with_literals(line);
+        let mut in_string = false;
+        let mut escaped = false;
+        for ch in code.chars() {
+            if in_string {
+                if depth == 0 {
+                    top_level.push(if attr_depth > 0 { ch } else { '_' });
+                }
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                    if depth == 0 && attr_depth == 0 {
+                        top_level.pop();
+                        top_level.push('"');
+                    }
+                }
+                prev = ch;
+                continue;
+            }
+            match ch {
+                '"' => {
+                    in_string = true;
+                    if depth == 0 {
+                        top_level.push(ch);
+                    }
+                }
+                '[' if depth == 0 && (attr_depth > 0 || prev == '#') => {
+                    attr_depth += 1;
+                    top_level.push(ch);
+                }
+                ']' if depth == 0 && attr_depth > 0 => {
+                    attr_depth -= 1;
+                    top_level.push(ch);
+                }
+                '{' => {
+                    if depth == 0 {
+                        // A statement ending in a block (`mod x { … }`, an
+                        // impl, a fn) is not an out-of-line declaration.
+                        top_level.push_str(" {} ;");
+                    }
+                    depth += 1;
+                }
+                '}' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => top_level.push(ch),
+                _ => {}
+            }
+            if !ch.is_whitespace() {
+                prev = ch;
+            }
+        }
+        if depth == 0 {
+            top_level.push('\n');
+        }
+    }
+
+    let source = Path::new(source_path);
+    let dir = source.parent().and_then(Path::to_str).unwrap_or("");
+    let join = |relative: &str| {
+        if dir.is_empty() {
+            relative.to_string()
+        } else {
+            format!("{dir}/{relative}")
+        }
+    };
+    let is_mod_rs = matches!(
+        source.file_name().and_then(|name| name.to_str()),
+        Some("mod.rs" | "lib.rs" | "main.rs")
+    );
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+
+    let mut files = Vec::new();
+    for caps in RUST_FILE_MOD_DECL.captures_iter(&top_level) {
+        let attributes = caps.get(1).map_or("", |m| m.as_str());
+        let name = &caps[2];
+        if let Some(path) = RUST_PATH_ATTR.captures(attributes) {
+            let relative = &path[1];
+            if !relative.starts_with('/') && !relative.contains('\\') {
+                files.push(normalize_relative_path(&join(relative)));
+            }
+            continue;
+        }
+        if is_mod_rs {
+            files.push(join(&format!("{name}.rs")));
+            files.push(join(&format!("{name}/mod.rs")));
+        } else {
+            files.push(join(&format!("{stem}/{name}.rs")));
+            files.push(join(&format!("{stem}/{name}/mod.rs")));
+        }
+    }
+    files
+}
+
+/// `a/b/../c.rs` → `a/c.rs`; `.` segments are dropped.
+fn normalize_relative_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// A changed test file that `source` declares as one of its own modules.
+fn find_declared_test_module<'a>(
+    source: &FileChange,
+    test_files: &[&'a FileChange],
+    src_content: Option<&str>,
+) -> Option<&'a FileChange> {
+    if !source.path.ends_with(".rs") {
+        return None;
+    }
+    let declared = rust_declared_module_files(&source.path, src_content?);
+    test_files
+        .iter()
+        .copied()
+        .find(|test| declared.iter().any(|path| *path == test.path))
+}
+
 fn rust_source_declares_tests_mod(src_content: &str) -> bool {
     let code = rust_code_only(src_content);
     let mut brace_depth = 0usize;
@@ -3165,6 +3353,92 @@ mod tests {
                 .limitations
                 .iter()
                 .any(|item| item.contains("Inline #[cfg(test)] modules"))
+        );
+    }
+
+    #[test]
+    fn rust_declared_module_files_follow_rustc_resolution() {
+        let engine = "pub fn run() {}\n\n#[cfg(test)]\nmod tests {\n    #[path = \"inner_tests.rs\"]\n    mod inner;\n}\n\n// #[path = \"commented_tests.rs\"] mod commented;\n#[cfg(test)]\n#[path = \"engine_expiry_tests.rs\"]\nmod expiry_tests;\n#[cfg(test)] mod plain_tests;\nconst NOTE: &str = \"mod fake_tests;\";\n";
+        assert_eq!(
+            rust_declared_module_files("src/engines/recordings/engine.rs", engine),
+            vec![
+                "src/engines/recordings/engine_expiry_tests.rs".to_string(),
+                "src/engines/recordings/engine/plain_tests.rs".to_string(),
+                "src/engines/recordings/engine/plain_tests/mod.rs".to_string(),
+            ],
+            "top-level declarations only: not inside an inline module, a comment or a string"
+        );
+        assert_eq!(
+            rust_declared_module_files(
+                "src/store/mod.rs",
+                "mod target_tests;\npub(crate) mod io;\n"
+            ),
+            vec![
+                "src/store/target_tests.rs".to_string(),
+                "src/store/target_tests/mod.rs".to_string(),
+                "src/store/io.rs".to_string(),
+                "src/store/io/mod.rs".to_string(),
+            ]
+        );
+        assert_eq!(
+            rust_declared_module_files("src/a.rs", "#[path = \"../shared/a_tests.rs\"] mod t;\n"),
+            vec!["shared/a_tests.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_declared_test_module_outranks_an_import_guess() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/engines/recordings/engine.rs",
+                "pub fn start() {}\n",
+                "pub fn start() -> u8 { 1 }\n\n#[cfg(test)]\n#[path = \"engine_expiry_tests.rs\"]\nmod expiry_tests;\n",
+            ),
+            (
+                "src/engines/recordings/engine_expiry_tests.rs",
+                "use super::*;\n",
+                "use super::*;\n\n#[test]\nfn expires() { assert_eq!(start(), 1); }\n",
+            ),
+            (
+                "src/services/runtime/requests_tests.rs",
+                "use crate::engines::recordings::engine;\n",
+                "use crate::engines::recordings::engine;\n\n#[test]\nfn uses_engine() {}\n",
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change(
+                    "src/engines/recordings/engine.rs",
+                    FileStatus::Modified,
+                    4,
+                    1,
+                ),
+                mock_file_change(
+                    "src/engines/recordings/engine_expiry_tests.rs",
+                    FileStatus::Modified,
+                    3,
+                    0,
+                ),
+                mock_file_change(
+                    "src/services/runtime/requests_tests.rs",
+                    FileStatus::Modified,
+                    3,
+                    0,
+                ),
+            ],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                "src/engines/recordings/engine.rs".to_string(),
+                "src/engines/recordings/engine_expiry_tests.rs".to_string(),
+                CoverageMatchTier::High
+            )]
         );
     }
 
