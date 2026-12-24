@@ -949,19 +949,28 @@ def evaluate_deadline(
     """Contract §10: an expired run reports no verdict, and leaves nothing running.
 
     A deliberately tiny budget on the same mixed fixture the other cases use.
-    The run is stopped while its checks are still working, so there is no pack
-    at all — the artifact-stage half of the contract (an `INCOMPLETE.json`
-    naming the deadline) is asserted at unit level, where the seam can be hit
+    The run is stopped while its checks are still working. What it leaves is
+    typed incomplete evidence, never a verdict: `INCOMPLETE.json` naming the
+    deadline and the stage, the checks that finished with their results, and
+    the ones that were interrupted or never started. The artifact-stage half of
+    the contract is asserted at unit level, where the seam can be hit
     deterministically.
     """
     del case
     violations = receipt["violations"]
     log_text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    incomplete = read_json(pack / "00_summary" / "INCOMPLETE.json")
     receipt["pack"] = {
         "run_json": (pack / "00_summary" / "RUN.json").exists(),
         "merge_gate_json": (pack / "00_summary" / "MERGE_GATE.json").exists(),
         "incomplete_json": (pack / "00_summary" / "INCOMPLETE.json").exists(),
+        "incomplete": incomplete,
     }
+    stopped_after_checks_began = re.search(
+        r"exceeded during (checks|heuristics)", log_text
+    )
+    if stopped_after_checks_began:
+        evaluate_checks_evidence(violations, incomplete, pack, log_text)
 
     add_assertion(
         violations,
@@ -1005,6 +1014,64 @@ def evaluate_deadline(
         violations,
         not remaining,
         f"the expired run left live descendants behind: {remaining}",
+    )
+
+
+def evaluate_checks_evidence(
+    violations: list[str],
+    incomplete: dict[str, Any] | None,
+    pack: pathlib.Path,
+    log_text: str,
+) -> None:
+    """A run stopped after its checks began keeps what they finished."""
+    add_assertion(
+        violations,
+        incomplete is not None,
+        "a run stopped during its checks left no INCOMPLETE.json evidence",
+    )
+    if incomplete is None:
+        return
+    add_assertion(
+        violations,
+        incomplete.get("status") == "incomplete"
+        and incomplete.get("reason") == "deadline exceeded"
+        and isinstance(incomplete.get("deadline_secs"), int),
+        "INCOMPLETE.json does not name the deadline",
+    )
+    finished = incomplete.get("checks_finished")
+    interrupted = incomplete.get("checks_interrupted")
+    not_started = incomplete.get("checks_not_started")
+    add_assertion(
+        violations,
+        all(isinstance(rows, list) for rows in (finished, interrupted, not_started)),
+        "INCOMPLETE.json lacks the finished/interrupted/not-started lists",
+    )
+    if not all(isinstance(rows, list) for rows in (finished, interrupted, not_started)):
+        return
+    finished_names = {row.get("name") for row in finished}
+    interrupted_names = {row.get("name") for row in interrupted}
+    add_assertion(
+        violations,
+        not finished_names & interrupted_names,
+        f"checks reported both finished and interrupted: {sorted(finished_names & interrupted_names)}",
+    )
+    for row in finished:
+        result = read_json(pack / str(row.get("result")))
+        add_assertion(
+            violations,
+            result is not None and result.get("status") == row.get("status"),
+            f"finished check {row.get('name')} has no matching result.json",
+        )
+    for row in interrupted:
+        add_assertion(
+            violations,
+            not (pack / "20_quality" / f"{row.get('gate')}.result.json").exists(),
+            f"interrupted check {row.get('name')} has a result.json",
+        )
+    add_assertion(
+        violations,
+        "incomplete evidence kept in" in log_text,
+        "the run did not name its incomplete-evidence directory",
     )
 
 

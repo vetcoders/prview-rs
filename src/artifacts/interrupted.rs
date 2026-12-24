@@ -1,0 +1,356 @@
+//! Evidence a run leaves behind when its deadline stops it before artifact
+//! generation.
+//!
+//! Before this existed, a deadline that landed in the checks stage published
+//! nothing at all: minutes of `tsc`, Vitest and Clippy that had already
+//! finished were thrown away, with no record of which checks finished, which
+//! were running and which never started. The directory written here keeps that
+//! record — and nothing more. It is typed incomplete evidence, never a review:
+//!
+//! - `00_summary/INCOMPLETE.json` carries the existing marker fields (`status`,
+//!   `reason`, `deadline_secs`, `stage`) plus additive lists of the checks that
+//!   finished, were interrupted, never started or were ruled out;
+//! - `20_quality/<gate>.result.json` and `<gate>.log` exist for the checks that
+//!   finished, exactly as a full pack would write them, so a finished FAILED
+//!   check is visible as failed;
+//! - no verdict-shaped surface (MERGE_GATE, report.json, RUN.json, SANITY,
+//!   PR_REVIEW, AI_INDEX, dashboard, ZIP) is ever written, and neither `latest`
+//!   nor the run index is touched.
+//!
+//! It is written by `main` after the interrupt supervisor has stopped — that
+//! is, after the governor has killed the run's process groups — and on a thread
+//! of its own under a time limit, so a stuck filesystem can neither hang the
+//! process nor replace its exit code.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use crate::check_id::check_id_from_name;
+use crate::checks::{CheckStatus, ChecksInterrupted};
+use crate::config::Config;
+
+/// How long `main` lets the evidence writer run before it gives up on it.
+pub const EVIDENCE_WRITE_LIMIT: Duration = Duration::from_secs(20);
+
+/// A stopped run's checks evidence, parked until the supervisor has finished.
+#[derive(Debug)]
+pub struct PendingChecksEvidence {
+    config: Config,
+    target_commit: String,
+    stage: &'static str,
+    checks: ChecksInterrupted,
+}
+
+impl PendingChecksEvidence {
+    pub(crate) fn new(
+        config: Config,
+        target_commit: String,
+        stage: &'static str,
+        checks: ChecksInterrupted,
+    ) -> Self {
+        Self {
+            config,
+            target_commit,
+            stage,
+            checks,
+        }
+    }
+}
+
+/// What was kept, for the terminal message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptEvidence {
+    /// The evidence directory.
+    pub dir: PathBuf,
+    /// `(name, status)` of every check that finished.
+    pub finished: Vec<(String, CheckStatus)>,
+    /// Checks that were running when the run was stopped.
+    pub interrupted: Vec<String>,
+    /// Checks that never started.
+    pub not_started: Vec<String>,
+}
+
+impl KeptEvidence {
+    /// The lines `main` prints before its deadline message, which already
+    /// says how to widen the budget.
+    #[must_use]
+    pub fn describe(&self) -> Vec<String> {
+        let list = |names: &[String]| {
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            }
+        };
+        let finished: Vec<String> = self
+            .finished
+            .iter()
+            .map(|(name, status)| format!("{name} ({})", status.as_str()))
+            .collect();
+        vec![
+            format!(
+                "incomplete evidence kept in {} (no verdict)",
+                self.dir.display()
+            ),
+            format!("  finished: {}", list(&finished)),
+            format!("  interrupted: {}", list(&self.interrupted)),
+            format!("  not started: {}", list(&self.not_started)),
+        ]
+    }
+}
+
+/// Write `pending` under `prview_home` on a thread of its own, giving up after
+/// `limit`.
+///
+/// `prview_home` is resolved by the caller: a writer thread must not
+/// rediscover it. A writer that has not finished by `limit` is abandoned —
+/// the process is about to exit, and an incomplete-evidence directory it may
+/// leave half-written already carries its `INCOMPLETE.json`, which is written
+/// first for that reason.
+pub fn write_bounded(
+    pending: PendingChecksEvidence,
+    prview_home: PathBuf,
+    deadline: Duration,
+    limit: Duration,
+) -> Result<KeptEvidence> {
+    run_bounded(limit, move || write(&pending, &prview_home, deadline))
+}
+
+/// Run `work` on its own thread and wait at most `limit` for it.
+fn run_bounded<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("prview-evidence".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .context("start the incomplete-evidence writer")?;
+    match receiver.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => anyhow::bail!(
+            "writing the incomplete evidence did not finish within {}s",
+            limit.as_secs()
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("the incomplete-evidence writer stopped without a result")
+        }
+    }
+}
+
+fn write(
+    pending: &PendingChecksEvidence,
+    prview_home: &Path,
+    deadline: Duration,
+) -> Result<KeptEvidence> {
+    let config = &pending.config;
+    let out_dir =
+        config.allocate_artifacts_dir_for_commit_in_home(prview_home, &pending.target_commit)?;
+    if config.output_dir.is_some() {
+        if let Some(parent) = out_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        super::claim_explicit_output_dir(&out_dir)?;
+    } else {
+        std::fs::create_dir_all(&out_dir)?;
+    }
+
+    let checks = &pending.checks;
+    let summary_dir = out_dir.join("00_summary");
+    std::fs::create_dir_all(&summary_dir)?;
+    // First, so that a directory this writer could not finish is already
+    // typed: whatever else is missing, nothing here claims a verdict.
+    std::fs::write(
+        summary_dir.join("INCOMPLETE.json"),
+        serde_json::to_string_pretty(&marker(pending, deadline))?,
+    )?;
+
+    let quality_dir = out_dir.join("20_quality");
+    std::fs::create_dir_all(&quality_dir)?;
+    super::generate_gate_results(&quality_dir, &checks.finished)?;
+
+    Ok(KeptEvidence {
+        dir: out_dir,
+        finished: checks
+            .finished
+            .iter()
+            .map(|check| (check.name.clone(), check.status))
+            .collect(),
+        interrupted: checks.interrupted.clone(),
+        not_started: checks.not_started.clone(),
+    })
+}
+
+/// `INCOMPLETE.json` for a run stopped before artifact generation.
+///
+/// Schema `1.0`, unchanged: the four fields every incomplete marker carries,
+/// `deadline_secs` as the deadline marker already does, and the check lists
+/// as additive fields a reader that does not know them can ignore.
+fn marker(pending: &PendingChecksEvidence, deadline: Duration) -> serde_json::Value {
+    let checks = &pending.checks;
+    let named = |names: &[String]| -> Vec<serde_json::Value> {
+        names
+            .iter()
+            .map(|name| serde_json::json!({ "gate": check_id_from_name(name), "name": name }))
+            .collect()
+    };
+    serde_json::json!({
+        "schema_version": "1.0",
+        "status": "incomplete",
+        "reason": "deadline exceeded",
+        "deadline_secs": deadline.as_secs(),
+        "stage": pending.stage,
+        "target_sha": pending.target_commit,
+        "checks_finished": checks.finished.iter().map(|check| {
+            let gate = check_id_from_name(&check.name);
+            serde_json::json!({
+                "gate": gate,
+                "name": check.name,
+                "status": check.status.as_str(),
+                "duration_secs": check.duration.as_secs_f32(),
+                "cached": check.cached,
+                "result": format!("20_quality/{gate}.result.json"),
+                "log": format!("20_quality/{gate}.log"),
+            })
+        }).collect::<Vec<_>>(),
+        "checks_interrupted": named(&checks.interrupted),
+        "checks_not_started": named(&checks.not_started),
+        "checks_skipped": checks.skipped.iter().map(|skipped| serde_json::json!({
+            "gate": skipped.id,
+            "name": skipped.name,
+            "reason": skipped.reason,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checks::{CheckResult, SkippedCheck};
+
+    fn result(name: &str, status: CheckStatus, output: &str) -> CheckResult {
+        CheckResult {
+            name: name.to_string(),
+            status,
+            duration: Duration::from_millis(1500),
+            output: output.to_string(),
+            cached: false,
+            provenance: None,
+        }
+    }
+
+    fn pending(output_dir: &Path) -> PendingChecksEvidence {
+        let mut config = crate::config::test_config();
+        config.output_dir = Some(output_dir.to_path_buf());
+        PendingChecksEvidence::new(
+            config,
+            "0123456789abcdef0123456789abcdef01234567".to_string(),
+            "checks",
+            ChecksInterrupted {
+                finished: vec![
+                    result("Cargo check", CheckStatus::Passed, "fast and clean\n"),
+                    result("Cargo clippy", CheckStatus::Failed, "error: lint failed\n"),
+                ],
+                interrupted: vec!["Cargo test".to_string()],
+                not_started: vec!["Cargo audit".to_string()],
+                skipped: vec![SkippedCheck {
+                    id: "eslint".to_string(),
+                    name: "ESLint".to_string(),
+                    reason: "no JavaScript".to_string(),
+                }],
+            },
+        )
+    }
+
+    /// The contract of the whole fix in one directory: finished checks keep
+    /// their results (a failed one reads failed), the interrupted one is never
+    /// reported as finished, and nothing verdict-shaped exists.
+    #[test]
+    fn a_checks_stage_deadline_keeps_typed_incomplete_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("evidence");
+        let kept = write_bounded(
+            pending(&out),
+            root.path().join("home"),
+            Duration::from_secs(90),
+            EVIDENCE_WRITE_LIMIT,
+        )
+        .expect("evidence is written");
+        assert_eq!(kept.dir, out);
+
+        let marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("00_summary/INCOMPLETE.json")).unwrap())
+                .unwrap();
+        assert_eq!(marker["status"], "incomplete");
+        assert_eq!(marker["reason"], "deadline exceeded");
+        assert_eq!(marker["deadline_secs"], 90);
+        assert_eq!(marker["stage"], "checks");
+        let finished: Vec<(&str, &str)> = marker["checks_finished"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|check| {
+                (
+                    check["name"].as_str().unwrap(),
+                    check["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            finished,
+            [("Cargo check", "passed"), ("Cargo clippy", "failed")]
+        );
+        assert_eq!(marker["checks_interrupted"][0]["name"], "Cargo test");
+        assert_eq!(marker["checks_not_started"][0]["name"], "Cargo audit");
+        assert_eq!(marker["checks_skipped"][0]["reason"], "no JavaScript");
+
+        let clippy: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join("20_quality/cargo_clippy.result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(clippy["status"], "failed");
+        assert_eq!(
+            std::fs::read_to_string(out.join("20_quality/cargo_clippy.log")).unwrap(),
+            "error: lint failed\n"
+        );
+        assert!(
+            !out.join("20_quality/cargo_test.result.json").exists(),
+            "an interrupted check has no result"
+        );
+        assert!(!out.join("20_quality/cargo_test.log").exists());
+
+        for surface in super::super::CANCELLED_GENERATION_SUCCESS_SURFACES {
+            assert!(
+                !out.join(surface).exists(),
+                "{surface} must not exist in incomplete evidence"
+            );
+        }
+
+        let lines = kept.describe().join("\n");
+        assert!(lines.contains(&out.display().to_string()), "{lines}");
+        assert!(lines.contains("Cargo clippy (failed)"), "{lines}");
+        assert!(lines.contains("interrupted: Cargo test"), "{lines}");
+        assert!(
+            !lines.contains("Cargo test ("),
+            "an interrupted check must not read as finished: {lines}"
+        );
+    }
+
+    /// The writer runs while the process is on its way to exit 3. A stuck
+    /// filesystem may cost it the evidence, never the exit.
+    #[test]
+    fn a_stuck_evidence_writer_is_abandoned_within_its_limit() {
+        let started = std::time::Instant::now();
+        let outcome: Result<()> = run_bounded(Duration::from_millis(200), || {
+            std::thread::sleep(Duration::from_secs(30));
+            Ok(())
+        });
+        let error = outcome.expect_err("a writer past its limit is abandoned");
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}

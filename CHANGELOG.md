@@ -13,6 +13,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A run stopped by its deadline keeps the checks it finished.** A deadline
+  that fired during the checks (or the heuristics after them) published
+  nothing, so every finished `tsc`, Vitest or Clippy result was lost, with no
+  record of what had finished, what was running and what never started. The
+  run now leaves an incomplete-evidence directory: `00_summary/INCOMPLETE.json`
+  (`reason: "deadline exceeded"`, `deadline_secs`, `stage`, plus additive
+  `checks_finished` / `checks_interrupted` / `checks_not_started` /
+  `checks_skipped` lists; schema `1.0` unchanged) and `20_quality/<id>.result.json`
+  and `.log` for each finished check. It is written after every child process
+  is gone, within a 20-second limit, and never carries a verdict: no
+  MERGE_GATE, report, RUN, SANITY, PR_REVIEW, AI_INDEX, dashboard or ZIP, and
+  `latest` and the run index are untouched. Exit code stays 3, and stderr names
+  the directory and the finished, interrupted and not-started checks. A result
+  that came back after the deadline (a tool the deadline killed) counts as
+  interrupted and is no longer cached, so the re-run cannot replay it as a
+  failure. `prview runs --rebuild` no longer indexes a directory marked
+  incomplete. Ctrl-C is unchanged: no evidence, exit 130.
+
 - **A Rust source is paired with the test module it declares.** A source with
   `#[cfg(test)] #[path = "engine_expiry_tests.rs"] mod expiry_tests;` was
   paired with an unrelated changed test that merely imported it, while its own

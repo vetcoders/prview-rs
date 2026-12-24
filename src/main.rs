@@ -257,7 +257,8 @@ async fn run() -> Result<()> {
         DeadlineOrCtrlC::new(app.config.deadline),
         |report| !report.unchanged,
     )
-    .await?;
+    .await
+    .inspect_err(|err| keep_interrupted_checks(&app, err))?;
 
     // The verdict comes from the pack's MERGE_GATE.json and nowhere else. If it
     // cannot be read, prview cannot report a verdict — that is an execution
@@ -385,6 +386,44 @@ fn run_private_rust_api_worker() -> Result<()> {
     Ok(())
 }
 
+/// Keep what an expired run's checks had finished, as incomplete evidence.
+///
+/// Called once `with_cancellation_after_commit_if` has returned, which is after
+/// the interrupt supervisor has stopped and, with it, after the governor has
+/// killed every process group the run started. Only a deadline gets here with
+/// evidence to keep: an operator's Ctrl-C stays what it has always been — no
+/// pack, exit 130. The operator is present, has watched each finished check
+/// print its own line, and may press Ctrl-C again to exit immediately; a
+/// deadline usually fires with nobody watching (CI, an MCP deep review, a long
+/// local run), which is exactly when the finished work used to be lost.
+///
+/// Bounded and best effort: a failure or a stuck filesystem is reported on
+/// stderr and never replaces the exit code the deadline already owns.
+fn keep_interrupted_checks(app: &App, err: &anyhow::Error) {
+    let Some(budget) = deadline_exceeded(err) else {
+        return;
+    };
+    let Some(pending) = app.take_interrupted_checks() else {
+        return;
+    };
+    match prview::artifacts::interrupted::write_bounded(
+        pending,
+        prview::config::prview_home(),
+        budget,
+        prview::artifacts::interrupted::EVIDENCE_WRITE_LIMIT,
+    ) {
+        Ok(kept) => {
+            for line in kept.describe() {
+                eprintln!("{} {line}", "⏱".yellow().bold());
+            }
+        }
+        Err(error) => eprintln!(
+            "{} incomplete evidence could not be kept: {error:#}",
+            "⏱".yellow().bold()
+        ),
+    }
+}
+
 async fn supervised_config(cli: &Cli) -> Result<Config> {
     supervise_startup_stage(|| Config::from_cli(cli), CtrlC).await
 }
@@ -448,6 +487,7 @@ async fn run_gate_command(cli: &Cli, args: &GateArgs) -> Result<i32> {
         |report| !report.unchanged,
     )
     .await
+    .inspect_err(|err| keep_interrupted_checks(&app, err))
     .context("gate review run failed")?;
     let cli_summary = prview::output::build_cli_json_summary(&app.config, &report)?;
     let merge_gate_path = report

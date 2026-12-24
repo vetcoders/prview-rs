@@ -2871,8 +2871,9 @@ cancellation seam keeps working, and only `main` separates them: cancellation
 exits 130, an expired deadline exits `GATE_EXECUTION_ERROR_EXIT_CODE` (3). 130
 means "the operator stopped this"; a deadline is prview failing to reach a
 verdict in the time it was given, which is exactly what 3 already means. The
-governor also records the stage it entered (`preparing` / `checks` / `artifact
-generation`) so the stderr line can name where the time went.
+governor also records the stage it entered (`preparing` / `checks` /
+`heuristics` / `artifact generation`) so the stderr line can name where the
+time went.
 
 A deadline reaching artifact generation takes the existing incomplete-pack path
 and adds its cause to the marker, additively (schema `1.0` is unchanged):
@@ -2884,6 +2885,38 @@ and adds its cause to the marker, additively (schema `1.0` is unchanged):
 `reason: "cancelled"` is still what an operator interrupt writes. Either way the
 pack keeps no success-shaped surface, `latest` and the run index are untouched,
 and no partial PASS exists to be mistaken for a verdict.
+
+**A deadline in the checks keeps what they finished.** It used to publish
+nothing at all, so a `--deep` run that expired after twenty minutes of `tsc`,
+Vitest and Clippy lost every finished result. The path now is:
+
+```
+checks dispatcher (cancel arm, or a result that came back after the cancel)
+      └─► Err(Cancelled) with context ChecksInterrupted { finished, interrupted,
+      │                                                     not_started, skipped }
+App::run_inner ── park_interrupted_checks: downcast the context into a shared
+      │           slot (also filled from the heuristics stage, with every check
+      │           finished), return the governor's typed cancellation
+with_cancellation_after_commit_if returns ── the supervisor has stopped, so the
+      │                                      governor has killed every child group
+main::keep_interrupted_checks (deadline only) ── artifacts::interrupted::write_bounded
+      └─► thread + 20 s limit: INCOMPLETE.json first, then 20_quality/<id>.result.json
+          and <id>.log for each finished check; exit 3 either way
+```
+
+Three rules keep the evidence honest. A result whose future returns after the
+governor was cancelled is *interrupted*, not finished: the cancel SIGKILLs the
+tool, and a killed `cargo test` exits like a failing one. The same fact keeps it
+out of the check cache (`execute_live_check` refuses to store a result once the
+current child scope's governor is cancelled), or the re-run the expired deadline
+asks for would replay it. And the directory carries no success-shaped surface,
+so every reader that keys on one treats it as unfinished: MCP `run_status`
+needs `SANITY.json` plus the index row, `--update` needs `RUN.json`, history and
+regression baselines read `report.json`. The one reader that used to admit any
+directory, `RunIndex::rebuild`, now skips a directory marked `INCOMPLETE.json`.
+Ctrl-C keeps the old behaviour — no evidence, exit 130: the operator is watching
+each finished check print, can press Ctrl-C again to exit at once, and the MCP
+server's quick-budget cleanup is itself a Ctrl-C.
 
 **The number comes from measurement, not taste.** A full
 `prview --deep --no-cache --local-only` of prview-rs itself is the heaviest

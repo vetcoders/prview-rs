@@ -1438,6 +1438,24 @@ impl Config {
         )
     }
 
+    /// [`Config::allocate_artifacts_dir_for_commit`] under an explicitly given
+    /// prview home, for a writer that runs on a thread of its own and must not
+    /// rediscover the home there.
+    pub(crate) fn allocate_artifacts_dir_for_commit_in_home(
+        &self,
+        prview_home: &Path,
+        commit: &str,
+    ) -> Result<PathBuf> {
+        if let Some(ref dir) = self.output_dir {
+            return absolute_output_dir(dir);
+        }
+        self.allocate_artifacts_dir_in_home_with_stamp_and_commit(
+            prview_home,
+            &current_run_stamp(),
+            Some(commit),
+        )
+    }
+
     fn allocate_artifacts_dir_with_stamp(&self, stamp: &str) -> Result<PathBuf> {
         self.allocate_artifacts_dir_in_home_with_stamp(&prview_home(), stamp)
     }

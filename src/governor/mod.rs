@@ -259,15 +259,18 @@ pub enum CancelReason {
 /// Which stage of the run is currently in flight.
 ///
 /// Recorded so an interrupt can say WHERE the run was stopped. A deadline that
-/// lands in the checks is a run with no pack at all; one that lands in artifact
+/// lands in the checks or the heuristics leaves an incomplete-evidence
+/// directory with the checks that finished; one that lands in artifact
 /// generation leaves a pack marked incomplete. The operator reading stderr
-/// needs to know which of the two they have.
+/// needs to know which they have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStage {
     /// Everything before the checks: refs, diffs, worktree snapshots.
     Preparing,
     /// The checks stage.
     Checks,
+    /// Structural heuristics, after every check has finished.
+    Heuristics,
     /// Artifact generation and publication.
     Artifacts,
 }
@@ -279,6 +282,7 @@ impl RunStage {
         match self {
             Self::Preparing => "preparation",
             Self::Checks => "checks",
+            Self::Heuristics => "heuristics",
             Self::Artifacts => "artifact generation",
         }
     }
@@ -288,6 +292,7 @@ impl RunStage {
             Self::Preparing => 0,
             Self::Checks => 1,
             Self::Artifacts => 2,
+            Self::Heuristics => 3,
         }
     }
 
@@ -295,6 +300,7 @@ impl RunStage {
         match code {
             1 => Self::Checks,
             2 => Self::Artifacts,
+            3 => Self::Heuristics,
             _ => Self::Preparing,
         }
     }

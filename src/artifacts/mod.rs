@@ -35,6 +35,7 @@ mod audit;
 mod brand;
 mod context;
 mod history;
+pub mod interrupted;
 mod lint;
 mod ownership;
 mod pr_review;

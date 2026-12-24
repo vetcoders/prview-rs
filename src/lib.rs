@@ -107,7 +107,15 @@ pub struct App {
     /// Selection intent belongs to this run, outside the exhaustive Config API.
     explicit_bases: bool,
     execution_repo: Option<std::sync::Arc<review_workspace::IndependentReview>>,
+    /// What the checks stage had finished when a cancellation stopped the run
+    /// before artifact generation. Shared with the review-workspace `App` a
+    /// remote run executes in, and taken by `main` once the interrupt
+    /// supervisor has stopped — after the run's process groups are gone.
+    interrupted_checks: InterruptedChecksSlot,
 }
+
+type InterruptedChecksSlot =
+    std::sync::Arc<std::sync::Mutex<Option<artifacts::interrupted::PendingChecksEvidence>>>;
 
 impl App {
     fn should_emit_human_stdout(&self) -> bool {
@@ -138,6 +146,7 @@ impl App {
             start_time: Instant::now(),
             governor,
             execution_repo: None,
+            interrupted_checks: InterruptedChecksSlot::default(),
         })
     }
 
@@ -156,6 +165,48 @@ impl App {
     #[must_use]
     pub fn governor(&self) -> std::sync::Arc<governor::ResourceGovernor> {
         std::sync::Arc::clone(&self.governor)
+    }
+
+    /// The checks evidence a cancelled run left behind, if the cancellation
+    /// landed after the checks stage began and before artifact generation.
+    /// Taken once.
+    pub fn take_interrupted_checks(&self) -> Option<artifacts::interrupted::PendingChecksEvidence> {
+        self.interrupted_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Park `checks` for `main` when `error` is the run being cancelled, and
+    /// return the error the run ends in.
+    fn park_interrupted_checks(
+        &self,
+        error: anyhow::Error,
+        known: Option<checks::ChecksInterrupted>,
+        run_config: &Config,
+        target: &git::ResolvedRef,
+    ) -> anyhow::Error {
+        if !governor::is_cancellation(&error) || !self.governor.is_cancelled() {
+            return error;
+        }
+        let (evidence, error) = match known {
+            Some(evidence) => (evidence, error),
+            None => match error.downcast::<checks::ChecksInterrupted>() {
+                Ok(evidence) => (evidence, self.governor.cancellation_error()),
+                Err(error) => return error,
+            },
+        };
+        *self
+            .interrupted_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(artifacts::interrupted::PendingChecksEvidence::new(
+                run_config.clone(),
+                target.commit_id.clone(),
+                self.governor.stage().label(),
+                evidence,
+            ));
+        error
     }
 
     /// End the run here if a cancel has been asked for.
@@ -228,6 +279,7 @@ impl App {
             governor: std::sync::Arc::clone(&self.governor),
             explicit_bases: self.explicit_bases,
             execution_repo: Some(workspace),
+            interrupted_checks: std::sync::Arc::clone(&self.interrupted_checks),
         })
     }
 
@@ -366,10 +418,11 @@ impl App {
         })?;
         self.ensure_not_cancelled()?;
         // Where the run is, for an interrupt that has to say where it landed.
-        // A deadline in the checks leaves no pack at all; one in artifact
-        // generation leaves a pack marked incomplete.
+        // A deadline in the checks or the heuristics leaves incomplete evidence
+        // of the checks that finished; one in artifact generation leaves a
+        // pack marked incomplete.
         self.governor.enter_stage(governor::RunStage::Checks);
-        let (check_results, skipped_checks) = if self.config.update_mode {
+        let checks_outcome = if self.config.update_mode {
             // In update mode, skip heavy checks UNLESS user explicitly forced them
             // via --with-tests or --with-security (respect user intent over preset)
             let mut update_config = check_config.clone();
@@ -385,15 +438,19 @@ impl App {
             if emit_human_stdout && any_skipped {
                 println!("{}", "  Skipping heavy checks (--update mode)".yellow());
             }
-            checks::run_all(&update_config, &ledger, &self.governor).await?
+            checks::run_all(&update_config, &ledger, &self.governor).await
         } else {
-            checks::run_all(&check_config, &ledger, &self.governor).await?
+            checks::run_all(&check_config, &ledger, &self.governor).await
         };
-        // A cancel that arrived while nothing was running — a run whose gates all
-        // replayed from the cache never builds the dispatcher's `select!` loop at
-        // all — reaches the run here and nowhere earlier.
-        self.ensure_not_cancelled()?;
-
+        // A deadline that stops the checks keeps what they finished: the
+        // stage's cancellation carries it, and `main` writes it once the
+        // supervisor has killed what was still running.
+        let (check_results, skipped_checks) = match checks_outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(self.park_interrupted_checks(error, None, &run_config, &target));
+            }
+        };
         // The test scope as the CHECKS saw it. Decided inside `run_all`, at the
         // first point where the tree they read is known, and parked on the
         // ledger because the config it was installed on died with that frame.
@@ -409,14 +466,41 @@ impl App {
         // snapshotting the tip would compute the regression delta against base-only
         // files the patch excludes, fabricating regressions/caveats. All signals
         // must share one range.
-        self.ensure_not_cancelled()?;
-        let heuristics_result = if self.config.remote_mode || self.config.remote_only {
-            self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases)
-                .await?
-        } else {
-            run_local_heuristics(&run_config, &target.commit_id).await?
+        //
+        // Every check has finished by now. A cancel from here to artifact
+        // generation — including one that arrived while nothing was running: a
+        // run whose gates all replayed from the cache never builds the
+        // dispatcher's `select!` loop at all — must not lose them either.
+        let heuristics_outcome = async {
+            self.ensure_not_cancelled()?;
+            self.governor.enter_stage(governor::RunStage::Heuristics);
+            let heuristics_result = if self.config.remote_mode || self.config.remote_only {
+                self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases)
+                    .await?
+            } else {
+                run_local_heuristics(&run_config, &target.commit_id).await?
+            };
+            self.ensure_not_cancelled()?;
+            Ok::<_, anyhow::Error>(heuristics_result)
+        }
+        .await;
+        let heuristics_result = match heuristics_outcome {
+            Ok(result) => result,
+            Err(error) => {
+                let finished = checks::ChecksInterrupted {
+                    finished: check_results,
+                    interrupted: Vec::new(),
+                    not_started: Vec::new(),
+                    skipped: skipped_checks,
+                };
+                return Err(self.park_interrupted_checks(
+                    error,
+                    Some(finished),
+                    &run_config,
+                    &target,
+                ));
+            }
         };
-        self.ensure_not_cancelled()?;
 
         // 7. Generate artifacts. The ledger is still alive here, and with it the
         // run's shared target snapshot — that is what lets the context
@@ -2397,6 +2481,55 @@ mod tests {
         assert!(
             crate::governor::is_cancellation(&err),
             "the run must end as cancelled, not as some other failure: {err:?}",
+        );
+    }
+
+    /// `--update` reuses the newest run directory when HEAD has not moved. A
+    /// deadline-stopped run's evidence is the newest directory after such a
+    /// run, at the very same HEAD — and it must never be reused as a review.
+    #[tokio::test]
+    async fn update_never_reuses_incomplete_checks_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let config = reviewable_repo(tmp.path(), out.path());
+        let head = rev_parse(tmp.path(), "HEAD");
+
+        let evidence_root = tempfile::tempdir().unwrap();
+        let evidence = evidence_root.path().join("run");
+        let mut evidence_config = config.clone();
+        evidence_config.output_dir = Some(evidence.clone());
+        crate::artifacts::interrupted::write_bounded(
+            crate::artifacts::interrupted::PendingChecksEvidence::new(
+                evidence_config,
+                head.clone(),
+                "checks",
+                crate::checks::ChecksInterrupted {
+                    finished: vec![crate::checks::CheckResult {
+                        name: "Cargo check".to_string(),
+                        status: crate::checks::CheckStatus::Passed,
+                        duration: std::time::Duration::from_secs(1),
+                        output: String::new(),
+                        cached: false,
+                        provenance: None,
+                    }],
+                    interrupted: vec!["Cargo test".to_string()],
+                    not_started: Vec::new(),
+                    skipped: Vec::new(),
+                },
+            ),
+            evidence_root.path().join("home"),
+            std::time::Duration::from_secs(60),
+            crate::artifacts::interrupted::EVIDENCE_WRITE_LIMIT,
+        )
+        .expect("evidence is written");
+
+        let app = crate::App::from_config(config).unwrap();
+        let reused = app
+            .reuse_unchanged_run(&resolved(&head), &[], &[], evidence, false)
+            .expect("an incomplete directory is not an error, just not a review");
+        assert!(
+            reused.is_none(),
+            "incomplete evidence must never be reused as a previous review"
         );
     }
 

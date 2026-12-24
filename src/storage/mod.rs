@@ -1267,6 +1267,13 @@ fn branch_lookup_keys(branch: &str) -> Vec<String> {
 
 /// Build RunEntry from an existing run directory by reading report.json.
 fn entry_from_disk(run_dir: &Path, id: &str, repo: &str, branch: &str) -> Option<RunEntry> {
+    // The index lists published runs. A directory marked incomplete — a run
+    // stopped by its deadline or by Ctrl-C before it reached a verdict — was
+    // never published, and a row for it would surface it as a completed run
+    // (the MCP `state` tool reports every index row as `completed`).
+    if run_dir.join("00_summary").join("INCOMPLETE.json").exists() {
+        return None;
+    }
     let report_path = run_dir.join("report.json");
     let size = dir_size(run_dir);
     let has_dashboard = run_dir.join("dashboard.html").exists();
@@ -2948,6 +2955,30 @@ mod tests {
         assert_eq!(entry.files_changed, 7);
         assert_eq!(entry.checks_passed, 1);
         assert_eq!(entry.checks_failed, 1);
+    }
+
+    /// Incomplete evidence — the checks a deadline-stopped run had finished —
+    /// has no report.json, which used to land it in the minimal fallback row:
+    /// a rebuilt index then advertised it as a run, and MCP `state` reports
+    /// every row as `completed`.
+    #[test]
+    fn a_rebuilt_index_never_registers_an_incomplete_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("20260305-022829-abc1234");
+        fs::create_dir_all(run_dir.join("00_summary")).unwrap();
+        fs::create_dir_all(run_dir.join("20_quality")).unwrap();
+        fs::write(
+            run_dir.join("00_summary/INCOMPLETE.json"),
+            r#"{"schema_version":"1.0","status":"incomplete","reason":"deadline exceeded","stage":"checks"}"#,
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("20_quality/cargo_check.result.json"),
+            r#"{"gate":"cargo_check","status":"passed"}"#,
+        )
+        .unwrap();
+
+        assert!(entry_from_disk(&run_dir, "20260305-022829-abc1234", "repo", "main").is_none());
     }
 
     #[test]

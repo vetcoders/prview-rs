@@ -614,11 +614,40 @@ not fit. It never turns a partial run into a partial `PASS`.
 **What an expired run leaves behind.** The governor stops granting budget and
 kills the process groups the run started, then the run unwinds through its own
 error path — the same path Ctrl-C uses, which is what removes the temporary
-worktrees a killed process would leave on disk. Stopped during its checks, the
-run publishes no pack at all. Stopped during artifact generation, it removes
-every success-shaped surface and writes `00_summary/INCOMPLETE.json` with
-`reason: "deadline exceeded"`, `deadline_secs`, and the stage it reached;
-`latest` and the run index are untouched.
+worktrees a killed process would leave on disk. Nothing it leaves is a verdict,
+and `latest` and the run index are never touched:
+
+- **Stopped during its checks or the heuristics after them**, it keeps what the
+  checks finished as an *incomplete evidence* directory, written once every
+  child process is gone, in the run directory a pack would have used (or the
+  `--output-dir`). `00_summary/INCOMPLETE.json` carries `status: "incomplete"`,
+  `reason: "deadline exceeded"`, `deadline_secs`, `stage` (`checks` or
+  `heuristics`) and four lists: `checks_finished` (each with its `status`,
+  `duration_secs` and the paths of its result and log), `checks_interrupted`
+  (running when the deadline fired), `checks_not_started` and
+  `checks_skipped`. Each finished check also has its
+  `20_quality/<id>.result.json` and `<id>.log`, exactly as a full pack writes
+  them, so a check that finished FAILED reads failed. An interrupted check is
+  never reported as finished, failed or passed — a result that came back after
+  the deadline, typically from a tool the deadline itself killed, counts as
+  interrupted and is not cached. There is no `MERGE_GATE`, `report.json`,
+  `RUN.json`, `SANITY`, `PR_REVIEW.md`, `AI_INDEX.md`, dashboard or ZIP. The
+  terminal names the directory and lists the finished, interrupted and
+  not-started checks before the deadline line.
+- **Stopped during artifact generation**, it removes every success-shaped
+  surface and writes `00_summary/INCOMPLETE.json` with
+  `reason: "deadline exceeded"`, `deadline_secs`, and the stage it reached.
+- **Stopped before the checks began**, it leaves nothing.
+
+Writing the evidence is bounded (20 s) and best effort: if it fails or the
+filesystem stalls, stderr says so and the run still exits 3. Every reader treats
+such a directory as what it is — `--update` never reuses it, `prview runs
+--rebuild` never indexes it, the MCP `verdict` tool reports it as a run that did
+not complete, and `findings` / `read_artifact` refuse it like any unfinished
+run. A Ctrl-C during the checks still leaves nothing: the operator is present,
+has watched each finished check print its own line, and may press Ctrl-C again
+to exit at once (the MCP server also stops a quick review with Ctrl-C when its
+own budget runs out).
 
 **Exit 3, not 130.** An expired run exits `3`, prview's existing "could not
 reach a trustworthy verdict" code, and prints the budget it spent plus how to
@@ -954,7 +983,9 @@ classifier, matching, security analysis, or the reviewed code is correct.
 A cancellation observed before the durable publication commit writes
 `00_summary/INCOMPLETE.json` and does not update `latest` or the run index. The
 marker names its cause: `reason: "cancelled"` for the operator's Ctrl-C, and
-`reason: "deadline exceeded"` plus `deadline_secs` for an expired run. If
+`reason: "deadline exceeded"` plus `deadline_secs` for an expired run. A
+deadline that lands earlier, during the checks or the heuristics, leaves the
+same marker with the finished checks' results (see *Run deadline*). If
 cancellation is observed after `latest` has
 already been retargeted, the previous completed run is restored. A cancel
 during index registration rolls the index file back and does not prune older
