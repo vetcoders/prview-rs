@@ -1638,24 +1638,26 @@ same-crate integration tests pair only with both `Cargo.toml` crate identifier
 and declared symbol evidence (low confidence). Unrelated test names do not cover
 a source file merely by sharing the test directory. PowerShell `.ps1` test files (`*.Tests.ps1` and `test-*.ps1`, case-insensitive)
 count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. JS/TS
-import recovery parses each changed test once and resolves relative imports
-exactly (multiline, `require`, dynamic `import()`, NodeNext `.js`→`.ts`,
-directory `index.*`, 1-hop barrels), ignoring type-only imports. Path aliases
-(`@/`, `~/`, `#`, `$`, `@name/` prefixes) are matched without reading
-`tsconfig.json`: the alias subpath must end the source path, and an alias never
-reaches into another `apps/*`/`packages/*` workspace than the test. A weak
-JS/TS filename match becomes a medium-confidence match when the test imports
-the source, and is dropped only when the test demonstrably imports a different
-local module or fully mocks the source through a relative path; an import that
-cannot be resolved (for example a Playwright spec importing only
-`@playwright/test`) keeps the weak match. Vitest partial mocks
-(`vi.mock(path, async (importOriginal) => ...)`, any parameter name) count as
-loading the original module, a barrel mock does not hide a direct import, and a
-package mock never marks a same-named local file as mocked. `__mocks__/` and
-`__fixtures__/` files still count as test files but never serve as import
-evidence. Remaining sources may pair at low confidence through a strict 1-hop
-indirect link. In every language, a same-module stem match wins over an earlier
-cross-module one. This definition uses
+pairing parses each changed test once and pairs with medium confidence only on
+a sound import link that is not fully mocked: a relative import or 1-hop
+barrel resolving to the source, a path alias (`@/`, `~/`, `#`, `$`, `@name/`)
+naming it inside the test's own package (nearest `package.json`), or a package
+import whose name equals the source package's real `package.json` `name`. An
+import the matcher cannot resolve but whose last segment names the source
+(for example `@acme/ui/button` for `button.ts` with no `package.json` to decide)
+gives a weak match instead of none, unless an alias crosses into another
+package or the package's real name is known to differ. A weak filename match is
+dropped only when the test fully mocks the source through a relative path or
+imports a different existing module with the same name; helpers, page objects,
+assets and packages never drop it. Vitest partial mocks (a factory that calls
+its `importOriginal` parameter, under any name, or `{ spy: true }`) keep the
+original module, a barrel mock does not hide a direct import, and a package
+mock never marks a local file as mocked. `__mocks__/` and `__fixtures__/` files
+still count as test files but never serve as import evidence. Remaining
+sources may pair at low confidence through a strict 1-hop indirect link.
+Without `tsconfig.json` `paths`, alias suffix matching and `@name/` or
+`baseUrl`-style specifiers stay heuristic. In every language, a same-module
+stem match wins over an earlier cross-module one. This definition uses
 fingerprint `source_test_change_match/ts-import-v9`; previous
 v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
 `pwsh-test-v8`) metrics retain provenance and are not compared to v9.

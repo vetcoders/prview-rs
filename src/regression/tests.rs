@@ -53,9 +53,10 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// hunk-aware Rust inline-test recovery, and Rust internal `src/tests/*.rs` / same-crate
 /// integration test pairing) with comment/string-aware JS/TS import, re-export, and mock
 /// resolution (multiline ES imports, NodeNext `.js`/`.jsx`/`.mjs`/`.cjs` extension mapping,
-/// 1-hop barrel pass-through, workspace-scoped path aliases, `Low`→`Medium` upgrades on
-/// unmocked import links, `Low` vetoes only on positive evidence of another local module,
-/// Vitest `importOriginal` partial mocks, `__mocks__`/`__fixtures__` excluded as import
+/// 1-hop barrel pass-through, aliases scoped to the nearest `package.json`, package imports
+/// matched by real `package.json` names, weak `Low` pairs for unresolved specifiers naming the
+/// source, `Low` vetoes only for relative full mocks and same-named twin imports, Vitest
+/// `importOriginal`/`spy` partial mocks, `__mocks__`/`__fixtures__` excluded as import
 /// evidence, and strict 1-hop indirect JS/TS matching at `Low`), plus same-module filename
 /// matches preferred over earlier cross-module ones in every language. Earlier `pwsh-test-v8`,
 /// `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no
