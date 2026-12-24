@@ -74,7 +74,7 @@ use signal::{
     BreakingFinding, BreakingKind, CoverageDelta, ProvenanceConsistency, ReviewFileCategory,
     RunProvenance, classify_review_file, detect_provenance_contradictions,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as FmtWrite;
 #[cfg(unix)]
 use std::fs::File;
@@ -451,7 +451,7 @@ pub(super) fn build_heuristics_check(
                 provenance: heuristics_provenance(heuristics, config),
             }
         }
-        _ => CheckResult {
+        other => CheckResult {
             name: "heuristics_loctree".to_string(),
             status: crate::checks::CheckStatus::Skipped,
             duration: std::time::Duration::ZERO,
@@ -459,6 +459,12 @@ pub(super) fn build_heuristics_check(
                 "fast remote-only preset".to_string()
             } else if !config.run_heuristics {
                 "heuristics disabled".to_string()
+            } else if let Some(cause) =
+                other.and_then(|heuristics| heuristics.loctree_error.as_deref())
+            {
+                // The cause, already one bounded line, so the check row, its
+                // log and the gate caveat all say why.
+                format!("heuristics unavailable: {cause}")
             } else {
                 "heuristics unavailable".to_string()
             },
@@ -1043,7 +1049,7 @@ fn generate_guarded(
         .iter()
         .any(|finding| matches!(finding.kind, signal::BreakingKind::NewEnvRequirement { .. }))
     {
-        let mut required_at_every_base: Option<HashSet<String>> = None;
+        let mut required_at_every_base: Option<signal::BaseEnvRequirements> = None;
         for diff in diffs {
             let base_files: Vec<(String, String)> = diff
                 .files
@@ -1062,11 +1068,15 @@ fn generate_guarded(
             );
             required_at_every_base = Some(match required_at_every_base {
                 None => required,
-                Some(previous) => previous.intersection(&required).cloned().collect(),
+                Some(previous) => previous.intersect(&required),
             });
         }
         if let Some(required) = required_at_every_base {
-            signal::drop_env_requirements_required_at_base(&mut breaking_findings, &required);
+            signal::drop_env_requirements_required_at_base(
+                &mut breaking_findings,
+                &patch_texts,
+                &required,
+            );
         }
     }
     signal::write_breaking_changes_with_api(

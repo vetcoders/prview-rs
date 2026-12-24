@@ -434,14 +434,24 @@ resolver. When uv is unavailable, direct Ruff, Mypy, and Pytest invocations do
 not parse `uv.toml`, `uv.lock`, `[tool.uv]`, or uv-only environment selectors;
 those inputs cannot affect a process that will not consume them. Generic Python
 metadata and the run's `CARGO_BUILD_JOBS` descendant cap remain in force.
-Mypy that cannot be started is judged against the project: when the reviewed
-tree neither installs nor configures mypy (no `mypy.ini`/`.mypy.ini`, no
-`[mypy]` in `setup.cfg`, no `[tool.mypy]` or `mypy` dependency in
-`pyproject.toml`, no `mypy` line in a `requirements*.txt`), the check is
-skipped as unavailable with the one-line reason `mypy is not installed in the
-project environment, and the project does not configure it`; when the project
-does configure it, a mypy that fails to start is an `error`, not a skip. The
-launcher's own message stays in `20_quality/mypy.log`.
+Mypy that cannot be started is judged against what the check's own command
+would provide. It is an `error`, not a skip, only when mypy's own
+configuration exists (`mypy.ini`, `.mypy.ini`, `[mypy]` in `setup.cfg`,
+`[tool.mypy]` or `[[tool.mypy.overrides]]` in `pyproject.toml`), or when
+`uv run` would install it: `[project].dependencies`, the default
+`[dependency-groups].dev` group or `[tool.uv].dev-dependencies`. A `[tool.uv]
+default-groups` override is not read. A bare `mypy .` (no uv) installs
+nothing, so a dependency alone never makes it an error. mypy declared only for
+another tool or environment — pre-commit, tox, a Poetry or Hatch environment,
+another dependency group, an optional extra, `setup.py`, a `Pipfile` or a
+requirements file (`*requirements*.txt`/`.in`, `requirements/*.txt`) — keeps
+the check skipped as unavailable, with a one-line reason naming where it is
+declared. With nothing found the reason names the files read and how far: up
+to the repository root, or the check directory only when no `.git` is found
+above it (a target snapshot). A file that could not be read (larger than
+1 MiB, unreadable) makes the reason say the configuration was not checked. A
+bare `mypy` that never started records no command, so the task ledger counts
+it as a skip. The launcher's own message stays in `20_quality/mypy.log`.
 Pytest also receives `PYTEST_XDIST_AUTO_NUM_WORKERS`; when project or inherited addopts request
 xdist (`-n auto`, `logical`, or explicit `-n N`), prview caps only a dynamic or
 too-large pool. An explicit smaller count and `-n 0` remain unchanged. A short,
@@ -1778,13 +1788,14 @@ indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers
 without a declaring manifest, and `exports` subpath maps (not read) stay
 heuristic. In every language, a same-module stem match wins over an earlier
 cross-module one. This definition uses
-fingerprint `source_test_change_match/rust-mod-v11`, which also pairs a
+fingerprint `source_test_change_match/script-argv-v13`, which also pairs a
 changed Python or shell script with a changed Python or shell test that spells
-out its path in code, and a changed Rust source with a changed test file it
-declares as its own module (see `docs/architecture.md`); previous
-v2/v3/v4/v5/v6/v7/v8/v9/v10 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
-`pwsh-test-v8`, `ts-import-v9`, `script-path-v10`) metrics retain provenance
-and are not compared to v11.
+out its path in code (`Medium` only when the test runs or loads it), and a
+changed Rust source with a changed test module it declares (see
+`docs/architecture.md`); previous v2–v12 (`selftest-v6`, `rust-hunk-v6`,
+`rust-hunk-v7`, `pwsh-test-v8`, `ts-import-v9`, `script-path-v10`,
+`rust-mod-v11`, `run-evidence-v12`) metrics retain provenance and are not
+compared to v13.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

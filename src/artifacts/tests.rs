@@ -6862,6 +6862,26 @@ fn ai_index_coverage_signal_says_not_measured_for_zero_of_zero() {
 }
 
 #[test]
+fn an_unavailable_loctree_says_why_in_the_check_row() {
+    use crate::heuristics::HeuristicsResult;
+    let mut config = create_test_config(PolicyConfig::default());
+    config.run_heuristics = true;
+    let heuristics = HeuristicsResult {
+        loctree_error: Some("loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s".to_string()),
+        ..Default::default()
+    };
+    let check = build_heuristics_check(Some(&heuristics), &config);
+    assert_eq!(check.status, CheckStatus::Skipped);
+    assert_eq!(
+        check.output,
+        "heuristics unavailable: loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s"
+    );
+    // Without a recorded cause the old wording stays.
+    let check = build_heuristics_check(Some(&HeuristicsResult::default()), &config);
+    assert_eq!(check.output, "heuristics unavailable");
+}
+
+#[test]
 fn ai_index_names_the_preexisting_downgrade_of_inline_findings() {
     let render = |inline: serde_json::Value| {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6901,6 +6921,20 @@ fn ai_index_names_the_preexisting_downgrade_of_inline_findings() {
         "{downgraded}"
     );
     assert!(!downgraded.contains("`failed` (`PASS`)"));
+
+    // No pre-existing finding: the row must not credit a downgrade.
+    let notes_only = render(serde_json::json!({
+        "status": "failed", "effective_class": "PASS", "findings_count": 2,
+        "introduced_count": 0, "preexisting_count": 0,
+    }));
+    assert!(
+        notes_only.contains("raw status `failed`, effective `PASS`\n"),
+        "{notes_only}"
+    );
+    assert!(
+        !notes_only.contains("pre-existing downgrade"),
+        "{notes_only}"
+    );
 
     // A class that agrees with the raw status keeps the compact row.
     let failing = render(serde_json::json!({
@@ -15068,7 +15102,7 @@ fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_ts_
     );
     assert_eq!(
         report["regression"]["tests"]["metric_fingerprint"],
-        "source_test_change_match/rust-mod-v11",
+        "source_test_change_match/script-argv-v13",
         "{report}"
     );
     assert_eq!(

@@ -15,6 +15,15 @@ static PANIC_RE: LazyLock<Regex> = LazyLock::new(|| {
 static RESULT_FAILED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^test result: \w+\..*?\b(\d+) failed\b").unwrap());
 
+/// Cargo's own account of a failed test target, printed on stderr once per
+/// target (`error: test failed, to rerun pass `--lib``, or `doctest failed`
+/// for doc tests) and once as a total (`error: 3 targets failed:`).
+static CARGO_TARGET_FAILED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^error: (?:test|doctest) failed, to rerun pass `([^`]+)`").unwrap()
+});
+static CARGO_TARGETS_FAILED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^error: (\d+) targets? failed:").unwrap());
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FailedTest {
     pub name: String,
@@ -44,6 +53,10 @@ pub struct CargoTestFailures {
     /// A binary started (`running N tests`) but its block has no `test result:`
     /// line — it crashed or the log was cut — so its failures may be uncounted.
     pub unfinished_binaries: usize,
+    /// Failed targets cargo itself reported that no libtest block accounts
+    /// for: a `harness = false` target, a binary killed before it printed
+    /// `running N tests`, or one that crashed. Their failures cannot be counted.
+    pub unaccounted_failed_targets: usize,
 }
 
 impl CargoTestFailures {
@@ -54,7 +67,7 @@ impl CargoTestFailures {
 
     /// Whether the count is a floor rather than the total.
     pub fn is_lower_bound(&self) -> bool {
-        self.unfinished_binaries > 0
+        self.unfinished_binaries > 0 || self.unaccounted_failed_targets > 0
     }
 }
 
@@ -63,6 +76,8 @@ struct BinaryBlock {
     started: bool,
     finished: bool,
     names: Vec<String>,
+    /// Names from this block's own `test <name> ... FAILED` lines.
+    progress_names: Vec<String>,
     summary_failed: Option<usize>,
     panics: HashMap<String, (String, u32, u32)>,
 }
@@ -71,7 +86,15 @@ struct BinaryBlock {
 /// decoration (the clean `failures:` list prints the bare name).
 fn failed_progress_name(trimmed: &str) -> Option<&str> {
     let name = trimmed.strip_prefix("test ")?.strip_suffix(" ... FAILED")?;
-    Some(name.strip_suffix(" - should panic").unwrap_or(name))
+    // libtest decorates the progress line, never the clean list: `should_panic`
+    // tests, `compile_fail` doctests (` - compile fail`) and `no_run` doctests
+    // (` - compile`).
+    Some(
+        [" - should panic", " - compile fail", " - compile"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .unwrap_or(name),
+    )
 }
 
 fn is_running_header(trimmed: &str) -> bool {
@@ -99,6 +122,23 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
     // fallback.
     let mut all_panics: HashMap<String, (String, u32, u32)> = HashMap::new();
     let lines: Vec<&str> = output.lines().collect();
+    let mut cargo_failed_targets: std::collections::BTreeSet<&str> = Default::default();
+    let mut cargo_failed_total = 0usize;
+    // Cargo's own stderr follows all of stdout in the combined log, so its
+    // `error: test failed …` lines come after the last libtest result. The
+    // same words earlier are a test's captured output (a nested cargo run).
+    let cargo_lines_from = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("test result:"))
+        .map_or(0, |last| last + 1);
+    for line in &lines[cargo_lines_from..] {
+        if let Some(caps) = CARGO_TARGET_FAILED_RE.captures(line) {
+            cargo_failed_targets.insert(caps.get(1).map_or("", |m| m.as_str()));
+        } else if let Some(caps) = CARGO_TARGETS_FAILED_RE.captures(line) {
+            cargo_failed_total = cargo_failed_total.max(caps[1].parse().unwrap_or(0));
+        }
+    }
+    let cargo_failed = cargo_failed_targets.len().max(cargo_failed_total);
     let mut idx = 0;
     // Inside the `---- <name> stdout ----` sections a test's captured output is
     // replayed verbatim; a test that itself runs `cargo test` prints `running`,
@@ -165,6 +205,9 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             if !block.names.iter().any(|known| known == name) {
                 block.names.push(name.to_string());
             }
+            if !block.progress_names.iter().any(|known| known == name) {
+                block.progress_names.push(name.to_string());
+            }
             continue;
         }
         if trimmed.starts_with("test result:") {
@@ -199,30 +242,53 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
                 in_captured_output = true;
                 continue;
             }
-            in_captured_output = false;
             idx = probe;
+            let mut listed = Vec::new();
             while idx < lines.len() {
                 let entry = lines[idx];
                 if entry.trim().is_empty() || !entry.starts_with("    ") {
                     break;
                 }
-                let name = entry.trim();
+                listed.push(entry.trim());
+                idx += 1;
+            }
+            // A test's captured output may replay a whole nested libtest run,
+            // its clean list included. This binary's own list names only tests
+            // it reported failing; a list naming anything else belongs to the
+            // replayed run, and the captured span goes on. Without progress
+            // lines to compare against, the list is taken as this binary's.
+            let block = blocks.last_mut().expect("at least one block");
+            let own_list = block.progress_names.is_empty()
+                || listed
+                    .iter()
+                    .all(|name| block.progress_names.iter().any(|known| known == name));
+            if !own_list {
+                in_captured_output = true;
+                continue;
+            }
+            in_captured_output = false;
+            for name in listed {
                 if !block.names.iter().any(|known| known == name) {
                     block.names.push(name.to_string());
                 }
-                idx += 1;
             }
         }
     }
 
     let mut failures = CargoTestFailures::default();
+    // Libtest blocks that cargo would list as failed targets.
+    let mut accounted = 0usize;
     for block in blocks {
         let failed = block.names.len().max(block.summary_failed.unwrap_or(0));
+        let unfinished = block.started && !block.finished;
         if failed > 0 {
             failures.failed_binaries += 1;
         }
-        if block.started && !block.finished {
+        if unfinished {
             failures.unfinished_binaries += 1;
+        }
+        if failed > 0 || unfinished {
+            accounted += 1;
         }
         failures.count += failed;
         for name in block.names {
@@ -235,6 +301,10 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             });
         }
     }
+    // Every libtest block with failures, or that never finished, is one of
+    // the targets cargo lists as failed; any targets beyond those failed
+    // without a test list.
+    failures.unaccounted_failed_targets = cargo_failed.saturating_sub(accounted);
     failures
 }
 
@@ -594,6 +664,166 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             failures.unfinished_binaries, 0,
             "every binary printed its result"
         );
+        assert!(!failures.is_lower_bound());
+    }
+
+    /// An outer test whose captured stdout replays a whole nested libtest run
+    /// that fails `inner`, with the nested run's own clean list.
+    const NESTED_IN_CAPTURE: &str = "\
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+running 2 tests
+test inner ... FAILED
+test fine ... ok
+
+failures:
+
+---- inner stdout ----
+boom
+
+failures:
+    inner
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+thread 'runs_fixture' panicked at tests/fixture.rs:9:5:
+fixture run failed
+
+failures:
+    runs_fixture
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+";
+
+    #[test]
+    fn a_nested_run_replayed_in_captured_output_is_not_counted() {
+        let failures = parse_cargo_test_failures(NESTED_IN_CAPTURE);
+        let names: Vec<&str> = failures.tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["runs_fixture"]);
+        assert_eq!(failures.count, 1);
+        assert_eq!(failures.failed_binaries, 1);
+        assert_eq!(failures.tests[0].file.as_deref(), Some("tests/fixture.rs"));
+        assert!(!failures.is_lower_bound());
+
+        // After a binary that crashed, the floor survives the nested run.
+        let crashed_first = format!("running 1 test\ntest crashes ... \n{NESTED_IN_CAPTURE}");
+        let failures = parse_cargo_test_failures(&crashed_first);
+        assert_eq!(failures.count, 1);
+        assert_eq!(failures.unfinished_binaries, 1);
+        assert!(failures.is_lower_bound());
+    }
+
+    #[test]
+    fn a_failed_target_without_a_test_list_makes_the_count_a_floor() {
+        // Real cargo wording (stderr, appended after stdout): the unit tests
+        // and doc tests printed libtest blocks; a `harness = false` target
+        // exited 1 without one.
+        let output = "\
+running 1 test
+test t::bad ... FAILED
+
+failures:
+    t::bad
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 1 test
+test src/lib.rs - one (line 1) ... FAILED
+
+failures:
+    src/lib.rs - one (line 1)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+error: test failed, to rerun pass `--lib`
+error: test failed, to rerun pass `--test custom`
+error: doctest failed, to rerun pass `--doc`
+error: 3 targets failed:
+    `--lib`
+    `--test custom`
+    `--doc`
+";
+        let failures = parse_cargo_test_failures(output);
+        assert_eq!(failures.count, 2);
+        assert_eq!(failures.unaccounted_failed_targets, 1);
+        assert!(failures.is_lower_bound());
+
+        // Every failed target accounted for: the count is exact.
+        let exact = output
+            .replace("error: test failed, to rerun pass `--test custom`\n", "")
+            .replace("error: 3 targets failed:", "error: 2 targets failed:")
+            .replace("    `--test custom`\n", "");
+        let failures = parse_cargo_test_failures(&exact);
+        assert_eq!(failures.unaccounted_failed_targets, 0);
+        assert!(!failures.is_lower_bound());
+    }
+
+    #[test]
+    fn compile_fail_and_no_run_doctests_close_their_block() {
+        // Real libtest wording: the progress line carries ` - compile fail`
+        // or ` - compile`, the clean list does not.
+        let doc = "\
+running 3 tests
+test src/lib.rs - f (line 5) - compile ... FAILED
+test src/lib.rs - f (line 1) - compile fail ... FAILED
+test src/lib.rs - f (line 9) ... FAILED
+
+failures:
+
+---- src/lib.rs - f (line 5) stdout ----
+error[E0308]: mismatched types
+
+failures:
+    src/lib.rs - f (line 1)
+    src/lib.rs - f (line 5)
+    src/lib.rs - f (line 9)
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+running 1 test
+test src/other.rs - g (line 2) ... FAILED
+
+failures:
+    src/other.rs - g (line 2)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+";
+        let failures = parse_cargo_test_failures(doc);
+        assert_eq!(failures.count, 4);
+        assert_eq!(
+            failures.failed_binaries, 2,
+            "the second block is not swallowed"
+        );
+        assert_eq!(failures.unfinished_binaries, 0);
+        assert!(!failures.is_lower_bound());
+    }
+
+    #[test]
+    fn cargo_error_lines_inside_captured_output_are_not_cargo_targets() {
+        let output = "\
+running 1 test
+test runs_cargo ... FAILED
+
+failures:
+
+---- runs_cargo stdout ----
+error: test failed, to rerun pass `--lib`
+error: test failed, to rerun pass `--test other`
+error: 2 targets failed:
+
+failures:
+    runs_cargo
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+error: test failed, to rerun pass `--test outer`
+";
+        let failures = parse_cargo_test_failures(output);
+        assert_eq!(failures.count, 1);
+        assert_eq!(failures.unaccounted_failed_targets, 0);
         assert!(!failures.is_lower_bound());
     }
 

@@ -88,6 +88,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is reserved. Default runs and budgets at or below the default keep the
   default caps. A timeout reports the limit that actually applied.
 
+- **An unavailable Loctree says why.** When the Loctree scan failed, the
+  terminal printed only the outermost error context ("snapshot load/create
+  failed") and the check row, its log and the gate caveat said only
+  "heuristics unavailable". The whole cause chain — a worker timeout with its
+  limit, the worker's stderr, a snapshot that could not be read or parsed —
+  is now kept as one bounded line, with the analysis root and the temporary
+  directory replaced by placeholders, in the terminal, `heuristics_loctree`
+  (`heuristics unavailable: <cause>`) and the review signal.
+
+- **A script path is run only in command position, within its own test.** A
+  variable was matched by bare name across the file, so one test running its
+  own `script` made another test's asserted `script` path a `Medium` pair, and
+  `subprocess.run(["git", "add", "scripts/deploy.sh"])` counted as running the
+  script. A path now runs only as the command (first argv item, the script
+  after an interpreter, the first argument of a runner call or test helper),
+  and a variable counts only in its own function or as a module/class
+  constant. Real runners that were `Low` are read: `from subprocess import
+  run`, annotated assignments, and the shell prefixes `run` (bats), `env`,
+  `timeout`, `exec` and `uv run`. A path carried by a pytest fixture or
+  parametrize argument stays `Low` (documented). The coverage metric
+  fingerprint moves to `source_test_change_match/script-argv-v13`.
+
+- **mypy declared only for another tool no longer turns a missing mypy into
+  an error.** mypy listed only in pre-commit, tox, a Poetry or Hatch
+  environment, another dependency group, an optional extra or a requirements
+  file made the check an `error`, a new false alarm. Only mypy's own
+  configuration, or a dependency `uv run` installs (`[project].dependencies`,
+  the default `dev` group, `[tool.uv].dev-dependencies`), does that now;
+  other declarations only change the skip reason. Without a `.git` above the
+  check directory (a target snapshot), the reason no longer claims to have
+  read up to the repository root.
+
+- **`compile_fail` / `no_run` doctests and nested cargo output no longer skew
+  the failed-test count.** libtest marks a failing `compile_fail` doctest
+  ` - compile fail` and a `no_run` one ` - compile` on its progress line but
+  not in its failure list; the mismatch left the block open, claimed a
+  stopped binary and swallowed later doctest blocks. Both suffixes are now
+  stripped like ` - should panic`. Cargo's own `error: test failed …` lines
+  are read only after the last libtest result, where its stderr sits, so the
+  same words in a test's captured output no longer make the count "at least".
+
+- **Test pairing no longer treats a name or a mention as a test.** A Rust
+  source declaring a production child module named like a test
+  (`mod ab_test;`, `mod spec;`) was paired with it at `High`; a declared module
+  now pairs only when the declaration is `#[cfg(test)]` or the module holds a
+  `#[test]`. A changed test that only names or checks a script's path
+  (`assert "scripts/deploy.sh" in listed`, `.exists()`, `[ -x … ]`) was a
+  `Medium` match; `Medium` now needs evidence that the test runs or loads the
+  script — a process or loader call in the statement, through the variable the
+  path was assigned to, or through a helper defined in the test, or the
+  command/interpreter position in a shell test — and anything else is `Low`.
+  The coverage metric fingerprint moves to
+  `source_test_change_match/run-evidence-v12`.
+
+- **A missing mypy is no longer skipped on a claim wider than what was read.**
+  The configured-mypy check read only a few root files and then reported "the
+  project does not configure it". It now also reads Poetry/Pipfile
+  `mypy = …` keys, `[[tool.mypy.overrides]]`, `setup.py`, `tox.ini`,
+  `.pre-commit-config.yaml` and `requirements/*.txt` / `*-requirements.txt`
+  files, from the check's directory up to the repository root. The skip
+  reason names the files read; a file it could not read makes the reason say
+  the configuration was not checked. A bare `mypy` that never started now
+  records no command, so the task ledger counts it as a skip instead of a run.
+
+- **Failed-test counting no longer reads a replayed nested run or misses an
+  unlisted target.** A clean `failures:` list inside a test's captured output
+  (a nested libtest run the test replays) was taken as the binary's own and
+  counted names that never ran in this run; a list is now this binary's only
+  if it names tests the binary reported failing. A target cargo reports as
+  failed (`error: test failed, to rerun pass ...`, `doctest failed`) that
+  printed no libtest block — a `harness = false` target, or one stopped before
+  its tests ran — now makes the count "at least" and is named in the hint.
+
+- **A base marker no longer hides a new environment requirement read in code.**
+  The base-revision check added in this release built its suppression set
+  with the same `.env` / `REQUIRED_ENV` marker heuristic that caused the false
+  positive, so a base comment or log line naming a variable hid a new
+  `.expect(...)` read of it. Base evidence is now split: a requirement the
+  target reads in code is dropped only if the base read it in code too; a
+  base marker can drop only a target finding that is itself just a marker.
+
 - **A Rust source is paired with the test module it declares.** A source with
   `#[cfg(test)] #[path = "engine_expiry_tests.rs"] mod expiry_tests;` was
   paired with an unrelated changed test that merely imported it, while its own
@@ -118,7 +199,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `review_caveats` are unchanged). `AI_INDEX.md` no longer prints
   "Inline findings: `failed` (`PASS`)": when the pre-existing downgrade changes
   the class it states the counts and both statuses. `PATTERN_SCAN.json` reports
-  Rust `.expect(` as `expect`, treated like `unwrap`; JS/TS and Python
+  Rust `.expect(` as `expect`, with the same production/test split as
+  `unwrap`; it is matched last, so a line that also holds `unsafe`, `dbg!`, a
+  `panic!` or any other pattern keeps reporting that one. JS/TS and Python
   `.expect(` assertions are not matched.
 
 - **A changed script is paired with a changed test that runs it by path.**

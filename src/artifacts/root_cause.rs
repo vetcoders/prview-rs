@@ -297,19 +297,25 @@ pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
             .unwrap_or("Run cargo test to reproduce")
             .to_string()
     };
-    let hint = if failures.is_lower_bound() {
-        format!(
-            "{hint}; {} test binar{} stopped before printing its result, so its failures may be uncounted",
+    let plural = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
+    let mut hint = hint;
+    if failures.unfinished_binaries > 0 {
+        hint.push_str(&format!(
+            "; {} test binar{} stopped before printing {} result, so {} failures may be uncounted",
             failures.unfinished_binaries,
-            if failures.unfinished_binaries == 1 {
-                "y"
-            } else {
-                "ies"
-            }
-        )
-    } else {
-        hint
-    };
+            plural(failures.unfinished_binaries, "y", "ies"),
+            plural(failures.unfinished_binaries, "its", "their"),
+            plural(failures.unfinished_binaries, "its", "their"),
+        ));
+    }
+    if failures.unaccounted_failed_targets > 0 {
+        hint.push_str(&format!(
+            "; cargo reported {} more failed test target{} that printed no test list (custom harness, or stopped before its tests ran), so {} failures are not counted",
+            failures.unaccounted_failed_targets,
+            plural(failures.unaccounted_failed_targets, "", "s"),
+            plural(failures.unaccounted_failed_targets, "its", "their"),
+        ));
+    }
 
     let unnamed = failures.count.saturating_sub(failed_tests.len());
     let mut evidence = if failed_tests.len() <= 3 {
