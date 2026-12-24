@@ -538,10 +538,8 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                 None => (word.as_str(), None),
             };
             let run_position = assignment.is_none() && (!command_seen || interpreter);
-            if run_position {
-                if let Some(name) = shell_variable_use(value) {
-                    run_variables.push(name.to_string());
-                }
+            if run_position && let Some(name) = shell_variable_use(value) {
+                run_variables.push(name.to_string());
             }
             if assignment.is_none() {
                 if command_seen {
