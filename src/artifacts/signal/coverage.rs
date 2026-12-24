@@ -7135,4 +7135,46 @@ export function View() {
             }
         }
     }
+
+    #[test]
+    fn ts_pairing_regression_package_mock_names_every_entry_an_import_reaches() {
+        // `main` names `src/clock.ts` while a default `src/index.ts` also
+        // exists: a mock of the bare name replaces whatever the bare import
+        // may load, so it covers `src/clock.ts` too.
+        let src = "packages/clock/src/clock.ts";
+        let test = "packages/clock/tests/consumer.test.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let files = [
+            (
+                "package.json",
+                "{ \"name\": \"repo\", \"private\": true, \"workspaces\": [\"packages/*\"] }\n",
+            ),
+            (
+                "packages/clock/package.json",
+                "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\", \"main\": \"./src/clock.ts\" }\n",
+            ),
+            ("packages/clock/src/index.ts", "export const marker = 1;\n"),
+            (src, src_body),
+        ];
+        for (mock, expected) in [
+            ("vi.mock(\"clock-kit\");\n", None),
+            ("", Some(CoverageMatchTier::Medium)),
+            (
+                "vi.mock(\"clock-kit\");\nawait vi.importActual(\"../src/clock\");\n",
+                Some(CoverageMatchTier::Medium),
+            ),
+        ] {
+            let body = format!(
+                "import {{ vi, test, expect }} from \"vitest\";\nimport {{ formatTime }} from \"../src/clock\";\n{mock}test('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
+            );
+            let mut all: Vec<(&str, &str)> = files.to_vec();
+            all.push((test, body.as_str()));
+            let signal = js_ts_pairing_signal(&all, &[src, test]);
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(signal.covered_files, expected, "{mock}");
+        }
+    }
 }

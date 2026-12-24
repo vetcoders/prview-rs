@@ -2097,7 +2097,8 @@ impl JsTsTestIndex {
     /// resolution an import gets: `spec`, written in `importer`, names
     /// `file` when it is a relative specifier resolving to it (or naming it
     /// when nothing resolves), or the specifier of a real local package
-    /// (`name` or `name/sub`, not external for `importer`) resolving to it.
+    /// (`name` or `name/sub`, not external for `importer`) whose import
+    /// reading reaches it (any entry of a bare name, or the subpath).
     /// An alias spelling (`@/x`, `#x`, or an `@scope/x` that is no local
     /// package name) never names a local file, because the alias cannot be
     /// confirmed without `tsconfig.json` `paths`; the identical specifier is
@@ -2112,30 +2113,37 @@ impl JsTsTestIndex {
         if is_relative_js_ts_specifier(spec) {
             return js_ts_relative_spec_reaches(importer, spec, file, &mut self.cache, read_file);
         }
-        self.package_spec_file(importer, spec, file, read_file)
-            .is_some_and(|resolved| resolved == file)
+        // Exactly the package reading an import gets (any entry or subpath
+        // naming the file), restricted to a local, real package name.
+        js_ts_package_specifier(spec).is_some_and(|(package_name, _)| {
+            self.package_name_of(file, read_file).as_deref() == Some(package_name)
+        }) && self.dependency_status(importer, spec, file, read_file) == JsTsDependency::Local
+            && self.package_reach(importer, spec, file, false, read_file) == JsTsReach::Sound
     }
 
-    /// The existing file a package specifier resolves to inside the local
-    /// package containing `near`, when the specifier names that package by
-    /// its real `package.json` name and is a local (not external, not
-    /// workspace-ambiguous) import for `importer`: a bare name through the
-    /// first entry that exists, a subpath relative to the package directory,
-    /// then to its `src/`.
-    fn package_spec_file(
+    /// The existing files a package specifier can resolve to inside the
+    /// local package containing `near`, when it names that package by its
+    /// real `package.json` name and is a local import for `importer`: every
+    /// entry for a bare name, the subpath relative to the package directory
+    /// and to its `src/` otherwise.
+    fn package_spec_files(
         &mut self,
         importer: &str,
         spec: &str,
         near: &str,
         read_file: &dyn Fn(&str) -> Option<String>,
-    ) -> Option<String> {
-        let (package_name, subpath) = js_ts_package_specifier(spec)?;
+    ) -> Vec<String> {
+        let Some((package_name, subpath)) = js_ts_package_specifier(spec) else {
+            return Vec::new();
+        };
         if self.package_name_of(near, read_file).as_deref() != Some(package_name)
             || self.dependency_status(importer, spec, near, read_file) != JsTsDependency::Local
         {
-            return None;
+            return Vec::new();
         }
-        let package_dir = self.package_dir(near, read_file)?;
+        let Some(package_dir) = self.package_dir(near, read_file) else {
+            return Vec::new();
+        };
         let manifest_path = js_ts_join(&package_dir, "package.json");
         let candidates: Vec<String> = if subpath.is_empty() {
             self.manifest(&package_dir, read_file)
@@ -2147,14 +2155,19 @@ impl JsTsTestIndex {
         } else {
             vec![format!("./{subpath}"), format!("./src/{subpath}")]
         };
-        candidates.into_iter().find_map(|candidate| {
-            resolve_existing_relative_js_ts_file(
+        let mut files = Vec::new();
+        for candidate in candidates {
+            if let Some(file) = resolve_existing_relative_js_ts_file(
                 &manifest_path,
                 &candidate,
                 &mut self.cache,
                 read_file,
-            )
-        })
+            ) && !files.contains(&file)
+            {
+                files.push(file);
+            }
+        }
+        files
     }
 
     /// `importer` replaces `file` wholesale: one of its mock specifiers names
@@ -2221,42 +2234,46 @@ impl JsTsTestIndex {
             return false;
         };
         for mock_spec in &refs.mocked_modules {
-            let barrel = if is_relative_js_ts_specifier(mock_spec) {
+            let barrels: Vec<String> = if is_relative_js_ts_specifier(mock_spec) {
                 resolve_existing_relative_js_ts_file(
                     importer,
                     mock_spec,
                     &mut self.cache,
                     read_file,
                 )
+                .into_iter()
+                .collect()
             } else {
-                self.package_spec_file(importer, mock_spec, file, read_file)
+                self.package_spec_files(importer, mock_spec, file, read_file)
             };
-            let Some(barrel) = barrel.filter(|barrel| is_js_ts_barrel_path(barrel)) else {
-                continue;
-            };
-            if allow_actual_override && !self.mocks_file(importer, &barrel, true, read_file) {
-                continue;
-            }
-            let reexports = self
-                .cache
-                .get(&barrel)
-                .map(|analyzed| analyzed.refs.reexports.clone())
-                .unwrap_or_default();
-            let mut reaches = false;
-            for re_spec in &reexports {
-                if self.hop_resolution(&barrel, re_spec, file, false, read_file) == JsTsReach::Sound
+            for barrel in barrels {
+                if !is_js_ts_barrel_path(&barrel)
+                    || (allow_actual_override
+                        && !self.mocks_file(importer, &barrel, true, read_file))
                 {
-                    reaches = true;
-                    break;
+                    continue;
+                }
+                let reexports = self
+                    .cache
+                    .get(&barrel)
+                    .map(|analyzed| analyzed.refs.reexports.clone())
+                    .unwrap_or_default();
+                let mut reaches = false;
+                for re_spec in &reexports {
+                    if self.hop_resolution(&barrel, re_spec, file, false, read_file)
+                        == JsTsReach::Sound
+                    {
+                        reaches = true;
+                        break;
+                    }
+                }
+                if reaches
+                    && !(allow_actual_override
+                        && self.actual_keeps_file(importer, &refs, file, read_file))
+                {
+                    return true;
                 }
             }
-            if !reaches {
-                continue;
-            }
-            if allow_actual_override && self.actual_keeps_file(importer, &refs, file, read_file) {
-                continue;
-            }
-            return true;
         }
         false
     }

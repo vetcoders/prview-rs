@@ -4530,8 +4530,8 @@ re-exports). Every route is a chain of hops judged by one function
 hop's specifier or the file it reaches, and a test must not mock a barrel or
 package entry its route passes through. Mocks and imports are compared by the
 file each resolves to through one resolver (`spec_names_file`: a relative
-specifier, or the entry/subpath of a real local package that is not external
-for the importer), so a barrel that mocks `../time` while re-exporting
+specifier, or the package reading an import gets, every entry or the subpath
+of a real local package that is not external for the importer), so a barrel that mocks `../time` while re-exporting
 `@/time`, a test that imports `../src/index` and mocks `clock-kit`, and a test
 that imports `clock-kit` and mocks `../src/index` all pass no link; an alias
 mock names no file and only replaces the identical specifier; a partial mock

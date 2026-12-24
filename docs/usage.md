@@ -1677,8 +1677,8 @@ or passes it to a helper, or
 `{ spy: true }`) keep the original module, a barrel mock does not hide a direct
 import, and mocks are compared with imports by the file each resolves to, at
 every file a route passes through (test, barrel, package entry): a mock by
-relative path or by the real local package name replaces that file under any
-import spelling, while an alias or foreign package mock (`@/time`,
+relative path or by the real local package name replaces every file that
+spelling can load (each entry of a bare name) under any import spelling, while an alias or foreign package mock (`@/time`,
 `@tauri-apps/api/core`) never marks a local file as mocked and only replaces
 the identical specifier. `__mocks__/` and
 `__fixtures__/` files still count as test files but never serve as import
