@@ -124,13 +124,14 @@ fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
 /// reporting `myprintln!(`. Bounding the needle ends both, and the family it
 /// was catching for real is named here instead.
 ///
-/// `expect` is the same panic site as `unwrap` with a message attached, so it
-/// gets the same treatment (production/test split, priority over a `panic!`
-/// on the line). It is matched in Rust files only: `.expect(` is how chai,
-/// supertest and pexpect spell assertions in JS/TS and Python.
+/// One hit is kept per line, first match wins. `expect` is the same panic site
+/// as `unwrap` with a message attached, but it was added after the other
+/// patterns, so it is LAST and has no priority over a `panic!` on the line:
+/// a line that already reported something keeps reporting it. It is matched in
+/// Rust files only: `.expect(` is how chai, supertest and pexpect spell
+/// assertions in JS/TS and Python.
 const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unwrap", &[".unwrap()"]),
-    ("expect", &[".expect("]),
     (
         "println",
         &["println!(", "print!(", "eprintln!(", "eprint!("],
@@ -150,6 +151,7 @@ const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unsafe", &["unsafe {", "unsafe fn"]),
     ("allow-lint", &["#[allow(", "#![allow("]),
     ("type-cast", &["as unknown as", "as any"]),
+    ("expect", &[".expect("]),
 ];
 
 /// Find the 1-indexed line of the macro name, even if `!` or the delimiter
@@ -621,10 +623,9 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                     };
                     matched.then_some(name)
                 });
-                // Preserve one hit per line, with unwrap/expect first and panic
-                // second.
+                // Preserve one hit per line, with unwrap first and panic second.
                 let pattern = match raw_pattern {
-                    Some("unwrap" | "expect") => raw_pattern,
+                    Some("unwrap") => raw_pattern,
                     _ if panic_lines.contains(&line_no) => Some("panic"),
                     _ => raw_pattern,
                 };
@@ -833,6 +834,42 @@ mod tests {
         assert!(
             !scan.contains("web/api.ts"),
             "a JS assertion is not a panic site: {parsed}"
+        );
+    }
+
+    #[test]
+    fn expect_never_masks_a_pattern_the_line_already_reported() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[(
+            "src/lib.rs",
+            "pub fn f() {}\n",
+            "pub fn f(p: *const u8) -> u8 {\n    let v = unsafe { p.as_ref() }.expect(\"non-null\");\n    dbg!(v).checked_add(1).expect(\"fits\");\n    None::<u8>.expect(\"x\"); panic!(\"stop\");\n    v.checked_mul(2).expect(\"fits\")\n}\n",
+        )]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 6, 1)],
+        );
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap(),
+        )
+        .unwrap();
+        let count = |name: &str| {
+            parsed["by_pattern"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["pattern"] == name)
+                .map_or(0, |p| p["count"].as_u64().unwrap())
+        };
+        assert_eq!(count("unsafe"), 1, "{parsed}");
+        assert_eq!(count("dbg"), 1, "{parsed}");
+        assert_eq!(count("panic"), 1, "{parsed}");
+        assert_eq!(
+            count("expect"),
+            1,
+            "only the line with nothing else: {parsed}"
         );
     }
 

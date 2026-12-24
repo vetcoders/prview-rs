@@ -4801,8 +4801,8 @@ Scans added lines in diff patches for 11 risky patterns:
 
 Scanned patterns: `unwrap`, `expect` (Rust files only: `.expect(` is an
 assertion in chai, supertest and pexpect; in Rust it is the same panic site as
-`unwrap`, with the same production/test split and the same priority over a
-`panic!` on the line), `println`/`print`/`eprintln`/`eprint`, `dbg`,
+`unwrap`, with the same production/test split; it is matched last, so a line
+that also holds another pattern or a `panic!` keeps reporting that), `println`/`print`/`eprintln`/`eprint`, `dbg`,
 `todo`/`FIXME`/`HACK`/`XXX`,
 `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `eslint-disable`, `console.log`/`error`/`warn`,
 bare `catch`, `unsafe`, `#[allow(...)]`, `as unknown as`/`as any`.

@@ -60,7 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `review_caveats` are unchanged). `AI_INDEX.md` no longer prints
   "Inline findings: `failed` (`PASS`)": when the pre-existing downgrade changes
   the class it states the counts and both statuses. `PATTERN_SCAN.json` reports
-  Rust `.expect(` as `expect`, treated like `unwrap`; JS/TS and Python
+  Rust `.expect(` as `expect`, with the same production/test split as
+  `unwrap`; it is matched last, so a line that also holds `unsafe`, `dbg!`, a
+  `panic!` or any other pattern keeps reporting that one. JS/TS and Python
   `.expect(` assertions are not matched.
 
 - **A changed script is paired with a changed test that runs it by path.**
