@@ -4527,9 +4527,15 @@ mock comparisons keep the same distinction; a bare `name` pairs with the `index`
 an explicit entry extension is kept, and the modules its entry barrel
 re-exports). Every route is a chain of hops judged by one function
 (`JsTsTestIndex::hop_reach`): the importer of each hop must not fully mock the
-hop's specifier or the source (a relative mock resolving to it, so a barrel
-that mocks `../time` while re-exporting `@/time` passes no link; a partial mock
-or `importActual` keeps it), a relative specifier is resolved at the reviewed
+hop's specifier or the file it reaches, and a test must not mock a barrel or
+package entry its route passes through. Mocks and imports are compared by the
+file each resolves to through one resolver (`spec_names_file`: a relative
+specifier, or the entry/subpath of a real local package that is not external
+for the importer), so a barrel that mocks `../time` while re-exporting
+`@/time`, a test that imports `../src/index` and mocks `clock-kit`, and a test
+that imports `clock-kit` and mocks `../src/index` all pass no link; an alias
+mock names no file and only replaces the identical specifier; a partial mock
+or an `importActual` resolving to the file keeps it, a relative specifier is resolved at the reviewed
 revision, and a non-relative one is classified as external or not before its
 alias and package readings. A chain is as strong as its weakest hop. Without reading
 `tsconfig.json` `paths` an alias cannot be disproved, only blocked: an alias
@@ -4543,9 +4549,10 @@ points into the repository and is not external). A declared registry
 dependency named like the source's own package is external only when its
 range provably excludes the local `version` or it comes from git or a URL.
 When the range admits the local version (`*` admits a package without one)
-and an ancestor `package.json` `workspaces` glob covers the package, npm and
-Yarn link it locally and the hop is judged like a local one; otherwise (no
-workspace glob, as with pnpm, which links a semver range only with
+and the importer and the package belong to the same npm/Yarn workspace root
+(the root package itself, or a package its `workspaces` globs cover; roots do
+not nest), npm and Yarn link it locally and the hop is judged like a local
+one; otherwise (separate or no workspace roots, as with pnpm, which links a semver range only with
 `link-workspace-packages`, or an unreadable range) the hop is weak. When no sound link exists, a
 weak route, or a test's runtime, not fully mocked, non-relative specifier
 that resolves to no changed source, is not proven external, carries no
@@ -4557,7 +4564,8 @@ filename pair is upgraded to `Medium` by a sound link; otherwise each filename
 candidate (stem and path-mirrored matches in test order, then keyword overlap)
 is tried in turn and the first that is not vetoed is kept, so the result does
 not depend on the order of the changed tests. A candidate is vetoed only when the
-test fully mocks the source through a relative specifier, or relatively
+test fully mocks the source through a relative or real package-name
+specifier, or relatively
 imports a different existing JS/TS module with the same module name (directly
 or through a resolved 1-hop barrel) without importing the source; for a
 browser end-to-end spec (importing `@playwright/test` or `cypress`, a `*.cy.*`
@@ -4572,8 +4580,10 @@ where it is not rebound (nested function parameters, block `let`/`const`,
 function and class declarations, loop heads, `catch` parameters and `switch`
 cases shadow it), or when its options are `{ spy: true }`;
 `vi.importActual`/`jest.requireActual` of the path likewise override a mock.
-Mocking a barrel does not mock a module the test imports by its own path, and a
-package mock never marks a local file as mocked. `__mocks__/` and
+Mocking a barrel does not mock a module the test imports by its own path, and an
+alias or foreign package mock never marks a local file as mocked. Workspace
+globs are matched in polynomial time (`*` within a segment, `**` across
+segments) and bounded in length and number, as are version ranges. `__mocks__/` and
 `__fixtures__/` files remain test files for classification and filename
 matching but are never import evidence. Sources still unmatched may pair at
 `Low` through a strict 1-hop indirect link (test → intermediate → source, no

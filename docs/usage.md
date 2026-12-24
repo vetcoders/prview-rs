@@ -1662,19 +1662,25 @@ this fallback, so a missing `./button` does not pair with `src/button.ts`. Node.
 built-ins and declared dependencies (other than `workspace:`, `file:`, `link:`
 or `portal:` ones) are excluded as proven external, except a registry
 dependency named like the source's own package whose range admits the local
-`version` (`*` also admits a package without one): when an npm/Yarn
-`workspaces` glob covers that package it is linked locally and counts like a
-local import; otherwise, or when the range cannot be read (a dist tag, an
+`version` (`*` also admits a package without one): when the importer and that
+package belong to the same npm/Yarn `workspaces` root it is linked locally and
+counts like a local import; otherwise, or when the range cannot be read (a dist tag, an
 `npm:` alias), it gives a weak match, never a medium one. When several tests match by filename, each is tried in
 turn, so the order of changed tests does not matter. A weak filename match is
-dropped only when the test fully mocks the source through a relative path or imports a
+dropped only when the test fully mocks the source through a relative path or its
+real package name, or imports a
 different existing module with the same name, a same-named helper included (for
 Playwright or Cypress specs, not a same-named page object or helper in the test
 tree); differently named helpers, assets and packages never drop it. Vitest partial mocks (a factory that calls its
 `importOriginal` parameter, under any name and not shadowed by a local binding,
 or passes it to a helper, or
 `{ spy: true }`) keep the original module, a barrel mock does not hide a direct
-import, and a package mock never marks a local file as mocked. `__mocks__/` and
+import, and mocks are compared with imports by the file each resolves to, at
+every file a route passes through (test, barrel, package entry): a mock by
+relative path or by the real local package name replaces that file under any
+import spelling, while an alias or foreign package mock (`@/time`,
+`@tauri-apps/api/core`) never marks a local file as mocked and only replaces
+the identical specifier. `__mocks__/` and
 `__fixtures__/` files still count as test files but never serve as import
 evidence. Remaining sources may pair at low confidence through a strict 1-hop
 indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers

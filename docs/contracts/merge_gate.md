@@ -1524,11 +1524,12 @@ with a non-empty `name`), or package import matched by the real
 module in the test's directories, and unresolved non-relative specifiers ending
 in the source's module name, give `Low` unless proven external (Node.js
 built-in or declared dependency; a registry dependency named like the source's
-own package whose range admits the local version is local inside npm/Yarn
-`workspaces` and gives `Low` otherwise), with mocks,
+own package whose range admits the local version is local when the importer
+shares its npm/Yarn workspace root and gives `Low` otherwise), with mocks
+compared by resolved file,
 extensions, package boundaries and external classification applied to every
 hop of every route; `Low` filename pairs vetoed only by a
-relative full mock of the source or an import of a different existing
+full mock of the source (relative or real package name) or an import of a different existing
 same-named module, not by a page object or helper of a Playwright or Cypress
 spec; Vitest `importOriginal` calls or hand-offs and `{ spy: true }` as partial
 mocks; `__mocks__/`/`__fixtures__/` files excluded as import evidence; strict
