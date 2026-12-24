@@ -398,3 +398,23 @@ fn review80_round2_inert_review_refuses_unmaterialized_source() {
         before_index
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn executable_fixture_preserves_literal_bytes_and_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a 'quoted' %s script");
+    let script = r#"#!/bin/sh
+printf '%s' '100% "quoted" \n \\ $HOME'
+"#;
+    write_executable(&path, script);
+    assert_eq!(std::fs::read(&path).unwrap(), script.as_bytes());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    let output = std::process::Command::new(path).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, br#"100% "quoted" \n \\ $HOME"#);
+}
