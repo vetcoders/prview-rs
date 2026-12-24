@@ -1532,7 +1532,7 @@ fn find_declared_test_module<'a>(
     test_files
         .iter()
         .copied()
-        .find(|test| declared.iter().any(|path| *path == test.path))
+        .find(|test| declared.contains(&test.path))
 }
 
 fn rust_source_declares_tests_mod(src_content: &str) -> bool {

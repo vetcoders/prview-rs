@@ -306,8 +306,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
                 });
                 let mut parts: Vec<Option<String>> = Vec::new();
                 let mut j = i;
-                loop {
-                    let Token::Str(text) = &tokens[j] else { break };
+                while let Token::Str(text) = &tokens[j] {
                     parts.push(text.clone());
                     let next = next_code_index(&tokens, j + 1);
                     let separator = next.map(|n| &tokens[n]);
