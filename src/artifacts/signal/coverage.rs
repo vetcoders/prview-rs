@@ -4192,7 +4192,7 @@ diff --git a/src/prod.rs b/src/prod.rs
     #[test]
     fn find_matching_test_prefers_later_high_over_earlier_low() {
         let src = mock_file_change(
-            "apps/desktop/src/vista-calendar/time.ts",
+            "apps/desktop/src/scheduler/time.ts",
             FileStatus::Modified,
             5,
             1,
@@ -4204,7 +4204,7 @@ diff --git a/src/prod.rs b/src/prod.rs
             1,
         );
         let local_test = mock_file_change(
-            "apps/desktop/src/vista-calendar/__tests__/time.test.ts",
+            "apps/desktop/src/scheduler/__tests__/time.test.ts",
             FileStatus::Modified,
             5,
             1,
@@ -4214,7 +4214,7 @@ diff --git a/src/prod.rs b/src/prod.rs
         assert_eq!(
             matched.map(|(fc, tier)| (fc.path.as_str(), tier)),
             Some((
-                "apps/desktop/src/vista-calendar/__tests__/time.test.ts",
+                "apps/desktop/src/scheduler/__tests__/time.test.ts",
                 CoverageMatchTier::High,
             ))
         );
@@ -4270,9 +4270,9 @@ export function View() {
     #[test]
     fn ts_multiline_es_import_pairs_with_sibling_tests_dir() {
         let tmp = TempDir::new().unwrap();
-        let src_rel = "apps/desktop/src/vista-calendar/time.ts";
-        let test_rel = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__")).unwrap();
+        let src_rel = "apps/desktop/src/scheduler/time.ts";
+        let test_rel = "apps/desktop/src/scheduler/__tests__/localeDateTime.test.tsx";
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/scheduler/__tests__")).unwrap();
         fs::write(
             tmp.path().join(src_rel),
             "export function formatCalendarTime(iso: string) { return iso; }\n\
@@ -4316,30 +4316,25 @@ export function View() {
     #[test]
     fn ts_sibling_tests_dir_upgrades_low_stem_match_for_logic_subdir() {
         let tmp = TempDir::new().unwrap();
-        let src_rel = "apps/desktop/src/vista-workspace/logic/tasksModel.ts";
-        let incidental_test_rel =
-            "apps/desktop/src/vista-workspace/__tests__/workspacePanel.test.tsx";
-        let stem_test_rel = "apps/desktop/src/vista-workspace/__tests__/tasksModel.test.ts";
+        let src_rel = "apps/desktop/src/workspace/logic/itemsModel.ts";
+        let incidental_test_rel = "apps/desktop/src/workspace/__tests__/workspacePanel.test.tsx";
+        let stem_test_rel = "apps/desktop/src/workspace/__tests__/itemsModel.test.ts";
 
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-workspace/logic")).unwrap();
-        fs::create_dir_all(
-            tmp.path()
-                .join("apps/desktop/src/vista-workspace/__tests__"),
-        )
-        .unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/logic")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/__tests__")).unwrap();
         fs::write(
             tmp.path().join(src_rel),
-            "export function buildTasksModel() { return []; }\n",
+            "export function buildItemsModel() { return []; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(incidental_test_rel),
-            "import { buildTasksModel } from \"../logic/tasksModel\";\n",
+            "import { buildItemsModel } from \"../logic/itemsModel\";\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(stem_test_rel),
-            "import { buildTasksModel } from \"../logic/tasksModel\";\n",
+            "import { buildItemsModel } from \"../logic/itemsModel\";\n",
         )
         .unwrap();
 
@@ -4371,7 +4366,7 @@ export function View() {
 
     #[test]
     fn ts_negative_controls_reject_foreign_modules_and_veto_false_low_stem_match() {
-        // Negative control 1: foreign `other-module/time.ts` vs `vista-calendar/__tests__/localeDateTime.test.tsx`
+        // Negative control 1: foreign `other-module/time.ts` vs `scheduler/__tests__/localeDateTime.test.tsx`
         // (both single-line and multiline `"../time"`, plus bare `"time"` package specifier).
         for import_snippet in [
             "import { formatDate } from \"../time\";\n",
@@ -4380,10 +4375,9 @@ export function View() {
         ] {
             let tmp = TempDir::new().unwrap();
             let foreign_src = "apps/desktop/src/other-module/time.ts";
-            let test_rel = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
+            let test_rel = "apps/desktop/src/scheduler/__tests__/localeDateTime.test.tsx";
             fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module")).unwrap();
-            fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__"))
-                .unwrap();
+            fs::create_dir_all(tmp.path().join("apps/desktop/src/scheduler/__tests__")).unwrap();
             fs::write(
                 tmp.path().join(foreign_src),
                 "export function formatDate() { return 'x'; }\n",
@@ -4403,27 +4397,23 @@ export function View() {
             assert_eq!(signal.uncovered_files, vec![foreign_src]);
         }
 
-        // Negative control 2: foreign `other-module/logic/tasksModel.ts` vs
-        // `vista-workspace/__tests__/tasksModel.test.ts` importing `"../logic/tasksModel"`.
-        // The readable test proves it imports `vista-workspace/logic/tasksModel`, so the
+        // Negative control 2: foreign `other-module/logic/itemsModel.ts` vs
+        // `workspace/__tests__/itemsModel.test.ts` importing `"../logic/itemsModel"`.
+        // The readable test proves it imports `workspace/logic/itemsModel`, so the
         // `Low` stem guess MUST be vetoed -> `MODIFIED_NO_TEST_CHANGE` (NOT `WEAK_TEST_MATCH`).
         let tmp = TempDir::new().unwrap();
-        let foreign_src = "apps/desktop/src/other-module/logic/tasksModel.ts";
-        let test_rel = "apps/desktop/src/vista-workspace/__tests__/tasksModel.test.ts";
+        let foreign_src = "apps/desktop/src/other-module/logic/itemsModel.ts";
+        let test_rel = "apps/desktop/src/workspace/__tests__/itemsModel.test.ts";
         fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module/logic")).unwrap();
-        fs::create_dir_all(
-            tmp.path()
-                .join("apps/desktop/src/vista-workspace/__tests__"),
-        )
-        .unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/__tests__")).unwrap();
         fs::write(
             tmp.path().join(foreign_src),
-            "export function buildTasksModel() { return []; }\n",
+            "export function buildItemsModel() { return []; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(test_rel),
-            "import { buildTasksModel } from \"../logic/tasksModel\";\n",
+            "import { buildItemsModel } from \"../logic/itemsModel\";\n",
         )
         .unwrap();
 
@@ -4442,8 +4432,8 @@ export function View() {
 
     #[test]
     fn ts_type_only_imports_comments_strings_and_queries_do_not_match() {
-        let src_rel = "apps/desktop/src/vista-calendar/time.ts";
-        let test_rel = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
+        let src_rel = "apps/desktop/src/scheduler/time.ts";
+        let test_rel = "apps/desktop/src/scheduler/__tests__/localeDateTime.test.tsx";
 
         for non_runtime in [
             "import type { CalendarWindow } from \"../time\";\n",
@@ -4455,8 +4445,7 @@ export function View() {
             "import assetUrl from \"../time?url\";\n",
         ] {
             let tmp = TempDir::new().unwrap();
-            fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__"))
-                .unwrap();
+            fs::create_dir_all(tmp.path().join("apps/desktop/src/scheduler/__tests__")).unwrap();
             fs::write(
                 tmp.path().join(src_rel),
                 "export interface CalendarWindow { start: string; }\n\
@@ -4479,7 +4468,7 @@ export function View() {
 
         // Mixed `import { type Foo, runtimeFn }` DOES match at Medium.
         let tmp = TempDir::new().unwrap();
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/scheduler/__tests__")).unwrap();
         fs::write(
             tmp.path().join(src_rel),
             "export interface CalendarWindow { start: string; }\n\
@@ -4502,13 +4491,13 @@ export function View() {
 
     #[test]
     fn ts_barrel_reexport_and_nodenext_js_extension_resolve_to_medium() {
-        // 1. Barrel re-export: test imports `../vista-calendar` -> `index.ts` -> `./time`
+        // 1. Barrel re-export: test imports `../scheduler` -> `index.ts` -> `./time`
         let tmp = TempDir::new().unwrap();
-        let src_rel = "apps/desktop/src/vista-calendar/time.ts";
-        let barrel_rel = "apps/desktop/src/vista-calendar/index.ts";
-        let test_rel = "apps/desktop/src/vista-calendar-ui/calendarConsumer.test.tsx";
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar")).unwrap();
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar-ui")).unwrap();
+        let src_rel = "apps/desktop/src/scheduler/time.ts";
+        let barrel_rel = "apps/desktop/src/scheduler/index.ts";
+        let test_rel = "apps/desktop/src/calendar-ui/calendarConsumer.test.tsx";
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/scheduler")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/calendar-ui")).unwrap();
         fs::write(
             tmp.path().join(src_rel),
             "export function formatCalendarTime() { return 'now'; }\n",
@@ -4521,7 +4510,7 @@ export function View() {
         .unwrap();
         fs::write(
             tmp.path().join(test_rel),
-            "import { formatCalendarTime } from \"../vista-calendar\";\n",
+            "import { formatCalendarTime } from \"../scheduler\";\n",
         )
         .unwrap();
 
@@ -4556,19 +4545,14 @@ export function View() {
 
         // 2. NodeNext `.js` -> `.ts`, `.mjs` -> `.mts`, `.cjs` -> `.cts`, `.jsx` -> `.tsx`
         for (src_file, import_spec) in [
-            ("apps/desktop/src/vista-calendar/time.ts", "../time.js"),
-            ("apps/desktop/src/vista-calendar/view.tsx", "../view.jsx"),
-            ("apps/desktop/src/vista-calendar/esm.mts", "../esm.mjs"),
-            ("apps/desktop/src/vista-calendar/cjs.cts", "../cjs.cjs"),
+            ("apps/desktop/src/scheduler/time.ts", "../time.js"),
+            ("apps/desktop/src/scheduler/view.tsx", "../view.jsx"),
+            ("apps/desktop/src/scheduler/esm.mts", "../esm.mjs"),
+            ("apps/desktop/src/scheduler/cjs.cts", "../cjs.cjs"),
         ] {
             let tmp_nn = TempDir::new().unwrap();
-            let nn_test = "apps/desktop/src/vista-calendar/__tests__/nodenext.test.ts";
-            fs::create_dir_all(
-                tmp_nn
-                    .path()
-                    .join("apps/desktop/src/vista-calendar/__tests__"),
-            )
-            .unwrap();
+            let nn_test = "apps/desktop/src/scheduler/__tests__/nodenext.test.ts";
+            fs::create_dir_all(tmp_nn.path().join("apps/desktop/src/scheduler/__tests__")).unwrap();
             fs::write(tmp_nn.path().join(src_file), "export const ok = true;\n").unwrap();
             fs::write(
                 tmp_nn.path().join(nn_test),
@@ -4591,15 +4575,15 @@ export function View() {
             );
         }
 
-        // 3. Alias import `@/vista-calendar/time` matches `vista-calendar/time.ts`, NOT `other-module/time.ts`
+        // 3. Alias import `@/scheduler/time` matches `scheduler/time.ts`, NOT `other-module/time.ts`
         let tmp_alias = TempDir::new().unwrap();
-        let target_src = "apps/desktop/src/vista-calendar/time.ts";
+        let target_src = "apps/desktop/src/scheduler/time.ts";
         let foreign_src = "apps/desktop/src/other-module/time.ts";
-        let alias_test = "apps/desktop/src/vista-calendar/__tests__/alias.test.ts";
+        let alias_test = "apps/desktop/src/scheduler/__tests__/alias.test.ts";
         fs::create_dir_all(
             tmp_alias
                 .path()
-                .join("apps/desktop/src/vista-calendar/__tests__"),
+                .join("apps/desktop/src/scheduler/__tests__"),
         )
         .unwrap();
         fs::create_dir_all(tmp_alias.path().join("apps/desktop/src/other-module")).unwrap();
@@ -4607,7 +4591,7 @@ export function View() {
         fs::write(tmp_alias.path().join(foreign_src), "export const x = 2;\n").unwrap();
         fs::write(
             tmp_alias.path().join(alias_test),
-            "import { x } from \"@/vista-calendar/time\";\n",
+            "import { x } from \"@/scheduler/time\";\n",
         )
         .unwrap();
         let diff_alias = mock_diff(vec![
@@ -4630,36 +4614,36 @@ export function View() {
     #[test]
     fn ts_strict_one_hop_indirect_links_ipc_and_blocks_mocked_and_foreign() {
         let tmp = TempDir::new().unwrap();
-        let rodo_ipc = "apps/desktop/src/vista-rodo/ipc.ts";
-        let auth_ipc = "apps/desktop/src/vista-auth/ipc.ts";
-        let review_component = "apps/desktop/src/vista-review/Review.tsx";
-        let review_test = "apps/desktop/src/vista-review/Review.vnq08.test.tsx";
+        let consent_ipc = "apps/desktop/src/consent/ipc.ts";
+        let auth_ipc = "apps/desktop/src/auth/ipc.ts";
+        let review_component = "apps/desktop/src/review/Review.tsx";
+        let review_test = "apps/desktop/src/review/Review.flow.test.tsx";
 
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-rodo")).unwrap();
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-auth")).unwrap();
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-review")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/consent")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/auth")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/review")).unwrap();
 
         fs::write(
-            tmp.path().join(rodo_ipc),
-            "export async function submitRodoConsent(caseId: string) { return caseId; }\n",
+            tmp.path().join(consent_ipc),
+            "export async function submitConsent(caseId: string) { return caseId; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(auth_ipc),
-            "export async function submitRodoConsent(caseId: string) { return caseId; }\n",
+            "export async function submitConsent(caseId: string) { return caseId; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(review_component),
-            "import { submitRodoConsent } from \"../vista-rodo/ipc\";\n\
-             export function Review() { return submitRodoConsent; }\n",
+            "import { submitConsent } from \"../consent/ipc\";\n\
+             export function Review() { return submitConsent; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(review_test),
             "import { Review } from \"./Review\";\n\
              test('handles consent', () => {\n\
-               const fnRef = submitRodoConsent;\n\
+               const fnRef = submitConsent;\n\
                expect(Review).toBeDefined();\n\
                expect(fnRef).toBeDefined();\n\
              });\n",
@@ -4667,7 +4651,7 @@ export function View() {
         .unwrap();
 
         let diff = mock_diff(vec![
-            mock_file_change(rodo_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(consent_ipc, FileStatus::Modified, 5, 1),
             mock_file_change(auth_ipc, FileStatus::Modified, 5, 1),
             mock_file_change(review_test, FileStatus::Modified, 10, 2),
         ]);
@@ -4677,7 +4661,7 @@ export function View() {
         assert_eq!(
             signal.covered_files,
             vec![(
-                rodo_ipc.to_string(),
+                consent_ipc.to_string(),
                 review_test.to_string(),
                 CoverageMatchTier::Low,
             )]
@@ -4693,21 +4677,21 @@ export function View() {
             signal.limitations
         );
 
-        // When `vi.mock("../vista-rodo/ipc", ...)` is present, 1-hop MUST NOT match `vista-rodo/ipc.ts`.
+        // When `vi.mock("../consent/ipc", ...)` is present, 1-hop MUST NOT match `consent/ipc.ts`.
         fs::write(
             tmp.path().join(review_test),
             "import { vi } from \"vitest\";\n\
-             vi.mock(\"../vista-rodo/ipc\", () => ({ submitRodoConsent: vi.fn() }));\n\
+             vi.mock(\"../consent/ipc\", () => ({ submitConsent: vi.fn() }));\n\
              import { Review } from \"./Review\";\n\
              test('mocked', () => {\n\
-               const fnRef = submitRodoConsent;\n\
+               const fnRef = submitConsent;\n\
                expect(Review).toBeDefined();\n\
                expect(fnRef).toBeDefined();\n\
              });\n",
         )
         .unwrap();
         let diff_mocked = mock_diff(vec![
-            mock_file_change(rodo_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(consent_ipc, FileStatus::Modified, 5, 1),
             mock_file_change(auth_ipc, FileStatus::Modified, 5, 1),
             mock_file_change(review_test, FileStatus::Modified, 10, 2),
         ]);
@@ -4716,21 +4700,21 @@ export function View() {
             signal_mocked.covered_count, 0,
             "vi.mock targeting src must suppress 1-hop indirect match"
         );
-        assert_eq!(signal_mocked.uncovered_files, vec![auth_ipc, rodo_ipc]);
+        assert_eq!(signal_mocked.uncovered_files, vec![auth_ipc, consent_ipc]);
 
         // When the exported identifier only appears in comments/strings, 1-hop MUST NOT match.
         fs::write(
             tmp.path().join(review_test),
             "import { Review } from \"./Review\";\n\
-             // submitRodoConsent\n\
+             // submitConsent\n\
              test('comment and string only', () => {\n\
-               expect(\"submitRodoConsent\").toBeTruthy();\n\
+               expect(\"submitConsent\").toBeTruthy();\n\
                expect(Review).toBeDefined();\n\
              });\n",
         )
         .unwrap();
         let diff_comment_only = mock_diff(vec![
-            mock_file_change(rodo_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(consent_ipc, FileStatus::Modified, 5, 1),
             mock_file_change(review_test, FileStatus::Modified, 8, 1),
         ]);
         let signal_comment_only =
@@ -4739,22 +4723,22 @@ export function View() {
             signal_comment_only.covered_count, 0,
             "comment/string-only identifier mentions must not satisfy 1-hop symbol check"
         );
-        assert_eq!(signal_comment_only.uncovered_files, vec![rodo_ipc]);
+        assert_eq!(signal_comment_only.uncovered_files, vec![consent_ipc]);
     }
 
     #[test]
     fn ts_coverage_delta_text_distinguishes_strong_weak_and_uncovered_tiers() {
         let tmp = TempDir::new().unwrap();
-        let cal_time = "apps/desktop/src/vista-calendar/time.ts";
-        let cal_test = "apps/desktop/src/vista-calendar/__tests__/localeDateTime.test.tsx";
-        let rodo_ipc = "apps/desktop/src/vista-rodo/ipc.ts";
-        let review_comp = "apps/desktop/src/vista-review/Review.tsx";
-        let review_test = "apps/desktop/src/vista-review/Review.vnq08.test.tsx";
+        let cal_time = "apps/desktop/src/scheduler/time.ts";
+        let cal_test = "apps/desktop/src/scheduler/__tests__/localeDateTime.test.tsx";
+        let consent_ipc = "apps/desktop/src/consent/ipc.ts";
+        let review_comp = "apps/desktop/src/review/Review.tsx";
+        let review_test = "apps/desktop/src/review/Review.flow.test.tsx";
         let foreign_time = "apps/desktop/src/other-module/time.ts";
 
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__")).unwrap();
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-rodo")).unwrap();
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-review")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/scheduler/__tests__")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/consent")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/review")).unwrap();
         fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module")).unwrap();
 
         fs::write(
@@ -4768,20 +4752,20 @@ export function View() {
         )
         .unwrap();
         fs::write(
-            tmp.path().join(rodo_ipc),
-            "export async function submitRodoConsent() { return true; }\n",
+            tmp.path().join(consent_ipc),
+            "export async function submitConsent() { return true; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(review_comp),
-            "import { submitRodoConsent } from \"../vista-rodo/ipc\";\n\
-             export function Review() { return submitRodoConsent; }\n",
+            "import { submitConsent } from \"../consent/ipc\";\n\
+             export function Review() { return submitConsent; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(review_test),
             "import { Review } from \"./Review\";\n\
-             test('indirect', () => { expect(Review).toBeDefined(); expect(submitRodoConsent).toBeDefined(); });\n",
+             test('indirect', () => { expect(Review).toBeDefined(); expect(submitConsent).toBeDefined(); });\n",
         )
         .unwrap();
         fs::write(
@@ -4793,7 +4777,7 @@ export function View() {
         let diff = mock_diff(vec![
             mock_file_change(cal_time, FileStatus::Modified, 4, 1),
             mock_file_change(cal_test, FileStatus::Modified, 6, 1),
-            mock_file_change(rodo_ipc, FileStatus::Modified, 4, 1),
+            mock_file_change(consent_ipc, FileStatus::Modified, 4, 1),
             mock_file_change(review_test, FileStatus::Modified, 6, 1),
             mock_file_change(foreign_time, FileStatus::Modified, 4, 1),
         ]);
@@ -4814,8 +4798,8 @@ export function View() {
         );
         assert!(
             text.contains("WEAK_TEST_MATCH")
-                && text.contains(&format!("  {rodo_ipc}  <->  {review_test}\n")),
-            "expected weak section with rodo_ipc <-> review_test:\n{text}"
+                && text.contains(&format!("  {consent_ipc}  <->  {review_test}\n")),
+            "expected weak section with consent_ipc <-> review_test:\n{text}"
         );
         assert!(
             text.contains("does not assert full runtime coverage")
@@ -4831,9 +4815,9 @@ export function View() {
     #[test]
     fn ts_vitest_import_expression_mock_blocks_coverage_match() {
         let tmp = TempDir::new().unwrap();
-        let src_rel = "apps/desktop/src/vista-calendar/time.ts";
-        let test_rel = "apps/desktop/src/vista-calendar/__tests__/mockedConsumer.test.ts";
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-calendar/__tests__")).unwrap();
+        let src_rel = "apps/desktop/src/scheduler/time.ts";
+        let test_rel = "apps/desktop/src/scheduler/__tests__/mockedConsumer.test.ts";
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/scheduler/__tests__")).unwrap();
         fs::write(
             tmp.path().join(src_rel),
             "export function formatCalendarTime() { return 'now'; }\n",
@@ -4866,25 +4850,25 @@ export function View() {
         //    itself is classified as a config-like barrel in `classify_review_file`).
         for (src_rel, test_rel, import_spec) in [
             (
-                "apps/desktop/src/vista-calendar/index.ts",
-                "apps/desktop/src/vista-calendar/__tests__/calendar.test.ts",
+                "apps/desktop/src/scheduler/index.ts",
+                "apps/desktop/src/scheduler/__tests__/calendar.test.ts",
                 "..",
             ),
             (
-                "apps/desktop/src/vista-calendar/index.ts",
-                "apps/desktop/src/vista-calendar/calendar.test.ts",
+                "apps/desktop/src/scheduler/index.ts",
+                "apps/desktop/src/scheduler/calendar.test.ts",
                 ".",
             ),
             ("index.ts", "root.test.ts", "."),
             (
-                "apps/desktop/src/vista-calendar/index.ts",
-                "apps/desktop/src/vista-calendar-ui/consumer.test.tsx",
-                "../vista-calendar",
+                "apps/desktop/src/scheduler/index.ts",
+                "apps/desktop/src/calendar-ui/consumer.test.tsx",
+                "../scheduler",
             ),
             (
-                "apps/desktop/src/vista-calendar/index.ts",
-                "apps/desktop/src/vista-calendar-ui/consumer.test.tsx",
-                "@/vista-calendar",
+                "apps/desktop/src/scheduler/index.ts",
+                "apps/desktop/src/calendar-ui/consumer.test.tsx",
+                "@/scheduler",
             ),
         ] {
             let src = mock_file_change(src_rel, FileStatus::Modified, 4, 1);
@@ -4904,25 +4888,25 @@ export function View() {
         // 2. End-to-end `compute_coverage_signal` for code-classified `index.mts` entry points.
         for (src_rel, test_rel, import_spec) in [
             (
-                "apps/desktop/src/vista-calendar/index.mts",
-                "apps/desktop/src/vista-calendar/__tests__/calendar.test.ts",
+                "apps/desktop/src/scheduler/index.mts",
+                "apps/desktop/src/scheduler/__tests__/calendar.test.ts",
                 "..",
             ),
             (
-                "apps/desktop/src/vista-calendar/index.mts",
-                "apps/desktop/src/vista-calendar/calendar.test.ts",
+                "apps/desktop/src/scheduler/index.mts",
+                "apps/desktop/src/scheduler/calendar.test.ts",
                 ".",
             ),
             ("index.mts", "root.test.ts", "."),
             (
-                "apps/desktop/src/vista-calendar/index.mts",
-                "apps/desktop/src/vista-calendar-ui/consumer.test.tsx",
-                "../vista-calendar",
+                "apps/desktop/src/scheduler/index.mts",
+                "apps/desktop/src/calendar-ui/consumer.test.tsx",
+                "../scheduler",
             ),
             (
-                "apps/desktop/src/vista-calendar/index.mts",
-                "apps/desktop/src/vista-calendar-ui/consumer.test.tsx",
-                "@/vista-calendar",
+                "apps/desktop/src/scheduler/index.mts",
+                "apps/desktop/src/calendar-ui/consumer.test.tsx",
+                "@/scheduler",
             ),
         ] {
             let tmp = TempDir::new().unwrap();
@@ -4967,31 +4951,31 @@ export function View() {
     #[test]
     fn ts_one_hop_indirect_blocked_when_intermediate_harness_mocks_source() {
         let tmp = TempDir::new().unwrap();
-        let rodo_ipc = "apps/desktop/src/vista-rodo/ipc.ts";
-        let test_harness = "apps/desktop/src/vista-review/reviewHarness.ts";
-        let review_test = "apps/desktop/src/vista-review/Review.vnq08.test.tsx";
+        let consent_ipc = "apps/desktop/src/consent/ipc.ts";
+        let test_harness = "apps/desktop/src/review/viewHarness.ts";
+        let review_test = "apps/desktop/src/review/Review.flow.test.tsx";
 
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-rodo")).unwrap();
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista-review")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/consent")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/review")).unwrap();
 
         fs::write(
-            tmp.path().join(rodo_ipc),
-            "export async function submitRodoConsent(caseId: string) { return caseId; }\n",
+            tmp.path().join(consent_ipc),
+            "export async function submitConsent(caseId: string) { return caseId; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(test_harness),
             "import { vi } from \"vitest\";\n\
-             import { submitRodoConsent } from \"../vista-rodo/ipc\";\n\
-             vi.mock(\"../vista-rodo/ipc\", () => ({ submitRodoConsent: vi.fn() }));\n\
-             export function renderReview() { return submitRodoConsent; }\n",
+             import { submitConsent } from \"../consent/ipc\";\n\
+             vi.mock(\"../consent/ipc\", () => ({ submitConsent: vi.fn() }));\n\
+             export function renderReview() { return submitConsent; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(review_test),
-            "import { renderReview } from \"./reviewHarness\";\n\
+            "import { renderReview } from \"./viewHarness\";\n\
              test('uses mocked harness', () => {\n\
-               const fnRef = submitRodoConsent;\n\
+               const fnRef = submitConsent;\n\
                expect(renderReview).toBeDefined();\n\
                expect(fnRef).toBeDefined();\n\
              });\n",
@@ -4999,7 +4983,7 @@ export function View() {
         .unwrap();
 
         let diff = mock_diff(vec![
-            mock_file_change(rodo_ipc, FileStatus::Modified, 5, 1),
+            mock_file_change(consent_ipc, FileStatus::Modified, 5, 1),
             mock_file_change(review_test, FileStatus::Modified, 10, 2),
         ]);
         let signal = compute_coverage_signal(&[diff], Some(tmp.path()), None);
@@ -5008,25 +4992,21 @@ export function View() {
             "intermediate harness mocking source must block 1-hop indirect match: {:?}",
             signal.covered_files
         );
-        assert_eq!(signal.uncovered_files, vec![rodo_ipc]);
+        assert_eq!(signal.uncovered_files, vec![consent_ipc]);
     }
 
     #[test]
     fn ts_strategy3_e2e_playwright_test_is_preserved_while_cross_module_stem_is_vetoed() {
         let tmp = TempDir::new().unwrap();
-        let cal_src = "apps/desktop/src/vista_calendar/time.ts";
-        let e2e_spec = "e2e/vista_calendar_time.spec.ts";
-        let foreign_tasks = "apps/desktop/src/other-module/logic/tasksModel.ts";
-        let workspace_tasks_test = "apps/desktop/src/vista-workspace/__tests__/tasksModel.test.ts";
+        let cal_src = "apps/desktop/src/event_calendar/time.ts";
+        let e2e_spec = "e2e/event_calendar_time.spec.ts";
+        let foreign_tasks = "apps/desktop/src/other-module/logic/itemsModel.ts";
+        let workspace_tasks_test = "apps/desktop/src/workspace/__tests__/itemsModel.test.ts";
 
-        fs::create_dir_all(tmp.path().join("apps/desktop/src/vista_calendar")).unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/event_calendar")).unwrap();
         fs::create_dir_all(tmp.path().join("e2e")).unwrap();
         fs::create_dir_all(tmp.path().join("apps/desktop/src/other-module/logic")).unwrap();
-        fs::create_dir_all(
-            tmp.path()
-                .join("apps/desktop/src/vista-workspace/__tests__"),
-        )
-        .unwrap();
+        fs::create_dir_all(tmp.path().join("apps/desktop/src/workspace/__tests__")).unwrap();
 
         fs::write(
             tmp.path().join(cal_src),
@@ -5044,13 +5024,13 @@ export function View() {
         .unwrap();
         fs::write(
             tmp.path().join(foreign_tasks),
-            "export function buildTasksModel() { return []; }\n",
+            "export function buildItemsModel() { return []; }\n",
         )
         .unwrap();
         fs::write(
             tmp.path().join(workspace_tasks_test),
-            "import { buildTasksModel } from \"../logic/tasksModel\";\n\
-             test('workspace tasks', () => { expect(buildTasksModel()).toEqual([]); });\n",
+            "import { buildItemsModel } from \"../logic/itemsModel\";\n\
+             test('workspace tasks', () => { expect(buildItemsModel()).toEqual([]); });\n",
         )
         .unwrap();
 

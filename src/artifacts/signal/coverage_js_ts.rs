@@ -906,7 +906,7 @@ fn is_js_ts_target_mocked_directly_or_via_barrel(
 /// should be vetoed when `matched_test_path` is readable and has no direct/barrel
 /// link to `src_path`.
 ///
-/// Preserves E2E browser specs (e.g. `e2e/vista_calendar_time.spec.ts` driving
+/// Preserves E2E browser specs (e.g. `e2e/event_calendar_time.spec.ts` driving
 /// Playwright/Cypress with zero local imports), while vetoing:
 /// - tests importing a conflicting local module with the same stem as `src_path`,
 /// - tests living in a unit-test `__tests__/` directory,
@@ -1231,14 +1231,14 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
     #[test]
     fn js_ts_directory_imports_match_index_files_directly() {
         assert!(js_ts_specifier_matches_target(
-            "apps/desktop/src/vista-calendar/__tests__/index.test.ts",
+            "apps/desktop/src/scheduler/__tests__/index.test.ts",
             "..",
-            "apps/desktop/src/vista-calendar/index.ts",
+            "apps/desktop/src/scheduler/index.ts",
         ));
         assert!(js_ts_specifier_matches_target(
-            "apps/desktop/src/vista-calendar/index.test.ts",
+            "apps/desktop/src/scheduler/index.test.ts",
             ".",
-            "apps/desktop/src/vista-calendar/index.ts",
+            "apps/desktop/src/scheduler/index.ts",
         ));
         assert!(js_ts_specifier_matches_target(
             "index.test.ts",
@@ -1246,20 +1246,20 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
             "index.ts",
         ));
         assert!(js_ts_specifier_matches_target(
-            "apps/desktop/src/vista-calendar-ui/consumer.test.tsx",
-            "../vista-calendar",
-            "apps/desktop/src/vista-calendar/index.ts",
+            "apps/desktop/src/calendar-ui/consumer.test.tsx",
+            "../scheduler",
+            "apps/desktop/src/scheduler/index.ts",
         ));
         assert!(js_ts_specifier_matches_target(
-            "apps/desktop/src/vista-calendar-ui/consumer.test.tsx",
-            "@/vista-calendar",
-            "apps/desktop/src/vista-calendar/index.ts",
+            "apps/desktop/src/calendar-ui/consumer.test.tsx",
+            "@/scheduler",
+            "apps/desktop/src/scheduler/index.ts",
         ));
         // Explicit file extension must NOT match directory index.ts
         assert!(!js_ts_specifier_matches_target(
-            "apps/desktop/src/vista-calendar-ui/consumer.test.tsx",
-            "../vista-calendar.ts",
-            "apps/desktop/src/vista-calendar/index.ts",
+            "apps/desktop/src/calendar-ui/consumer.test.tsx",
+            "../scheduler.ts",
+            "apps/desktop/src/scheduler/index.ts",
         ));
         // Root "." must NOT match non-index files
         assert!(!js_ts_specifier_matches_target(
@@ -1272,33 +1272,33 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
     #[test]
     fn js_ts_scoped_package_alias_requires_matching_package_component_at_any_depth() {
         assert!(!js_ts_specifier_matches_target(
-            "packages/billing/src/__tests__/tasksModel.test.ts",
-            "@repo/billing/logic/tasksModel",
-            "packages/calendar/src/logic/tasksModel.ts",
+            "packages/billing/src/__tests__/itemsModel.test.ts",
+            "@repo/billing/logic/itemsModel",
+            "packages/calendar/src/logic/itemsModel.ts",
         ));
         assert!(js_ts_specifier_matches_target(
-            "packages/web/src/__tests__/tasksModel.test.ts",
-            "@repo/calendar/logic/tasksModel",
-            "packages/calendar/src/logic/tasksModel.ts",
+            "packages/web/src/__tests__/itemsModel.test.ts",
+            "@repo/calendar/logic/itemsModel",
+            "packages/calendar/src/logic/itemsModel.ts",
         ));
         assert!(!js_ts_specifier_matches_target(
             "packages/billing/src/__tests__/index.test.ts",
-            "@repo/billing/vista-calendar",
-            "packages/calendar/src/vista-calendar/index.ts",
+            "@repo/billing/scheduler",
+            "packages/calendar/src/scheduler/index.ts",
         ));
         assert!(js_ts_specifier_matches_target(
             "packages/web/src/__tests__/index.test.ts",
-            "@repo/calendar/vista-calendar",
-            "packages/calendar/src/vista-calendar/index.ts",
+            "@repo/calendar/scheduler",
+            "packages/calendar/src/scheduler/index.ts",
         ));
     }
 
     #[test]
     fn js_ts_ast_extracts_semicolon_free_default_const_enum_and_cjs_without_arg_leakage() {
-        let esm = "export default submitRodoConsent\nexport const x = 1\nexport const enum Mode { Fast, Slow }\n";
+        let esm = "export default submitConsent\nexport const x = 1\nexport const enum Mode { Fast, Slow }\n";
         let (_, esm_exports) = extract_js_ts_module_refs_and_exports("consent.ts", esm);
         assert!(
-            esm_exports.contains(&"submitRodoConsent".to_string()),
+            esm_exports.contains(&"submitConsent".to_string()),
             "semicolon-free default identifier must be exported: {esm_exports:?}"
         );
         assert!(
@@ -1318,7 +1318,7 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
 
     #[test]
     fn js_ts_keyword_low_veto_preserves_e2e_and_vetoes_conflicting_or_unit_tree_tests() {
-        let src = "apps/desktop/src/vista_calendar/time.ts";
+        let src = "apps/desktop/src/event_calendar/time.ts";
 
         // E2E Playwright spec with zero local imports -> preserved
         let e2e_refs = JsTsModuleRefs {
@@ -1327,7 +1327,7 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
         };
         assert!(!should_veto_js_ts_keyword_low_match(
             src,
-            "e2e/vista_calendar_time.spec.ts",
+            "e2e/event_calendar_time.spec.ts",
             &e2e_refs
         ));
 
@@ -1338,14 +1338,14 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
         };
         assert!(should_veto_js_ts_keyword_low_match(
             src,
-            "tests/vista_calendar_time.test.ts",
+            "tests/event_calendar_time.test.ts",
             &conflicting_refs
         ));
 
         // Unrelated `__tests__/` unit directory -> vetoed
         assert!(should_veto_js_ts_keyword_low_match(
             src,
-            "apps/desktop/src/other-module/__tests__/vista_calendar_time.test.ts",
+            "apps/desktop/src/other-module/__tests__/event_calendar_time.test.ts",
             &e2e_refs
         ));
 
@@ -1356,7 +1356,7 @@ vi.doMock(import("../other"), () => ({ otherFn: () => 1 }));
         };
         assert!(should_veto_js_ts_keyword_low_match(
             src,
-            "apps/desktop/src/other-module/vista_calendar_time.test.ts",
+            "apps/desktop/src/other-module/event_calendar_time.test.ts",
             &other_local_refs
         ));
     }
