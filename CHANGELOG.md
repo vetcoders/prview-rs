@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`compile_fail` / `no_run` doctests and nested cargo output no longer skew
+  the failed-test count.** libtest marks a failing `compile_fail` doctest
+  ` - compile fail` and a `no_run` one ` - compile` on its progress line but
+  not in its failure list; the mismatch left the block open, claimed a
+  stopped binary and swallowed later doctest blocks. Both suffixes are now
+  stripped like ` - should panic`. Cargo's own `error: test failed …` lines
+  are read only after the last libtest result, where its stderr sits, so the
+  same words in a test's captured output no longer make the count "at least".
+
 - **Test pairing no longer treats a name or a mention as a test.** A Rust
   source declaring a production child module named like a test
   (`mod ab_test;`, `mod spec;`) was paired with it at `High`; a declared module
