@@ -227,6 +227,9 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
     // their own `test result:` yet. Everything they print — their clean list
     // and their panics included — is theirs, whatever names it carries.
     let mut nested_depth = 0usize;
+    // The test whose `---- <name> stdout ----` section the span is in, while
+    // no replayed run has opened a section of its own.
+    let mut outer_section: Option<String> = None;
     while idx < lines.len() {
         let line = lines[idx];
         let trimmed = line.trim();
@@ -239,7 +242,11 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             // structural facts can: the binary's own result line carries its
             // own totals, and the next binary's header follows a result line.
             if is_running_header(trimmed) {
-                if follows_a_result(&lines, idx - 1) {
+                // A replayed run of several binaries also prints a header
+                // after a result; it is still replayed while this binary's
+                // own result is yet to come.
+                let block = current_block(&mut blocks);
+                if follows_a_result(&lines, idx - 1) && !later_own_result(&lines, idx, block) {
                     // The captured span ended without this binary's own
                     // result being recognised: the binary stays unfinished,
                     // so its count is a floor, and the next binary is read.
@@ -259,12 +266,22 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
                     continue;
                 }
             } else {
-                if nested_depth == 0
-                    && let Some(caps) = PANIC_RE.captures(line)
+                if let Some(name) = trimmed
+                    .strip_prefix("---- ")
+                    .and_then(|rest| rest.strip_suffix(" stdout ----"))
                 {
-                    current_block(&mut blocks)
-                        .panics
-                        .insert(caps[1].to_string(), panic_location(&caps));
+                    // The section a panic of this binary's test can sit in:
+                    // a replayed run's own section hands it to the child.
+                    outer_section = (nested_depth == 0).then(|| name.to_string());
+                } else if let Some(caps) = PANIC_RE.captures(line) {
+                    // Inside a replayed run that never finished, the outer
+                    // test's own panic still names its own section's test.
+                    let own = nested_depth == 0 || outer_section.as_deref() == Some(&caps[1]);
+                    if own {
+                        current_block(&mut blocks)
+                            .panics
+                            .insert(caps[1].to_string(), panic_location(&caps));
+                    }
                 }
                 continue;
             }
@@ -1000,6 +1017,162 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(names, vec!["a::runs_child", "b::fails"], "{failures:?}");
         assert_eq!(failures.failed_binaries, 2);
         assert!(failures.is_lower_bound());
+    }
+
+    /// A test replaying a child run of two binaries: a header after the
+    /// child's first result is still the child's, because this binary's own
+    /// result (its own totals) is yet to come.
+    const CHILD_TWO_BINARIES_SECOND_FAILS: &str = r##"
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+
+running 1 test
+test fine ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test src/lib.rs - f (line 3) ... FAILED
+
+failures:
+
+---- src/lib.rs - f (line 3) stdout ----
+boom
+
+failures:
+    src/lib.rs - f (line 3)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+thread 'runs_fixture' panicked at tests/fixture.rs:9:5:
+fixture run failed
+
+failures:
+    runs_fixture
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `--test fixture`
+"##;
+
+    const CHILD_TWO_BINARIES_FIRST_FAILS: &str = r##"
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+
+running 2 tests
+test inner ... FAILED
+test fine ... ok
+
+failures:
+
+---- inner stdout ----
+boom
+
+failures:
+    inner
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+thread 'runs_fixture' panicked at tests/fixture.rs:9:5:
+fixture run failed
+
+failures:
+    runs_fixture
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `--test fixture`
+"##;
+
+    #[test]
+    fn a_replayed_run_of_two_binaries_stays_replayed() {
+        for output in [
+            CHILD_TWO_BINARIES_SECOND_FAILS,
+            CHILD_TWO_BINARIES_FIRST_FAILS,
+        ] {
+            let failures = parse_cargo_test_failures(output);
+            let names: Vec<&str> = failures.tests.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, vec!["runs_fixture"], "{failures:?}");
+            assert_eq!(failures.count, 1);
+            assert_eq!(failures.failed_binaries, 1);
+            assert!(!failures.is_lower_bound());
+            assert_eq!(failures.tests[0].file.as_deref(), Some("tests/fixture.rs"));
+            assert_eq!(
+                failures.summary_lines.len(),
+                1,
+                "{:?}",
+                failures.summary_lines
+            );
+            assert!(failures.summary_lines[0].contains("finished in 0.20s"));
+        }
+    }
+
+    /// A replayed run killed before its result: the outer test's panic, in
+    /// its own section, still locates it, and the next binary is read.
+    const UNTERMINATED_REPLAY_THEN_BINARIES: &str = r##"
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+running 2 tests
+test inner ... FAILED
+thread 'runs_fixture' panicked at tests/fixture.rs:9:5:
+fixture killed
+
+failures:
+    runs_fixture
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+
+running 2 tests
+test x ... FAILED
+test y ... FAILED
+
+failures:
+
+---- x stdout ----
+x
+---- y stdout ----
+y
+
+failures:
+    x
+    y
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 2 targets failed:
+    `--test fixture`
+    `--test xy`
+"##;
+
+    #[test]
+    fn an_unterminated_replay_keeps_the_outer_panic_location() {
+        let failures = parse_cargo_test_failures(UNTERMINATED_REPLAY_THEN_BINARIES);
+        let names: Vec<&str> = failures.tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["runs_fixture", "x", "y"]);
+        assert_eq!(failures.count, 3);
+        assert_eq!(failures.failed_binaries, 2);
+        assert!(!failures.is_lower_bound());
+        assert_eq!(failures.tests[0].file.as_deref(), Some("tests/fixture.rs"));
+        assert_eq!(failures.tests[0].line, Some(9));
     }
 
     /// A captured panic belongs to its own binary: another binary failing a
