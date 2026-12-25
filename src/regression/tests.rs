@@ -48,13 +48,24 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// definition stay comparable, and a different review range alone does not
 /// break comparability either (the trend is previous-run, never PR-base).
 ///
-/// `pwsh-test-v8`: extends `rust-hunk-v7` (`.sh` source classification, `-selftest`/
-/// `_selftest`/`.selftest` test stem recognition, hunk-aware Rust inline-test recovery, and
-/// Rust internal `src/tests/*.rs` / same-crate integration test pairing) with PowerShell `.ps1`
-/// test classification (`*.Tests.ps1` Pester specs and `test-*.ps1` test scripts; `.ps1` stays
-/// outside `CODE_EXTENSIONS`). Earlier `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`,
-/// `xctest-v5`, and `xctest-v4` runs are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/pwsh-test-v8";
+/// `ts-import-v9`: extends `pwsh-test-v8` (PowerShell `.ps1` test classification,
+/// `.sh` source classification, `-selftest`/`_selftest`/`.selftest` test stem recognition,
+/// hunk-aware Rust inline-test recovery, and Rust internal `src/tests/*.rs` / same-crate
+/// integration test pairing) with comment/string-aware JS/TS import, re-export, and mock
+/// resolution (multiline ES imports, NodeNext `.js`/`.jsx`/`.mjs`/`.cjs` extension mapping,
+/// 1-hop barrel pass-through, aliases confirmed inside the nearest named `package.json`,
+/// package imports matched by real `package.json` names (entries resolved with their explicit
+/// extension), the same mock, extension, package-boundary and external checks on every hop of
+/// every route, weak `Low` pairs for blocked aliases, registry dependencies that may or may not
+/// be linked locally (no shared npm/Yarn workspace root), and unresolved non-relative specifiers
+/// naming the source unless proven external (Node.js built-in or declared dependency), mocks
+/// compared with imports by resolved file, `Low` vetoes only for full mocks of the source and
+/// same-named twin imports, Vitest `importOriginal`/`spy` partial mocks, `__mocks__`/
+/// `__fixtures__` excluded as import evidence, and strict 1-hop indirect JS/TS matching at `Low`), plus same-module filename
+/// matches preferred over earlier cross-module ones in every language. Earlier `pwsh-test-v8`,
+/// `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no
+/// longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/ts-import-v9";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -949,12 +960,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn pwsh_test_v8_rejects_v7_v6_v5_and_v4_history() {
+    fn ts_import_v9_rejects_v8_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/pwsh-test-v8"
+            "source_test_change_match/ts-import-v9"
         );
         for prior in [
+            "source_test_change_match/pwsh-test-v8",
             "source_test_change_match/rust-hunk-v7",
             "source_test_change_match/rust-hunk-v6",
             "source_test_change_match/selftest-v6",

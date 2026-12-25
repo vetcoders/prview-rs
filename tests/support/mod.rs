@@ -7,6 +7,34 @@ pub struct ContractEnvironment {
     root: TempDir,
 }
 
+/// Exec the freshly written scanner once, retrying only while it is busy.
+///
+/// Another test thread can fork while this thread still holds the write
+/// descriptor of the new script; until that child execs, its inherited copy
+/// makes every exec of the script fail with ETXTBSY ("Text file busy"). Once
+/// one exec succeeds no writer is left, so later execs by the tests are safe.
+/// Any other error, or a scanner still busy after the budget, fails the test.
+#[cfg(unix)]
+fn wait_until_executable(scanner: &std::path::Path) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Command::new(scanner).arg("--version").output() {
+            Ok(output) => {
+                assert!(output.status.success(), "contract scanner --version failed");
+                return;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("contract scanner is not executable: {error}"),
+        }
+    }
+}
+
 impl ContractEnvironment {
     pub fn new() -> Self {
         let root = tempfile::tempdir().expect("contract environment");
@@ -23,6 +51,7 @@ impl ContractEnvironment {
             .expect("write contract scanner");
             std::fs::set_permissions(&scanner, std::fs::Permissions::from_mode(0o755))
                 .expect("executable contract scanner");
+            wait_until_executable(&scanner);
         }
         #[cfg(windows)]
         std::fs::write(
