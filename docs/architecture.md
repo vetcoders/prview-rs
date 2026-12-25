@@ -4120,7 +4120,7 @@ Environment-requirement semantics (`signal/env_requirements.rs`):
 - Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
 - Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
 - Repeated references to the same variable across lines, hunks, files, or languages are deduplicated to a single `NewEnvRequirement` finding.
-- A Rust read bound to a local (`let value = std::env::var("FOO");`) is required only if that binding is unwrapped (`value.unwrap()` / `value.expect(...)`) while it is still in scope: the walk stops when the enclosing block closes, when the name is rebound or reassigned, and when the result is first consumed another way (`unwrap_or*`, `.ok()`, `?`, `match`, `if let`, a move into a call). The base-revision scan reads the same rule, so an unwrap of another function's `value` neither reports a requirement nor hides one at the base.
+- A Rust read bound to a local (`let value = std::env::var("FOO");`) is required only if that binding is unwrapped (`value.unwrap()` / `value.expect(...)`) while it is still in scope: the walk stops when the enclosing block closes, when the name is rebound or reassigned, and when the result is first consumed another way (`unwrap_or*`, `.ok()`, `?`, `match`, `if let`, a move into a call). The base-revision scan reads the same rule, so an unwrap of another function's `value` neither reports a requirement nor hides one at the base. The walk reads code through the shared `SourceScanner` (literals and comments dropped, carried across lines, walked by char), a rebinding lets the rest of its own statement read the old binding (`let token = token.expect(...)` is required), and a pattern that moves nothing (`Err(ref e)`, `Err(_)`) does not consume the result.
 
 Production Rust public symbols no longer enter this diff-only API analyzer.
 JS/TS `export` removals/signature changes remain here. Rust env requirements are
@@ -4705,7 +4705,16 @@ function reading a module-level name sees the module's last one. Names
 imported from `subprocess` count only if they start a process
 (`CompletedProcess` does not). In a shell test a heredoc body (`<<EOF`,
 `<<-EOF`, quoted, several on one line) is data, and a shell variable runs only
-through the assignment its read sees. Since v15 the
+through the assignment its read sees. A class attribute read through
+`self.`/`cls.`, a path method (`resolve()`, `as_posix()`) and the body of a
+one-line function count as reads; a test helper is a runner only if its body
+makes a running call, and an interpreter flag that does not run its argument
+(`bash -n`, `python -m`/`-c`) leaves the path data. Shell tests go through one
+pre-scan that carries quotes, command and arithmetic substitutions and
+heredocs across lines; a heredoc body is data unless it feeds a shell
+(`bash <<EOF`), and a shell function reads the assignments made by each
+caller. Brackets, statements and bindings are indexed once per file, so the
+cost is linear in the file. Since v15 the
 command text written before the path inside that argument counts too: only
 nothing or a known interpreter with flags (`"bash " + str(HOOK)`,
 `f"bash {ROOT}/x.sh"`) runs it, while `"shellcheck " + str(HOOK)` and

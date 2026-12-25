@@ -50,7 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the binding its read sees (reassignment, parameters, loop variables and
   shadowing respected, nested functions see their enclosing scope), heredoc
   bodies are data, and a shell variable runs only through the assignment its
-  read sees. Each of those cases is now `Low`.
+  read sees. Each of those cases is now `Low`. Reads through a class
+  attribute (`self.SCRIPT`, `cls.script`), a path method
+  (`SCRIPT.resolve()`) or a one-line function run the script; a helper is a
+  runner only when it makes a running call (not `subprocess.CompletedProcess`),
+  and `bash -n`, `python -m` and `python -c` do not run the path. Shell tests
+  are read by one scanner that carries quotes, substitutions and heredocs
+  across lines, so a quoted `1 << 2` opens no heredoc, a heredoc inside
+  `"$(cat <<EOF` is seen, `bash <<EOF` runs its body, and a helper function
+  reads the assignment of each test that calls it. A test file costs work
+  linear in its size.
 - **Declared Rust test modules are read on resolved code.** The declaration
   reader re-lexed the scanner's output line by line, so a `#[cfg(test)]
   #[path = "…"] mod …;` written inside a multi-line or raw string paired an
@@ -67,7 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   followed by another function's `value.unwrap()` was a requirement — and, read
   at the base, hid a genuinely new `.expect(...)` of `APP_TOKEN`. The walk now
   stops at the end of the enclosing block, a rebind or reassignment, and the
-  first other consumption of the result.
+  first other consumption of the result. It reads code through the shared
+  Rust source scanner (literals, comments and non-ASCII text are not code),
+  keeps the shadowing idiom `let token = token.expect(…)` as required, and a
+  `ref` pattern does not consume the result.
 - **A script handed straight to a `subprocess` call counts as run.**
   `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and
   `subprocess.call(...)` with a path rather than a list made a changed test a
