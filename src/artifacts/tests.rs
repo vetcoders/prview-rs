@@ -486,7 +486,38 @@ fn cancellation_injection_stops_every_artifact_generation_seam() {
         assert_eq!(incomplete["status"], "incomplete");
         assert_eq!(incomplete["reason"], "cancelled");
         assert_eq!(incomplete["stage"], seam.label());
+        assert!(
+            incomplete.get("artifacts_root").is_none(),
+            "an operator's --output-dir is never named for retention"
+        );
     }
+}
+
+/// A pack prview owns under its runs root (allocated, or MCP-reserved) and
+/// cancelled during generation names itself, so retention can manage it;
+/// a caller-drift pack never does.
+#[test]
+fn a_cancelled_managed_pack_names_itself_for_retention() {
+    let root = tempfile::tempdir().expect("root");
+    let managed = root.path().join("managed");
+    fs::create_dir(&managed).unwrap();
+    mark_generation_cancelled(&managed, true, ArtifactGenerationSeam::MergeGate, None)
+        .expect("marker");
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(managed.join("00_summary/INCOMPLETE.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["artifacts_root"], managed.display().to_string());
+
+    let explicit = root.path().join("explicit");
+    fs::create_dir(&explicit).unwrap();
+    mark_generation_cancelled(&explicit, false, ArtifactGenerationSeam::MergeGate, None)
+        .expect("marker");
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(explicit.join("00_summary/INCOMPLETE.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(marker.get("artifacts_root").is_none());
 }
 
 /// A deadline reaching artifact generation produces the same typed
@@ -688,8 +719,18 @@ fn mcp_output_reservation_is_strict_and_single_use() {
     fs::write(pack.join("run.log"), "launcher output").expect("allowed log");
     fs::write(pack.join("run.stderr.log"), "").expect("allowed stderr");
 
-    claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
-        .expect("matching reservation claims the fresh directory");
+    assert_eq!(
+        claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
+            .expect("matching reservation claims the fresh directory"),
+        ClaimedOutputDir::McpReservation,
+        "a consumed MCP reservation is prview's own directory"
+    );
+    assert_eq!(
+        claim_explicit_output_dir_with_reservation(&tmp.path().join("operator"), None)
+            .expect("a new operator directory"),
+        ClaimedOutputDir::Created,
+        "an operator's --output-dir is never prview's to manage"
+    );
     assert!(
         !pack.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
         "the one-shot reservation is consumed"
@@ -862,6 +903,7 @@ fn cancellation_that_arrives_during_rollback_remains_typed() {
         Err(anyhow::anyhow!("rollback storage fault")),
         &governor,
         output.path(),
+        false,
     );
 
     assert!(

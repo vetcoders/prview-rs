@@ -2965,9 +2965,16 @@ directories that are real directories, absent from the index, and carry an
 `INCOMPLETE.json` whose `artifacts_root` names that very directory, applies the
 same `RetentionPolicy` to that population on its own, and stages the result
 through the same reversible prune transaction. Prune identity accepts that
-marker where a pack has no `RUN.json`. Only evidence in a directory prview
-allocated records `artifacts_root`, so an explicit `--output-dir` (and an
-artifact-stage incomplete pack, which records none) is never pruned.
+marker where a pack has no `RUN.json`. Only a directory prview owns under the
+runs root records `artifacts_root`: one it allocated, or the one MCP reserved
+for the run and passed as `--output-dir` (`ClaimedOutputDir::McpReservation`,
+known only by consuming that reservation). This holds for checks-stage
+evidence and for packs cancelled during artifact generation alike. An
+operator's explicit `--output-dir` never records it and is never pruned;
+neither is a caller-drift pack, whose marker is written through the abort path
+and is kept as diagnostics. A run whose `00_summary` is not prview's own
+directory (a link) is skipped by the selection rather than failing the staging,
+so one odd directory cannot switch retention off for all the others.
 
 **A stopped command keeps what it printed.** `proc::run_capture_with_timeout`
 used to read each pipe with `read_to_end` into a task-local buffer and abort the

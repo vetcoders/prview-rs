@@ -84,7 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `runs/` follow the same count and size retention as published runs,
   counted among themselves and removed through the same reversible staging.
   Only directories whose own `INCOMPLETE.json` names them (`artifacts_root`,
-  additive) are touched; an explicit `--output-dir` never is.
+  additive) are touched: those prview allocated, including the run directories
+  MCP reviews reserve, for checks-stage evidence and for packs cancelled during
+  artifact generation. An operator's explicit `--output-dir` and a pack kept
+  after a caller drift never are, and a run whose `00_summary` is a link is
+  skipped instead of stopping retention for all others.
 
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published

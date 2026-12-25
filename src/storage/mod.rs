@@ -2593,6 +2593,13 @@ fn incomplete_runs_in_managed_root(index: &RunIndex, skip: &Path) -> Vec<RunEntr
                 {
                     continue;
                 }
+                // A `00_summary` that is not prview's own directory (a link,
+                // a file) is skipped here: the staging below refuses such a
+                // payload, and one odd directory must not stop retention for
+                // every other run.
+                if !owned_dir(&run_dir.join("00_summary")) {
+                    continue;
+                }
                 let names_itself = matches!(
                     incomplete_marker_root(&run_dir.join("00_summary")),
                     Ok(Some(root)) if root.as_os_str() == std::ffi::OsStr::new(&run_dir.display().to_string())
@@ -3561,6 +3568,64 @@ mod tests {
                 RunIndex::load().entries().iter().all(|e| e.path != oldest),
                 "incomplete runs never enter the index"
             );
+        });
+    }
+
+    /// An incomplete run whose `00_summary` is a link is skipped by the
+    /// selection instead of failing the staging, so it cannot switch off
+    /// retention for every other run.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_summary_is_skipped_and_retention_still_runs() {
+        with_prview_home(|home| {
+            let branch = home.join("runs/myrepo/main");
+            let incomplete = |id: &str| {
+                let dir = branch.join(id);
+                fs::create_dir_all(dir.join("00_summary")).unwrap();
+                let marker = serde_json::json!({
+                    "schema_version": "1.0",
+                    "status": "incomplete",
+                    "reason": "deadline exceeded",
+                    "artifacts_root": dir.display().to_string(),
+                });
+                fs::write(dir.join("00_summary/INCOMPLETE.json"), marker.to_string()).unwrap();
+                dir
+            };
+            let oldest = incomplete("20261201-100000-aaaaaaa");
+            let newest = incomplete("20261203-100000-ccccccc");
+            // An odd run: its summary is a link to a real marker naming it.
+            let linked = branch.join("20261200-100000-bbbbbbb");
+            fs::create_dir_all(&linked).unwrap();
+            let outside = home.join("outside-summary");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(
+                outside.join("INCOMPLETE.json"),
+                serde_json::json!({
+                    "schema_version": "1.0",
+                    "status": "incomplete",
+                    "artifacts_root": linked.display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, linked.join("00_summary")).unwrap();
+
+            let run = live_entry(home, "20261204-100000-eeeeeee");
+            let run_dir = run.path.clone();
+            let pruned = super::register_and_prune_with_policy(
+                &run_dir,
+                run,
+                false,
+                &tight_branch_policy(),
+                || false,
+            )
+            .expect("published");
+
+            assert_eq!(pruned, 1, "retention still ran for the other runs");
+            assert!(!oldest.exists());
+            assert!(newest.exists());
+            assert!(linked.exists(), "the linked run is skipped, not moved");
+            assert!(outside.join("INCOMPLETE.json").exists());
         });
     }
 

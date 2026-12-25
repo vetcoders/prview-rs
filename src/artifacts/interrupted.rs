@@ -212,14 +212,15 @@ fn write(
     let config = &pending.config;
     let out_dir =
         config.allocate_artifacts_dir_for_commit_in_home(prview_home, &pending.target_commit)?;
-    if config.output_dir.is_some() {
+    let managed_root = if config.output_dir.is_some() {
         if let Some(parent) = out_dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        super::claim_explicit_output_dir(&out_dir)?;
+        super::claim_explicit_output_dir(&out_dir)? == super::ClaimedOutputDir::McpReservation
     } else {
         std::fs::create_dir_all(&out_dir)?;
-    }
+        true
+    };
 
     let checks = &pending.checks;
     let summary_dir = out_dir.join("00_summary");
@@ -228,7 +229,7 @@ fn write(
     // typed: whatever else is missing, nothing here claims a verdict.
     std::fs::write(
         summary_dir.join("INCOMPLETE.json"),
-        serde_json::to_string_pretty(&marker(pending, deadline, &out_dir))?,
+        serde_json::to_string_pretty(&marker(pending, deadline, &out_dir, managed_root))?,
     )?;
 
     let quality_dir = out_dir.join("20_quality");
@@ -304,13 +305,16 @@ fn still_running(checks: &ChecksInterrupted, name: &str) -> Vec<String> {
 /// `deadline_secs` as the deadline marker already does, and the check lists
 /// as additive fields a reader that does not know them can ignore.
 ///
-/// A directory prview allocated itself also records `artifacts_root`, the
-/// identity retention checks before it ever moves an incomplete run. An
-/// explicit `--output-dir` gets none, so retention never touches it.
+/// A directory prview owns under its runs root — one it allocated itself, or
+/// the one MCP reserved for this run (`managed_root`) — also records
+/// `artifacts_root`, the identity retention checks before it ever moves an
+/// incomplete run. An operator's explicit `--output-dir` gets none, so
+/// retention never touches it.
 fn marker(
     pending: &PendingChecksEvidence,
     deadline: Duration,
     out_dir: &Path,
+    managed_root: bool,
 ) -> serde_json::Value {
     let checks = &pending.checks;
     let named = |names: &[String]| -> Vec<serde_json::Value> {
@@ -356,7 +360,7 @@ fn marker(
             "reason": skipped.reason,
         })).collect::<Vec<_>>(),
     });
-    if pending.config.output_dir.is_none() {
+    if managed_root {
         marker["artifacts_root"] = serde_json::json!(out_dir.display().to_string());
     }
     marker
@@ -409,6 +413,20 @@ mod tests {
                 .collect(),
             },
         )
+    }
+
+    /// Only a directory prview owns under its runs root names itself as
+    /// `artifacts_root`: one it allocated, or the one MCP reserved. An
+    /// operator's explicit `--output-dir` never does.
+    #[test]
+    fn only_a_managed_directory_names_itself_for_retention() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("evidence");
+        let pending = pending(&out);
+        let managed = marker(&pending, Duration::from_secs(90), &out, true);
+        assert_eq!(managed["artifacts_root"], out.display().to_string());
+        let explicit = marker(&pending, Duration::from_secs(90), &out, false);
+        assert!(explicit.get("artifacts_root").is_none());
     }
 
     /// The contract of the whole fix in one directory: finished checks keep
