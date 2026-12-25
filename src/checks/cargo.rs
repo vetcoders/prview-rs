@@ -1306,6 +1306,12 @@ fn cargo_substrate_hash(config: &Config) -> Option<String> {
         ),
         ReviewSubstrate::Ambient => {
             let cargo_root = cargo_cache_root(config);
+            // The fingerprint covers every manifest under the cargo root. A
+            // member listed outside it is an input the fingerprint cannot see,
+            // so no key: such a result is never replayed.
+            if workspace_lists_members_outside(cargo_root) {
+                return None;
+            }
             let base = cache::rust_hash(cargo_root);
             Some(if cargo_root == config.repo_root.as_path() {
                 base
@@ -1318,6 +1324,34 @@ fn cargo_substrate_hash(config: &Config) -> Option<String> {
             })
         }
     }
+}
+
+/// Whether the manifest at `cargo_root` lists a workspace member outside the
+/// directory: an absolute path or one that climbs out. Not a resolution of the
+/// members, only of whether they can all lie under the root; anything this
+/// cannot read answers no, because cargo then fails on the same manifest.
+fn workspace_lists_members_outside(cargo_root: &Path) -> bool {
+    let Ok(contents) = read_bounded_regular_cargo_config(&cargo_root.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(document) = toml::from_str::<toml::Value>(&contents) else {
+        return false;
+    };
+    let Some(workspace) = document.get("workspace").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    ["members", "default-members"]
+        .into_iter()
+        .filter_map(|key| workspace.get(key).and_then(toml::Value::as_array))
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .any(|member| {
+            let member = Path::new(member);
+            member.is_absolute()
+                || member
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+        })
 }
 
 /// Freshness stamp for a substrate whose dependencies are not pinned.
@@ -5309,6 +5343,48 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
             cache.get("Clippy", &key).expect("cache hit").status,
             "passed",
         );
+    }
+
+    /// The ambient check and Clippy keys follow every member manifest a
+    /// `--workspace` build reads, and a member outside the cargo root, which
+    /// the fingerprint cannot see, leaves no key at all.
+    #[test]
+    fn ambient_workspace_keys_follow_member_manifests() {
+        let repo_root = tempfile::tempdir().expect("repo tempdir");
+        write_crate(repo_root.path(), true);
+        let root_manifest = std::fs::read_to_string(repo_root.path().join("Cargo.toml")).unwrap();
+        std::fs::write(
+            repo_root.path().join("Cargo.toml"),
+            format!("{root_manifest}\n[workspace]\nmembers = [\"crates/member\"]\n"),
+        )
+        .unwrap();
+        write_crate(&repo_root.path().join("crates/member"), true);
+
+        let mut config = create_test_config(true, true, true);
+        config.repo_root = repo_root.path().to_path_buf();
+        config.profile.cargo_root = Some(repo_root.path().to_path_buf());
+        let keys = |config: &Config| (CargoCheck.cache_key(config), ClippyCheck.cache_key(config));
+        let before = keys(&config);
+        assert!(before.0.is_some() && before.1.is_some());
+        let member = repo_root.path().join("crates/member/Cargo.toml");
+        let manifest = std::fs::read_to_string(&member).unwrap();
+        std::fs::write(&member, format!("{manifest}\n[features]\ndefault = []\n")).unwrap();
+        let after = keys(&config);
+        assert_ne!(
+            before.0, after.0,
+            "a member manifest change invalidates check"
+        );
+        assert_ne!(
+            before.1, after.1,
+            "a member manifest change invalidates Clippy"
+        );
+
+        std::fs::write(
+            repo_root.path().join("Cargo.toml"),
+            format!("{root_manifest}\n[workspace]\nmembers = [\"../elsewhere\"]\n"),
+        )
+        .unwrap();
+        assert_eq!(keys(&config), (None, None));
     }
 
     /// The local (non-reviewed) member key carried the same colon, which is an
