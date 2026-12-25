@@ -1112,30 +1112,52 @@ async fn run_all_checks_inner(
         .iter()
         .any(|c| matches!(c.name(), "Ruff" | "Mypy" | "Pytest"));
     if has_python_checks && config.profile.runs_python_checks() && which::which("uv").is_ok() {
-        ledger
+        // Stopped before any gate started: what the cache replayed is still
+        // finished evidence, and every runnable gate never started. A caller
+        // drift found in a run already cancelled decides that evidence's
+        // trust instead of discarding it.
+        let stopped = |results: Vec<CheckResult>,
+                       skipped: Vec<SkippedCheck>,
+                       settle_error: Option<anyhow::Error>| {
+            ChecksInterrupted {
+                finished: results,
+                interrupted: Vec::new(),
+                not_started: runnable_checks
+                    .iter()
+                    .map(|check| check.name().to_string())
+                    .collect(),
+                skipped,
+                partial_outputs: std::collections::BTreeMap::new(),
+                caller_drift: settle_error
+                    .as_ref()
+                    .filter(|error| is_caller_drift(error))
+                    .map(|error| format!("{error:#}")),
+                settle_error,
+            }
+            .into_error()
+        };
+        if let Err(error) = ledger
             .verify_caller("before-presync", Some("Python pre-sync"))
-            .await?;
+            .await
+        {
+            if governor.is_cancelled() {
+                return Err(stopped(results, skipped, Some(error)));
+            }
+            return Err(error);
+        }
         let outcome = presync_python_venv_guarded(&config, governor, emit, Some(ledger)).await;
-        ledger
+        if let Err(error) = ledger
             .verify_caller("after-presync", Some("Python pre-sync"))
-            .await?;
+            .await
+        {
+            if governor.is_cancelled() {
+                return Err(stopped(results, skipped, Some(error)));
+            }
+            return Err(error);
+        }
         if let Err(error) = outcome {
-            // Stopped before any gate started: what the cache replayed is
-            // still finished evidence, and every runnable gate never started.
             if crate::governor::is_cancellation(&error) {
-                return Err(ChecksInterrupted {
-                    finished: results,
-                    interrupted: Vec::new(),
-                    not_started: runnable_checks
-                        .iter()
-                        .map(|check| check.name().to_string())
-                        .collect(),
-                    skipped,
-                    partial_outputs: std::collections::BTreeMap::new(),
-                    settle_error: None,
-                    caller_drift: None,
-                }
-                .into_error());
+                return Err(stopped(results, skipped, None));
             }
             return Err(error);
         }
@@ -1296,6 +1318,15 @@ async fn run_all_checks_inner(
                             let mut partials = std::collections::BTreeMap::new();
                             let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials, settle_error));
+                        }
+                        // An error (a caller drift, typically) in the same poll
+                        // as the run's cancel: the stage ends as the cancel
+                        // would, with this error as the one that decides
+                        // whether the finished results can be trusted.
+                        Err(error) if governor.is_cancelled() => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            let _ = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                            return Err(interrupted_stage(results, skipped, partials, Some(error)));
                         }
                         Err(error) => return Err(error),
                     };
@@ -1832,6 +1863,13 @@ where
                             let mut partials = std::collections::BTreeMap::new();
                             let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
+                        }
+                        // As in the headless loop: an error in the same poll
+                        // as the cancel decides the evidence's trust.
+                        Err(error) if governor.is_cancelled() => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            let _ = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, Some(error)));
                         }
                         Err(error) => return Err(error),
                     };
