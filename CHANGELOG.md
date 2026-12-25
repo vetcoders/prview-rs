@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A script handed straight to a `subprocess` call counts as run.**
+  `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and
+  `subprocess.call(...)` with a path rather than a list made a changed test a
+  `Low` pair for the script it runs, because the callee after `subprocess.`
+  was not read as a runner. The first argument of `subprocess.run`, `call`,
+  `check_call`, `check_output`, `Popen`, `getoutput` and `getstatusoutput` is
+  now command position (`Medium`); `subprocess.run(["git", "add", path])`
+  stays `Low`. The coverage metric fingerprint moves to
+  `source_test_change_match/subprocess-call-v14`.
+
 - **A process that escapes a command can no longer hang prview.** prview read
   a command's output until every holder of its pipes closed them. A process
   that left the command's process group after its parent exited — git's

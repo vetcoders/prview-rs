@@ -4644,7 +4644,7 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/script-argv-v13` definition extends `script-path-v10`
+`source_test_change_match/subprocess-call-v14` definition extends `script-path-v10`
 with Rust declared test modules: a changed Rust source is paired at `High` with
 a changed test file it declares as one of its own out-of-line modules — `mod
 name;` or `#[path = "file.rs"] mod name;` at the file's top level (not inside an
@@ -4659,7 +4659,9 @@ in the test must start a process or load a module (`subprocess`, `os.system`,
 must be the command word or the script handed to an interpreter. A path the
 test only names or checks (`assert … in listed`, `.exists()`, `[ -x … ]`) is
 `Low`. Only command position counts — the first argv item, the script after
-an interpreter, the first argument of a runner call or test helper — so
+an interpreter, the first argument of a runner call or test helper (including
+`subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and the other
+`subprocess.<call>(…)` forms, read since v14) — so
 `subprocess.run(["git", "add", path])` does not run the script; a variable
 counts only in the function that assigns it, or anywhere for a module- or
 class-level constant. Runners imported from `subprocess`/`os`/`runpy`,

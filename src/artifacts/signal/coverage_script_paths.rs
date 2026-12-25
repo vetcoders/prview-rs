@@ -456,6 +456,27 @@ fn python_function_of_lines(source: &str) -> Vec<Option<usize>> {
     of_line
 }
 
+/// `subprocess` functions that run their first argument (an argv list, a
+/// program, or a shell command line). Called as `subprocess.<name>(…)`, the
+/// callee token is the bare attribute, which alone does not name a runner.
+const SUBPROCESS_RUNNING_CALLS: &[&str] = &[
+    "run",
+    "call",
+    "check_call",
+    "check_output",
+    "Popen",
+    "getoutput",
+    "getstatusoutput",
+];
+
+/// Whether the call opened at `open` is `subprocess.<running call>(`.
+fn is_subprocess_running_call(tokens: &[Token], open: usize) -> bool {
+    open >= 3
+        && matches!(&tokens[open - 1], Token::Ident(name) if SUBPROCESS_RUNNING_CALLS.contains(&name.as_str()))
+        && tokens[open - 2] == Token::Punct('.')
+        && matches!(&tokens[open - 3], Token::Ident(module) if module == "subprocess")
+}
+
 /// Programs that run the script handed to them as their first argument.
 const PYTHON_INTERPRETER_WORDS: &[&str] = &["bash", "sh", "zsh", "python", "python3", "python2"];
 /// Calls that only convert a path; the argument stays where the call stands.
@@ -504,6 +525,8 @@ fn in_command_position(
             }
             ('(', Some(name)) if PATH_LOADERS.contains(&name) => return true,
             ('(', Some(name)) if is_runner(name) => return commas == 0,
+            // `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)`.
+            ('(', Some(_)) if is_subprocess_running_call(tokens, open) => return commas == 0,
             ('[', _) => {
                 if commas == 0 {
                     return true;
@@ -988,6 +1011,51 @@ mod tests {
                 "subprocess.run([sys.executable, \"scripts/deploy.py\"], check=True)\n"
             ),
             Some(CoverageMatchTier::Medium)
+        );
+    }
+
+    #[test]
+    fn a_path_passed_directly_to_a_subprocess_call_is_run() {
+        for call in [
+            "subprocess.run(HOOK)",
+            "subprocess.run(str(HOOK), shell=True)",
+            "subprocess.call(HOOK)",
+            "subprocess.check_call(str(HOOK))",
+        ] {
+            let test = format!(
+                "import subprocess\nHOOK = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_hook():\n    {call}\n"
+            );
+            assert_eq!(
+                pair("hooks/notify.sh", "tests/test_hooks.py", &test),
+                Some(CoverageMatchTier::Medium),
+                "{call}"
+            );
+        }
+        // The literal itself as the command line.
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/test_deploy.py",
+                "subprocess.call(\"scripts/deploy.sh\")\n"
+            ),
+            Some(CoverageMatchTier::Medium)
+        );
+        // Not the command: another program's argument, or a later argument.
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/test_deploy.py",
+                "subprocess.run([\"git\", \"add\", \"scripts/deploy.sh\"])\n"
+            ),
+            Some(CoverageMatchTier::Low)
+        );
+        assert_eq!(
+            pair(
+                "scripts/deploy.sh",
+                "tests/test_deploy.py",
+                "subprocess.run(\"true\", cwd=\"scripts/deploy.sh\")\n"
+            ),
+            Some(CoverageMatchTier::Low)
         );
     }
 

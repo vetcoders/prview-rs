@@ -91,7 +91,14 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// constant. Runners imported from `subprocess`/`os`/`runpy`, annotated
 /// assignments and shell `run`/`env`/`timeout`/`uv run` prefixes are read.
 /// `run-evidence-v12` runs are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/script-argv-v13";
+///
+/// `subprocess-call-v14`: extends `script-argv-v13`. A path passed directly as
+/// the first argument of `subprocess.run`/`call`/`check_call`/`check_output`/
+/// `Popen`/`getoutput`/`getstatusoutput` (`subprocess.run(HOOK)`,
+/// `subprocess.run(str(HOOK), shell=True)`) is in command position, so such a
+/// pair is `Medium`, not `Low`. `script-argv-v13` runs are no longer
+/// comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/subprocess-call-v14";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -986,12 +993,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn script_argv_v13_rejects_v12_and_older_history() {
+    fn subprocess_call_v14_rejects_v13_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/script-argv-v13"
+            "source_test_change_match/subprocess-call-v14"
         );
         for prior in [
+            "source_test_change_match/script-argv-v13",
             "source_test_change_match/run-evidence-v12",
             "source_test_change_match/rust-mod-v11",
             "source_test_change_match/script-path-v10",
