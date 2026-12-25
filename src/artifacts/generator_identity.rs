@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 #[derive(Debug, Serialize)]
 pub(super) struct GeneratorIdentity {
     pub git_sha: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_sha_unavailable_reason: Option<&'static str>,
     pub binary_build_id: Option<String>,
     pub binary_build_id_status: &'static str,
     pub binary_build_id_reason: Option<String>,
@@ -61,6 +63,8 @@ impl GeneratorIdentity {
         };
         Self {
             git_sha,
+            git_sha_unavailable_reason: (git_sha == "unknown")
+                .then_some("PRVIEW_SOURCE_SHA was not set at build time."),
             binary_build_id,
             binary_build_id_status,
             binary_build_id_reason,

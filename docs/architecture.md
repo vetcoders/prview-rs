@@ -831,7 +831,7 @@ command that produced it without trusting either alone.
 
 **The human artifacts say it too** (contract §7). `PR_REVIEW.md` renders a
 `## Test Scope` section — one sentence per scope-owning check that produced a
-result — and `REVIEW_SUMMARY.md` embeds that file. Both come from
+result. The sentences come from
 `ScopeDecisions::review_sentences`, which renders the same `ScopeReport` the gate
 rows carry: the prose is a view of the report, never a second count, and each
 sentence uses the ecosystem's own unit (packages for Cargo, test files for
@@ -1962,6 +1962,10 @@ The per-check rows answer "what did *this gate* read". `PROVENANCE.json` answers
   starting provenance. With a stable captured non-target checkout, only checks
   known to read a target snapshot remain eligible. A detected checkout change
   disables the downgrade for the run, including these checks;
+- `operator_worktree.used_for_analysis` — `true` when analysis used the operator
+  checkout, `false` for a remote target, PR, separate snapshot or any
+  `--remote-only` run, and `null` when the source cannot be established.
+  Cleanliness describes the operator checkout independently of this field.
 - `operator_worktree.status_digest` — `sha256:<hex>` over a canonical rendering of the
   working-tree status, from the *same* read as `clean`. Each line is
   `XY <path>\0<content>`, where `<content>` fingerprints the file the entry
@@ -2978,7 +2982,9 @@ values with a `generator_` prefix. The existing tool name/version and runner
 OS/architecture remain available.
 
 `git_sha` is the embedded `PRVIEW_BUILD_SOURCE_SHA`; an unstamped build reports
-`unknown`. A process-wide identity value hashes the executable with streaming
+`unknown` with `git_sha_unavailable_reason` explaining the missing build input.
+Stamped builds omit the reason. The generator line in `PR_REVIEW.md` shows
+the same SHA and any reason. A process-wide identity value hashes the executable with streaming
 SHA256 once, yielding `binary_build_id: "sha256:<64 lowercase hex digits>"`.
 An unreadable executable produces a null build ID, status `unavailable`, and an
 explicit reason. On Linux, the file is opened through `/proc/self/exe`, so an
@@ -5252,7 +5258,7 @@ The command label identifies npm or pnpm; the existing `npm-sbom.txt` filename
 remains compatible for both. Other package managers retain the existing fallback
 behavior; this is not a claim of Yarn/Bun support. Failed commands record their exit status in RUN.
 
-`PR_REVIEW.md` (also embedded in `REVIEW_SUMMARY.md`) reports Loctree twins
+`PR_REVIEW.md` reports Loctree twins
 and unused-symbol counts only for an available scan of at least one file.
 Disabled/absent heuristics display `NOT_RUN`; unavailable/empty scans display
 `NOT_MEASURED`. A measured zero remains zero. Machine-readable counters and

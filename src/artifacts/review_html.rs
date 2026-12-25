@@ -3,13 +3,21 @@
 use super::*;
 use crate::mdrender::{self, Theme};
 
-/// Consolidated human-readable review summary.
-///
-/// Merges MERGE_GATE.md + PR_REVIEW.md + AI_INDEX.md sections into one file.
-/// Runs AFTER all artifacts exist, so `.exists()` checks are accurate (fixes A4).
+/// Fixtures that exercise gate and artifact rendering without a full review.
+#[cfg(test)]
 pub(super) fn generate_review_summary(
     out_dir: &Path,
     context_timings: &[ContextCommandTiming],
+) -> Result<()> {
+    generate_review_summary_with_data(out_dir, context_timings, "", 0, &Default::default())
+}
+
+pub(super) fn generate_review_summary_with_data(
+    out_dir: &Path,
+    context_timings: &[ContextCommandTiming],
+    headline: &str,
+    commits: usize,
+    diff: &crate::regression::diff::DiffRegression,
 ) -> Result<()> {
     use std::fmt::Write;
 
@@ -42,16 +50,28 @@ pub(super) fn generate_review_summary(
         }
     }
 
-    // Section 2: Review (from PR_REVIEW.md)
-    let review_path = Path::new("PR_REVIEW.md");
-    if out_dir.join(review_path).exists() {
+    let has_review = out_dir.join("PR_REVIEW.md").is_file();
+    if !headline.is_empty() || has_review {
         writeln!(md, "## Review\n")?;
-        let content = read_to_string_within(out_dir, review_path)?;
-        // Skip only the first title line and any blank lines after it
-        for line in content.lines().skip(1).skip_while(|l| l.is_empty()) {
-            writeln!(md, "{}", line)?;
+        if !headline.is_empty() {
+            writeln!(
+                md,
+                "{headline}\n\nCommits: {commits} · Files: {}\n",
+                diff.files_changed
+            )?;
+            for entry in diff.top_hotspots.iter().take(3) {
+                writeln!(
+                    md,
+                    "- `{}` ({} changed lines)",
+                    entry.file.escape_debug(),
+                    entry.churn
+                )?;
+            }
+            writeln!(md)?;
         }
-        writeln!(md)?;
+        if has_review {
+            writeln!(md, "[Full review](PR_REVIEW.md)\n")?;
+        }
     }
 
     let mut available = String::new();

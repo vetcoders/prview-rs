@@ -545,9 +545,8 @@ for any other reason — a missing tool, a preset, a crash — reports `full` wi
 **In prose, too.** `PR_REVIEW.md` carries a `## Test Scope` section with one
 sentence per suite that ran — `Cargo test: full run (manifest or lockfile
 changed: Cargo.lock)`, `Vitest: change-scoped — 1 of 12 test files related to the
-diff ran`, `Cargo test: skipped — no tests related to the change` — and
-`REVIEW_SUMMARY.md` embeds it. The sentences are rendered from the very `scope`
-objects above, so the prose and the JSON cannot disagree.
+diff ran`, `Cargo test: skipped — no tests related to the change`.
+The sentences use the `scope` objects above, so the prose and the JSON cannot disagree.
 
 **How prview knows a narrowed Vitest run found nothing.** From Vitest's JSON
 reporter, which the narrowed command carries (`--reporter=default
@@ -904,6 +903,11 @@ array, which also carries any verdict the reader had to normalize.
 
 ## Output
 
+The **Review** section of `REVIEW_SUMMARY.md` shows the PR label, risk,
+commit and file counts, and up to three files ranked by additions plus
+deletions, in `report.json` order (`regression.diff.top_hotspots`). It links
+to `PR_REVIEW.md` when present for the full narrative and evidence.
+
 `REVIEW_SUMMARY.md` and its rendered view in `review.html` include an
 **Available Artifacts** section only when at least one listed context artifact
 exists (pattern scan, dependency delta, Cargo/npm SBOM, or inline SARIF).
@@ -1055,8 +1059,9 @@ embedded `git_sha`, `binary_build_id` (SHA256 of the generator executable),
 inspection. They survive ordinary ZIP export and are independent of the
 reviewed repository's base and target SHAs.
 
-An unstamped source build reports `git_sha: "unknown"`; an untagged build has
-`release_tag: null`. If the executable cannot be read, the build ID is null and
+An unstamped source build reports `git_sha: "unknown"` and explains why in
+`git_sha_unavailable_reason` and `PR_REVIEW.md`. A known SHA omits the reason.
+An untagged build has `release_tag: null`. If the executable cannot be read, the build ID is null and
 its status/reason explicitly say why. A package version alone does not prove a
 published release. The tag is build-provided metadata; the release workflow
 verifies its source binding. The executable digest is an identity check, not a
@@ -1180,7 +1185,7 @@ These describe the bounded structural observations, not semantic compatibility.
 `has_breaking: false` means no known compatibility-impact observation was found;
 when `analysis_complete` is false it does not establish absence of changes.
 Unknown observations remain visible alongside known counts in the dashboard,
-`PR_REVIEW.md`, `REVIEW_SUMMARY.md`, and the copied PR comment. Rust additions
+`PR_REVIEW.md`, and the copied PR comment. Rust additions
 remain in the typed API view without becoming breaking observations. Outside
 Rust scope, `rust_status: NOT_APPLICABLE` does not invalidate the JS/TS structural
 scan. The details anchor is available even for a measured zero.
@@ -1729,7 +1734,10 @@ helpers, project tests and plugins can perform arbitrary external writes.
 
 ### Loop performance evidence
 
-`PR_REVIEW.md` and `report.json` (`regression.perf.clone_collect_hits`) show
+`PR_REVIEW.md` lists up to 50 distinct (file, line, snippet) hits, production
+first and tests second, preserving source order within each group. It states
+how many distinct hits were omitted when the limit applies.
+`report.json` (`regression.perf.clone_collect_hits`) retains
 each added clone or collect near a loop with its file, one-based target line
 (`new_line`), snippet and test context. Proximity is a heuristic, not proof of
 loop membership. The distinct file counts `production_files_with_clone_collect`
