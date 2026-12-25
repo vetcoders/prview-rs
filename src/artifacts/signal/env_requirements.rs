@@ -1846,44 +1846,53 @@ fn extract_rust_let_ident(prefix: &str) -> Option<String> {
 /// block comment carries across lines, and the text is walked by char.
 fn rust_local_var_unwrapped(ident: &str, clean_lines: &[&str], start_idx: usize) -> bool {
     let mut scanner = SourceScanner::default();
+    // The window read as one text, so a statement rustfmt split over lines
+    // (`let token =` / `token.expect(…)`, `value` / `.expect(…)`) reads as
+    // one statement.
+    let code = clean_lines
+        .iter()
+        .skip(start_idx)
+        .take(12)
+        .map(|line| scanner.code_only(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut depth = 0i64;
     // `let ident = …` / `ident = …` seen: the rest of that statement still
-    // reads the old binding (`let token = token.expect(…)`), and its end
+    // reads the old binding (`let token = token.expect(…)`), and its `;`
     // ends the walk.
     let mut rebinding = false;
-    for line in clean_lines.iter().skip(start_idx).take(12) {
-        let code = scanner.code_only(line);
-        let code = code.as_ref();
-        let mut skip_to = 0;
-        for (pos, ch) in code.char_indices() {
-            if pos < skip_to {
-                continue;
-            }
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        return false;
-                    }
-                }
-                ';' if rebinding => return false,
-                _ if is_word_at(code, pos, ident) => {
-                    let before = code[..pos].trim_end();
-                    let after = code[pos + ident.len()..].trim_start();
-                    match rust_result_use(before, after) {
-                        ResultUse::Unwrapped => return true,
-                        ResultUse::Consumed => return false,
-                        ResultUse::Rebound => rebinding = true,
-                        ResultUse::Read => {}
-                    }
-                    skip_to = pos + ident.len();
-                }
-                _ => {}
-            }
+    let mut skip_to = 0;
+    for (pos, ch) in code.char_indices() {
+        if pos < skip_to {
+            continue;
         }
-        if rebinding {
-            return false;
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            ';' if rebinding => return false,
+            _ if is_word_at(&code, pos, ident) => {
+                // The statement so far: what an earlier statement said
+                // does not decide this use.
+                let before = code[..pos]
+                    .rsplit([';', '{', '}'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let after = code[pos + ident.len()..].trim_start();
+                match rust_result_use(before, after) {
+                    ResultUse::Unwrapped => return true,
+                    ResultUse::Consumed => return false,
+                    ResultUse::Rebound => rebinding = true,
+                    ResultUse::Read => {}
+                }
+                skip_to = pos + ident.len();
+            }
+            _ => {}
         }
     }
     false
@@ -3719,6 +3728,18 @@ mod tests {
                 "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if let Err(ref e) = value {\n        eprintln!(\"missing: {e}\");\n    }\n    value.unwrap()\n}\n",
             ),
             (
+                "rebinding split after the equals sign",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token =\n        token.expect(\"API_TOKEN must be set before the service can start\");\n    token\n}\n",
+            ),
+            (
+                "rebinding split before the method",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token = token\n        .expect(\"API_TOKEN must be set before the service can start\");\n    token\n}\n",
+            ),
+            (
+                "tail expression split before the method",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    value\n        .expect(\"API_TOKEN must be set before the service can start\")\n}\n",
+            ),
+            (
                 "brace in a multi-line string",
                 "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let body = \"{\n}\";\n    value.expect(\"API_TOKEN must be set\") + body\n}\n",
             ),
@@ -3742,6 +3763,11 @@ mod tests {
             (
                 "non-ASCII base",
                 "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    // ok\n    let arrow = '\u{2192}';\n    value.unwrap()\n}\n",
+                Vec::new(),
+            ),
+            (
+                "rebinding split after the equals sign",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token =\n        token.expect(\"API_TOKEN must be set before the service can start\");\n    token\n}\n",
                 Vec::new(),
             ),
             (
