@@ -5751,7 +5751,13 @@ test e::other has been running for over 60 seconds
         std::fs::write(root.join("package.json"), "{\"private\":true}\n")
             .expect("package manifest");
         let tool = bin_dir.join("eslint");
-        std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").expect("target-owned eslint");
+        // One warning under the tool's own cwd, the way ESLint prints it: the
+        // snapshot sits in the temp dir, whose name must not make it "generated".
+        std::fs::write(
+            &tool,
+            b"#!/bin/sh\nprintf '%s/src/app.ts\\n  1:1  warning  w  no-console\\n' \"$(pwd -P)\"\nexit 1\n",
+        )
+        .expect("target-owned eslint");
         let mut permissions = std::fs::metadata(&tool).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&tool, permissions).expect("executable tool");
@@ -5789,6 +5795,7 @@ test e::other has been running for over 60 seconds
         }
         let result = result.expect("exact ESLint run within the ETXTBSY retry budget");
 
+        assert_eq!(result.status, CheckStatus::Warnings, "{}", result.output);
         let provenance = result.provenance.expect("ESLint provenance");
         let executed = format!("{}/node_modules/.bin/eslint", provenance.cwd);
         assert!(

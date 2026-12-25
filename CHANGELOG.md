@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Lint findings no longer vanish when the snapshot lives under `/tmp`.**
+  ESLint prints absolute paths, and prview dropped every finding whose path
+  contained `/tmp/`, `/dist/` or another generated-output directory — including
+  the location of its own snapshot. With a temp directory under `/tmp` (the
+  Linux default) a run with findings was reported as passed. Only the path
+  inside the scanned tree is judged now, for ESLint and Stylelint, and a linter
+  that fails without printing anything is a failure instead of a pass.
+- **A failed Rust test is counted once when another test runs a nested test
+  binary.** The failure's name was credited to the finished nested run and its
+  `1 failed` summary to the outer one, so one failure read as two, one of them
+  "not named in the log".
 - **A script handed straight to a `subprocess` call counts as run.**
   `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and
   `subprocess.call(...)` with a path rather than a list made a changed test a
