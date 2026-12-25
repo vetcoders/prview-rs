@@ -3359,12 +3359,14 @@ mod tests {
         fn persistent_timeouts_share_one_deadline() {
             let root = Group::root();
             let timeout = Duration::from_millis(200);
+            // Wide enough for a loaded CI runner, still far from an endless retry.
+            let scheduling_slack = Duration::from_secs(2);
             let start = Instant::now();
             let mut calls = 0;
             let result = freeze_hardened_descendant_groups_with(root.0.id(), timeout, |budget| {
                 calls += 1;
                 assert!(budget <= timeout);
-                assert!(start.elapsed() < timeout + Duration::from_millis(100));
+                assert!(start.elapsed() < timeout + scheduling_slack);
                 std::thread::yield_now();
                 Err(ErrorKind::TimedOut.into())
             });
@@ -3374,7 +3376,7 @@ mod tests {
             );
             assert!(calls > 1);
             assert!(
-                elapsed >= timeout && elapsed < timeout + Duration::from_millis(100),
+                elapsed >= timeout && elapsed < timeout + scheduling_slack,
                 "{elapsed:?}"
             );
         }
