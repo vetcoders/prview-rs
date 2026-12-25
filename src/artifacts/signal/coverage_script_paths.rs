@@ -1389,6 +1389,8 @@ struct ShellSegment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellContext {
     Single,
+    /// `$'…'`: like `'…'`, but `\'` is an escaped quote.
+    AnsiC,
     Double,
     Backtick,
     /// `$( … )`, with its own unmatched `(` count.
@@ -1448,6 +1450,18 @@ fn shell_segments(source: &str) -> Vec<ShellSegment> {
                     }
                     continue;
                 }
+                Some(ShellContext::AnsiC) => {
+                    match ch {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '\'' => {
+                            stack.pop();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 Some(ShellContext::Double) => {
                     match ch {
                         '\\' => {
@@ -1502,6 +1516,10 @@ fn shell_segments(source: &str) -> Vec<ShellSegment> {
                     kept = pos;
                     break;
                 }
+                '$' if next == Some('\'') => {
+                    chars.next();
+                    stack.push(ShellContext::AnsiC);
+                }
                 '$' if next == Some('(') => {
                     chars.next();
                     if chars.peek().map(|&(_, c)| c) == Some('(') {
@@ -1512,7 +1530,8 @@ fn shell_segments(source: &str) -> Vec<ShellSegment> {
                         command_start = pos + 2;
                     }
                 }
-                '(' if next == Some('(') && line[..pos].trim().is_empty() => {
+                // `(( … ))` wherever a command starts: `if (( 1 << 2 ))`.
+                '(' if next == Some('(') => {
                     chars.next();
                     stack.push(ShellContext::Arithmetic);
                 }
@@ -1623,7 +1642,8 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
     // assignment its caller made: `run_deploy() { bash "$SCRIPT"; }` called
     // from two tests runs each test's `SCRIPT`.
     let mut blocks: Vec<Option<String>> = Vec::new();
-    let mut function_reads: HashMap<String, Vec<String>> = HashMap::new();
+    // Sets, so a function calling another twice does not double its reads.
+    let mut function_reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut pending_function: Option<String> = None;
     for segment in shell_segments(source) {
         let data = segment.data;
@@ -1754,7 +1774,7 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                         function_reads
                             .entry(function.clone())
                             .or_default()
-                            .push(name);
+                            .insert(name);
                     }
                 }
             }
@@ -2648,6 +2668,16 @@ mod tests {
                     Some(Medium),
                 ),
                 (
+                    "S13 ANSI-C quote with an escaped apostrophe",
+                    "@test \"x\" {\n  printf $'don\\'t\\n'\n  run \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S14 arithmetic shift in an if",
+                    "@test \"x\" {\n  if (( 1 << 2 )); then\n    run \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n  fi\n}\n",
+                    Some(Medium),
+                ),
+                (
                     "S11 bash -n only parses",
                     "@test \"x\" {\n  run bash -n \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
                     Some(Low),
@@ -2787,6 +2817,39 @@ mod tests {
                     Some(Medium),
                 ),
             ],
+        );
+    }
+
+    /// A chain of helpers where each calls the previous one twice reads one
+    /// variable, not one per path through the chain.
+    #[test]
+    fn a_helper_chain_costs_work_linear_in_its_length() {
+        let chain = |levels: usize| {
+            let mut source = String::from("f0() {\n  bash \"$SCRIPT\"\n}\n");
+            for level in 1..levels {
+                source.push_str(&format!(
+                    "f{level}() {{\n  f{p}\n  f{p}\n}}\n",
+                    p = level - 1
+                ));
+            }
+            source.push_str(&format!(
+                "@test \"x\" {{\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n  run f{}\n}}\n",
+                levels - 1
+            ));
+            source
+        };
+        let measure = |levels: usize| {
+            let source = chain(levels);
+            work_of(|| {
+                let literals = shell_path_literals(&source);
+                assert!(literals.iter().all(|literal| literal.run), "{levels}");
+            })
+        };
+        let short = measure(12);
+        let long = measure(24);
+        assert!(
+            long <= short * 3,
+            "{short} steps for 12 levels, {long} for 24"
         );
     }
 
