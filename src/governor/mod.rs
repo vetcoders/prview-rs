@@ -1052,6 +1052,13 @@ where
     (output, stopped.load(Ordering::SeqCst))
 }
 
+/// Record that a cancellation cut the current child scope's work short
+/// without a live child to terminate: a command that already exited, whose
+/// output the cancel stopped waiting for. No-op outside a scope.
+pub(crate) fn mark_current_child_scope_stopped() {
+    let _ = CHILD_SCOPE.try_with(|scope| scope.stopped.store(true, Ordering::SeqCst));
+}
+
 /// Whether a cancellation has already cut the current child scope's work
 /// short (see [`with_child_scope_observed`]). `false` outside a scope.
 pub(crate) fn current_child_scope_stopped() -> bool {

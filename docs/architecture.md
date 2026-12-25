@@ -2437,9 +2437,13 @@ pub fn register_active_child(pid: u32) -> Option<ChildRegistration>;
   synchronous children are reaped, residual Unix process-group or Windows Job
   Object members are terminated, and the registry guard is dropped before
   buffered stdout/stderr are drained. What the owned tree wrote is then read
-  within `OUTPUT_DRAIN_GRACE` (2 s, or the command's remaining limit when
+  within `OUTPUT_DRAIN_GRACE` (30 s, or the command's remaining limit when
   shorter, never under 250 ms) — not within the rest of the command's limit,
-  which `--no-deadline` makes unbounded. A pipe still open after that is held
+  which `--no-deadline` makes unbounded. The grace is generous so that a
+  leaked helper closing the pipe a few seconds after the tool still yields a
+  complete result; the run's cancel (Ctrl-C or its deadline) ends the wait at
+  once, returns the run's typed cancellation and marks the check as cut
+  short. A pipe still open after that is held
   by a process that escaped the tree (it left the process group and its parent
   exited, e.g. a detached `git maintenance run --auto`). The command then ends
   as `proc::OutputNotDrained`: an error carrying the real exit status and the

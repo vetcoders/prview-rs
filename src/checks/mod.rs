@@ -8637,6 +8637,7 @@ fi
         let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
         let holder_dir = tempfile::tempdir().expect("holder dir");
         let ledger = crate::ledger::TaskLedger::default();
+        let _grace = crate::proc::override_output_drain_grace(Duration::from_secs(2));
 
         let started = std::time::Instant::now();
         let result = execute_live_check(

@@ -38,8 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (used for prview's own git calls) waiting forever, and kept a check waiting
   until its whole cap (unbounded with `--no-deadline`), then reported a tool
   that had finished as timed out. After the command and the tree prview owns
-  have exited, output is now drained for at most 2 seconds. Output still held
-  open after that may be incomplete, so it is never used as a result: the
+  have exited, output is now drained for at most 30 seconds (less when the
+  command's own limit is nearer, and Ctrl-C or the run deadline ends the wait
+  at once). A helper that closes the output within that time still gives a
+  complete result. Output still held open after that may be incomplete, so it is never used as a result: the
   command fails with its exit status, and a check becomes an `Error` (`exited
   but its output stayed open …, no result`) with its exit code and the
   captured text in its log, labelled as partial, never cached. prview's own git
