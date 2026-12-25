@@ -2976,6 +2976,10 @@ and is kept as diagnostics. A run whose `00_summary` is not prview's own
 directory (a link) is skipped by the selection rather than failing the staging,
 so one odd directory cannot switch retention off for all the others.
 
+A check that fails with a non-cancellation error while a cancelled run settles
+stays on the board and is recorded as interrupted; the checks that finished
+are kept, instead of the whole evidence being lost to that one error.
+
 **A stopped command keeps what it printed.** `proc::run_capture_with_timeout`
 used to read each pipe with `read_to_end` into a task-local buffer and abort the
 readers on a timeout, so libtest's "has been running for over 60 seconds" line

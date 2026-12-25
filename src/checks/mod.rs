@@ -578,15 +578,14 @@ async fn settle_cancelled_checks<S>(
     results: &mut Vec<CheckResult>,
     partials: &mut std::collections::BTreeMap<String, String>,
     mut on_finished: impl FnMut(&CheckResult),
-) -> Result<()>
-where
+) where
     S: futures::Stream<Item = Result<(String, CheckResult, bool)>> + Unpin,
 {
     use futures::StreamExt;
     let limit = tokio::time::Instant::now() + CANCEL_SETTLE_LIMIT;
     loop {
         match tokio::time::timeout_at(limit, futs.next()).await {
-            Err(_) | Ok(None) => return Ok(()),
+            Err(_) | Ok(None) => return,
             Ok(Some(Ok((queued_name, result, false)))) => {
                 lock_board(board).finish(&queued_name);
                 on_finished(&result);
@@ -597,7 +596,12 @@ where
                 keep_cut_short_output(partials, queued_name, &result);
             }
             Ok(Some(Err(error))) if crate::governor::is_cancellation(&error) => {}
-            Ok(Some(Err(error))) => return Err(error),
+            // A check that failed while settling did not finish: it stays on
+            // the board and is recorded as interrupted. Returning the error
+            // instead would throw away every check that did finish.
+            Ok(Some(Err(error))) => {
+                eprintln!("prview: a check failed while the cancelled run settled: {error:#}");
+            }
         }
     }
 }
@@ -1239,12 +1243,12 @@ async fn run_all_checks_inner(
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
                             keep_cut_short_output(&mut partials, queued_name, &result);
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await?;
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await?;
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials));
                         }
                         Err(error) => return Err(error),
@@ -1289,7 +1293,7 @@ async fn run_all_checks_inner(
                 // dropped — an aborted process leaves both on disk.
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await?;
+                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
                     return Err(interrupted_stage(results, skipped, partials));
                 }
 
@@ -1775,12 +1779,12 @@ where
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
                             keep_cut_short_output(&mut partials, queued_name, &result);
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await?;
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await?;
+                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
                         }
                         Err(error) => return Err(error),
@@ -1792,7 +1796,7 @@ where
 
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await?;
+                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
                     return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
                 }
             }
@@ -8522,6 +8526,38 @@ fi
             cache.get("Ruff", "ruff-key").is_none(),
             "a run with no result is never cached"
         );
+    }
+
+    /// A check that fails while a cancelled run settles does not throw away
+    /// the checks that finished: they are kept, and the failed one stays on
+    /// the board, where it is recorded as interrupted.
+    #[tokio::test]
+    async fn a_check_failing_while_settling_keeps_the_finished_ones() {
+        let names = ["Ruff", "Mypy", "Pytest"];
+        let board = std::sync::Mutex::new(RunBoard::new(names.into_iter()));
+        let at = std::time::Instant::now();
+        for name in names {
+            lock_board(&board).mark_running(name, at);
+        }
+        let finished = |name: &str| CheckResult {
+            name: name.to_string(),
+            status: CheckStatus::Passed,
+            duration: Duration::from_millis(1),
+            output: String::new(),
+            cached: false,
+            provenance: None,
+        };
+        let mut futs = futures::stream::iter(vec![
+            Ok(("Ruff".to_string(), finished("Ruff"), false)),
+            Err(anyhow::anyhow!("mypy cache unreadable")),
+            Ok(("Pytest".to_string(), finished("Pytest"), false)),
+        ]);
+        let mut results = Vec::new();
+        let mut partials = std::collections::BTreeMap::new();
+        settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, |_| {}).await;
+        let kept: Vec<_> = results.iter().map(|result| result.name.as_str()).collect();
+        assert_eq!(kept, ["Ruff", "Pytest"]);
+        assert_eq!(lock_board(&board).names_where(true), ["Mypy"]);
     }
 
     /// A tool that exited while a process it started escaped its tree and kept

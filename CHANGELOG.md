@@ -90,6 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after a caller drift never are, and a run whose `00_summary` is a link is
   skipped instead of stopping retention for all others.
 
+- **A check failing while a cancelled run settles no longer loses the
+  evidence.** Any error other than the cancellation from a check still
+  settling made the whole checks stage fail, so the checks that had finished
+  were lost. That check is now recorded as interrupted and the others are kept.
+
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published
   nothing, so every finished `tsc`, Vitest or Clippy result was lost, with no
