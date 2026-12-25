@@ -501,13 +501,22 @@ remain in the selected home. Pass your usual review and execution flags when
 using this layout. Use the same `PRVIEW_HOME` for subsequent history
 queries. Existing pack retention rules still apply to explicit output paths.
 
-Snapshot Cargo checks set their own `CARGO_TARGET_DIR` to
-`$PRVIEW_HOME/cargo-target/<repo>`, so an inherited `CARGO_TARGET_DIR` alone
-cannot redirect these checks. Leave creation of the actual per-repository
-Cargo target directory to Cargo. When cleaning a finished review line, use
-`cargo clean --target-dir` on that per-repository directory (with a suitable
-manifest); preserve the surrounding PrView state. This setup performs no
-cleanup or migration of existing caches.
+Snapshot Cargo checks choose their own `CARGO_TARGET_DIR`. With the external
+home above, the usual path is `$PRVIEW_HOME/cargo-target/<repo>`. If that
+location would be visible in the caller's source tree (for example, an
+unignored in-checkout home), PrView can relocate it to
+`prview-managed-scratch/cargo-target/<repo>` under the system temporary
+directory for that run. An inherited `CARGO_TARGET_DIR` alone cannot direct
+snapshot checks.
+
+Leave creation of the target directory to Cargo. Before cleaning, confirm
+the effective target from the Cargo child process's `CARGO_TARGET_DIR`
+during the check or its build output paths. Verify the per-repository
+directory and its Cargo marker, and wait for all users of that cache to
+finish. Run `cargo clean --dry-run --target-dir "$verified_target"` with
+a suitable manifest before cleaning that same target. Preserve the
+surrounding PrView state and other repositories' caches. This setup
+performs no cleanup or migration of existing caches.
 
 ### Change-scoped test runs
 
