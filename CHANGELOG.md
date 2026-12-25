@@ -62,7 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complete result. Output still held open after that may be incomplete, so it is never used as a result: the
   command fails with its exit status, and a check becomes an `Error` (`exited
   but its output stayed open …, no result`) with its exit code and the
-  captured text in its log, labelled as partial, never cached. prview's own git
+  captured text in its log, labelled as partial, never cached. When the run's
+  cancel ends that wait, what was captured goes to the interrupted check's
+  partial log instead of being dropped, and a holder of stderr alone no longer
+  makes the cleanup panic. prview's own git
   commands also no longer start that maintenance: each one runs with
   `maintenance.auto=false` and `gc.auto=0` for that invocation only; the
   repository's configuration is not changed.
@@ -77,9 +80,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still never finished or cached. The TUI uses the same classification and no
   longer shows a killed check as completed.
 
+- **A command the cancel killed is no longer reported as uncontained on
+  macOS.** macOS refuses every signal to a process group left with only
+  zombies, so the cleanup after a cancelled tool, or after an orphan that had
+  just exited, failed with "failed to terminate descendants". A group with no
+  live member is now settled as terminated; a live member or an unreadable
+  process table still fails closed.
+
+- **mypy's configuration files are read with the bounded reader.** A FIFO
+  named like a requirements file hung the check after its command had
+  finished; special files are now refused and every candidate is read without
+  blocking and within the size limit.
+
 - **The TUI applies the per-command limits of an explicit budget.** It honoured
   `--deadline` and `--no-deadline`, but its checks still stopped at the default
-  caps.
+  caps. A `--ci` run in `--update` mode keeps the CI default as a default, not
+  as an extension that raises the caps.
 
 - **A taken `--output-dir` fails before the checks.** The directory was claimed
   only when the pack was written, so rerunning a deadline-stopped command with
@@ -105,7 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `result.json`. Slow `cargo test` tests without a later result are named as
   still running when stopped. The status and reason are unchanged, partial
   output is never parsed or cached, and successful output is byte for byte the
-  same.
+  same. A finished check that timed out or left its output open keeps that
+  output in the evidence too, also in its untrusted log after a caller drift.
 
 - **Incomplete runs no longer pile up.** Evidence directories prview allocated
   under `runs/` follow the same count and size retention as published runs,
@@ -115,17 +132,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP reviews reserve, for checks-stage evidence and for packs cancelled during
   artifact generation. An operator's explicit `--output-dir` and a pack kept
   after a caller drift never are, and a run whose `00_summary` is a link is
-  skipped instead of stopping retention for all others.
+  skipped instead of stopping retention for all others. Evidence names itself
+  only once it is fully written, so a concurrent publication never separates
+  its marker from logs still being written.
 
 - **A check failing while a cancelled run settles no longer loses the
   evidence.** Any error other than the cancellation from a check still
   settling made the whole checks stage fail, so the checks that had finished
   were lost. That check is now recorded as interrupted and the others are kept,
   unless the error is a caller drift (the reviewed checkout changed during
-  the run, also checked when the evidence is kept): then `INCOMPLETE.json`
+  the run, observed afresh when the evidence is kept): then `INCOMPLETE.json`
   says `reason: "caller drift"`, the checks that finished are listed as
   `checks_untrusted` with logs only and no result, the directory is never
-  pruned by retention, and the terminal says the results are not trusted.
+  pruned by retention, and the terminal says the results are not trusted. A
+  drift that arrives together with the cancel keeps the evidence the same way
+  instead of failing the stage.
 
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published
@@ -340,7 +361,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps only its `-p` list. `default-members` is no longer honoured by these
   checks, so a member that does not build on the reviewing host now fails them
   instead of being skipped. Cached Cargo check and Clippy results from the
-  narrower command are invalidated.
+  narrower command are invalidated, and the cache key now covers every
+  member's manifest. For a reviewed commit, the guard against dependencies
+  escaping the snapshot now checks every member cargo reports (from
+  `cargo metadata --no-deps --frozen`) and the path dependencies they lead to,
+  instead of manifests up to three levels deep, and refuses the run when the
+  members cannot be established.
 
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links

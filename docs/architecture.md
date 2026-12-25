@@ -1488,16 +1488,21 @@ ordinary target-less local review is about the working tree as it stands, where
 a path dependency on a sibling checkout is an ordinary setup and no claim is
 made about a commit's contents.
 
-`cargo check` at a workspace root builds its members, and a member declares its
-own dependencies, so every manifest within three levels of the cargo root is
-read the same way — a bounded directory walk that never enters a symlinked
-directory (the snapshot links `node_modules` in) and skips `target/` and
-`.git/`. A member manifest that is itself a link out of the snapshot is refused
-with them. What the walk still does not cover is a member outside that subtree,
-a `[patch]` in `.cargo/config.toml`, and anything a build script does: it
-refuses what it can prove escapes rather than pretending to be complete, because
-resolving the true graph means `cargo metadata`, a network-capable second
-resolve for each of six gates.
+`cargo check --workspace` builds every member, a member declares its own
+dependencies, and a path dependency is compiled too and declares its own. So
+when the cargo root's manifest declares a `[workspace]`, the members are taken
+from the same `cargo metadata --format-version 1 --no-deps --frozen` call the
+test scope makes — globs, `exclude` and automatic path members exactly as cargo
+reads them, never a fixed-depth walk — and each member's manifest is read the
+same way; every manifest a local path dependency, `[patch]` or `[replace]`
+leads to is followed transitively. A manifest that is itself a link out of the
+snapshot is refused with them. When the members cannot be established (cargo
+cannot read the workspace, or times out), the run is refused rather than
+passed. `--no-deps` is not the full resolve: it reads no registry, needs no
+`Cargo.lock` and writes none, so an offline machine or a lockfile-less
+workspace plans exactly as before. What the guard still does not cover is a
+`[patch]` in `.cargo/config.toml` and anything a build script does: it refuses
+what it can prove escapes rather than pretending to be complete.
 
 Whether cargo applies at all is decided by the **reviewed** commit. The run
 profile now comes from that tree before check selection. Cargo eligibility also
@@ -2443,7 +2448,11 @@ pub fn register_active_child(pid: u32) -> Option<ChildRegistration>;
   leaked helper closing the pipe a few seconds after the tool still yields a
   complete result; the run's cancel (Ctrl-C or its deadline) ends the wait at
   once, returns the run's typed cancellation and marks the check as cut
-  short. A pipe still open after that is held
+  short. What the command printed until then rides beneath that cancellation
+  (`proc::CapturedAtCancel`, reachable by downcast; the error a caller reads is
+  unchanged) and becomes the interrupted check's partial log. Cleanup stops
+  only the pipe readers still running, never awaiting one whose result the
+  drain already took. A pipe still open after that is held
   by a process that escaped the tree (it left the process group and its parent
   exited, e.g. a detached `git maintenance run --auto`). The command then ends
   as `proc::OutputNotDrained`: an error carrying the real exit status and the
@@ -2940,13 +2949,20 @@ the dispatcher does not drop the checks still outstanding; it gives them up to
 and their admissions refused — keeps the genuine results, and leaves the rest
 on the board as interrupted or not started. A check that fails with another
 error while settling stays interrupted, and the first such error is kept typed
-in `ChecksInterrupted::settle_error`. If it is a caller drift — or the run's
-caller guard reports one when the evidence is parked — the finished results
+in `ChecksInterrupted::settle_error`. An error that arrives in the same poll as
+the cancel, in either dispatcher, or from the pre-sync caller checks of a run
+already cancelled, is treated the same way instead of failing the stage. If it
+is a caller drift — or a fresh observation of the caller, bounded to 10 s, finds
+one when a deadline's evidence is parked (Ctrl-C keeps no evidence and does not
+wait for it), or does not finish in time — the finished
+results
 were reached against a checkout that changed, so the evidence follows the
 caller-drift policy of an artifact-stage pack: `INCOMPLETE.json` says
 `reason: "caller drift"` with the `caller_drift` text and
 `partial_output_dir`, lists those checks under `checks_untrusted`
-(`reported_status`, `<id>.untrusted.log`, no `result.json`) with an empty
+(`reported_status`, `<id>.untrusted.log` — which, like a trusted log, keeps the
+captured output of a check that timed out or left its output open — no
+`result.json`) with an empty
 `checks_finished`, records no `artifacts_root`, and the terminal says the
 results are not trusted. Any other settle error keeps the finished results. The same `stopped` flag keeps a
 cut-short result out of the check cache, or the re-run the expired deadline
@@ -2979,7 +2995,13 @@ directories that are real directories, absent from the index, and carry an
 `INCOMPLETE.json` whose `artifacts_root` names that very directory, applies the
 same `RetentionPolicy` to that population on its own, and stages the result
 through the same reversible prune transaction. Prune identity accepts that
-marker where a pack has no `RUN.json`. Only a directory prview owns under the
+marker where a pack has no `RUN.json`. The checks-evidence writer writes its
+marker first, so a directory it could not finish is still typed, but without
+`artifacts_root`; it replaces the marker in one rename with the
+retention-named one only after every log is written. A publication running
+meanwhile therefore cannot move the marker away from logs still being written,
+and a writer abandoned at its time limit leaves a directory retention never
+takes. Only a directory prview owns under the
 runs root records `artifacts_root`: one it allocated, or the one MCP reserved
 for the run and passed as `--output-dir` (`ClaimedOutputDir::McpReservation`,
 known only by consuming that reservation). This holds for checks-stage
@@ -5309,7 +5331,8 @@ impl Cache {
 
 // Key generation
 pub fn rust_hash(root: &Path) -> String {
-    // Cargo.toml/Cargo.lock hash + Rust source hash, 16-byte digest segments
+    // every Cargo.toml under root + Cargo.lock hash, Rust source hash,
+    // 16-byte digest segments
 }
 ```
 
@@ -5317,6 +5340,10 @@ Cargo file fingerprints frame each relative filename and content length before
 hashing its bytes. Moving bytes between manifests or renaming a Rust source
 file therefore invalidates the cache even when concatenated contents match.
 The versioned framing also separates these keys from older unframed entries.
+Every `Cargo.toml` under the cargo root counts, because a `--workspace` build
+reads each member's manifest; a workspace listing a member outside the root (an
+absolute path or one that climbs out), which the fingerprint cannot see, gets
+no ambient key at all, so its results are never replayed.
 This bounded fix does not claim a complete fingerprint of compiler/tool versions,
 Cargo configuration, environment, external path dependencies, or advisory database
 updates within the existing daily audit window.
