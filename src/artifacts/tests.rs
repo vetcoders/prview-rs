@@ -674,6 +674,16 @@ fn index_commit_failure_is_fatal_and_does_not_publish_a_completed_run() {
     );
 }
 
+/// A reservation nonce made at run time, the way MCP makes its own: unique to
+/// this process and moment, never a constant in the source.
+fn runtime_nonce(label: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("{label}:{}:{now}", std::process::id())
+}
+
 /// The early refusal applies the claim's rule without claiming anything: a new
 /// path passes and is not created, a filled directory fails with the claim's
 /// own message, and an MCP reservation passes without being consumed.
@@ -698,15 +708,16 @@ fn an_explicit_output_dir_is_validated_without_being_claimed() {
 
     let reserved = tmp.path().join("reserved");
     fs::create_dir(&reserved).unwrap();
-    reserve_mcp_output_dir(&reserved, "nonce").unwrap();
+    let nonce = runtime_nonce("reserved");
+    reserve_mcp_output_dir(&reserved, &nonce).unwrap();
     fs::write(reserved.join("run.log"), "launcher output").unwrap();
-    validate_explicit_output_dir_with_reservation(&reserved, Some("nonce"))
+    validate_explicit_output_dir_with_reservation(&reserved, Some(&nonce))
         .expect("MCP's reserved directory stays usable");
     assert!(
         reserved.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
         "validation does not consume the reservation"
     );
-    claim_explicit_output_dir_with_reservation(&reserved, Some("nonce"))
+    claim_explicit_output_dir_with_reservation(&reserved, Some(&nonce))
         .expect("the claim still succeeds afterwards");
 }
 
@@ -715,12 +726,13 @@ fn mcp_output_reservation_is_strict_and_single_use() {
     let tmp = tempfile::tempdir().expect("output root");
     let pack = tmp.path().join("pack");
     fs::create_dir(&pack).expect("exclusive MCP allocation");
-    reserve_mcp_output_dir(&pack, "correct-nonce").expect("reservation");
+    let nonce = runtime_nonce("pack");
+    reserve_mcp_output_dir(&pack, &nonce).expect("reservation");
     fs::write(pack.join("run.log"), "launcher output").expect("allowed log");
     fs::write(pack.join("run.stderr.log"), "").expect("allowed stderr");
 
     assert_eq!(
-        claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
+        claim_explicit_output_dir_with_reservation(&pack, Some(&nonce))
             .expect("matching reservation claims the fresh directory"),
         ClaimedOutputDir::McpReservation,
         "a consumed MCP reservation is prview's own directory"
@@ -735,13 +747,13 @@ fn mcp_output_reservation_is_strict_and_single_use() {
         !pack.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
         "the one-shot reservation is consumed"
     );
-    claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
+    claim_explicit_output_dir_with_reservation(&pack, Some(&nonce))
         .expect_err("the same reserved path cannot be claimed twice");
 
     let wrong_nonce = tmp.path().join("wrong-nonce");
     fs::create_dir(&wrong_nonce).unwrap();
-    reserve_mcp_output_dir(&wrong_nonce, "real").unwrap();
-    claim_explicit_output_dir_with_reservation(&wrong_nonce, Some("forged"))
+    reserve_mcp_output_dir(&wrong_nonce, &runtime_nonce("real")).unwrap();
+    claim_explicit_output_dir_with_reservation(&wrong_nonce, Some(&runtime_nonce("forged")))
         .expect_err("a wrong nonce cannot adopt the directory");
     assert!(
         wrong_nonce.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
@@ -750,14 +762,14 @@ fn mcp_output_reservation_is_strict_and_single_use() {
 
     let contaminated = tmp.path().join("contaminated");
     fs::create_dir(&contaminated).unwrap();
-    reserve_mcp_output_dir(&contaminated, "nonce").unwrap();
+    reserve_mcp_output_dir(&contaminated, &nonce).unwrap();
     fs::write(contaminated.join("stale-artifact.json"), "{}").unwrap();
-    claim_explicit_output_dir_with_reservation(&contaminated, Some("nonce"))
+    claim_explicit_output_dir_with_reservation(&contaminated, Some(&nonce))
         .expect_err("unexpected content prevents stale-pack adoption");
 
     let missing = tmp.path().join("missing");
     fs::create_dir(&missing).unwrap();
-    claim_explicit_output_dir_with_reservation(&missing, Some("nonce"))
+    claim_explicit_output_dir_with_reservation(&missing, Some(&nonce))
         .expect_err("a nonce without its create-new sentinel proves nothing");
 }
 
