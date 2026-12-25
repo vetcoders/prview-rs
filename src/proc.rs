@@ -3398,7 +3398,7 @@ mod tests {
 
         #[test]
         fn deadline_kills_an_already_frozen_group() {
-            let root = Group::root();
+            let mut root = Group::root();
             // Script the parent edge so we can wait on both real group leaders.
             let mut child = Group::spawn();
             let mut calls = 0;
