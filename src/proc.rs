@@ -46,18 +46,19 @@ thread_local! {
 }
 
 /// Test-only replacement for [`OUTPUT_DRAIN_GRACE`] on the current thread, so
-/// tests exercise the grace without waiting the real 30 s.
-#[cfg(test)]
+/// tests exercise the grace without waiting the real 30 s. Only the unix tests
+/// can hold a pipe open past the root's exit, so only they set it.
+#[cfg(all(test, unix))]
 pub(crate) struct OutputDrainGraceOverride(Option<Duration>);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for OutputDrainGraceOverride {
     fn drop(&mut self) {
         TEST_OUTPUT_DRAIN_GRACE.with(|grace| grace.set(self.0));
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn override_output_drain_grace(grace: Duration) -> OutputDrainGraceOverride {
     OutputDrainGraceOverride(TEST_OUTPUT_DRAIN_GRACE.with(|slot| slot.replace(Some(grace))))
 }
