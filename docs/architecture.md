@@ -1825,7 +1825,11 @@ the original claimed handles are boundedly hashed and sealed, then closed before
 collection or unlink. ZIP and streamed valid JSON use the same completion seam.
 On Windows, claimed handles deny delete-sharing until closed; the held v2
 publication lock is read and written through its original mutex-protected handle,
-including guard observations, without reopening the locked region. MCP nonce/sentinel validation seeds only the reservation’s
+including guard observations, without reopening the locked region. Once the
+run releases that lock, a lock file outside the checkout is no longer held to
+the run's last token: every prview run writes its own there, so another run
+taking the lock (between two attempts of this one, or after its publication)
+is not caller drift. MCP nonce/sentinel validation seeds only the reservation’s
 exact control/log leaves before the first observation, preserving its existing
 one-shot handoff and rejecting tracked collisions or foreign reservation files.
 
@@ -2452,7 +2456,12 @@ pub fn register_active_child(pid: u32) -> Option<ChildRegistration>;
   (`proc::CapturedAtCancel`, reachable by downcast; the error a caller reads is
   unchanged) and becomes the interrupted check's partial log. Cleanup stops
   only the pipe readers still running, never awaiting one whose result the
-  drain already took. A pipe still open after that is held
+  drain already took. A command the cancel killed whose own cleanup cannot yet
+  prove its tree gone (the kill still landing, or the process table unreadable
+  in time) likewise ends in the cancellation with its captured bytes, in a
+  scope the cancel stopped; anywhere else that failure stands. A group left
+  with only zombies, which macOS refuses to signal, is settled by the same
+  census as an exited child's group. A pipe still open after that is held
   by a process that escaped the tree (it left the process group and its parent
   exited, e.g. a detached `git maintenance run --auto`). The command then ends
   as `proc::OutputNotDrained`: an error carrying the real exit status and the

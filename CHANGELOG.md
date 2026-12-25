@@ -80,12 +80,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still never finished or cached. The TUI uses the same classification and no
   longer shows a killed check as completed.
 
+- **Another prview run taking the index lock is no longer caller drift.**
+  Every run writes its token into `index.jsonl.lock.v2` in the prview home
+  while it holds the lock. A run that released the lock and needed it again
+  (a publication retried behind another run) or looked at it later compared
+  it with its own last token, and failed with "shared output preimage
+  changed" when another run had taken the lock meanwhile. Changes to the
+  reviewed checkout are still caller drift.
+
 - **A command the cancel killed is no longer reported as uncontained on
   macOS.** macOS refuses every signal to a process group left with only
   zombies, so the cleanup after a cancelled tool, or after an orphan that had
   just exited, failed with "failed to terminate descendants". A group with no
   live member is now settled as terminated; a live member or an unreadable
-  process table still fails closed.
+  process table still fails closed. A command the cancel killed whose tree is
+  not yet provably gone (the kill still landing) ends in the run's
+  cancellation, with what it printed kept for its partial log.
 
 - **mypy's configuration files are read with the bounded reader.** A FIFO
   named like a requirements file hung the check after its command had
