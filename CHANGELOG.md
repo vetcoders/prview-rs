@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The performance report now shows the file, new line number and source excerpt
+  for each clone or collect near a loop. It counts test and production files separately.
+
 - **Dashboard HTML sanitizer picks up the fix for RUSTSEC-2026-0716.** `ammonia`
   moves from 4.1.9 to 4.1.11, which fixes incorrect namespace handling on the
   `set` tag that could allow XSS via `javascript:` `href` URLs. The requirement

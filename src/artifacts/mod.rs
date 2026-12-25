@@ -1358,7 +1358,8 @@ fn generate_guarded(
     range_notices.push(prev_coverage.description(&regression_report.tests));
     if !range_notices.is_empty() {
         let path = out_dir.join("PR_REVIEW.md");
-        let narrative = fs::read_to_string(&path)?;
+        let mut narrative = fs::read_to_string(&path)?;
+        pr_review::append_loop_hits(&mut narrative, &regression_report.perf)?;
         let notice = format!("# PR Review\n\n{}\n", range_notices.join("\n\n"));
         fs::write(path, narrative.replacen("# PR Review\n", &notice, 1))?;
     }

@@ -999,6 +999,76 @@ pub(crate) fn append_api_evidence(dir: &Path, evidence: &BreakingEvidence) -> Re
     Ok(())
 }
 
+pub(super) fn append_loop_hits(
+    md: &mut String,
+    perf: &crate::regression::perf::PerfRegression,
+) -> std::fmt::Result {
+    use std::fmt::Write;
+    if perf.clone_collect_hits.is_empty() {
+        return Ok(());
+    }
+    writeln!(md, "\n## Clone or collect near a loop\n")?;
+    writeln!(
+        md,
+        "Files with production hits: {}. Files with test hits: {}.\n",
+        perf.production_files_with_clone_collect, perf.test_files_with_clone_collect
+    )?;
+    for hit in &perf.clone_collect_hits {
+        let context = if hit.test_context {
+            "test"
+        } else {
+            "production"
+        };
+        // Indented code keeps source backticks and markup literal.
+        writeln!(
+            md,
+            "    [{context}] {}:{}  {}",
+            hit.file, hit.new_line, hit.snippet
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_evidence_matches_json_and_ignores_iterator_chains() {
+    let patch = r#"diff --git a/src/lib.rs b/src/lib.rs
+@@ -3,2 +20,4 @@
+ unchanged
+-old
++for x in xs {
++    use_it(x.clone(), x.iter().collect());
++}
+@@ -90 +101 @@
++let values = xs.map(|x| x.clone()).collect();
+diff --git a/tests/check.rs b/tests/check.rs
+@@ -0,0 +1 @@
++for x in xs { check(x.clone()); }
+"#;
+    let perf = crate::regression::perf::analyze(&crate::regression::RegressionContext {
+        patch_text: Some(patch.into()),
+        ..Default::default()
+    });
+    let json = serde_json::to_value(&perf).unwrap();
+    let hits = json["clone_collect_hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(json["production_files_with_clone_collect"], 1);
+    assert_eq!(json["test_files_with_clone_collect"], 1);
+    assert_eq!(json["clone_collect_in_loop_count"], 1);
+    assert_eq!(json["skipped_test_hits_count"], 1);
+    assert_eq!(hits[0]["new_line"], 22);
+    assert_eq!(hits[1]["new_line"], 22);
+    assert_eq!(hits[2]["new_line"], 1);
+    assert_eq!(hits[2]["test_context"], true);
+    let mut md = String::new();
+    append_loop_hits(&mut md, &perf).unwrap();
+    assert_eq!(md.matches("[production] src/lib.rs:22").count(), 2);
+    assert!(md.contains("[test] tests/check.rs:1"));
+    for hit in hits {
+        assert!(md.contains(hit["snippet"].as_str().unwrap()));
+    }
+    assert!(!md.contains("xs.map"));
+}
+
 #[cfg(test)]
 mod api_evidence_tests {
     use super::*;

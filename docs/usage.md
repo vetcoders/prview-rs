@@ -1677,3 +1677,15 @@ for the supported settings and details.
 
 This separation is not a host filesystem sandbox: trusted custom transport
 helpers, project tests and plugins can perform arbitrary external writes.
+
+### Loop performance evidence
+
+`PR_REVIEW.md` and `report.json` (`regression.perf.clone_collect_hits`) show
+each added clone or collect near a loop with its file, one-based target line
+(`new_line`), snippet and test context. Proximity is a heuristic, not proof of
+loop membership. The distinct file counts `production_files_with_clone_collect`
+and `test_files_with_clone_collect` can both include a file with inline tests.
+Only production hits affect scoring. For compatibility,
+`clone_collect_in_loop_count` still counts production hunks and
+`skipped_test_hits_count` counts excluded test paths plus inline-test-only
+suspect files across patterns. It never counts skipped test executions.
