@@ -1484,8 +1484,11 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
         let mut push = |path: String| files.push(DeclaredModule { path, cfg_test });
         if let Some(path) = RUST_PATH_ATTR.captures(attributes) {
             let relative = &path[1];
-            if !relative.starts_with('/') && !relative.contains('\\') {
-                push(normalize_relative_path(&join(relative)));
+            if !relative.starts_with('/')
+                && !relative.contains('\\')
+                && let Some(path) = normalize_relative_path(&join(relative))
+            {
+                push(path);
             }
             continue;
         }
@@ -1508,19 +1511,21 @@ struct DeclaredModule {
     cfg_test: bool,
 }
 
-/// `a/b/../c.rs` → `a/c.rs`; `.` segments are dropped.
-fn normalize_relative_path(path: &str) -> String {
+/// `a/b/../c.rs` → `a/c.rs`; `.` segments are dropped. `None` for a path
+/// that climbs above the repository root (`src/../../x.rs`): it names no file
+/// of this repository.
+fn normalize_relative_path(path: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                parts.pop()?;
             }
             other => parts.push(other),
         }
     }
-    parts.join("/")
+    Some(parts.join("/"))
 }
 
 /// A changed test file that `source` declares as one of its own test modules.
@@ -3442,6 +3447,30 @@ mod tests {
         assert_eq!(
             declared("src/lexer.rs", real),
             vec!["src/edge_cases_tests.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_declared_path_above_the_repository_root_names_no_file() {
+        let declared = |source: &str, content: &str| -> Vec<String> {
+            rust_declared_module_files(source, content)
+                .into_iter()
+                .map(|module| module.path)
+                .collect()
+        };
+        assert_eq!(
+            declared(
+                "src/lexer.rs",
+                "#[cfg(test)]\n#[path = \"../../outside_tests.rs\"]\nmod t;\n"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            declared(
+                "src/lexer.rs",
+                "#[cfg(test)]\n#[path = \"../shared_tests.rs\"]\nmod t;\n"
+            ),
+            vec!["shared_tests.rs".to_string()]
         );
     }
 
