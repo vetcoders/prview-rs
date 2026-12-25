@@ -805,8 +805,17 @@ impl TestConfigBuilder {
 /// Priority: `PRVIEW_HOME` env > `~/.prview`
 pub fn prview_home() -> PathBuf {
     #[cfg(test)]
-    if let Some(path) = TEST_PRVIEW_HOME.with(|slot| slot.borrow().clone()) {
-        return path;
+    {
+        if let Some(path) = TEST_PRVIEW_HOME.with(|slot| slot.borrow().clone()) {
+            return path;
+        }
+        // A unit test never reaches the operator's own home: unless the test
+        // names one, every test in the process shares one scratch home, so
+        // neither a real prview run nor another test process can change the
+        // shared index or lock a test is using, and a test never changes theirs.
+        if std::env::var_os("PRVIEW_HOME").is_none() {
+            return test_process_prview_home();
+        }
     }
     std::env::var("PRVIEW_HOME")
         .map(PathBuf::from)
@@ -815,6 +824,21 @@ pub fn prview_home() -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join(".prview")
         })
+}
+
+/// The scratch prview home of this test process, created on first use and
+/// left in the temp directory for inspection after a failure.
+#[cfg(test)]
+fn test_process_prview_home() -> PathBuf {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        tempfile::Builder::new()
+            .prefix("prview-test-home-")
+            .tempdir()
+            .expect("scratch prview home for tests")
+            .keep()
+    })
+    .clone()
 }
 
 #[cfg(test)]
@@ -2399,6 +2423,27 @@ mod tests {
     /// `cargo test` at its fixed 900 s cap. A budget the operator bought must
     /// govern the per-command caps too — and only a LONGER one, so neither the
     /// defaults nor a tighter deadline loosen anything.
+    /// Without an override, a unit test's prview home is a scratch directory
+    /// of its own process, never the operator's `~/.prview`.
+    #[test]
+    fn tests_never_use_the_operator_prview_home() {
+        if std::env::var_os("PRVIEW_HOME").is_some() {
+            return;
+        }
+        let home = prview_home();
+        assert_eq!(home, test_process_prview_home());
+        assert!(
+            home.starts_with(
+                std::env::temp_dir()
+                    .canonicalize()
+                    .unwrap_or(std::env::temp_dir())
+            ) || home.starts_with(std::env::temp_dir())
+        );
+        if let Some(operator) = dirs::home_dir() {
+            assert_ne!(home, operator.join(".prview"));
+        }
+    }
+
     #[test]
     fn an_explicit_longer_budget_governs_per_command_caps() {
         let caps = |args: &[&str]| resolve_command_caps(&Cli::parse_from(args));
