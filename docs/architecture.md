@@ -4687,7 +4687,13 @@ test only names or checks (`assert … in listed`, `.exists()`, `[ -x … ]`) is
 an interpreter, the first argument of a runner call or test helper (including
 `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and the other
 `subprocess.<call>(…)` forms, read since v14) — so
-`subprocess.run(["git", "add", path])` does not run the script; a variable
+`subprocess.run(["git", "add", path])` does not run the script. Since v15 the
+command text written before the path inside that argument counts too: only
+nothing or a known interpreter with flags (`"bash " + str(HOOK)`,
+`f"bash {ROOT}/x.sh"`) runs it, while `"shellcheck " + str(HOOK)` and
+`f"shellcheck {ROOT}/x.sh"` (also under `os.system`) hand it to another
+program as data, and a keyword argument other than `args=` (`cwd=`, …) is
+never the command; a variable
 counts only in the function that assigns it, or anywhere for a module- or
 class-level constant. Runners imported from `subprocess`/`os`/`runpy`,
 annotated assignments and the shell prefixes `run` (bats), `env`, `timeout`,

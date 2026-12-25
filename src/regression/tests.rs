@@ -107,9 +107,14 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// by one shared check, mocks compared by resolved file, registry ranges
 /// linked inside a shared npm/Yarn workspace, partly unreadable workspace
 /// globs as unknown membership, `importActual` specifiers classified as
-/// external before alias fallback). Neither side's value describes the
-/// combination, so `subprocess-call-v14` and `ts-import-v9` runs are no longer
-/// comparable.
+/// external before alias fallback). It also reads the command text before a
+/// script path inside one runner argument: `"bash " + str(HOOK)` or
+/// `f"bash {ROOT}/x.sh"` (nothing, or only a known interpreter with flags)
+/// still runs the script, `"shellcheck " + str(HOOK)` or
+/// `f"shellcheck {ROOT}/x.sh"` hands it to another program as data (`Low`),
+/// and a keyword argument other than `args=` (`cwd=`, …) is never the
+/// command. Neither side's value describes the combination, so
+/// `subprocess-call-v14` and `ts-import-v9` runs are no longer comparable.
 pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/js-hop-v15";
 
 // ---------------------------------------------------------------------------

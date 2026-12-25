@@ -196,6 +196,11 @@ enum Token {
     /// A single-line string literal's text; `None` for an f-string whose
     /// literal part cannot be isolated.
     Str(Option<String>),
+    /// The literal text of an f-string before the placeholder its path tail
+    /// follows (`f"shellcheck {ROOT}/x.sh"` → `shellcheck `), emitted just
+    /// before that string's [`Token::Str`] so a command-text check can see
+    /// what program the path is handed to.
+    FHead(String),
     Ident(String),
     Punct(char),
     Newline,
@@ -305,6 +310,12 @@ fn python_tokens_with_lines(source: &str) -> (Vec<Token>, Vec<usize>) {
             if !closed {
                 continue;
             }
+            if prefix.contains('f')
+                && let Some(head) = f_string_head(&text)
+            {
+                tokens.push(Token::FHead(head));
+                lines.push(line);
+            }
             tokens.push(Token::Str(if prefix.contains('f') {
                 f_string_literal_tail(&text)
             } else {
@@ -342,6 +353,14 @@ fn f_string_literal_tail(text: &str) -> Option<String> {
     }
     let tail = &text[text.rfind('}')? + 1..];
     tail.strip_prefix('/').map(str::to_string)
+}
+
+/// The literal text before the placeholder an f-string's path tail follows,
+/// when there is any: `f"shellcheck {ROOT}/x.sh"` → `shellcheck `.
+fn f_string_head(text: &str) -> Option<String> {
+    let open = text.rfind('{')?;
+    let head = &text[..open];
+    (!head.trim().is_empty() && f_string_literal_tail(text).is_some()).then(|| head.to_string())
 }
 
 /// Functions defined in the test file whose body starts a process or loads a
@@ -482,6 +501,63 @@ const PYTHON_INTERPRETER_WORDS: &[&str] = &["bash", "sh", "zsh", "python", "pyth
 /// Calls that only convert a path; the argument stays where the call stands.
 const PATH_WRAPPERS: &[&str] = &["str", "Path", "PurePath", "fspath", "abspath", "realpath"];
 
+/// Whether the command text written before the path inside one argument
+/// (`"bash " + str(HOOK)`, `f"bash {ROOT}/x.sh"`) still leaves the path as the
+/// script that runs: nothing, or only a known interpreter with its flags.
+/// `"shellcheck " + str(HOOK)` hands the script to another program as data.
+fn command_text_runs_the_path(tokens: &[Token], arg_start: usize, k: usize) -> bool {
+    let mut text = String::new();
+    for token in &tokens[arg_start..k] {
+        match token {
+            Token::Str(Some(literal)) | Token::FHead(literal) => {
+                text.push_str(literal);
+                text.push(' ');
+            }
+            // A placeholder or call result of unknown text before the path.
+            Token::Str(None) => return false,
+            _ => {}
+        }
+    }
+    text.split_whitespace()
+        .filter(|word| !word.starts_with('-'))
+        .all(|word| {
+            let program = word.rsplit('/').next().unwrap_or(word);
+            SHELL_INTERPRETERS.contains(&program) || program == "env"
+        })
+}
+
+/// Index of the first token of the argument containing `k` inside the
+/// bracket opened at `open`: after the last top-level comma before `k`.
+fn argument_start(tokens: &[Token], open: usize, k: usize) -> usize {
+    let mut depth = 0usize;
+    let mut start = open + 1;
+    for (idx, token) in tokens.iter().enumerate().take(k).skip(open + 1) {
+        match token {
+            Token::Punct('(' | '[' | '{') => depth += 1,
+            Token::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+            Token::Punct(',') if depth == 0 => start = idx + 1,
+            _ => {}
+        }
+    }
+    start
+}
+
+/// The keyword of a `name=value` argument starting at `start`, if it is one.
+fn keyword_of(tokens: &[Token], start: usize) -> Option<&str> {
+    match (
+        tokens.get(start),
+        tokens.get(start + 1),
+        tokens.get(start + 2),
+    ) {
+        (Some(Token::Ident(name)), Some(Token::Punct('=')), next)
+            if next != Some(&Token::Punct('=')) =>
+        {
+            Some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Whether the token at `k` is what a runner call executes: the first item of
 /// an argv list, the script after an interpreter in that list, the first
 /// argument of a runner call, or any argument of a by-path module loader.
@@ -524,12 +600,19 @@ fn in_command_position(
                 k = open - 1;
             }
             ('(', Some(name)) if PATH_LOADERS.contains(&name) => return true,
-            ('(', Some(name)) if is_runner(name) => return commas == 0,
-            // `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)`.
-            ('(', Some(_)) if is_subprocess_running_call(tokens, open) => return commas == 0,
+            ('(', Some(name)) if is_runner(name) || is_subprocess_running_call(tokens, open) => {
+                // `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)`,
+                // `args=HOOK`; a keyword such as `cwd=` is never the command.
+                let start = argument_start(tokens, open, k);
+                let positional_first = match keyword_of(tokens, start) {
+                    Some(keyword) => keyword == "args",
+                    None => commas == 0,
+                };
+                return positional_first && command_text_runs_the_path(tokens, start, k);
+            }
             ('[', _) => {
                 if commas == 0 {
-                    return true;
+                    return command_text_runs_the_path(tokens, open + 1, k);
                 }
                 if commas != 1 {
                     return false;
@@ -1057,6 +1140,66 @@ mod tests {
             ),
             Some(CoverageMatchTier::Low)
         );
+    }
+
+    #[test]
+    fn a_script_handed_to_another_program_as_data_is_not_run() {
+        let hook = "import subprocess, os\nHOOK = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_hook():\n    ";
+        for (call, tier) in [
+            (
+                "subprocess.run(\"shellcheck \" + str(HOOK), shell=True)",
+                CoverageMatchTier::Low,
+            ),
+            (
+                "os.system(\"shellcheck \" + str(HOOK))",
+                CoverageMatchTier::Low,
+            ),
+            (
+                "subprocess.run(\"bash \" + str(HOOK), shell=True)",
+                CoverageMatchTier::Medium,
+            ),
+            (
+                "subprocess.run(\"bash -eu \" + str(HOOK), shell=True)",
+                CoverageMatchTier::Medium,
+            ),
+            ("subprocess.run(args=HOOK)", CoverageMatchTier::Medium),
+        ] {
+            let test = format!("{hook}{call}\n");
+            assert_eq!(
+                pair("hooks/notify.sh", "tests/test_hooks.py", &test),
+                Some(tier),
+                "{call}"
+            );
+        }
+        for (call, tier) in [
+            (
+                "subprocess.run(f\"shellcheck {ROOT}/scripts/deploy.sh\", shell=True)",
+                CoverageMatchTier::Low,
+            ),
+            (
+                "os.system(f\"shellcheck {ROOT}/scripts/deploy.sh\")",
+                CoverageMatchTier::Low,
+            ),
+            (
+                "subprocess.run(f\"bash {ROOT}/scripts/deploy.sh\", shell=True)",
+                CoverageMatchTier::Medium,
+            ),
+            (
+                "subprocess.run(f\"{ROOT}/scripts/deploy.sh\", shell=True)",
+                CoverageMatchTier::Medium,
+            ),
+            (
+                "subprocess.run(cwd=\"scripts/deploy.sh\", args=[\"true\"])",
+                CoverageMatchTier::Low,
+            ),
+        ] {
+            let test = format!("import subprocess, os\n{call}\n");
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", &test),
+                Some(tier),
+                "{call}"
+            );
+        }
     }
 
     #[test]

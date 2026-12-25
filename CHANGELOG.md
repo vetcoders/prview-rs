@@ -28,7 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the final JS/TS pairing rules described under `ts-import-v9` each
   changed the metric on its own line of work; their combination is a
   definition neither value described, so it gets a new fingerprint and runs
-  recorded under either are not compared with it.
+  recorded under either are not compared with it. The same definition no
+  longer counts a script handed to another program as data as run:
+  `subprocess.run("shellcheck " + str(HOOK), shell=True)`,
+  `subprocess.run(f"shellcheck {ROOT}/scripts/deploy.sh", shell=True)` and the
+  same under `os.system` are `Low`; text before the path makes it `Medium`
+  only when it is empty or a known interpreter with flags (`"bash " +
+  str(HOOK)`, `f"bash {ROOT}/x.sh"`). A keyword argument other than `args=`,
+  such as `cwd=`, is never the command.
 
 - **A process that escapes a command can no longer hang prview.** prview read
   a command's output until every holder of its pipes closed them. A process
