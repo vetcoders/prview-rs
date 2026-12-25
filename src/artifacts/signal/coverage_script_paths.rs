@@ -18,11 +18,11 @@
 //!   loader call executes — `subprocess`, `os.system`, `exec*`,
 //!   `spec_from_file_location`, `run_path`, … — or a helper defined in the
 //!   same test file that does. In a shell test the path is the command word,
-//!   or the script handed to an interpreter (`bash`, `python3`, `source`, …).
-//!   The path must also have a directory component of its own (`ROOT /
-//!   "hooks" / "notify.sh"`, `"$ROOT/hooks/notify.sh"`), except a bare file
-//!   name loaded as a module by path (`base / "event-router.py"` as the path
-//!   argument of `spec_from_file_location`).
+//!   or the script handed to an interpreter (`bash`, `python3`, `source`, …),
+//!   outside a heredoc body. The path must also have a directory component of
+//!   its own (`ROOT / "hooks" / "notify.sh"`, `"$ROOT/hooks/notify.sh"`),
+//!   except a bare file name loaded as a module by path (`base /
+//!   "event-router.py"` as the path argument of `spec_from_file_location`).
 //! - Any other path that resolves to the script is `Low`.
 //!
 //! One rule (`reach`) decides what a Python runner executes, for a literal
@@ -39,7 +39,8 @@
 //! read, in a nested function the enclosing function's, and for a function
 //! reading a module-level name the module's last binding. A reassignment, a
 //! parameter, a loop variable or a local of the same name stops the earlier
-//! value. Not followed, so those pairs stay `Low`: a pytest fixture or
+//! value. A shell variable likewise runs only through the assignment its read
+//! sees. Not followed, so those pairs stay `Low`: a pytest fixture or
 //! parametrize argument that carries the path, and a variable passed through
 //! more than one helper parameter.
 //!
@@ -1161,11 +1162,34 @@ fn statement_end(tokens: &[Token], index: usize) -> usize {
 // ── Shell ────────────────────────────────────────────────────────────
 
 fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
-    // (literal, run, assigned variable)
-    let mut found: Vec<(PathLiteral, Option<String>)> = Vec::new();
-    // Variables used where a script is run: `"$X" args`, `bash "$X"`.
-    let mut run_variables: Vec<String> = Vec::new();
+    // Each literal, with the assignment that bound it to a variable.
+    let mut found: Vec<(PathLiteral, Option<usize>)> = Vec::new();
+    // Every assignment in order, by variable; the latest one is what a later
+    // read sees.
+    let mut assigned: Vec<String> = Vec::new();
+    let mut latest: HashMap<String, usize> = HashMap::new();
+    // Reads in run position (`"$X" args`, `bash "$X"`) and the assignment
+    // each one sees, `None` before any.
+    let mut run_reads: Vec<(String, Option<usize>)> = Vec::new();
+    // Heredocs opened and not yet closed, in order: (delimiter, `<<-`).
+    let mut heredocs: std::collections::VecDeque<(String, bool)> = Default::default();
     for line in source.lines() {
+        // A heredoc body is input to a command, not a command: what it spells
+        // is data, so nothing in it runs.
+        let data = if let Some((delimiter, strip_tabs)) = heredocs.front() {
+            let body_line = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if body_line == delimiter {
+                heredocs.pop_front();
+                continue;
+            }
+            true
+        } else {
+            false
+        };
         let mut rest = line.trim_start();
         if rest.starts_with('#') {
             continue;
@@ -1194,9 +1218,16 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
             if word.starts_with('-') {
                 continue;
             }
-            let assignment = (!command_seen).then(|| shell_assignment(&word)).flatten();
-            let (value, assigned) = match &assignment {
-                Some((name, value)) => (value.as_str(), Some(name.clone())),
+            let assignment = (!data && !command_seen)
+                .then(|| shell_assignment(&word))
+                .flatten();
+            let (value, binding) = match &assignment {
+                Some((name, value)) => {
+                    let id = assigned.len();
+                    assigned.push(name.clone());
+                    latest.insert(name.clone(), id);
+                    (value.as_str(), Some(id))
+                }
                 None => (word.as_str(), None),
             };
             // `timeout 10 bash x.sh`: the duration is not the command.
@@ -1207,9 +1238,10 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                 }
             }
             let prefix = !command_seen && assignment.is_none() && SHELL_PREFIXES.contains(&value);
-            let run_position = assignment.is_none() && !prefix && (!command_seen || interpreter);
+            let run_position =
+                !data && assignment.is_none() && !prefix && (!command_seen || interpreter);
             if run_position && let Some(name) = shell_variable_use(value) {
-                run_variables.push(name.to_string());
+                run_reads.push((name.to_string(), latest.get(name).copied()));
             }
             if prefix {
                 skip_duration = value == "timeout";
@@ -1235,20 +1267,99 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                         loaded: false,
                         run: run_position,
                     },
-                    assigned,
+                    binding,
                 ));
             }
         }
+        if !data {
+            heredocs.extend(heredoc_delimiters(line));
+        }
     }
+    // A read seen before any assignment (a function defined above the
+    // variable) sees the variable's only assignment, if it has just one;
+    // with several, which one it sees is unknown.
+    let sees = |name: &str, seen: Option<usize>, id: usize| match seen {
+        Some(seen) => seen == id,
+        None => assigned.iter().filter(|bound| *bound == name).count() == 1,
+    };
     found
         .into_iter()
-        .map(|(mut literal, assigned)| {
-            if assigned.is_some_and(|name| run_variables.contains(&name)) {
+        .map(|(mut literal, binding)| {
+            if let Some(id) = binding
+                && run_reads
+                    .iter()
+                    .any(|(name, seen)| *name == assigned[id] && sees(name, *seen, id))
+            {
                 literal.run = true;
             }
             literal
         })
         .collect()
+}
+
+/// The heredocs a shell line opens, in order: each delimiter word (quotes
+/// removed) and whether it is `<<-` (leading tabs stripped from the body).
+/// `<<<` is a here-string, and `<<` inside `(( … ))` is a shift.
+fn heredoc_delimiters(line: &str) -> Vec<(String, bool)> {
+    let bytes = line.as_bytes();
+    let mut delimiters = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut arithmetic = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            in_single = b != b'\'';
+            i += 1;
+            continue;
+        }
+        if in_double {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_double = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => i += 1,
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+            b'(' if bytes.get(i + 1) == Some(&b'(') => {
+                arithmetic += 1;
+                i += 1;
+            }
+            b')' if bytes.get(i + 1) == Some(&b')') && arithmetic > 0 => {
+                arithmetic -= 1;
+                i += 1;
+            }
+            b'<' if arithmetic == 0
+                && bytes.get(i + 1) == Some(&b'<')
+                && bytes.get(i + 2) != Some(&b'<')
+                && (i == 0 || bytes[i - 1] != b'<') =>
+            {
+                let after = &line[i + 2..];
+                let (strip_tabs, after) = match after.strip_prefix('-') {
+                    Some(after) => (true, after),
+                    None => (false, after),
+                };
+                if let Some((word, remainder)) =
+                    super::coverage::parse_shell_word(after.trim_start_matches([' ', '\t']))
+                {
+                    delimiters.push((word, strip_tabs));
+                    i = line.len() - remainder.len();
+                    continue;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    delimiters
 }
 
 /// `NAME=value` → (`NAME`, `value`).
@@ -1859,6 +1970,75 @@ mod tests {
         ] {
             assert_eq!(
                 pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_heredoc_body_is_data_not_a_command() {
+        for (test, tier) in [
+            (
+                "@test \"writes a script\" {\n  cat > \"$BATS_TMPDIR/x\" <<'EOF'\nbash scripts/deploy.sh\nEOF\n}\n",
+                CoverageMatchTier::Low,
+            ),
+            (
+                "f() {\n\tcat <<-EOF\n\tbash scripts/deploy.sh\n\tEOF\n}\nf\n",
+                CoverageMatchTier::Low,
+            ),
+            // Two heredocs on one line: both bodies are data.
+            (
+                "cat <<A; cat <<'B'\nfirst\nA\nbash scripts/deploy.sh\nB\n",
+                CoverageMatchTier::Low,
+            ),
+            // Opened inside a command substitution.
+            (
+                "OUT=$(cat <<EOF\nbash scripts/deploy.sh\nEOF\n)\n",
+                CoverageMatchTier::Low,
+            ),
+            // After the delimiter, lines are commands again.
+            (
+                "cat <<EOF\nnotes\nEOF\nbash scripts/deploy.sh\n",
+                CoverageMatchTier::Medium,
+            ),
+            // A shift and a here-string open no heredoc.
+            (
+                "N=$((1 << 2))\nbash scripts/deploy.sh\n",
+                CoverageMatchTier::Medium,
+            ),
+            (
+                "grep x <<< \"$IN\"\nbash scripts/deploy.sh\n",
+                CoverageMatchTier::Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/deploy.bats", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_variable_runs_only_with_the_assignment_it_sees() {
+        for (test, tier) in [
+            (
+                "DEPLOY=\"$ROOT/scripts/deploy.sh\"\nDEPLOY=\"$ROOT/fixtures/other.sh\"\nbash \"$DEPLOY\"\n",
+                CoverageMatchTier::Low,
+            ),
+            (
+                "DEPLOY=\"$ROOT/scripts/deploy.sh\"\nbash \"$DEPLOY\"\nDEPLOY=\"$ROOT/fixtures/other.sh\"\n",
+                CoverageMatchTier::Medium,
+            ),
+            // A function defined above its only assignment.
+            (
+                "go() {\n  bash \"$DEPLOY\"\n}\nDEPLOY=\"$ROOT/scripts/deploy.sh\"\ngo\n",
+                CoverageMatchTier::Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/deploy-test.sh", test),
                 Some(tier),
                 "{test}"
             );
