@@ -632,3 +632,63 @@ fn unknown_generator_sha_has_a_reason_and_a_known_one_does_not() {
         }
     }
 }
+
+#[test]
+fn portable_review_html_carries_the_full_review() {
+    let fixture = Fixture::new(&[]);
+    fixture.commit(
+        "fixture subject portable",
+        &[("zsrc/hot.rs", loop_clones("planted", 3))],
+    );
+    let pack = fixture.review("portable", &["topic", "main", "--local-only"]);
+    let html = pack.text("review.html");
+
+    let (before, after) = html
+        .split_once("<summary>Full Review</summary>")
+        .expect("review.html has a Full Review section");
+    assert!(before.contains("<summary>Review Summary</summary>"));
+    assert!(
+        before.trim_end().ends_with("<details>"),
+        "the section starts collapsed"
+    );
+    let (full_review, _) = after
+        .split_once("<summary>Merge Gate</summary>")
+        .expect("the other sections follow");
+    for planted in ["fixture subject portable", "planted_000", "planted_002"] {
+        assert!(
+            pack.text("PR_REVIEW.md").contains(planted),
+            "fixture lost {planted}"
+        );
+        assert!(
+            full_review.contains(planted),
+            "Full Review lost {planted}:\n{full_review}"
+        );
+    }
+    assert!(!pack.text("REVIEW_SUMMARY.md").contains("planted_000"));
+}
+
+#[test]
+fn summary_and_review_count_the_same_commits_with_several_bases() {
+    // `topic` is two commits ahead of `main` and three ahead of `older`.
+    let fixture = Fixture::new(&[("base.txt", lines("base", 3))]);
+    fixture.git(&["branch", "older", "main~1"]);
+    fixture.commit("first", &[("one.txt", lines("one", 1))]);
+    fixture.commit("second", &[("two.txt", lines("two", 1))]);
+    let pack = fixture.review("bases", &["topic", "main", "older", "--local-only"]);
+
+    let bases = pack.json("00_summary/RUN.json").to_string();
+    assert!(bases.contains("older"), "both bases are analysed: {bases}");
+    let review = pack.text("PR_REVIEW.md");
+    let row = review
+        .lines()
+        .find(|line| line.starts_with("| Commits |"))
+        .expect("PR_REVIEW.md counts commits");
+    assert!(has_number(row, 2), "{row}");
+    let section = review_section(&pack.text("REVIEW_SUMMARY.md"));
+    let line = section
+        .lines()
+        .find(|line| line.starts_with("Commits:"))
+        .expect("the summary counts commits");
+    assert!(has_number(line, 2), "{line}");
+    assert!(!has_number(line, 5), "commits summed over bases: {line}");
+}
