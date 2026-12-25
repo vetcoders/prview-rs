@@ -1794,7 +1794,7 @@ mod tests {
         ));
         crate::tui::run_analysis(config, tx, governor)
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("analysis failed: {error:#}"));
         let mut pack = None;
         let mut saw_profile = false;
         while let Ok(event) = rx.try_recv() {
@@ -1835,7 +1835,7 @@ mod tests {
             ));
             crate::tui::run_analysis_with_explicit_bases(config.clone(), tx, governor, explicit)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| panic!("analysis failed: {error:#}"));
             let read = |name: &str| -> serde_json::Value {
                 serde_json::from_slice(
                     &std::fs::read(config.output_dir.as_ref().unwrap().join(name)).unwrap(),
@@ -1857,7 +1857,10 @@ mod tests {
         for index in 0..2 {
             // Each immutable pack needs its own explicit output directory.
             app.config.output_dir = Some(out.path().join(format!("quick-watch-{index}")));
-            let report = app.run_quick().await.unwrap();
+            let report = app
+                .run_quick()
+                .await
+                .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
             let gate: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(report.artifacts_dir.join("00_summary/MERGE_GATE.json")).unwrap(),
             )
@@ -1888,7 +1891,10 @@ mod tests {
         config.run_lint = false;
         config.run_tests = false;
         let app = crate::App::from_config(config).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_slice(
             &std::fs::read(report.artifacts_dir.join("00_summary/MERGE_GATE.json")).unwrap(),
         )
@@ -1938,7 +1944,10 @@ mod tests {
             "pub fn keep() {}\n// watched edit\n",
         )
         .unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
 
         let provenance: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/PROVENANCE.json"))
@@ -1998,7 +2007,10 @@ mod tests {
         assert_eq!(supplied.requested_profile, None);
 
         let app = crate::App::from_config(supplied.clone()).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -2010,7 +2022,10 @@ mod tests {
         automatic.requested_profile = Some(crate::cli::Profile::Auto);
         automatic.output_dir = Some(out.path().join("auto-pack"));
         let app = crate::App::from_config(automatic).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -2026,7 +2041,10 @@ mod tests {
         overridden_cli.profile_at_cli_detection = Some(crate::config::test_generic_profile());
         overridden_cli.output_dir = Some(out.path().join("overridden-cli-pack"));
         let app = crate::App::from_config(overridden_cli).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
