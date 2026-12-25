@@ -565,13 +565,19 @@ fn checks_interrupted_from_board(
     .into_error()
 }
 
-/// What a check the cancel cut short had printed, for its partial log.
+/// What a check the cancel cut short had printed, for its partial log: the
+/// output its command captured before the cancel ended it, kept on the ledger
+/// outside the result, or else whatever text the check itself returned.
 fn keep_cut_short_output(
     partials: &mut std::collections::BTreeMap<String, String>,
     name: String,
     result: &CheckResult,
+    ledger: Option<&TaskLedger>,
 ) {
-    if let Some(rendered) = render_partial_text(&result.output, "the run was stopped") {
+    let rendered = ledger
+        .and_then(|ledger| ledger.partial_output(&name))
+        .or_else(|| render_partial_text(&result.output, "the run was stopped"));
+    if let Some(rendered) = rendered {
         partials.insert(name, rendered);
     }
 }
@@ -603,6 +609,7 @@ async fn settle_cancelled_checks<S>(
     board: &std::sync::Mutex<RunBoard>,
     results: &mut Vec<CheckResult>,
     partials: &mut std::collections::BTreeMap<String, String>,
+    ledger: Option<&TaskLedger>,
     mut on_finished: impl FnMut(&CheckResult),
 ) -> Option<anyhow::Error>
 where
@@ -621,7 +628,7 @@ where
             }
             // Cut short: stays on the board, and keeps what it printed.
             Ok(Some(Ok((queued_name, result, true)))) => {
-                keep_cut_short_output(partials, queued_name, &result);
+                keep_cut_short_output(partials, queued_name, &result, ledger);
             }
             Ok(Some(Err(error))) if crate::governor::is_cancellation(&error) => {}
             // A check that failed while settling did not finish: it stays on
@@ -1281,13 +1288,13 @@ async fn run_all_checks_inner(
                         Ok((queued_name, result, false)) => (queued_name, result),
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            keep_cut_short_output(&mut partials, queued_name, &result);
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
+                            keep_cut_short_output(&mut partials, queued_name, &result, Some(ledger));
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials, settle_error));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials, settle_error));
                         }
                         Err(error) => return Err(error),
@@ -1332,7 +1339,7 @@ async fn run_all_checks_inner(
                 // dropped — an aborted process leaves both on disk.
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
+                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                     return Err(interrupted_stage(results, skipped, partials, settle_error));
                 }
 
@@ -1817,13 +1824,13 @@ where
                         Ok((queued_name, result, false)) => (queued_name, result),
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            keep_cut_short_output(&mut partials, queued_name, &result);
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
+                            keep_cut_short_output(&mut partials, queued_name, &result, Some(ledger));
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                         }
                         Err(error) => return Err(error),
@@ -1835,7 +1842,7 @@ where
 
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
+                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                     return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                 }
             }
@@ -2274,6 +2281,16 @@ async fn execute_live_check_inner(
                     cached: false,
                     provenance,
                 };
+            }
+            // The run's cancel ended a command after it had printed: what it
+            // printed goes to the ledger for the partial log of this
+            // interrupted check, never into its result.
+            if let Some(stopped) = e.downcast_ref::<crate::proc::CapturedAtCancel>()
+                && let Some(rendered) =
+                    render_captured_before_stop(&stopped.captured, "the run was stopped")
+                && let Some(ledger) = ledger
+            {
+                ledger.record_partial_output(&name, rendered);
             }
             let msg = e.to_string();
             // A missing/unlaunchable tool is a setup gap, not a quality failure,
@@ -7540,6 +7557,10 @@ fi
         NextCommandRefused,
         /// The tool reports progress, then the deadline kills it.
         PrintsThenKilled,
+        /// The tool reports progress and exits, but a process that escaped
+        /// its tree keeps its output open, so the deadline ends the wait for
+        /// that output.
+        PrintsThenOutputHeld,
     }
 
     struct ScriptedCheck(CancelScript, std::path::PathBuf);
@@ -7594,6 +7615,49 @@ fi
                         run_command_with_timeout("sh", &["-c", script], &self.1, 60).await?;
                     killer.await.expect("killer task");
                     output
+                }
+                CancelScript::PrintsThenOutputHeld => {
+                    // The tool prints and exits; the process it left behind
+                    // holds its output open. The deadline fires only once the
+                    // holder is known, so the cancel ends the wait for output.
+                    let script = "echo 'test api::slow has been running for over 60 seconds' >&2; \
+                         perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
+                         open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; close $f; \
+                         kill(\"STOP\", $$); sleep 60' \"$1\"; \
+                         while [ ! -s \"$1\" ]; do sleep 0.01; done; exit 0";
+                    let marks = tempfile::tempdir().expect("tempdir");
+                    let holder = marks.path().join("holder.pid");
+                    let governor = crate::governor::current_child_governor()
+                        .expect("checks run inside the governor's child scope");
+                    let seen = holder.clone();
+                    let killer = tokio::spawn(async move {
+                        while std::fs::metadata(&seen).map_or(true, |meta| meta.len() == 0) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        governor.cancel_with(crate::governor::CancelReason::Deadline {
+                            budget: Duration::from_secs(1),
+                        });
+                    });
+                    let args = [
+                        "-c",
+                        script,
+                        "sh",
+                        holder.to_str().expect("utf-8 temp path"),
+                    ];
+                    let output = run_command_with_timeout("sh", &args, &self.1, 60).await;
+                    #[cfg(unix)]
+                    if let Some(pid) = std::fs::read_to_string(&holder)
+                        .ok()
+                        .and_then(|pid| pid.trim().parse::<i32>().ok())
+                    {
+                        // SAFETY: the pid was published by the holder this
+                        // script spawned; nothing else would stop it.
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                    killer.await.expect("killer task");
+                    output?
                 }
                 CancelScript::NextCommandRefused => {
                     run_command_with_timeout("true", &[], &self.1, 30).await?;
@@ -7691,6 +7755,24 @@ fi
             "{partial}"
         );
         assert_eq!(tests_still_running(partial, 3), ["api::slow"]);
+        assert!(!cached);
+    }
+
+    /// The deadline ends the wait for a tool's output that an escaped process
+    /// holds open: what the tool printed until then still reaches its partial
+    /// log, instead of only the words of the cancellation.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_whose_output_wait_was_cancelled_keeps_what_it_printed() {
+        let (evidence, cached) = run_scripted(CancelScript::PrintsThenOutputHeld).await;
+        assert!(evidence.finished.is_empty(), "{:?}", evidence.finished);
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        let partial = &evidence.partial_outputs["Scripted"];
+        assert!(
+            partial.contains("captured before the run was stopped (partial output, not a result)"),
+            "{partial}"
+        );
+        assert_eq!(tests_still_running(partial, 3), ["api::slow"], "{partial}");
         assert!(!cached);
     }
 
@@ -8622,9 +8704,10 @@ fi
         ]);
         let mut results = Vec::new();
         let mut partials = std::collections::BTreeMap::new();
-        let error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, |_| {})
-            .await
-            .expect("the error is handed back, typed");
+        let error =
+            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, None, |_| {})
+                .await
+                .expect("the error is handed back, typed");
         assert_eq!(error.to_string(), "mypy cache unreadable");
         let kept: Vec<_> = results.iter().map(|result| result.name.as_str()).collect();
         assert_eq!(kept, ["Ruff", "Pytest"]);
@@ -8678,7 +8761,8 @@ fi
         let mut results = Vec::new();
         let mut partials = std::collections::BTreeMap::new();
         let error =
-            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, |_| {}).await;
+            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, None, |_| {})
+                .await;
         let stage = checks_interrupted_from_board(
             &lock_board(&board),
             results,

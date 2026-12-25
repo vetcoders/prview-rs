@@ -755,6 +755,18 @@ impl ResourceGovernor {
         }
     }
 
+    /// [`Self::cancellation_error`] with `source` beneath it: the same typed
+    /// cancellation on top, so every reader of the cancel and of the deadline
+    /// sees what it always saw, and `source` reachable by downcast for the one
+    /// consumer that wants it.
+    #[must_use]
+    pub fn cancellation_error_over(&self, source: anyhow::Error) -> anyhow::Error {
+        match self.cancel_reason() {
+            Some(CancelReason::Deadline { budget }) => source.context(DeadlineExceeded { budget }),
+            _ => source.context(Cancelled),
+        }
+    }
+
     /// Record which stage of the run is in flight, so an interrupt can say
     /// where it landed.
     pub fn enter_stage(&self, stage: RunStage) {

@@ -107,6 +107,33 @@ impl std::fmt::Display for OutputNotDrained {
 
 impl std::error::Error for OutputNotDrained {}
 
+/// What a command had printed when the run's cancel (Ctrl-C or its deadline)
+/// ended the wait for its output.
+///
+/// Never the error a caller sees first: it rides beneath the run's typed
+/// cancellation (see [`crate::governor::ResourceGovernor::cancellation_error_over`]),
+/// so the run still ends as cancelled. Like [`CapturedBeforeStop`] after a
+/// timeout, the bytes exist only to be shown as partial output, never parsed
+/// into a result.
+#[derive(Debug)]
+pub struct CapturedAtCancel {
+    pub label: String,
+    pub captured: CapturedBeforeStop,
+}
+
+impl std::fmt::Display for CapturedAtCancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} was stopped by the run's cancel after printing {} bytes",
+            self.label,
+            self.captured.stdout.len() + self.captured.stderr.len()
+        )
+    }
+}
+
+impl std::error::Error for CapturedAtCancel {}
+
 #[cfg(unix)]
 const EXTERNAL_CHILD_GROUP_TOKEN_ENV: &str = "PRVIEW_INTERNAL_CHILD_GROUP_TOKEN";
 #[cfg(unix)]
@@ -3048,10 +3075,16 @@ async fn run_capture_with_timeout_after_spawn(
                 crate::governor::mark_current_child_scope_stopped();
                 stop_reader(&mut stdout_task, stdout_ended).await;
                 stop_reader(&mut stderr_task, stderr_ended).await;
-                return Err(scoped_governor.as_ref().map_or_else(
-                    || crate::governor::Cancelled.into(),
-                    |governor| governor.cancellation_error(),
-                ));
+                // What it printed until then stays with the cancellation, for
+                // its partial log.
+                let captured = anyhow::Error::new(CapturedAtCancel {
+                    label: label.to_string(),
+                    captured: captured_before_stop(),
+                });
+                return Err(match scoped_governor.as_ref() {
+                    Some(governor) => governor.cancellation_error_over(captured),
+                    None => captured.context(crate::governor::Cancelled),
+                });
             };
             match drained {
                 Ok(()) => Ok(std::process::Output {
@@ -4214,9 +4247,18 @@ mod tests {
             "{error:#}"
         );
         assert!(
+            error.to_string().starts_with("run deadline of 2h exceeded"),
+            "the run's own deadline stays the error a caller reads: {error}"
+        );
+        assert!(
             stopped,
             "the cancel cut the check short: never a finished one"
         );
+        let kept = error
+            .downcast_ref::<CapturedAtCancel>()
+            .expect("what the command printed rides with the cancellation");
+        assert_eq!(kept.captured.stdout, b"root-said");
+        assert_eq!(kept.captured.stderr, b"root-err");
     }
 
     /// An escaped holder that closed stdout and keeps only stderr open: the
