@@ -2200,6 +2200,38 @@ async fn execute_live_check_inner(
                     provenance,
                 };
             }
+            // The tool exited, but a process outside its tree kept its output
+            // open: the exit status is real, the output possibly truncated.
+            // Never parsed, never cached — an error with the exit code, and
+            // what was captured in the log, labelled as partial.
+            if let Some(not_drained) = e.downcast_ref::<crate::proc::OutputNotDrained>() {
+                let output = output_not_drained_output(not_drained);
+                if let Some(rendered) =
+                    render_captured_before_stop(&not_drained.captured, "the output was abandoned")
+                    && let Some(ledger) = ledger
+                {
+                    ledger.record_partial_output(&name, rendered);
+                }
+                let mut provenance = errored_check_provenance(
+                    &name,
+                    config,
+                    cache_key,
+                    &output,
+                    started_at,
+                    Some(&not_drained.label),
+                );
+                if let Some(provenance) = provenance.as_mut() {
+                    provenance.exit_code = not_drained.status.code();
+                }
+                return CheckResult {
+                    name,
+                    status: CheckStatus::Error,
+                    duration: start.elapsed(),
+                    output,
+                    cached: false,
+                    provenance,
+                };
+            }
             let msg = e.to_string();
             // A missing/unlaunchable tool is a setup gap, not a quality failure,
             // so downgrade to Skipped to avoid poisoning the gate. EXCEPTION:
@@ -2975,6 +3007,25 @@ pub fn timed_out_limit_secs(result: &CheckResult) -> Option<u64> {
     secs.parse().ok()
 }
 
+/// The words a check's output starts with when its tool exited but its output
+/// stayed open (see [`crate::proc::OutputNotDrained`]).
+const OUTPUT_NOT_DRAINED_MARKER: &str = "exited but its output stayed open";
+
+/// The output recorded for a check whose tool exited with its output still
+/// held open by an escaped process.
+fn output_not_drained_output(not_drained: &crate::proc::OutputNotDrained) -> String {
+    format!(
+        "{OUTPUT_NOT_DRAINED_MARKER} ({}; held by a process outside its tree), {NO_RESULT}: `{}`",
+        not_drained.status, not_drained.label
+    )
+}
+
+/// Whether `result` is a check whose tool exited with its output still held
+/// open, so its log carries the partial output like a timeout's.
+pub fn output_not_drained(result: &CheckResult) -> bool {
+    result.status == CheckStatus::Error && result.output.starts_with(OUTPUT_NOT_DRAINED_MARKER)
+}
+
 /// Helper to run a command with timeout
 pub async fn run_command(cmd: &str, args: &[&str], cwd: &Path) -> Result<Output> {
     run_command_with_timeout(cmd, args, cwd, CHECK_TIMEOUT_SECS).await
@@ -3046,6 +3097,7 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         )
         .collect::<Vec<_>>()
         .join(" ");
+    let not_drained_label = command_line.clone();
     crate::proc::run_capture_with_timeout_keeping_partial(
         command,
         Duration::from_secs(timeout_secs),
@@ -3060,6 +3112,16 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         },
     )
     .await
+    .map_err(
+        |error| match error.downcast::<crate::proc::OutputNotDrained>() {
+            // Name the full command line, as a timeout does.
+            Ok(mut not_drained) => {
+                not_drained.label = not_drained_label;
+                anyhow::Error::new(not_drained)
+            }
+            Err(error) => error,
+        },
+    )
 }
 
 /// One JS tool run, carrying the binary that was actually spawned.
@@ -8460,6 +8522,83 @@ fi
             cache.get("Ruff", "ruff-key").is_none(),
             "a run with no result is never cached"
         );
+    }
+
+    /// A tool that exited while a process it started escaped its tree and kept
+    /// the output open: the check is an error with the real exit code and the
+    /// full command, the captured output goes to the partial log only, and
+    /// nothing is cached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_whose_output_stayed_open_keeps_its_exit_code_and_no_result() {
+        use async_trait::async_trait;
+
+        struct HeldOpenCheck(std::path::PathBuf);
+
+        #[async_trait]
+        impl Check for HeldOpenCheck {
+            fn name(&self) -> &str {
+                "Ruff"
+            }
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, _config: &Config) -> Result<CheckResult> {
+                let pidfile = self.0.join("holder.pid");
+                let script = format!(
+                    "printf 'All checks passed!'; perl -e 'use POSIX qw(setsid); exit 0 if fork; \
+                     setsid(); open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; \
+                     close $f; sleep 60' '{0}'; while [ ! -s '{0}' ]; do sleep 0.01; done",
+                    pidfile.display()
+                );
+                let result = run_command_with_timeout(
+                    "sh",
+                    &["-c", &script],
+                    &self.0,
+                    crate::config::UNBOUNDED_COMMAND_CAP_SECS,
+                )
+                .await;
+                if let Some(pid) = crate::proc::read_published_unix_pid(&pidfile) {
+                    // SAFETY: the holder this test's command published.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+                result?;
+                unreachable!("possibly truncated output is never a result")
+            }
+            fn cache_key(&self, _config: &Config) -> Option<String> {
+                Some("ruff-key".to_string())
+            }
+        }
+
+        let (repo, _head) = repo_with_one_commit();
+        let mut config = rust_config(true, true, true);
+        config.repo_root = repo.path().to_path_buf();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+        let holder_dir = tempfile::tempdir().expect("holder dir");
+        let ledger = crate::ledger::TaskLedger::default();
+
+        let started = std::time::Instant::now();
+        let result = execute_live_check(
+            Box::new(HeldOpenCheck(holder_dir.path().to_path_buf())),
+            &config,
+            &cache,
+            Some(&ledger),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(20), "no cap wait");
+        assert_eq!(result.status, CheckStatus::Error);
+        assert!(output_not_drained(&result), "{}", result.output);
+        assert_eq!(timed_out_limit_secs(&result), None, "not a timeout");
+        assert!(result.output.contains("no result: `sh -c "));
+        let prov = result.provenance.expect("substrate kept");
+        assert_eq!(prov.exit_code, Some(0), "the tool's real exit code");
+        let partial = ledger.partial_output("Ruff").expect("partial output kept");
+        assert!(partial.contains("All checks passed!"), "{partial}");
+        assert!(partial.contains("partial output, not a result"));
+        assert!(cache.get("Ruff", "ruff-key").is_none(), "never cached");
     }
 
     #[tokio::test]

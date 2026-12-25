@@ -13,6 +13,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A process that escapes a command can no longer hang prview.** prview read
+  a command's output until every holder of its pipes closed them. A process
+  that left the command's process group after its parent exited — git's
+  detached `git maintenance run --auto` after a commit or fetch was seen
+  stopped while still holding stdout and stderr — kept the synchronous runner
+  (used for prview's own git calls) waiting forever, and kept a check waiting
+  until its whole cap (unbounded with `--no-deadline`), then reported a tool
+  that had finished as timed out. After the command and the tree prview owns
+  have exited, output is now drained for at most 2 seconds. Output still held
+  open after that may be incomplete, so it is never used as a result: the
+  command fails with its exit status, and a check becomes an `Error` (`exited
+  but its output stayed open …, no result`) with its exit code and the
+  captured text in its log, labelled as partial, never cached. prview's own git
+  commands also no longer start that maintenance: each one runs with
+  `maintenance.auto=false` and `gc.auto=0` for that invocation only; the
+  repository's configuration is not changed.
+
 - **A check is interrupted only when the cancel cut it short.** A check counted
   as interrupted whenever the run was cancelled by the time its result was
   collected, so a tool that had genuinely exited FAILED just before the

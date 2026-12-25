@@ -2433,12 +2433,28 @@ pub fn register_active_child(pid: u32) -> Option<ChildRegistration>;
   process-group identity; Windows check and context runners attach the child to
   a Job Object before it starts. A success-shaped wrapper therefore cannot
   orphan background work by making its root PID unavailable to `taskkill`.
-- **The command deadline includes output drain.** Async children are reaped,
-  residual Unix process-group or Windows Job Object members are terminated, and
-  the registry guard is dropped before buffered stdout/stderr are drained. Reader tasks share the
-  command's original deadline and are aborted *and awaited* on every terminal
-  error, so a background descendant holding a pipe cannot turn a bounded check
-  into an unbounded join.
+- **Output drain after a root exits is bounded by a short grace.** Async and
+  synchronous children are reaped, residual Unix process-group or Windows Job
+  Object members are terminated, and the registry guard is dropped before
+  buffered stdout/stderr are drained. What the owned tree wrote is then read
+  within `OUTPUT_DRAIN_GRACE` (2 s, or the command's remaining limit when
+  shorter, never under 250 ms) — not within the rest of the command's limit,
+  which `--no-deadline` makes unbounded. A pipe still open after that is held
+  by a process that escaped the tree (it left the process group and its parent
+  exited, e.g. a detached `git maintenance run --auto`). The command then ends
+  as `proc::OutputNotDrained`: an error carrying the real exit status and the
+  captured bytes, never an `Output`, because a possibly truncated diff, patch,
+  archive or test summary must not be parsed as complete. A check reports it
+  as an `Error` (`exited but its output stayed open (…), no result: `…``) with
+  its exit code, its partial output in the log only, and no cache entry. The
+  synchronous readers poll their pipes with a stop flag and the stdin writer
+  writes through a non-blocking descriptor, so no thread stays pinned; the
+  timeout and cancel paths use the same bounded collection. Every git prview
+  starts through `git::cmd::git_cmd` (including the isolated fetch transport)
+  carries `maintenance.auto=false` and `gc.auto=0` for that invocation through
+  `GIT_CONFIG_COUNT`, after any entries the caller's environment declares, so
+  prview's own git never starts that maintenance and the repository's config
+  is never changed.
 
 The budget remains `tokio::sync::Semaphore::acquire_many_owned` and the signal
 remains `tokio::sync::watch`. Durable Windows ownership promotes `process-wrap`,
@@ -2958,9 +2974,11 @@ used to read each pipe with `read_to_end` into a task-local buffer and abort the
 readers on a timeout, so libtest's "has been running for over 60 seconds" line
 died with them. The readers now append each chunk to a shared buffer;
 `run_capture_with_timeout_keeping_partial` hands what was read so far to its
-`on_timeout` (`CapturedBeforeStop`) on the command timeout and on the drain
-timeout. Termination, registration order and the single wait-and-drain deadline
-are unchanged, and the successful `Output` is the same bytes. Checks keep it in
+`on_timeout` (`CapturedBeforeStop`) on the command timeout; a root that exited
+with its output still held open returns `OutputNotDrained` with the same
+captured bytes instead (see the drain grace above). Termination and
+registration order are unchanged, and the successful `Output` is the same
+bytes. Checks keep it in
 `CommandTimedOut::captured`; `execute_live_check` renders it
 (`render_captured_before_stop`: tail-bounded, UTF-8 safe, labelled partial) onto
 the ledger, and only the log writer reads it back, appending it after the
