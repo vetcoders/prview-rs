@@ -2,9 +2,12 @@
 
 use super::api_delta::{ApiArtifactView, ApiDeltaConfidence, ApiDeltaKind};
 use super::common::{
-    JsTsExport, LegacyPatchHeader, LegacyPatchSides, is_js_ts_export_line, is_public_api_candidate,
-    js_ts_added_simple_optional_trailing_parameter, js_ts_export, js_ts_export_is_nested,
+    JsTsExport, LegacyPatchHeader, LegacyPatchSides, is_public_api_candidate, js_ts_export,
     js_ts_patch_sections,
+};
+use super::ts_api::{
+    JsTsCollectedExport, JsTsPatchData, PropsTypeContext, extract_js_ts_patch_data,
+    js_ts_export_change_is_compatible, js_ts_export_contracts_equivalent,
 };
 use crate::owned_output::fs;
 use anyhow::Result;
@@ -56,8 +59,20 @@ pub enum BreakingKind {
 pub fn analyze_all_breaking_changes(patch_texts: &[String]) -> Vec<BreakingFinding> {
     let mut all = Vec::new();
     let mut added_symbols: Vec<(String, String, String)> = Vec::new(); // (file, type, name)
-    for patch in patch_texts {
-        all.append(&mut analyze_patch_for_breaking_changes(patch));
+    let ts_data_per_patch: Vec<JsTsPatchData> = patch_texts
+        .iter()
+        .map(|patch| extract_js_ts_patch_data(patch, should_scan_for_breaking_changes))
+        .collect();
+    let mut shared_props_ctx = PropsTypeContext::default();
+    for ts_data in &ts_data_per_patch {
+        shared_props_ctx.merge(ts_data.props_context.clone());
+    }
+    for (patch, ts_data) in patch_texts.iter().zip(ts_data_per_patch.iter()) {
+        all.append(&mut analyze_patch_for_breaking_changes_with_ts(
+            patch,
+            ts_data,
+            &shared_props_ctx,
+        ));
         added_symbols.extend(collect_added_public_symbols(patch));
     }
     reclassify_relocated_symbols(&mut all, &added_symbols);
@@ -643,7 +658,17 @@ pub(super) fn compute_breaking_risk(path: &str) -> BreakingRisk {
 }
 
 /// Analyze a unified diff patch for breaking changes.
+#[cfg(test)]
 fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
+    let ts_data = extract_js_ts_patch_data(patch, should_scan_for_breaking_changes);
+    analyze_patch_for_breaking_changes_with_ts(patch, &ts_data, &ts_data.props_context)
+}
+
+fn analyze_patch_for_breaking_changes_with_ts(
+    patch: &str,
+    ts_data: &JsTsPatchData,
+    props_ctx: &PropsTypeContext,
+) -> Vec<BreakingFinding> {
     let mut findings = Vec::new();
     // Removed lines belong to the section's old path and added lines to its new
     // one, so a rename section's two sides are two files. A copy section's
@@ -657,10 +682,6 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
     // signature change detection.
     let mut removed_syms: Vec<SymbolDecl> = Vec::new();
     let mut added_syms: Vec<SymbolDecl> = Vec::new();
-
-    // JS/TS `export` lines per side, as (file, trimmed line, nested).
-    let mut removed_exports: Vec<(String, String, bool)> = Vec::new();
-    let mut added_exports: Vec<(String, String, bool)> = Vec::new();
 
     // A public declaration may span several diff lines — `pub fn name(` with the
     // parameters below it (BUG-4 / TOOLING-15), but equally `pub struct Name<`
@@ -731,7 +752,6 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
             // A `-` line is absent from the after text, so it neither extends
             // nor ends whatever the added side has open: the two accumulators
             // reconstruct two independent texts out of one interleaved hunk.
-            let trimmed = content.trim();
 
             // Record EVERY public symbol kind for remove+re-add pairing, not
             // only `pub fn` — a non-fn declaration re-emitted unchanged by the
@@ -750,15 +770,6 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
             );
             before_cfg.feed(content);
 
-            // JS/TS exports, paired with the added side once the patch is read.
-            if is_js_ts_export_line(&sides.old, trimmed) {
-                removed_exports.push((
-                    sides.old.clone(),
-                    trimmed.to_string(),
-                    js_ts_export_is_nested(content),
-                ));
-            }
-
             before_scope.feed(content);
             continue;
         }
@@ -768,7 +779,6 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
             if !scan_new {
                 continue;
             }
-            let trimmed = content.trim();
 
             accumulate_decl(
                 &mut pending_added,
@@ -785,14 +795,6 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
             after_cfg.feed(content);
 
             after_scope.feed(content);
-
-            if is_js_ts_export_line(&sides.new, trimmed) {
-                added_exports.push((
-                    sides.new.clone(),
-                    trimmed.to_string(),
-                    js_ts_export_is_nested(content),
-                ));
-            }
             continue;
         }
 
@@ -891,7 +893,12 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
         }
     }
 
-    pair_js_ts_exports(&removed_exports, &added_exports, &mut findings);
+    pair_js_ts_exports(
+        &ts_data.removed_exports,
+        &ts_data.added_exports,
+        props_ctx,
+        &mut findings,
+    );
 
     findings.extend(super::env_requirements::analyze_env_requirements_in_patch(
         patch,
@@ -919,14 +926,15 @@ fn analyze_patch_for_breaking_changes(patch: &str) -> Vec<BreakingFinding> {
 /// inside a block whose name the line does not show
 /// ([`js_ts_export_is_nested`]).
 fn pair_js_ts_exports(
-    removed: &[(String, String, bool)],
-    added: &[(String, String, bool)],
+    removed: &[JsTsCollectedExport],
+    added: &[JsTsCollectedExport],
+    props_ctx: &PropsTypeContext,
     findings: &mut Vec<BreakingFinding>,
 ) {
-    let identity = |(file, line, nested): &(String, String, bool)| {
-        js_ts_export(file, line)
-            .filter(|_| !nested)
-            .map(|export| (file.clone(), export))
+    let identity = |item: &JsTsCollectedExport| {
+        js_ts_export(&item.file, &item.raw_source)
+            .filter(|_| !item.nested)
+            .map(|export| (item.file.clone(), export))
     };
     let removed_ids: Vec<_> = removed.iter().map(identity).collect();
     let added_ids: Vec<_> = added.iter().map(identity).collect();
@@ -953,13 +961,22 @@ fn pair_js_ts_exports(
             else {
                 continue;
             };
+            let multi_decl = has_multiple_declarations(r_file, r_export);
             let Some(a_index) = added_ids.iter().enumerate().position(|(a_index, a_id)| {
                 !added_used[a_index]
                     && a_id.as_ref().is_some_and(|(a_file, a_export)| {
                         a_file == r_file
                             && a_export.name == r_export.name
                             && a_export.type_only == r_export.type_only
-                            && (!require_equal_contract || a_export.contract == r_export.contract)
+                            && (!require_equal_contract
+                                || a_export.contract == r_export.contract
+                                || (!multi_decl
+                                    && js_ts_export_contracts_equivalent(
+                                        r_file,
+                                        &removed[r_index].raw_source,
+                                        &added[a_index].raw_source,
+                                        props_ctx,
+                                    )))
                     })
             }) else {
                 continue;
@@ -967,17 +984,19 @@ fn pair_js_ts_exports(
             removed_paired[r_index] = true;
             added_used[a_index] = true;
             if !require_equal_contract
-                && (has_multiple_declarations(r_file, r_export)
-                    || !js_ts_added_simple_optional_trailing_parameter(
-                        &removed[r_index].1,
-                        &added[a_index].1,
+                && (multi_decl
+                    || !js_ts_export_change_is_compatible(
+                        r_file,
+                        &removed[r_index].raw_source,
+                        &added[a_index].raw_source,
+                        props_ctx,
                     ))
             {
                 findings.push(BreakingFinding {
                     file: r_file.clone(),
                     kind: BreakingKind::ChangedSignature {
-                        before: removed[r_index].1.clone(),
-                        after: added[a_index].1.clone(),
+                        before: removed[r_index].display_text.clone(),
+                        after: added[a_index].display_text.clone(),
                     },
                     line: String::new(),
                     risk_level: compute_breaking_risk(r_file),
@@ -986,15 +1005,15 @@ fn pair_js_ts_exports(
         }
     }
 
-    for ((file, line, _), paired) in removed.iter().zip(removed_paired) {
+    for (item, paired) in removed.iter().zip(removed_paired) {
         if !paired {
             findings.push(BreakingFinding {
-                file: file.clone(),
+                file: item.file.clone(),
                 kind: BreakingKind::RemovedSymbol {
                     symbol_type: "export".to_string(),
                 },
-                line: line.clone(),
-                risk_level: compute_breaking_risk(file),
+                line: item.display_text.clone(),
+                risk_level: compute_breaking_risk(&item.file),
             });
         }
     }

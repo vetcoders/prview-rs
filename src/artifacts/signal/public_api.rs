@@ -4,9 +4,12 @@ use super::api_delta::{
     ApiArtifactView, ApiDeltaConfidence, ApiDeltaFinding, ApiDeltaKind, REPO_BACKED_RUST_API_SOURCE,
 };
 use super::common::{
-    LegacyPatchHeader, LegacyPatchSides, RustLexState, is_js_ts_export_line,
+    LegacyPatchHeader, LegacyPatchSides, RustLexState, is_js_ts_export_line, is_js_ts_path,
     is_public_api_candidate, js_ts_export, js_ts_export_is_nested, js_ts_patch_sections,
     strip_rust_non_code,
+};
+use super::ts_api::{
+    JsTsPatchData, PropsTypeContext, extract_js_ts_patch_data, js_ts_export_contracts_equivalent,
 };
 use crate::checks::{CheckResult, CheckStatus};
 use crate::owned_output::fs;
@@ -172,8 +175,17 @@ fn analyze_public_api_diff(patch_texts: &[String]) -> PublicApiDiff {
     let mut removed_findings = Vec::new();
     let mut changed_findings = Vec::new();
 
-    for patch in patch_texts {
-        let (add, rm, ch) = analyze_patch_for_api_diff(patch);
+    let ts_data_per_patch: Vec<JsTsPatchData> = patch_texts
+        .iter()
+        .map(|patch| extract_js_ts_patch_data(patch, is_public_api_candidate))
+        .collect();
+    let mut shared_props_ctx = PropsTypeContext::default();
+    for ts_data in &ts_data_per_patch {
+        shared_props_ctx.merge(ts_data.props_context.clone());
+    }
+
+    for (patch, ts_data) in patch_texts.iter().zip(ts_data_per_patch.iter()) {
+        let (add, rm, ch) = analyze_patch_for_api_diff_with_ts(patch, ts_data, &shared_props_ctx);
         added_findings.extend(add);
         removed_findings.extend(rm);
         changed_findings.extend(ch);
@@ -405,8 +417,18 @@ fn project_rust_finding_for_legacy_fields(diff: &mut PublicApiDiff, finding: &Ap
     }
 }
 
+#[cfg(test)]
 fn analyze_patch_for_api_diff(
     patch: &str,
+) -> (Vec<ApiFinding>, Vec<ApiFinding>, Vec<ApiSignatureChange>) {
+    let ts_data = extract_js_ts_patch_data(patch, is_public_api_candidate);
+    analyze_patch_for_api_diff_with_ts(patch, &ts_data, &ts_data.props_context)
+}
+
+fn analyze_patch_for_api_diff_with_ts(
+    patch: &str,
+    ts_data: &JsTsPatchData,
+    props_ctx: &PropsTypeContext,
 ) -> (Vec<ApiFinding>, Vec<ApiFinding>, Vec<ApiSignatureChange>) {
     let mut added = Vec::new();
     let mut removed = Vec::new();
@@ -425,7 +447,8 @@ fn analyze_patch_for_api_diff(
     let mut rust_state_old = RustLexState::default();
     let mut rust_state_new = RustLexState::default();
 
-    let mut raw_added = Vec::new(); // (file, type, sig, nested)
+    // (file, type, display_sig, raw_source, nested)
+    let mut raw_added = Vec::new();
     let mut raw_removed = Vec::new();
 
     let scanned = is_public_api_candidate;
@@ -459,6 +482,7 @@ fn analyze_patch_for_api_diff(
         }
 
         if scan_old
+            && !is_js_ts_path(&sides.old)
             && let Some(content) = line.strip_prefix('-')
             && !line.starts_with("---")
             && let Some((sym_type, sig)) =
@@ -467,12 +491,14 @@ fn analyze_patch_for_api_diff(
             raw_removed.push((
                 sides.old.clone(),
                 sym_type,
+                sig.clone(),
                 sig,
                 js_ts_export_is_nested(content),
             ));
         }
 
         if scan_new
+            && !is_js_ts_path(&sides.new)
             && let Some(content) = line.strip_prefix('+')
             && !line.starts_with("+++")
             && let Some((sym_type, sig)) =
@@ -481,10 +507,30 @@ fn analyze_patch_for_api_diff(
             raw_added.push((
                 sides.new.clone(),
                 sym_type,
+                sig.clone(),
                 sig,
                 js_ts_export_is_nested(content),
             ));
         }
+    }
+
+    for item in &ts_data.removed_exports {
+        raw_removed.push((
+            item.file.clone(),
+            "export".to_owned(),
+            item.display_text.clone(),
+            item.raw_source.clone(),
+            item.nested,
+        ));
+    }
+    for item in &ts_data.added_exports {
+        raw_added.push((
+            item.file.clone(),
+            "export".to_owned(),
+            item.display_text.clone(),
+            item.raw_source.clone(),
+            item.nested,
+        ));
     }
 
     // Pair the two sides of one declaration: same file, type and identity.
@@ -496,12 +542,20 @@ fn analyze_patch_for_api_diff(
     // changes of each other.
     let removed_keys: Vec<_> = raw_removed
         .iter()
-        .map(|(file, sym_type, sig, nested)| api_pair_key(file, sym_type, sig, *nested))
+        .map(|(file, sym_type, _sig, raw, nested)| api_pair_key(file, sym_type, raw, *nested))
         .collect();
     let added_keys: Vec<_> = raw_added
         .iter()
-        .map(|(file, sym_type, sig, nested)| api_pair_key(file, sym_type, sig, *nested))
+        .map(|(file, sym_type, _sig, raw, nested)| api_pair_key(file, sym_type, raw, *nested))
         .collect();
+    let has_multiple_declarations = |identity: &(String, String, bool, String)| {
+        let count_matching = |keys: &[Option<ApiPairKey>]| {
+            keys.iter()
+                .filter(|k| k.as_ref().is_some_and(|k| &k.identity == identity))
+                .count()
+        };
+        count_matching(&removed_keys) > 1 || count_matching(&added_keys) > 1
+    };
     let mut removed_used = vec![false; raw_removed.len()];
     let mut added_used = vec![false; raw_added.len()];
     for require_equal_contract in [true, false] {
@@ -509,11 +563,21 @@ fn analyze_patch_for_api_diff(
             let Some(r_key) = r_key.as_ref().filter(|_| !removed_used[r_index]) else {
                 continue;
             };
+            let multi_decl = has_multiple_declarations(&r_key.identity);
             let Some(a_index) = added_keys.iter().enumerate().position(|(a_index, a_key)| {
                 !added_used[a_index]
                     && a_key.as_ref().is_some_and(|a_key| {
                         a_key.identity == r_key.identity
-                            && (!require_equal_contract || a_key.contract == r_key.contract)
+                            && (!require_equal_contract
+                                || a_key.contract == r_key.contract
+                                || (!multi_decl
+                                    && is_js_ts_path(&r_key.identity.0)
+                                    && js_ts_export_contracts_equivalent(
+                                        &r_key.identity.0,
+                                        &raw_removed[r_index].3,
+                                        &raw_added[a_index].3,
+                                        props_ctx,
+                                    )))
                     })
             }) else {
                 continue;
@@ -521,7 +585,7 @@ fn analyze_patch_for_api_diff(
             removed_used[r_index] = true;
             added_used[a_index] = true;
             if !require_equal_contract {
-                let (r_file, r_type, r_sig, _) = &raw_removed[r_index];
+                let (r_file, r_type, r_sig, _, _) = &raw_removed[r_index];
                 changed.push(ApiSignatureChange {
                     file: r_file.clone(),
                     symbol_type: r_type.clone(),
@@ -532,7 +596,7 @@ fn analyze_patch_for_api_diff(
         }
     }
 
-    for ((r_file, r_type, r_sig, _), used) in raw_removed.into_iter().zip(removed_used) {
+    for ((r_file, r_type, r_sig, _, _), used) in raw_removed.into_iter().zip(removed_used) {
         if !used {
             removed.push(ApiFinding {
                 file: r_file,
@@ -541,7 +605,7 @@ fn analyze_patch_for_api_diff(
             });
         }
     }
-    for ((a_file, a_type, a_sig, _), used) in raw_added.into_iter().zip(added_used) {
+    for ((a_file, a_type, a_sig, _, _), used) in raw_added.into_iter().zip(added_used) {
         if !used {
             added.push(ApiFinding {
                 file: a_file,
@@ -1331,7 +1395,10 @@ mod tests {
                 "+export function sample(value: string, extra?: string): number {",
             ),
             optional_patch.replace("+export function", "+export async function"),
-            optional_patch.replace("extra?: string", "extra?: string, another?: string"),
+            optional_patch.replace(
+                "+export function sample(value: string, extra?: string): string {",
+                "+export function sample(value: \"other\", extra?: string): string {",
+            ),
         ] {
             assert!(
                 super::super::breaking::analyze_js_ts_breaking_changes(&[changed_optional_patch,])
@@ -1340,27 +1407,29 @@ mod tests {
                         finding.kind,
                         super::super::breaking::BreakingKind::ChangedSignature { .. }
                     )),
-                "a return type, modifier, or second appended parameter must remain conservative"
+                "a return type, sync->async modifier, or parameter type change must remain breaking"
             );
         }
 
-        for uncertain_optional_patch in [
+        // With `oxc_parser` AST analysis, multiple trailing optional parameters,
+        // unchanged string-literal parameter types, and inline comments are
+        // parsed accurately rather than rejected conservatively.
+        for ast_compatible_patch in [
+            optional_patch.replace("extra?: string", "extra?: string, another?: string"),
             optional_patch.replace("value: string", "value: \"literal\""),
             optional_patch.replace(
                 "value: string, extra?: string",
-                "value: string /* uncertain */, extra?: string",
+                "value: string /* comment */, extra?: string",
             ),
         ] {
             assert!(
-                super::super::breaking::analyze_js_ts_breaking_changes(
-                    &[uncertain_optional_patch,]
-                )
-                .iter()
-                .any(|finding| matches!(
-                    finding.kind,
-                    super::super::breaking::BreakingKind::ChangedSignature { .. }
-                )),
-                "quoted or commented parameter text must stay conservative"
+                !super::super::breaking::analyze_js_ts_breaking_changes(&[ast_compatible_patch])
+                    .iter()
+                    .any(|finding| matches!(
+                        finding.kind,
+                        super::super::breaking::BreakingKind::ChangedSignature { .. }
+                    )),
+                "AST-verified optional trailing parameters with literal types or comments are call-compatible"
             );
         }
 

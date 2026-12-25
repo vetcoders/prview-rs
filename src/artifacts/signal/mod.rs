@@ -25,6 +25,7 @@ mod risk;
 pub mod semantic;
 mod snapshot_integrity;
 pub mod tauri_commands;
+mod ts_api;
 pub mod unsafe_audit;
 
 #[cfg(test)]
