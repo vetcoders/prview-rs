@@ -14,6 +14,7 @@ use super::common::{
     LegacyPatchHeader, LegacyPatchSides, ReviewFileCategory, classify_review_file, is_js_ts_path,
 };
 use crate::regression::tests::{is_config_like, is_test_file};
+use crate::rust_source::SourceScanner;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1831,66 +1832,89 @@ fn extract_rust_let_ident(prefix: &str) -> Option<String> {
 ///
 /// The walk follows the binding, not the name. It stops — not required —
 /// when the block holding the `let` closes (an `ident` in the next function
-/// is another variable), when `ident` is rebound (`let ident`, `ident = …`),
-/// and when the result is first consumed another way: a fallback or
-/// conversion (`unwrap_or…`, `ok()`, `map_or…`, `?`), a pattern (`match`,
-/// `if let`, `let … else`) or a move into a call. Only a check by reference
-/// (`is_err()`, `&ident`, a format argument) lets it go on. This is what both
-/// the hunk scan and the base scan read, so an unwrap of an unrelated
-/// variable can neither report a requirement nor, at the base, hide one.
+/// is another variable), when `ident` is rebound (`let ident`, `ident = …`)
+/// to anything but an unwrap of itself, and when the result is first consumed
+/// another way: a fallback or conversion (`unwrap_or…`, `ok()`, `map_or…`,
+/// `?`), a moving pattern (`match ident`, `if let Err(e) = ident`) or a move
+/// into a call. A check by reference (`is_err()`, `&ident`, `ref` patterns,
+/// a format argument) lets it go on. This is what both the hunk scan and the
+/// base scan read, so an unwrap of an unrelated variable can neither report a
+/// requirement nor, at the base, hide one.
+///
+/// The lines are read through the shared [`SourceScanner`]: braces and names
+/// inside string or char literals and comments are not code, a literal or
+/// block comment carries across lines, and the text is walked by char.
 fn rust_local_var_unwrapped(ident: &str, clean_lines: &[&str], start_idx: usize) -> bool {
+    let mut scanner = SourceScanner::default();
     let mut depth = 0i64;
+    // `let ident = …` / `ident = …` seen: the rest of that statement still
+    // reads the old binding (`let token = token.expect(…)`), and its end
+    // ends the walk.
+    let mut rebinding = false;
     for line in clean_lines.iter().skip(start_idx).take(12) {
-        let bytes = line.as_bytes();
-        let mut in_string = false;
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_string {
-                match b {
-                    b'\\' => i += 1,
-                    b'"' => in_string = false,
-                    _ => {}
-                }
-                i += 1;
+        let code = scanner.code_only(line);
+        let code = code.as_ref();
+        let mut skip_to = 0;
+        for (pos, ch) in code.char_indices() {
+            if pos < skip_to {
                 continue;
             }
-            match b {
-                b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
                     depth -= 1;
                     if depth < 0 {
                         return false;
                     }
                 }
-                _ if line[i..].starts_with(ident)
-                    && (i == 0 || !is_ident_byte(bytes[i - 1]))
-                    && !bytes
-                        .get(i + ident.len())
-                        .copied()
-                        .is_some_and(is_ident_byte) =>
-                {
-                    let before = line[..i].trim_end();
-                    let after = line[i + ident.len()..].trim_start();
-                    if let Some(disposition) = rust_result_use(before, after) {
-                        return disposition;
+                ';' if rebinding => return false,
+                _ if is_word_at(code, pos, ident) => {
+                    let before = code[..pos].trim_end();
+                    let after = code[pos + ident.len()..].trim_start();
+                    match rust_result_use(before, after) {
+                        ResultUse::Unwrapped => return true,
+                        ResultUse::Consumed => return false,
+                        ResultUse::Rebound => rebinding = true,
+                        ResultUse::Read => {}
                     }
-                    i += ident.len();
-                    continue;
+                    skip_to = pos + ident.len();
                 }
                 _ => {}
             }
-            i += 1;
+        }
+        if rebinding {
+            return false;
         }
     }
     false
 }
 
-/// What one use of a bound `Result` says: `Some(true)` it is unwrapped,
-/// `Some(false)` it is rebound or consumed another way, `None` it is only
-/// looked at and the binding lives on.
-fn rust_result_use(before: &str, after: &str) -> Option<bool> {
+/// Whether `ident` stands as a whole word at byte `pos` of `code`.
+fn is_word_at(code: &str, pos: usize, ident: &str) -> bool {
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    code[pos..].starts_with(ident)
+        && !code[..pos].chars().next_back().is_some_and(is_ident_char)
+        && !code[pos + ident.len()..]
+            .chars()
+            .next()
+            .is_some_and(is_ident_char)
+}
+
+/// What one use of a bound `Result` does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultUse {
+    /// `.unwrap()` / `.expect(…)`.
+    Unwrapped,
+    /// Moved or converted: a later use of the name is another binding.
+    Consumed,
+    /// The name is bound anew; the rest of the statement still reads the
+    /// old binding.
+    Rebound,
+    /// Only looked at; the binding lives on.
+    Read,
+}
+
+fn rust_result_use(before: &str, after: &str) -> ResultUse {
     if let Some(method) = after.strip_prefix('.') {
         let name: String = method
             .trim_start()
@@ -1898,31 +1922,47 @@ fn rust_result_use(before: &str, after: &str) -> Option<bool> {
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
         return match name.as_str() {
-            "unwrap" | "expect" => Some(true),
-            "is_ok" | "is_err" | "as_ref" | "as_deref" | "clone" | "iter" => None,
-            _ => Some(false),
+            "unwrap" | "expect" => ResultUse::Unwrapped,
+            "is_ok" | "is_err" | "as_ref" | "as_deref" | "clone" | "iter" => ResultUse::Read,
+            _ => ResultUse::Consumed,
         };
     }
-    let by_reference = before.ends_with('&') || before.ends_with("&mut");
-    if by_reference {
-        return None;
+    if before.ends_with('&') || before.ends_with("&mut") {
+        return ResultUse::Read;
     }
     let preceding_word = before
         .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .next()
         .unwrap_or("");
-    let rebound_or_matched =
-        matches!(preceding_word, "let" | "mut" | "match") && before.ends_with(preceding_word);
-    let assigned = after.starts_with('=') && !after.starts_with("==");
-    // `if let Ok(v) = ident`, `let Ok(v) = ident else { … }`, `let x = ident`.
-    let destructured = before.ends_with('=') && !before.ends_with("==") && before.contains("let ");
+    let at_word = |word: &str| preceding_word == word && before.ends_with(word);
+    if at_word("let") || at_word("mut") || (after.starts_with('=') && !after.starts_with("==")) {
+        return ResultUse::Rebound;
+    }
+    // `if let Ok(v) = ident`, `let Ok(v) = ident else { … }`, `let x = ident`
+    // move it, unless the pattern binds nothing by value (`Err(ref e)`,
+    // `Err(_)`).
+    if before.ends_with('=')
+        && !before.ends_with("==")
+        && let Some(let_at) = before.rfind("let ")
+    {
+        let pattern = &before[let_at + 4..before.len() - 1];
+        let moves_nothing = pattern.contains("ref ")
+            || pattern
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .all(|word| matches!(word, "" | "_" | "Ok" | "Err" | "Some" | "None"));
+        return if moves_nothing {
+            ResultUse::Read
+        } else {
+            ResultUse::Consumed
+        };
+    }
     // Handed to a function by value: moved, so a later `ident` is another
     // binding. A macro argument (`println!("{:?}", ident)`) is only read.
     let moved = (before.ends_with('(') || before.ends_with(',')) && !before.contains('!');
-    if rebound_or_matched || assigned || destructured || moved || after.starts_with('?') {
-        return Some(false);
+    if at_word("match") || moved || after.starts_with('?') {
+        return ResultUse::Consumed;
     }
-    None
+    ResultUse::Read
 }
 
 // ---------------------------------------------------------------------------
@@ -3633,6 +3673,109 @@ mod tests {
         let required = "pub fn token() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    if value.is_err() {\n        log(&value);\n    }\n    value.expect(\"APP_TOKEN must be set\")\n}\n";
         let at_base = env_requirements_required_at_base([("src/config.rs", required)]);
         assert!(at_base.code.contains("APP_TOKEN"), "{at_base:?}");
+    }
+
+    fn hunk_lines(body: &str) -> String {
+        patch("src/config.rs", &body.lines().collect::<Vec<_>>())
+    }
+
+    /// Ordinary ways to read a required variable through a local `Result`,
+    /// each with a construct a hand-made lexer gets wrong: shadowing, a
+    /// non-ASCII char or comment, a brace or quote in a char literal, a `ref`
+    /// pattern, a brace in a multi-line string.
+    #[test]
+    fn a_local_result_unwrapped_through_ordinary_code_is_required() {
+        for (name, body) in [
+            (
+                "shadowed by its own expect",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token = token.expect(\"API_TOKEN must be set\");\n    token\n}\n",
+            ),
+            (
+                "shadowed by its own unwrap, mutable",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let mut value = value.unwrap();\n    value.push('x');\n    value\n}\n",
+            ),
+            (
+                "plain unwrap",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let t = value.unwrap();\n    t\n}\n",
+            ),
+            (
+                "non-ASCII char literal",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let sep = '\u{2192}';\n    format!(\"{sep}{}\", value.unwrap())\n}\n",
+            ),
+            (
+                "non-ASCII block comment",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    /* za\u{17c}\u{f3}\u{142}\u{107} */\n    value.unwrap()\n}\n",
+            ),
+            (
+                "closing brace in a char literal",
+                "pub fn token(c: char) -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if c == '}' {\n        return String::new();\n    }\n    value.expect(\"API_TOKEN must be set\")\n}\n",
+            ),
+            (
+                "quote in a char literal",
+                "pub fn token(c: char) -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if c == '\"' {\n        log();\n    }\n    value.expect(\"API_TOKEN must be set\")\n}\n",
+            ),
+            (
+                "ref pattern before the unwrap",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if let Err(ref e) = value {\n        eprintln!(\"missing: {e}\");\n    }\n    value.unwrap()\n}\n",
+            ),
+            (
+                "brace in a multi-line string",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let body = \"{\n}\";\n    value.expect(\"API_TOKEN must be set\") + body\n}\n",
+            ),
+        ] {
+            let findings = analyze_rust_env_requirements(&[hunk_lines(body)]);
+            assert_eq!(env_vars(&findings), vec!["API_TOKEN"], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_base_that_required_the_variable_through_a_local_still_suppresses() {
+        let target = hunk_lines(
+            "pub fn token() -> String {\n    std::env::var(\"API_TOKEN\").expect(\"API_TOKEN must be set\")\n}\n",
+        );
+        for (name, base, expected) in [
+            (
+                "shadowed base",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token = token.expect(\"API_TOKEN must be set\");\n    token\n}\n",
+                Vec::<&str>::new(),
+            ),
+            (
+                "non-ASCII base",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    // ok\n    let arrow = '\u{2192}';\n    value.unwrap()\n}\n",
+                Vec::new(),
+            ),
+            (
+                "checked by reference, then expected",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if value.is_err() {\n        log(&value);\n    }\n    value.expect(\"x\")\n}\n",
+                Vec::new(),
+            ),
+            (
+                "optional, beside another function's unwrap",
+                "pub fn optional() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    value.unwrap_or_default()\n}\npub fn unrelated(value: Option<u8>) -> u8 {\n    value.unwrap()\n}\n",
+                vec!["API_TOKEN"],
+            ),
+        ] {
+            let at_base = env_requirements_required_at_base([("src/config.rs", base)]);
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(env_vars(&findings), expected, "{name}");
+        }
+    }
+
+    /// Every char-boundary prefix of non-ASCII Rust, as a hunk and as a base
+    /// file: no scan may panic, whatever it cuts through.
+    #[test]
+    fn env_scans_survive_every_prefix_of_non_ascii_source() {
+        let sample = "pub fn token(c: char) -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let sep = '\u{2192}'; /* za\u{17c}\u{f3}\u{142}\u{107} \" { */\n    let s = r#\"\u{142}\u{f3}d\u{17a} }\"#;\n    if c == '}' { log(&value); }\n    value.expect(\"brak \u{17c}etonu\")\n}\n";
+        for (end, _) in sample.char_indices().chain([(sample.len(), ' ')]) {
+            let prefix = &sample[..end];
+            let _ = analyze_rust_env_requirements(&[hunk_lines(prefix)]);
+            let _ = env_requirements_required_at_base([("src/config.rs", prefix)]);
+        }
     }
 
     fn env_vars(findings: &[BreakingFinding]) -> Vec<String> {
