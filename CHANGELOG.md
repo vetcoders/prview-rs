@@ -28,7 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested libtest run replayed in a test's captured output whose clean list
   named the outer test (`runs_fixture` inside `runs_fixture`) was taken as the
   outer list, so one failure read as two. A replayed run now owns everything
-  up to its own `test result:` line, its panics included. A panic location is
+  up to its own `test result:` line, its panics included; a replayed run that
+  never prints its result (killed, or only text) no longer hides the binaries
+  after it — the binary's own result is the line with its own totals, and a
+  `running` header right after a result line starts the next binary, leaving
+  an unresolved binary's count "at least". A panic location is
   no longer borrowed from another binary: a captured panic belongs to its own
   binary, and a panic printed outside every binary locates a test only when
   just one binary failed that name. The root-cause hint quotes the summary of

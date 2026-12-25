@@ -82,6 +82,8 @@ struct BinaryBlock {
     /// Names from this block's own `test <name> ... FAILED` lines.
     progress_names: Vec<String>,
     summary_failed: Option<usize>,
+    /// `N` from this block's `running N tests` header.
+    expected: Option<usize>,
     panics: HashMap<String, (String, u32, u32)>,
 }
 
@@ -121,13 +123,65 @@ fn panic_location(caps: &regex::Captures<'_>) -> (String, u32, u32) {
 }
 
 fn is_running_header(trimmed: &str) -> bool {
+    running_count(trimmed).is_some()
+}
+
+/// `running N tests` → `N`.
+fn running_count(trimmed: &str) -> Option<usize> {
     trimmed
         .strip_prefix("running ")
         .and_then(|rest| {
             rest.strip_suffix(" tests")
                 .or_else(|| rest.strip_suffix(" test"))
         })
-        .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|count| count.parse().ok())
+}
+
+/// `test result: …. P passed; F failed; I ignored; M measured; …` →
+/// (`P + F + I + M`, `F`).
+static RESULT_TOTALS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured")
+        .unwrap()
+});
+
+/// Whether `trimmed` is a result line whose totals are `block`'s own: as many
+/// tests as its `running N tests` header announced, and as many failures as
+/// it printed `... FAILED` progress lines.
+fn is_own_result(trimmed: &str, block: &BinaryBlock) -> bool {
+    let Some(expected) = block.expected.filter(|_| block.started && !block.finished) else {
+        return false;
+    };
+    RESULT_TOTALS_RE.captures(trimmed).is_some_and(|caps| {
+        let field = |i: usize| caps[i].parse::<usize>().unwrap_or(usize::MAX / 8);
+        field(1) + field(2) + field(3) + field(4) == expected
+            && field(2) == block.progress_names.len()
+    })
+}
+
+/// Whether the line before `idx` that is not blank is a `test result:` line:
+/// a `running` header right after a result starts the next binary.
+fn follows_a_result(lines: &[&str], idx: usize) -> bool {
+    lines[..idx]
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim_start().starts_with("test result:"))
+}
+
+/// Whether a later result line, before the next binary starts, also carries
+/// `block`'s own totals — then an earlier match belongs to a replayed run.
+fn later_own_result(lines: &[&str], from: usize, block: &BinaryBlock) -> bool {
+    for idx in from..lines.len() {
+        let trimmed = lines[idx].trim();
+        if is_running_header(trimmed) && follows_a_result(lines, idx) {
+            return false;
+        }
+        if trimmed.starts_with("test result:") && is_own_result(trimmed, block) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse the failures of every test binary in `output`.
@@ -179,23 +233,47 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
         idx += 1;
 
         if in_captured_output && trimmed != "failures:" {
+            // A replayed run that printed its `running` header but never its
+            // result (killed, crashed, or just text) leaves the depth up, so
+            // depth alone cannot say where the captured span ends. Two
+            // structural facts can: the binary's own result line carries its
+            // own totals, and the next binary's header follows a result line.
             if is_running_header(trimmed) {
-                nested_depth += 1;
+                if follows_a_result(&lines, idx - 1) {
+                    // The captured span ended without this binary's own
+                    // result being recognised: the binary stays unfinished,
+                    // so its count is a floor, and the next binary is read.
+                    in_captured_output = false;
+                    nested_depth = 0;
+                } else {
+                    nested_depth += 1;
+                    continue;
+                }
             } else if trimmed.starts_with("test result:") {
-                nested_depth = nested_depth.saturating_sub(1);
-            } else if nested_depth == 0
-                && let Some(caps) = PANIC_RE.captures(line)
-            {
-                current_block(&mut blocks)
-                    .panics
-                    .insert(caps[1].to_string(), panic_location(&caps));
+                let block = current_block(&mut blocks);
+                if is_own_result(trimmed, block) && !later_own_result(&lines, idx, block) {
+                    in_captured_output = false;
+                    nested_depth = 0;
+                } else {
+                    nested_depth = nested_depth.saturating_sub(1);
+                    continue;
+                }
+            } else {
+                if nested_depth == 0
+                    && let Some(caps) = PANIC_RE.captures(line)
+                {
+                    current_block(&mut blocks)
+                        .panics
+                        .insert(caps[1].to_string(), panic_location(&caps));
+                }
+                continue;
             }
-            continue;
         }
 
-        if is_running_header(trimmed) {
+        if let Some(expected) = running_count(trimmed) {
             blocks.push(BinaryBlock {
                 started: true,
+                expected: Some(expected),
                 ..BinaryBlock::default()
             });
             continue;
@@ -833,6 +911,95 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(failures.count, 1, "{failures:?}");
         assert_eq!(failures.failed_binaries, 1);
         assert_eq!(failures.tests[0].file.as_deref(), Some("tests/fixture.rs"));
+    }
+
+    /// Binary A's test replays a child run that printed its header and never
+    /// its result; binary B fails normally after it.
+    fn unterminated_child_then_next_binary(child: &str) -> String {
+        format!(
+            "\
+running 1 test
+test a::runs_child ... FAILED
+
+failures:
+
+---- a::runs_child stdout ----
+{child}thread 'a::runs_child' panicked at tests/a.rs:4:5:
+child died
+
+failures:
+    a::runs_child
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+running 2 tests
+test b::fails ... FAILED
+test b::fine ... ok
+
+failures:
+
+---- b::fails stdout ----
+thread 'b::fails' panicked at tests/b.rs:7:3:
+boom
+
+failures:
+    b::fails
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+"
+        )
+    }
+
+    /// A replayed run that never prints its result must not swallow the
+    /// binaries after it: the outer binary's own result is the one with its
+    /// own totals.
+    #[test]
+    fn an_unterminated_replayed_run_does_not_swallow_later_binaries() {
+        for child in [
+            // One header, killed before its result.
+            "running 3 tests\ntest child::one ... ok\n",
+            // Two headers, neither finished.
+            "running 3 tests\nrunning 1 test\n",
+            // Killed after its own clean list, which names the outer test.
+            "running 1 test\ntest a::runs_child ... FAILED\n\nfailures:\n    a::runs_child\n\n",
+        ] {
+            let output = unterminated_child_then_next_binary(child);
+            let failures = parse_cargo_test_failures(&output);
+            let names: Vec<&str> = failures.tests.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, vec!["a::runs_child", "b::fails"], "{child}");
+            assert_eq!(failures.count, 2, "{child}");
+            assert_eq!(failures.failed_binaries, 2, "{child}");
+            assert!(!failures.is_lower_bound(), "{child}");
+            assert_eq!(failures.summary_lines.len(), 2, "{child}");
+            assert!(failures.summary_lines[0].contains("0 passed; 1 failed"));
+            assert!(failures.summary_lines[1].contains("1 passed; 1 failed"));
+            assert_eq!(failures.tests[1].file.as_deref(), Some("tests/b.rs"));
+        }
+
+        // A finished child whose totals equal the outer binary's: the later
+        // result is the outer one, and the child's stays replayed.
+        let coincident = unterminated_child_then_next_binary(
+            "running 1 test\ntest a::runs_child ... FAILED\n\nfailures:\n    a::runs_child\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+        );
+        let failures = parse_cargo_test_failures(&coincident);
+        assert_eq!(failures.count, 2, "{failures:?}");
+        assert_eq!(failures.failed_binaries, 2);
+        assert!(!failures.is_lower_bound());
+        assert_eq!(failures.tests[0].file.as_deref(), Some("tests/a.rs"));
+        assert!(failures.summary_lines[0].contains("finished in 0.10s"));
+
+        // Totals that do not add up cannot name the outer result; the next
+        // binary is still read, and the outer count becomes a floor.
+        let unmatched = unterminated_child_then_next_binary("running 3 tests\n").replacen(
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured",
+            "test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured",
+            1,
+        );
+        let failures = parse_cargo_test_failures(&unmatched);
+        let names: Vec<&str> = failures.tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["a::runs_child", "b::fails"], "{failures:?}");
+        assert_eq!(failures.failed_binaries, 2);
+        assert!(failures.is_lower_bound());
     }
 
     /// A captured panic belongs to its own binary: another binary failing a
