@@ -238,7 +238,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   base marker can drop only a target finding that is itself just a marker.
 
 - **A Rust source is paired with the test module it declares.** A source with
-  `#[cfg(test)] #[path = "engine_expiry_tests.rs"] mod expiry_tests;` was
+  `#[cfg(test)] #[path = "parser_limits_tests.rs"] mod limits_tests;` was
   paired with an unrelated changed test that merely imported it, while its own
   changed test module was ignored. A changed test file the source declares as
   an out-of-line module (`mod name;` or `#[path]`, top level only, resolved as

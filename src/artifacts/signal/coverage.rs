@@ -3387,20 +3387,20 @@ mod tests {
                 .map(|module| (module.path, module.cfg_test))
                 .collect()
         };
-        let engine = "pub fn run() {}\n\n#[cfg(test)]\nmod tests {\n    #[path = \"inner_tests.rs\"]\n    mod inner;\n}\n\n// #[path = \"commented_tests.rs\"] mod commented;\n#[cfg(test)]\n#[path = \"engine_expiry_tests.rs\"]\nmod expiry_tests;\n#[cfg(test)] mod plain_tests;\nconst NOTE: &str = \"mod fake_tests;\";\n";
+        let parser = "pub fn run() {}\n\n#[cfg(test)]\nmod tests {\n    #[path = \"inner_tests.rs\"]\n    mod inner;\n}\n\n// #[path = \"commented_tests.rs\"] mod commented;\n#[cfg(test)]\n#[path = \"parser_limits_tests.rs\"]\nmod limits_tests;\n#[cfg(test)] mod plain_tests;\nconst NOTE: &str = \"mod fake_tests;\";\n";
         assert_eq!(
-            declared("src/engines/recordings/engine.rs", engine),
+            declared("src/formats/containers/parser.rs", parser),
             vec![
                 (
-                    "src/engines/recordings/engine_expiry_tests.rs".to_string(),
+                    "src/formats/containers/parser_limits_tests.rs".to_string(),
                     true
                 ),
                 (
-                    "src/engines/recordings/engine/plain_tests.rs".to_string(),
+                    "src/formats/containers/parser/plain_tests.rs".to_string(),
                     true
                 ),
                 (
-                    "src/engines/recordings/engine/plain_tests/mod.rs".to_string(),
+                    "src/formats/containers/parser/plain_tests/mod.rs".to_string(),
                     true
                 ),
             ],
@@ -3468,19 +3468,19 @@ mod tests {
     fn a_declared_test_module_outranks_an_import_guess() {
         let (_tmp, repo, base_id, target_id) = make_test_repo(&[
             (
-                "src/engines/recordings/engine.rs",
+                "src/formats/containers/parser.rs",
                 "pub fn start() {}\n",
-                "pub fn start() -> u8 { 1 }\n\n#[cfg(test)]\n#[path = \"engine_expiry_tests.rs\"]\nmod expiry_tests;\n",
+                "pub fn start() -> u8 { 1 }\n\n#[cfg(test)]\n#[path = \"parser_limits_tests.rs\"]\nmod limits_tests;\n",
             ),
             (
-                "src/engines/recordings/engine_expiry_tests.rs",
+                "src/formats/containers/parser_limits_tests.rs",
                 "use super::*;\n",
                 "use super::*;\n\n#[test]\nfn expires() { assert_eq!(start(), 1); }\n",
             ),
             (
-                "src/services/runtime/requests_tests.rs",
-                "use crate::engines::recordings::engine;\n",
-                "use crate::engines::recordings::engine;\n\n#[test]\nfn uses_engine() {}\n",
+                "src/messages/routing/messages_tests.rs",
+                "use crate::formats::containers::parser;\n",
+                "use crate::formats::containers::parser;\n\n#[test]\nfn uses_parser() {}\n",
             ),
         ]);
         let diff = make_diff_with_ids(
@@ -3488,19 +3488,19 @@ mod tests {
             target_id,
             vec![
                 mock_file_change(
-                    "src/engines/recordings/engine.rs",
+                    "src/formats/containers/parser.rs",
                     FileStatus::Modified,
                     4,
                     1,
                 ),
                 mock_file_change(
-                    "src/engines/recordings/engine_expiry_tests.rs",
+                    "src/formats/containers/parser_limits_tests.rs",
                     FileStatus::Modified,
                     3,
                     0,
                 ),
                 mock_file_change(
-                    "src/services/runtime/requests_tests.rs",
+                    "src/messages/routing/messages_tests.rs",
                     FileStatus::Modified,
                     3,
                     0,
@@ -3513,8 +3513,8 @@ mod tests {
         assert_eq!(
             signal.covered_files,
             vec![(
-                "src/engines/recordings/engine.rs".to_string(),
-                "src/engines/recordings/engine_expiry_tests.rs".to_string(),
+                "src/formats/containers/parser.rs".to_string(),
+                "src/formats/containers/parser_limits_tests.rs".to_string(),
                 CoverageMatchTier::High
             )]
         );
