@@ -10,6 +10,7 @@ mod checks_log;
 mod common;
 pub mod consistency;
 mod coverage;
+mod coverage_js_ts;
 mod deps;
 mod diffs;
 mod env_requirements;

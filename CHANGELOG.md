@@ -16,6 +16,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Canceling a tool no longer gives up after one slow `/bin/ps` run.** On a busy
   Mac or Linux machine, prview could report that it had not confirmed the
   shutdown of a tool's child processes. It now retries for up to two seconds.
+
+- **JS/TS source-test pairing reads imports instead of guessing (#121).**
+  Changed JS/TS tests are parsed once with `oxc_parser` and their import links
+  are indexed. A medium-confidence match now needs a sound link that is not
+  fully mocked: a relative import (multiline, `require`, dynamic `import()`,
+  NodeNext `.js`→`.ts`, directory `index.*`) or 1-hop barrel resolving to the
+  source, a path alias (`@/`, `~/`, `#`, `$`, `@name/`) naming it inside the
+  test's own package, or a package import whose name equals the source
+  package's real `package.json` `name` (its `index`, `src/index`, `main`,
+  `module` or `source` entry, an explicit entry extension kept, or a module its
+  entry barrel re-exports). Every route, direct, barrel, package, package
+  barrel and indirect, applies the same checks to each hop: mocks, compared
+  by the file each specifier resolves to at the test, barrel and package entry
+  (a mock by relative path or real local package name replaces that file under
+  any import spelling; an alias mock only replaces the identical specifier),
+  extensions, package boundaries and external classification. Package boundaries are the nearest
+  `package.json` with a non-empty `name`, read at the reviewed revision;
+  nameless or malformed manifests only contribute declared dependencies.
+  Because `tsconfig.json` `paths` are not read, an alias into another package
+  or shadowed by a same-path module in the test's own directories becomes a
+  weak match rather than none, and a non-relative import that cannot be
+  resolved but whose last segment names the source is a weak match too
+  (relative imports never give this hint). Node.js built-ins and declared
+  non-local dependencies are excluded as external, except a registry
+  dependency named like the source's own package whose range the local
+  version satisfies: when the importer and that package share one npm/Yarn
+  `workspaces` root it is linked locally and counts like a local import,
+  otherwise (or when the range cannot be read) it
+  is a weak match. Type-only
+  imports and imports inside comments or strings no longer count. A weak
+  filename match is dropped only when the test fully mocks the source by
+  relative path or real package name, or imports a different existing module with the same name,
+  including a same-named helper; differently named helpers, assets and
+  packages keep it, and so do same-named page objects and helpers of
+  Playwright or Cypress specs. Vitest partial mocks (a factory that calls its
+  `importOriginal` parameter or passes it on, ignoring shadowing local
+  bindings, or `{ spy: true }`) count as loading the original module, each
+  same-named test is tried before a weak match is dropped, an existing file
+  wins over a directory index, `.mjs`/`.mts` and `.cjs`/`.cts` stay distinct,
+  a barrel that mocks what it re-exports is no link, barrel and package mocks no longer hide direct
+  imports, `__mocks__/` and `__fixtures__/` files are never import evidence,
+  and a strict 1-hop indirect link can pair a remaining source at low
+  confidence. Still heuristic: alias suffix matching (a local `api/core.ts`
+  can pair with `@tauri-apps/api/core` when no manifest declares it), aliases
+  that equal a declared dependency name, and `exports` subpath maps, which are
+  not read. For every language, a same-module stem match now wins over an
+  earlier cross-module one. The test-change matching fingerprint advances to
+  `source_test_change_match/ts-import-v9`.
 - **Dashboard HTML sanitizer picks up the fix for RUSTSEC-2026-0716.** `ammonia`
   moves from 4.1.9 to 4.1.11, which fixes incorrect namespace handling on the
   `set` tag that could allow XSS via `javascript:` `href` URLs. The requirement
