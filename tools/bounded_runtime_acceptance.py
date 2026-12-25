@@ -1067,6 +1067,13 @@ def evaluate(
     add_assertion(
         violations, not incomplete_path.exists(), "run left an INCOMPLETE.json marker"
     )
+    # This harness accepts only a stamped binary, and a known SHA has no reason
+    # to explain: the field must be absent, not null.
+    add_assertion(
+        violations,
+        "git_sha_unavailable_reason" not in ((run or {}).get("runner") or {}),
+        "a stamped binary explains an unavailable git_sha",
+    )
     add_assertion(
         violations,
         resources.get("requested_budget") == "safe",
