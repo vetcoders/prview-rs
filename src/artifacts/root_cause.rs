@@ -240,18 +240,16 @@ pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
         .map(|test| test.name.as_str())
         .collect();
 
-    // Find the summary line with FAILED (not the passing "test result: ok" lines)
-    let failed_summary = output
-        .lines()
-        .find(|l| l.starts_with("test result:") && l.contains("FAILED"));
-    // Fallback: last "test result:" line if none has FAILED
-    let last_summary = output.lines().fold(None, |acc, l| {
-        if l.starts_with("test result:") {
-            Some(l)
-        } else {
-            acc
-        }
-    });
+    // The summaries of this run's own binaries, as the parser read them: a
+    // `test result:` replayed in a test's captured output belongs to a nested
+    // run and must not stand for this one. The first failing summary wins,
+    // the last summary is the fallback.
+    let failed_summary = failures
+        .summary_lines
+        .iter()
+        .find(|line| line.contains("FAILED"))
+        .map(String::as_str);
+    let last_summary = failures.summary_lines.last().map(String::as_str);
 
     if failures.count == 0 {
         let error_line = output.lines().find(|line| {
@@ -729,6 +727,41 @@ mod tests {
         assert!(summary.contains("AssertionError: unexpected message"));
         assert!(!summary.contains("PASSED"));
         assert!(!summary.contains("test session starts"));
+    }
+
+    /// A test whose captured output replays a failing nested run: the hint
+    /// quotes the outer binary's summary, not the first `FAILED` line.
+    #[test]
+    fn cargo_test_hint_skips_a_summary_replayed_in_captured_output() {
+        let output = "\
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+running 2 tests
+test runs_fixture ... FAILED
+test fine ... ok
+
+failures:
+    runs_fixture
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+thread 'runs_fixture' panicked at tests/fixture.rs:9:5:
+fixture run failed
+
+failures:
+    runs_fixture
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+";
+        let root = extract_cargo_test_root_cause(output).expect("a named failure");
+        assert_eq!(root.cause, "1 test failed: runs_fixture");
+        assert_eq!(
+            root.hint,
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s"
+        );
     }
 
     #[test]
