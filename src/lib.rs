@@ -121,6 +121,10 @@ pub struct App {
 type InterruptedChecksSlot =
     std::sync::Arc<std::sync::Mutex<Option<artifacts::interrupted::PendingChecksEvidence>>>;
 
+/// How long a stopped run may spend observing its caller once more before it
+/// keeps its checks evidence. A stuck filesystem must not hold the exit.
+const EVIDENCE_CALLER_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl App {
     fn should_emit_human_stdout(&self) -> bool {
         // Human progress is emitted only when neither machine mode is active:
@@ -193,7 +197,7 @@ impl App {
 
     /// Park `checks` for `main` when `error` is the run being cancelled, and
     /// return the error the run ends in.
-    fn park_interrupted_checks(
+    async fn park_interrupted_checks(
         &self,
         error: anyhow::Error,
         known: Option<checks::ChecksInterrupted>,
@@ -212,11 +216,39 @@ impl App {
             },
         };
         // A caller that drifted voids the finished results, whether the drift
-        // surfaced while the checks settled or only the guard knows it now.
-        if evidence.caller_drift.is_none()
-            && let Err(drift) = ledger.ensure_caller_valid()
-        {
-            evidence.caller_drift = Some(format!("{drift:#}"));
+        // surfaced while the checks settled, the guard latched it since, or the
+        // checkout changed after the last observation (an edit during the
+        // heuristics, say): the caller is observed once more before any result
+        // is trusted. The observation is bounded, and one that does not finish
+        // in time vouches for nothing.
+        //
+        // Only a deadline keeps the evidence (`main` writes it for exit 3 and
+        // drops it for Ctrl-C), so only a deadline pays for the observation:
+        // Ctrl-C still exits at once, on the drift the guard already latched.
+        let deadline = matches!(
+            self.governor.cancel_reason(),
+            Some(governor::CancelReason::Deadline { .. })
+        );
+        if evidence.caller_drift.is_none() && !deadline {
+            evidence.caller_drift = ledger
+                .ensure_caller_valid()
+                .err()
+                .map(|drift| format!("{drift:#}"));
+        } else if evidence.caller_drift.is_none() {
+            let observed = tokio::time::timeout(
+                EVIDENCE_CALLER_OBSERVATION_LIMIT,
+                ledger.verify_caller("before-interrupted-evidence", None),
+            )
+            .await;
+            let drift = match observed {
+                Ok(Ok(())) => None,
+                Ok(Err(drift)) => Some(format!("{drift:#}")),
+                Err(_) => Some(format!(
+                    "caller observation before keeping the evidence did not finish within {}s",
+                    EVIDENCE_CALLER_OBSERVATION_LIMIT.as_secs()
+                )),
+            };
+            evidence.caller_drift = drift;
         }
         // A finished check whose command hit its own limit, or exited with
         // its output still held open, has its captured output on the ledger,
@@ -497,13 +529,9 @@ impl App {
         let (check_results, skipped_checks) = match checks_outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                return Err(self.park_interrupted_checks(
-                    error,
-                    None,
-                    &ledger,
-                    &run_config,
-                    &target,
-                ));
+                return Err(self
+                    .park_interrupted_checks(error, None, &ledger, &run_config, &target)
+                    .await);
             }
         };
         // The test scope as the CHECKS saw it. Decided inside `run_all`, at the
@@ -551,13 +579,9 @@ impl App {
                     settle_error: None,
                     caller_drift: None,
                 };
-                return Err(self.park_interrupted_checks(
-                    error,
-                    Some(finished),
-                    &ledger,
-                    &run_config,
-                    &target,
-                ));
+                return Err(self
+                    .park_interrupted_checks(error, Some(finished), &ledger, &run_config, &target)
+                    .await);
             }
         };
 
@@ -2647,6 +2671,64 @@ mod tests {
         }
     }
 
+    /// A deadline after the checks finished: the caller is observed once more
+    /// before their results are kept, so an edit made after the last check
+    /// (during the heuristics, say) turns them into untrusted logs. An
+    /// unchanged caller keeps them as results. Ctrl-C keeps no evidence, so it
+    /// does not wait on an observation and relies on the latched drift only.
+    #[tokio::test]
+    async fn interrupted_evidence_observes_the_caller_once_more() {
+        for (edited, deadline) in [(false, true), (true, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::config::override_test_prview_home(home.path());
+            let config = reviewable_repo(tmp.path(), out.path());
+            let head = rev_parse(tmp.path(), "HEAD");
+            let app = crate::App::from_config(config.clone()).unwrap();
+            let ledger = crate::ledger::TaskLedger::new();
+            ledger
+                .initialize_caller_guard(&config.repo_root)
+                .await
+                .unwrap();
+            if edited {
+                std::fs::write(tmp.path().join("src/lib.rs"), "pub fn edited() {}\n").unwrap();
+            }
+            app.governor().cancel_with(if deadline {
+                crate::governor::CancelReason::Deadline {
+                    budget: std::time::Duration::from_secs(60),
+                }
+            } else {
+                crate::governor::CancelReason::Operator
+            });
+            let error = app
+                .park_interrupted_checks(
+                    app.governor().cancellation_error(),
+                    Some(only_finished(vec![finished_check("Cargo check", "")])),
+                    &ledger,
+                    &config,
+                    &resolved(&head),
+                )
+                .await;
+            assert!(crate::governor::is_cancellation(&error), "{error:#}");
+            let kept = crate::artifacts::interrupted::write_now(
+                app.take_interrupted_checks()
+                    .expect("the evidence is parked"),
+                home.path().join("home"),
+                std::time::Duration::from_secs(60),
+            )
+            .expect("evidence is written");
+            let voided = edited && deadline;
+            assert_eq!(
+                kept.caller_drift.is_some(),
+                voided,
+                "{:?}",
+                kept.caller_drift
+            );
+            assert_eq!(kept.finished.is_empty(), voided, "{kept:?}");
+        }
+    }
+
     /// A finished check whose tool exited with its output held open keeps
     /// what it captured in its log when the deadline stops the run later.
     #[tokio::test]
@@ -2670,13 +2752,15 @@ mod tests {
             .cancel_with(crate::governor::CancelReason::Deadline {
                 budget: std::time::Duration::from_secs(60),
             });
-        let _ = app.park_interrupted_checks(
-            app.governor().cancellation_error(),
-            Some(only_finished(vec![check])),
-            &ledger,
-            &config,
-            &resolved(&head),
-        );
+        let _ = app
+            .park_interrupted_checks(
+                app.governor().cancellation_error(),
+                Some(only_finished(vec![check])),
+                &ledger,
+                &config,
+                &resolved(&head),
+            )
+            .await;
         let kept = crate::artifacts::interrupted::write_now(
             app.take_interrupted_checks()
                 .expect("the evidence is parked"),
