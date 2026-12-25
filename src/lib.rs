@@ -218,10 +218,11 @@ impl App {
         {
             evidence.caller_drift = Some(format!("{drift:#}"));
         }
-        // A finished check whose command hit its own limit has its captured
-        // output on the ledger, for its log.
+        // A finished check whose command hit its own limit, or exited with
+        // its output still held open, has its captured output on the ledger,
+        // for its log.
         for check in &evidence.finished {
-            if checks::timed_out_limit_secs(check).is_some()
+            if (checks::timed_out_limit_secs(check).is_some() || checks::output_not_drained(check))
                 && let Some(partial) = ledger.partial_output(&check.name)
             {
                 evidence
@@ -2621,6 +2622,71 @@ mod tests {
             reused.is_none(),
             "incomplete evidence must never be reused as a previous review"
         );
+    }
+
+    fn finished_check(name: &str, output: &str) -> crate::checks::CheckResult {
+        crate::checks::CheckResult {
+            name: name.to_string(),
+            status: crate::checks::CheckStatus::Error,
+            duration: std::time::Duration::from_secs(1),
+            output: output.to_string(),
+            cached: false,
+            provenance: None,
+        }
+    }
+
+    fn only_finished(checks: Vec<crate::checks::CheckResult>) -> crate::checks::ChecksInterrupted {
+        crate::checks::ChecksInterrupted {
+            finished: checks,
+            interrupted: Vec::new(),
+            not_started: Vec::new(),
+            skipped: Vec::new(),
+            partial_outputs: std::collections::BTreeMap::new(),
+            settle_error: None,
+            caller_drift: None,
+        }
+    }
+
+    /// A finished check whose tool exited with its output held open keeps
+    /// what it captured in its log when the deadline stops the run later.
+    #[tokio::test]
+    async fn interrupted_evidence_keeps_the_output_of_an_undrained_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let config = reviewable_repo(tmp.path(), out.path());
+        let head = rev_parse(tmp.path(), "HEAD");
+        let app = crate::App::from_config(config.clone()).unwrap();
+        let ledger = crate::ledger::TaskLedger::new();
+        let captured = "--- stdout captured before the output was abandoned (partial output, not a result) ---\nfound 3 errors\n";
+        ledger.record_partial_output("Mypy", captured.to_string());
+        let check = finished_check(
+            "Mypy",
+            "exited but its output stayed open (exit status: 1; held by a process outside its tree), no result: `mypy`",
+        );
+        assert!(crate::checks::output_not_drained(&check));
+        app.governor()
+            .cancel_with(crate::governor::CancelReason::Deadline {
+                budget: std::time::Duration::from_secs(60),
+            });
+        let _ = app.park_interrupted_checks(
+            app.governor().cancellation_error(),
+            Some(only_finished(vec![check])),
+            &ledger,
+            &config,
+            &resolved(&head),
+        );
+        let kept = crate::artifacts::interrupted::write_now(
+            app.take_interrupted_checks()
+                .expect("the evidence is parked"),
+            home.path().join("home"),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("evidence is written");
+        let gate = crate::check_id::check_id_from_name("Mypy");
+        let log = std::fs::read_to_string(kept.dir.join(format!("20_quality/{gate}.log"))).unwrap();
+        assert!(log.contains("found 3 errors"), "{log}");
     }
 
     /// The snapshot-regression base must be exactly the base ref handed to

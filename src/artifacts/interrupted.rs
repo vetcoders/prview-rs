@@ -239,18 +239,25 @@ fn write(
         })?;
     } else {
         // Results reached against a checkout that changed are not results:
-        // no result.json, only the log under a name that says so.
+        // no result.json, only the log under a name that says so. A check
+        // whose command was stopped at its limit or left its output open keeps
+        // what it captured in that log, as its trusted log would.
         for check in &checks.finished {
-            std::fs::write(
-                quality_dir.join(untrusted_log_name(&check.name)),
-                format!(
-                    "{} finished against a reviewed checkout that changed during the run \
-                     (caller drift). It reported `{}`; that is not a trusted result.\n\n{}",
-                    check.name,
-                    check.status.as_str(),
-                    check.output
-                ),
-            )?;
+            let mut log = format!(
+                "{} finished against a reviewed checkout that changed during the run \
+                 (caller drift). It reported `{}`; that is not a trusted result.\n\n{}",
+                check.name,
+                check.status.as_str(),
+                check.output
+            );
+            if (crate::checks::timed_out_limit_secs(check).is_some()
+                || crate::checks::output_not_drained(check))
+                && let Some(partial) = checks.partial_outputs.get(&check.name)
+            {
+                log.push_str("\n\n");
+                log.push_str(partial);
+            }
+            std::fs::write(quality_dir.join(untrusted_log_name(&check.name)), log)?;
         }
     }
     // An interrupted check gets its partial output in a log of its own and no
@@ -513,6 +520,36 @@ mod tests {
         assert!(lines.contains("caller drift: caller drift: reviewed checkout changed"));
         assert!(lines.contains("untrusted"));
         assert!(lines.contains("finished: none"));
+    }
+
+    /// A check that timed out before the caller drifted keeps the output it
+    /// captured in its untrusted log, still with no result.json.
+    #[test]
+    fn an_untrusted_log_keeps_the_output_a_timed_out_check_captured() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("evidence");
+        let mut pending = pending(&out);
+        pending.checks.caller_drift = Some("caller drift: HEAD moved".to_string());
+        pending.checks.finished.push(result(
+            "Cargo build",
+            CheckStatus::Error,
+            "timed out after 300s, no result: `cargo build`",
+        ));
+        let captured =
+            crate::checks::render_partial_text("Compiling slow-crate v1.0.0\n", "the time limit")
+                .unwrap();
+        pending
+            .checks
+            .partial_outputs
+            .insert("Cargo build".to_string(), captured.clone());
+        write_now(pending, root.path().join("home"), Duration::from_secs(90))
+            .expect("evidence is written");
+        let gate = check_id_from_name("Cargo build");
+        let log =
+            std::fs::read_to_string(out.join(format!("20_quality/{gate}.untrusted.log"))).unwrap();
+        assert!(log.contains("not a trusted result"), "{log}");
+        assert!(log.contains(&captured), "{log}");
+        assert!(!out.join(format!("20_quality/{gate}.result.json")).exists());
     }
 
     /// Only a directory prview owns under its runs root names itself as
