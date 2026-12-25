@@ -2959,6 +2959,36 @@ async fn drain_pipe_into(
     }
 }
 
+/// The error of a command whose owned tree could not be proven torn down after
+/// its root exited.
+///
+/// When the run's cancel already took this command — it killed the tree
+/// itself, and the command's scope says so — the re-proof can fail only
+/// because the kill is still landing (a member not yet a zombie, a process
+/// table that cannot be read in time under load). The command's outcome is
+/// then the run's cancellation, with what it printed beneath it, exactly as
+/// when the cancel ends its output wait. Otherwise the failure stands.
+fn cleanup_failure_error(
+    label: &str,
+    governor: Option<&crate::governor::ResourceGovernor>,
+    captured: CapturedBeforeStop,
+) -> anyhow::Error {
+    match governor {
+        Some(governor)
+            if governor.is_cancelled() && crate::governor::current_child_scope_stopped() =>
+        {
+            governor.cancellation_error_over(
+                CapturedAtCancel {
+                    label: label.to_string(),
+                    captured,
+                }
+                .into(),
+            )
+        }
+        _ => anyhow::anyhow!("failed to terminate descendants of completed {label}"),
+    }
+}
+
 /// Stop a pipe reader and wait until it has stopped, unless `ended` says its
 /// result was already taken: awaiting a spent `JoinHandle` again panics.
 async fn stop_reader(task: &mut tokio::task::JoinHandle<()>, ended: bool) {
@@ -3051,8 +3081,10 @@ async fn run_capture_with_timeout_after_spawn(
                 stderr_task.abort();
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
-                return Err(anyhow::anyhow!(
-                    "failed to terminate descendants of completed {label}"
+                return Err(cleanup_failure_error(
+                    label,
+                    scoped_governor.as_deref(),
+                    captured_before_stop(),
                 ));
             }
             // The direct child is reaped. Keeping its pid registered while
@@ -4354,6 +4386,59 @@ mod tests {
             "{error:#}"
         );
         assert!(stopped, "the cancel cut the command short");
+    }
+
+    /// A tree the run's cancel killed may not yet be provably gone when its
+    /// command cleans up. In a scope the cancel stopped, that failed re-proof
+    /// is the run's cancellation with the captured bytes beneath it; anywhere
+    /// else it remains the containment failure it reports.
+    #[tokio::test]
+    async fn a_failed_cleanup_after_the_cancel_is_the_cancellation() {
+        use std::sync::Arc;
+
+        let captured = || CapturedBeforeStop {
+            stdout: b"said".to_vec(),
+            stderr: Vec::new(),
+        };
+        let governor = Arc::new(crate::governor::ResourceGovernor::new());
+        let (outside_cancel, _) =
+            crate::governor::with_child_scope_observed(Arc::clone(&governor), "x", async {
+                crate::governor::mark_current_child_scope_stopped();
+                cleanup_failure_error("tool", Some(&governor), captured())
+            })
+            .await;
+        assert!(!crate::governor::is_cancellation(&outside_cancel));
+        assert!(
+            outside_cancel
+                .to_string()
+                .contains("failed to terminate descendants")
+        );
+
+        governor.cancel_with(crate::governor::CancelReason::Deadline {
+            budget: Duration::from_secs(60),
+        });
+        let (not_this_scope, _) =
+            crate::governor::with_child_scope_observed(Arc::clone(&governor), "y", async {
+                cleanup_failure_error("tool", Some(&governor), captured())
+            })
+            .await;
+        assert!(!crate::governor::is_cancellation(&not_this_scope));
+
+        let (cut_short, stopped) =
+            crate::governor::with_child_scope_observed(Arc::clone(&governor), "z", async {
+                crate::governor::mark_current_child_scope_stopped();
+                cleanup_failure_error("tool", Some(&governor), captured())
+            })
+            .await;
+        assert!(stopped);
+        assert_eq!(
+            crate::governor::deadline_exceeded(&cut_short),
+            Some(Duration::from_secs(60))
+        );
+        let kept = cut_short
+            .downcast_ref::<CapturedAtCancel>()
+            .expect("the captured bytes ride with the cancellation");
+        assert_eq!(kept.captured.stdout, b"said");
     }
 
     /// The synchronous runner: Ctrl-C ends the wait for an escaped holder.
