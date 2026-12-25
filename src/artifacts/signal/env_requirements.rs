@@ -1826,18 +1826,103 @@ fn extract_rust_let_ident(prefix: &str) -> Option<String> {
     }
 }
 
+/// Whether the `Result` a `let` bound to `ident` is unwrapped (`.unwrap()`,
+/// `.expect(…)`) while that binding is still the one in scope.
+///
+/// The walk follows the binding, not the name. It stops — not required —
+/// when the block holding the `let` closes (an `ident` in the next function
+/// is another variable), when `ident` is rebound (`let ident`, `ident = …`),
+/// and when the result is first consumed another way: a fallback or
+/// conversion (`unwrap_or…`, `ok()`, `map_or…`, `?`), a pattern (`match`,
+/// `if let`, `let … else`) or a move into a call. Only a check by reference
+/// (`is_err()`, `&ident`, a format argument) lets it go on. This is what both
+/// the hunk scan and the base scan read, so an unwrap of an unrelated
+/// variable can neither report a requirement nor, at the base, hide one.
 fn rust_local_var_unwrapped(ident: &str, clean_lines: &[&str], start_idx: usize) -> bool {
-    let unwrap_pat = format!("{ident}.unwrap(");
-    let expect_pat = format!("{ident}.expect(");
+    let mut depth = 0i64;
     for line in clean_lines.iter().skip(start_idx).take(12) {
-        if line.contains(&unwrap_pat) || line.contains(&expect_pat) {
-            return true;
-        }
-        if line.contains("if let Ok(") && contains_token_word(line, ident) {
-            return false;
+        let bytes = line.as_bytes();
+        let mut in_string = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                match b {
+                    b'\\' => i += 1,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ if line[i..].starts_with(ident)
+                    && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                    && !bytes
+                        .get(i + ident.len())
+                        .copied()
+                        .is_some_and(is_ident_byte) =>
+                {
+                    let before = line[..i].trim_end();
+                    let after = line[i + ident.len()..].trim_start();
+                    if let Some(disposition) = rust_result_use(before, after) {
+                        return disposition;
+                    }
+                    i += ident.len();
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
         }
     }
     false
+}
+
+/// What one use of a bound `Result` says: `Some(true)` it is unwrapped,
+/// `Some(false)` it is rebound or consumed another way, `None` it is only
+/// looked at and the binding lives on.
+fn rust_result_use(before: &str, after: &str) -> Option<bool> {
+    if let Some(method) = after.strip_prefix('.') {
+        let name: String = method
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        return match name.as_str() {
+            "unwrap" | "expect" => Some(true),
+            "is_ok" | "is_err" | "as_ref" | "as_deref" | "clone" | "iter" => None,
+            _ => Some(false),
+        };
+    }
+    let by_reference = before.ends_with('&') || before.ends_with("&mut");
+    if by_reference {
+        return None;
+    }
+    let preceding_word = before
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    let rebound_or_matched =
+        matches!(preceding_word, "let" | "mut" | "match") && before.ends_with(preceding_word);
+    let assigned = after.starts_with('=') && !after.starts_with("==");
+    // `if let Ok(v) = ident`, `let Ok(v) = ident else { … }`, `let x = ident`.
+    let destructured = before.ends_with('=') && !before.ends_with("==") && before.contains("let ");
+    // Handed to a function by value: moved, so a later `ident` is another
+    // binding. A macro argument (`println!("{:?}", ident)`) is only read.
+    let moved = (before.ends_with('(') || before.ends_with(',')) && !before.contains('!');
+    if rebound_or_matched || assigned || destructured || moved || after.starts_with('?') {
+        return Some(false);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -3491,6 +3576,63 @@ mod tests {
         assert!(at_base.code.contains("DATABASE_URL"));
         drop_env_requirements_required_at_base(&mut findings, &[target], &at_base);
         assert!(env_vars(&findings).is_empty());
+    }
+
+    /// A local `Result` counts as unwrapped only through its own binding: an
+    /// unwrap of a same-named variable in another function, after a rebind, or
+    /// after the result was consumed by a fallback is not the read's.
+    #[test]
+    fn a_base_unwrap_of_another_binding_does_not_hide_a_new_requirement() {
+        let target = patch(
+            "src/config.rs",
+            &["    let value = std::env::var(\"APP_TOKEN\").expect(\"APP_TOKEN must be set\");"],
+        );
+        for base in [
+            // The unwrap belongs to the next function's parameter.
+            "pub fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    value.unwrap_or_default()\n}\npub fn unrelated(value: Option<u8>) -> u8 {\n    value.unwrap()\n}\n",
+            // Rebound before the unwrap.
+            "pub fn optional() -> u8 {\n    let value = std::env::var(\"APP_TOKEN\");\n    let value = Some(value.is_ok() as u8);\n    value.unwrap()\n}\n",
+            // Consumed by a fallback; the later unwrap is of a new binding.
+            "pub fn optional() -> usize {\n    let mut value = std::env::var(\"APP_TOKEN\");\n    let text = value.unwrap_or_default();\n    value = Ok(text);\n    value.unwrap().len()\n}\n",
+            // Moved into a call that decides what to do with it.
+            "pub fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let text = fallback(value);\n    let value = Some(text);\n    value.unwrap()\n}\n",
+        ] {
+            let at_base = env_requirements_required_at_base([("src/config.rs", base)]);
+            assert!(
+                !at_base.code.contains("APP_TOKEN"),
+                "the base never required APP_TOKEN: {base}\n{at_base:?}"
+            );
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(env_vars(&findings), vec!["APP_TOKEN"], "{base}");
+        }
+
+        // The same reads in a changed hunk are no requirement either.
+        let optional_hunk = patch(
+            "src/config.rs",
+            &[
+                "pub fn optional() -> String {",
+                "    let value = std::env::var(\"APP_TOKEN\");",
+                "    value.unwrap_or_default()",
+                "}",
+                "pub fn unrelated(value: Option<u8>) -> u8 {",
+                "    value.unwrap()",
+                "}",
+            ],
+        );
+        assert!(
+            env_vars(&analyze_rust_env_requirements(&[optional_hunk])).is_empty(),
+            "an optional read stays optional"
+        );
+
+        // Its own binding unwrapped, after a check and a borrow: required.
+        let required = "pub fn token() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    if value.is_err() {\n        log(&value);\n    }\n    value.expect(\"APP_TOKEN must be set\")\n}\n";
+        let at_base = env_requirements_required_at_base([("src/config.rs", required)]);
+        assert!(at_base.code.contains("APP_TOKEN"), "{at_base:?}");
     }
 
     fn env_vars(findings: &[BreakingFinding]) -> Vec<String> {
