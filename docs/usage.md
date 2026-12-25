@@ -1758,7 +1758,14 @@ rather than pre-existing untouched test modules; Rust module roots pair with
 internal `tests.rs` / `tests/*.rs` modules only via `crate::` or `super::`
 imports plus symbol or external `mod tests;` evidence (medium confidence), and
 same-crate integration tests pair only with both `Cargo.toml` crate identifier
-and declared symbol evidence (low confidence). Unrelated test names do not cover
+and declared symbol evidence (low confidence). A test module the source declares
+(`#[cfg(test)] #[path = "x_tests.rs"] mod x;`) pairs at high confidence; a
+declaration written inside a string, after a char literal such as `'{'`, or
+pointing above the repository root does not count. A script path a Python or
+shell test spells out pairs at medium confidence only when the test runs or
+loads it — the command argument of a runner, the path argument of a loader,
+or a variable whose reaching assignment is one — never from a heredoc body or
+an expected-data list. Unrelated test names do not cover
 a source file merely by sharing the test directory. PowerShell `.ps1` test files (`*.Tests.ps1` and `test-*.ps1`, case-insensitive)
 count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. JS/TS
 pairing parses each changed test once and pairs with medium confidence only on

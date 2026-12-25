@@ -24,6 +24,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binary.** The failure's name was credited to the finished nested run and its
   `1 failed` summary to the outer one, so one failure read as two, one of them
   "not named in the log".
+- **Failed-test parsing follows the replayed run, not the names in it.** A
+  nested libtest run replayed in a test's captured output whose clean list
+  named the outer test (`runs_fixture` inside `runs_fixture`) was taken as the
+  outer list, so one failure read as two. A replayed run now owns everything
+  up to its own `test result:` line, its panics included. A panic location is
+  no longer borrowed from another binary: a captured panic belongs to its own
+  binary, and a panic printed outside every binary locates a test only when
+  just one binary failed that name. The root-cause hint quotes the summary of
+  the run's own binary, never one replayed in captured output.
+- **Script pairing reads one rule for what a runner executes.** A list was an
+  argv wherever it stood, so `assert run(["git", "ls-files"]) ==
+  ["scripts/deploy.sh"]` made the script `Medium`; any argument of a by-path
+  loader counted, so `run_path(driver, run_name="scripts/deploy.py")` loaded
+  `deploy.py`; `from subprocess import CompletedProcess` made a result object
+  a runner; a reassigned variable (`script = deploy; script = other;
+  run([script])`) still ran its first value; and a `bash scripts/deploy.sh`
+  line inside a heredoc body ran it. A list or tuple now runs only as a
+  runner's command argument, a loader loads only its file-path argument, only
+  imported names that start a process count, a variable runs only through
+  the binding its read sees (reassignment, parameters, loop variables and
+  shadowing respected, nested functions see their enclosing scope), heredoc
+  bodies are data, and a shell variable runs only through the assignment its
+  read sees. Each of those cases is now `Low`.
+- **Declared Rust test modules are read on resolved code.** The declaration
+  reader re-lexed the scanner's output line by line, so a `#[cfg(test)]
+  #[path = "…"] mod …;` written inside a multi-line or raw string paired an
+  unrelated test at `High`, a `'{'` char literal hid every later declaration,
+  and `#[path = "../../x_tests.rs"]` above the repository root resolved to
+  `x_tests.rs`. It now reads the literal spans the shared `SourceScanner`
+  resolves (strings carried across lines, raw strings with hashes, byte
+  strings, char literals; lifetimes stay code), and a path above the root
+  names no file.
+- **A local `Result` is unwrapped only through its own binding.** The Rust
+  environment scan looked for `value.unwrap()` in the next twelve lines,
+  across function boundaries, rebinding and fallbacks, so an optional
+  `let value = std::env::var("APP_TOKEN"); value.unwrap_or_default()`
+  followed by another function's `value.unwrap()` was a requirement — and, read
+  at the base, hid a genuinely new `.expect(...)` of `APP_TOKEN`. The walk now
+  stops at the end of the enclosing block, a rebind or reassignment, and the
+  first other consumption of the result.
 - **A script handed straight to a `subprocess` call counts as run.**
   `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and
   `subprocess.call(...)` with a path rather than a list made a changed test a

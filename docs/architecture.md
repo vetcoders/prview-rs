@@ -4120,6 +4120,7 @@ Environment-requirement semantics (`signal/env_requirements.rs`):
 - Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
 - Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
 - Repeated references to the same variable across lines, hunks, files, or languages are deduplicated to a single `NewEnvRequirement` finding.
+- A Rust read bound to a local (`let value = std::env::var("FOO");`) is required only if that binding is unwrapped (`value.unwrap()` / `value.expect(...)`) while it is still in scope: the walk stops when the enclosing block closes, when the name is rebound or reassigned, and when the result is first consumed another way (`unwrap_or*`, `.ok()`, `?`, `match`, `if let`, a move into a call). The base-revision scan reads the same rule, so an unwrap of another function's `value` neither reports a requirement nor hides one at the base.
 
 Production Rust public symbols no longer enter this diff-only API analyzer.
 JS/TS `export` removals/signature changes remain here. Rust env requirements are
@@ -4676,7 +4677,12 @@ name;` or `#[path = "file.rs"] mod name;` at the file's top level (not inside an
 inline module, a comment or a string), resolved as rustc resolves them — before
 any filename or import guess, because the declaration is the compiler's own
 link. A file name that merely looks like a test is not enough: the declaration
-must be `#[cfg(test)]` or the declared file must hold a `#[test]`. It also
+must be `#[cfg(test)]` or the declared file must hold a `#[test]`. Declarations
+are read on the code the shared `SourceScanner` resolves, literal spans
+included: text inside a string carried across lines, a raw string with any
+number of hashes, a byte string or a char literal (`'{'`) is neither a
+declaration nor a brace, a lifetime stays code, and a `#[path]` that climbs
+above the repository root names no file. It also
 requires run evidence for a `Medium` script pair: the statement spelling the
 path, a statement using the variable it was assigned to, or a helper defined
 in the test must start a process or load a module (`subprocess`, `os.system`,
@@ -4687,7 +4693,19 @@ test only names or checks (`assert … in listed`, `.exists()`, `[ -x … ]`) is
 an interpreter, the first argument of a runner call or test helper (including
 `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and the other
 `subprocess.<call>(…)` forms, read since v14) — so
-`subprocess.run(["git", "add", path])` does not run the script. Since v15 the
+`subprocess.run(["git", "add", path])` does not run the script. One rule
+reads every form outward from the path: a list or tuple is an argv only as the
+first positional argument or `args=` of a runner (`assert run([...]) ==
+["scripts/deploy.sh"]` runs nothing), a by-path loader loads only its file-path
+argument (`run_path(path, run_name=…)`, `spec_from_file_location(name,
+location)`), and a variable counts only through the binding its read sees — a
+reassignment, a parameter, a loop variable or a same-named local stops an
+earlier value, a nested function sees its enclosing function's binding, and a
+function reading a module-level name sees the module's last one. Names
+imported from `subprocess` count only if they start a process
+(`CompletedProcess` does not). In a shell test a heredoc body (`<<EOF`,
+`<<-EOF`, quoted, several on one line) is data, and a shell variable runs only
+through the assignment its read sees. Since v15 the
 command text written before the path inside that argument counts too: only
 nothing or a known interpreter with flags (`"bash " + str(HOOK)`,
 `f"bash {ROOT}/x.sh"`) runs it, while `"shellcheck " + str(HOOK)` and
