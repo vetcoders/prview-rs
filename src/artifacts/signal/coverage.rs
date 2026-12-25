@@ -6940,14 +6940,15 @@ export function View() {
             signal.covered_files
         );
 
-        // Package subpaths: an explicit `.cjs` does not name the `.mjs` module, and
-        // an explicit extension never names a directory index.
+        // Package subpaths: an explicit `.cjs` does not name the `.mjs` module (not
+        // even as a weak last-segment hint), and an explicit extension never names
+        // a directory index.
         let clock_src = "packages/clock/time.mjs";
         let clock_test = "apps/web/tests/clock.test.cjs";
-        for (spec, expected_tier) in [
-            ("@acme/clock/time.cjs", CoverageMatchTier::Low),
-            ("@acme/clock/time.mjs", CoverageMatchTier::Medium),
-            ("@acme/clock/time", CoverageMatchTier::Medium),
+        for (spec, expected) in [
+            ("@acme/clock/time.cjs", None),
+            ("@acme/clock/time.mjs", Some(CoverageMatchTier::Medium)),
+            ("@acme/clock/time", Some(CoverageMatchTier::Medium)),
         ] {
             let body = format!(
                 "const {{ formatTime }} = require(\"{spec}\");\ntest('t', () => {{ expect(formatTime(1)).toBe('1'); }});\n"
@@ -6964,11 +6965,11 @@ export function View() {
                 ],
                 &[clock_src, clock_test],
             );
-            assert_eq!(
-                signal.covered_files,
-                vec![js_ts_pair(clock_src, clock_test, expected_tier)],
-                "{spec}"
-            );
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(clock_src, clock_test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(signal.covered_files, expected, "{spec}");
         }
         let index_src = "packages/clock/time/index.cjs";
         let signal = js_ts_pairing_signal(
@@ -7128,5 +7129,613 @@ export function View() {
             signal.covered_files,
             vec![js_ts_pair(src, test, CoverageMatchTier::Medium)]
         );
+    }
+
+    #[test]
+    fn ts_pairing_regression_package_entries_keep_their_explicit_extension() {
+        let pkg =
+            "{ \"name\": \"@acme/clock\", \"version\": \"1.0.0\", \"main\": \"./entry.cjs\" }\n";
+        let test = "apps/web/tests/usage.test.ts";
+        let test_body = "const { now } = require(\"@acme/clock\");\ntest('t', () => { expect(now()).toBe(1); });\n";
+        let files = [
+            ("packages/clock/package.json", pkg),
+            ("packages/clock/entry.cjs", "exports.now = () => 1;\n"),
+            ("packages/clock/entry.mjs", "export const now = () => 1;\n"),
+            (test, test_body),
+        ];
+
+        // `main: ./entry.cjs` loads `entry.cjs`, never `entry.mjs`.
+        let signal = js_ts_pairing_signal(&files, &["packages/clock/entry.mjs", test]);
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec!["packages/clock/entry.mjs"]);
+
+        // Negative control: the entry it names.
+        let signal = js_ts_pairing_signal(&files, &["packages/clock/entry.cjs", test]);
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(
+                "packages/clock/entry.cjs",
+                test,
+                CoverageMatchTier::Medium
+            )]
+        );
+
+        // NodeNext mapping is kept: `main: ./lib/main.js` names `lib/main.ts`.
+        let signal = js_ts_pairing_signal(
+            &[
+                (
+                    "packages/clock/package.json",
+                    "{ \"name\": \"@acme/clock\", \"main\": \"./lib/main.js\" }\n",
+                ),
+                (
+                    "packages/clock/lib/main.ts",
+                    "export const now = () => 1;\n",
+                ),
+                (test, test_body),
+            ],
+            &["packages/clock/lib/main.ts", test],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(
+                "packages/clock/lib/main.ts",
+                test,
+                CoverageMatchTier::Medium
+            )]
+        );
+    }
+
+    #[test]
+    fn ts_pairing_regression_barrel_mocks_are_checked_against_the_source() {
+        let src = "packages/clock/src/time.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let pkg = (
+            "packages/clock/package.json",
+            "{ \"name\": \"clock-kit\" }\n",
+        );
+        let test = "apps/web/tests/consumer.test.ts";
+        let by_name = "import { formatTime } from \"clock-kit\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n";
+
+        // A package entry barrel that mocks what it re-exports.
+        let mocking =
+            "import { vi } from \"vitest\";\nvi.mock(\"./time\");\nexport * from \"./time\";\n";
+        let signal = js_ts_pairing_signal(
+            &[
+                pkg,
+                ("packages/clock/src/index.ts", mocking),
+                (src, src_body),
+                (test, by_name),
+            ],
+            &[src, test],
+        );
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec![src]);
+
+        // Negative controls: a partial mock, and a separate direct import.
+        let partial = "import { vi } from \"vitest\";\nvi.mock(\"./time\", async (orig) => ({ ...(await orig()) }));\nexport * from \"./time\";\n";
+        let direct = "import { formatTime } from \"clock-kit\";\nimport { formatTime as leaf } from \"../../../packages/clock/src/time\";\ntest('t', () => { expect(leaf(2)).toBe(formatTime(2)); });\n";
+        for (barrel, test_body) in [(partial, by_name), (mocking, direct)] {
+            let signal = js_ts_pairing_signal(
+                &[
+                    pkg,
+                    ("packages/clock/src/index.ts", barrel),
+                    (src, src_body),
+                    (test, test_body),
+                ],
+                &[src, test],
+            );
+            assert_eq!(
+                signal.covered_files,
+                vec![js_ts_pair(src, test, CoverageMatchTier::Medium)],
+                "{barrel} / {test_body}"
+            );
+        }
+
+        // A relative barrel whose mock and re-export name the source through
+        // different specifiers.
+        let src = "src/time.ts";
+        let test = "tests/consumer.test.ts";
+        let test_body = "import * as helpers from \"./helpers\";\ntest('t', () => { expect(helpers).toBeDefined(); });\n";
+        let mixed = "import { vi } from \"vitest\";\nvi.mock(\"../../src/time\");\nexport * from \"@/time\";\n";
+        let signal = js_ts_pairing_signal(
+            &[
+                (src, src_body),
+                ("tests/helpers/index.ts", mixed),
+                (test, test_body),
+            ],
+            &[src, test],
+        );
+        assert!(
+            signal.covered_files.is_empty(),
+            "{:?}",
+            signal.covered_files
+        );
+        assert_eq!(signal.uncovered_files, vec![src]);
+
+        // Negative control: the same barrel without the mock.
+        let signal = js_ts_pairing_signal(
+            &[
+                (src, src_body),
+                ("tests/helpers/index.ts", "export * from \"@/time\";\n"),
+                (test, test_body),
+            ],
+            &[src, test],
+        );
+        assert_eq!(
+            signal.covered_files,
+            vec![js_ts_pair(src, test, CoverageMatchTier::Medium)]
+        );
+    }
+
+    #[test]
+    fn ts_pairing_regression_package_links_apply_the_dependency_check() {
+        let src = "packages/clock/src/time.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let test = "apps/web/tests/usage.test.ts";
+        let local = |version: &str| match version {
+            "" => "{ \"name\": \"@acme/clock\" }\n".to_string(),
+            version => {
+                format!("{{ \"name\": \"@acme/clock\", \"version\": \"{version}\" }}\n")
+            }
+        };
+        let root = |workspaces: bool| match workspaces {
+            true => {
+                "{ \"name\": \"repo\", \"private\": true, \"workspaces\": [\"apps/*\", \"packages/*\"] }\n"
+            }
+            false => "{ \"private\": true }\n",
+        };
+        let consumer = |range: Option<&str>| match range {
+            Some(range) => format!(
+                "{{ \"name\": \"web\", \"dependencies\": {{ \"@acme/clock\": \"{range}\" }} }}\n"
+            ),
+            None => "{ \"name\": \"web\" }\n".to_string(),
+        };
+        for spec in ["@acme/clock", "@acme/clock/time"] {
+            let test_body = format!(
+                "import {{ formatTime }} from \"{spec}\";\ntest('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
+            );
+            for (workspaces, version, range, expected) in [
+                // Not declared, or declared as a workspace dependency: local.
+                (false, "1.0.0", None, Some(CoverageMatchTier::Medium)),
+                (
+                    false,
+                    "1.0.0",
+                    Some("workspace:*"),
+                    Some(CoverageMatchTier::Medium),
+                ),
+                // A registry range the local version satisfies: without an
+                // npm/Yarn `workspaces` glob covering the package it may be the
+                // registry copy (pnpm). Weak, not Medium.
+                (false, "1.4.0", Some("^1.2.0"), Some(CoverageMatchTier::Low)),
+                (false, "1.4.0", Some("latest"), Some(CoverageMatchTier::Low)),
+                // Inside declared workspaces npm and Yarn link a satisfied range;
+                // `*` admits a package without a `version`.
+                (
+                    true,
+                    "1.4.0",
+                    Some("^1.2.0"),
+                    Some(CoverageMatchTier::Medium),
+                ),
+                (true, "", Some("*"), Some(CoverageMatchTier::Medium)),
+                (true, "1.4.0", Some("latest"), Some(CoverageMatchTier::Low)),
+                // A range the local version cannot satisfy, or a git source:
+                // the registry copy is loaded, workspaces or not.
+                (false, "2.0.0", Some("^1.2.0"), None),
+                (true, "2.0.0", Some("^1.2.0"), None),
+                (false, "1.4.0", Some("github:acme/clock"), None),
+            ] {
+                let local_json = local(version);
+                let consumer_json = consumer(range);
+                let signal = js_ts_pairing_signal(
+                    &[
+                        ("package.json", root(workspaces)),
+                        ("packages/clock/package.json", local_json.as_str()),
+                        ("packages/clock/src/index.ts", "export * from \"./time\";\n"),
+                        ("apps/web/package.json", consumer_json.as_str()),
+                        (src, src_body),
+                        (test, test_body.as_str()),
+                    ],
+                    &[src, test],
+                );
+                let context =
+                    format!("{spec} workspaces {workspaces} local {version:?} declared {range:?}");
+                match expected {
+                    Some(tier) => assert_eq!(
+                        signal.covered_files,
+                        vec![js_ts_pair(src, test, tier)],
+                        "{context}"
+                    ),
+                    None => {
+                        assert!(signal.covered_files.is_empty(), "{context}");
+                        assert_eq!(signal.uncovered_files, vec![src], "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_indirect_links_exclude_external_modules() {
+        let src = "src/fs/promises.ts";
+        let test = "tests/consumer.test.ts";
+        let src_body = "export async function readFile(p: string) { return p; }\n";
+        let test_body = "import { readFile } from \"../src/harness\";\ntest('t', async () => { expect(await readFile('a')).toBe('a'); });\n";
+        for (harness, expected) in [
+            // The harness re-exports Node's `fs/promises`, not the local file.
+            (
+                "import { readFile } from \"fs/promises\";\nexport { readFile };\n",
+                None,
+            ),
+            (
+                "import { readFile } from \"node:fs/promises\";\nexport { readFile };\n",
+                None,
+            ),
+            // Negative control: a relative import of the local source.
+            (
+                "import { readFile } from \"./fs/promises\";\nexport { readFile };\n",
+                Some(CoverageMatchTier::Low),
+            ),
+        ] {
+            let signal = js_ts_pairing_signal(
+                &[
+                    (src, src_body),
+                    ("src/harness.ts", harness),
+                    (test, test_body),
+                ],
+                &[src, test],
+            );
+            match expected {
+                Some(tier) => assert_eq!(
+                    signal.covered_files,
+                    vec![js_ts_pair(src, test, tier)],
+                    "{harness}"
+                ),
+                None => {
+                    assert!(signal.covered_files.is_empty(), "{harness}");
+                    assert_eq!(signal.uncovered_files, vec![src], "{harness}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_unresolved_hint_applies_mock_and_extension_checks() {
+        let src = "src/components/button.cts";
+        let test = "tests/widget.test.ts";
+        let src_body = "export const button = () => 1;\n";
+        for (test_body, expected) in [
+            (
+                "import { button } from \"@acme/ui/button\";\ntest('t', () => { expect(button()).toBe(1); });\n",
+                Some(CoverageMatchTier::Low),
+            ),
+            // The test fully mocks the source by relative path.
+            (
+                "import { vi } from \"vitest\";\nimport { button } from \"@acme/ui/button\";\nvi.mock(\"../src/components/button.cjs\");\ntest('t', () => { expect(button()).toBe(1); });\n",
+                None,
+            ),
+            // An explicit extension the source cannot satisfy.
+            (
+                "import { button } from \"@acme/ui/button.mjs\";\ntest('t', () => { expect(button()).toBe(1); });\n",
+                None,
+            ),
+            // Negative control: a compatible explicit extension.
+            (
+                "import { button } from \"@acme/ui/button.cjs\";\ntest('t', () => { expect(button()).toBe(1); });\n",
+                Some(CoverageMatchTier::Low),
+            ),
+        ] {
+            let signal = js_ts_pairing_signal(&[(src, src_body), (test, test_body)], &[src, test]);
+            match expected {
+                Some(tier) => assert_eq!(
+                    signal.covered_files,
+                    vec![js_ts_pair(src, test, tier)],
+                    "{test_body}"
+                ),
+                None => {
+                    assert!(signal.covered_files.is_empty(), "{test_body}");
+                    assert_eq!(signal.uncovered_files, vec![src], "{test_body}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_workspace_link_needs_a_shared_workspace_root() {
+        let src = "a/packages/clock/src/time.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let test_body = "import { formatTime } from \"clock-kit/time\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n";
+        let web = "{ \"name\": \"web\", \"dependencies\": { \"clock-kit\": \"^1.0.0\" } }\n";
+        let common = [
+            (
+                "a/package.json",
+                "{ \"name\": \"a\", \"private\": true, \"workspaces\": [\"packages/*\", \"apps/*\"] }\n",
+            ),
+            (
+                "a/packages/clock/package.json",
+                "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\" }\n",
+            ),
+            (src, src_body),
+            (
+                "b/package.json",
+                "{ \"name\": \"b\", \"private\": true, \"workspaces\": [\"apps/*\"] }\n",
+            ),
+        ];
+        for (consumer_dir, expected) in [
+            // Same workspace root: npm and Yarn link the satisfied range.
+            ("a/apps/web", Some(CoverageMatchTier::Medium)),
+            // Another workspace root resolves the dependency on its own.
+            ("b/apps/web", Some(CoverageMatchTier::Low)),
+            // No workspace root at all.
+            ("c/web", Some(CoverageMatchTier::Low)),
+        ] {
+            let manifest = format!("{consumer_dir}/package.json");
+            let test = format!("{consumer_dir}/tests/usage.test.ts");
+            let mut files: Vec<(&str, &str)> = common.to_vec();
+            files.push((manifest.as_str(), web));
+            files.push((test.as_str(), test_body));
+            let signal = js_ts_pairing_signal(&files, &[src, test.as_str()]);
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, &test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(signal.covered_files, expected, "{consumer_dir}");
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_mocks_compare_resolved_files_on_every_route() {
+        let src = "packages/clock/src/time.ts";
+        let test = "packages/clock/tests/consumer.test.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let files = [
+            (
+                "package.json",
+                "{ \"name\": \"repo\", \"private\": true, \"workspaces\": [\"packages/*\"] }\n",
+            ),
+            (
+                "packages/clock/package.json",
+                "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\" }\n",
+            ),
+            ("packages/clock/src/index.ts", "export * from \"./time\";\n"),
+            (src, src_body),
+        ];
+        // Import spelling, and the files its route passes through.
+        let imports: [(&str, &[&str]); 5] = [
+            ("../src/time", &["time"]),
+            ("clock-kit/time", &["time"]),
+            ("@/time", &["time"]),
+            ("clock-kit", &["index", "time"]),
+            ("../src", &["index", "time"]),
+        ];
+        // Mock statement, and the file it replaces (`None`: no file, or the
+        // original is kept). An alias mock names no file: it only replaces
+        // the identical import specifier.
+        let mocks: [(&str, Option<&str>); 9] = [
+            ("", None),
+            ("vi.mock(\"../src/time\");\n", Some("time")),
+            ("vi.mock(\"clock-kit/time\");\n", Some("time")),
+            ("vi.mock(\"@/time\");\n", None),
+            ("vi.mock(\"../src/index\");\n", Some("index")),
+            ("vi.mock(\"clock-kit\");\n", Some("index")),
+            (
+                "vi.mock(\"../src/time\", async (orig) => ({ ...(await orig()) }));\n",
+                None,
+            ),
+            (
+                "vi.mock(\"../src/time\");\nawait vi.importActual(\"clock-kit/time\");\n",
+                None,
+            ),
+            (
+                "vi.mock(\"clock-kit/time\");\nawait vi.importActual(\"../src/time\");\n",
+                None,
+            ),
+        ];
+        for (import, chain) in imports {
+            for (mock, mocked_file) in mocks {
+                let identical_alias = import == "@/time" && mock.contains("\"@/time\"");
+                let mocked =
+                    identical_alias || mocked_file.is_some_and(|file| chain.contains(&file));
+                let body = format!(
+                    "import {{ vi, test, expect }} from \"vitest\";\nimport {{ formatTime }} from \"{import}\";\n{mock}test('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
+                );
+                let mut all: Vec<(&str, &str)> = files.to_vec();
+                all.push((test, body.as_str()));
+                let signal = js_ts_pairing_signal(&all, &[src, test]);
+                let expected = if mocked {
+                    Vec::new()
+                } else {
+                    vec![js_ts_pair(src, test, CoverageMatchTier::Medium)]
+                };
+                assert_eq!(signal.covered_files, expected, "import {import} / {mock}");
+            }
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_package_mock_names_every_entry_an_import_reaches() {
+        // `main` names `src/clock.ts` while a default `src/index.ts` also
+        // exists: a mock of the bare name replaces whatever the bare import
+        // may load, so it covers `src/clock.ts` too.
+        let src = "packages/clock/src/clock.ts";
+        let test = "packages/clock/tests/consumer.test.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let files = [
+            (
+                "package.json",
+                "{ \"name\": \"repo\", \"private\": true, \"workspaces\": [\"packages/*\"] }\n",
+            ),
+            (
+                "packages/clock/package.json",
+                "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\", \"main\": \"./src/clock.ts\" }\n",
+            ),
+            ("packages/clock/src/index.ts", "export const marker = 1;\n"),
+            (src, src_body),
+        ];
+        for (mock, expected) in [
+            ("vi.mock(\"clock-kit\");\n", None),
+            ("", Some(CoverageMatchTier::Medium)),
+            (
+                "vi.mock(\"clock-kit\");\nawait vi.importActual(\"../src/clock\");\n",
+                Some(CoverageMatchTier::Medium),
+            ),
+        ] {
+            let body = format!(
+                "import {{ vi, test, expect }} from \"vitest\";\nimport {{ formatTime }} from \"../src/clock\";\n{mock}test('t', () => {{ expect(formatTime(2)).toBe('2'); }});\n"
+            );
+            let mut all: Vec<(&str, &str)> = files.to_vec();
+            all.push((test, body.as_str()));
+            let signal = js_ts_pairing_signal(&all, &[src, test]);
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(signal.covered_files, expected, "{mock}");
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_unreadable_workspace_globs_leave_membership_unknown() {
+        let src = "packages/clock/src/time.ts";
+        let test = "apps/web/tests/usage.test.ts";
+        let src_body = "export function formatTime(x: number) { return String(x); }\n";
+        let test_body = "import { formatTime } from \"clock-kit/time\";\ntest('t', () => { expect(formatTime(2)).toBe('2'); });\n";
+        let fillers = |count: usize| -> Vec<String> {
+            (0..count).map(|i| format!("\"tools/t{i:03}\"")).collect()
+        };
+        let long_exclusion = format!("\"!packages/c{}lock\"", "*".repeat(600));
+        let cases: Vec<(String, Option<CoverageMatchTier>)> = vec![
+            // Control: every glob read, 256 in all, no exclusion: a member.
+            (
+                [
+                    vec!["\"packages/*\"".to_string(), "\"apps/*\"".to_string()],
+                    fillers(254),
+                ]
+                .concat()
+                .join(", "),
+                Some(CoverageMatchTier::Medium),
+            ),
+            // Control: the exclusion read in full keeps `clock` out: weak.
+            (
+                "\"packages/*\", \"apps/*\", \"!packages/clock\"".to_string(),
+                Some(CoverageMatchTier::Low),
+            ),
+            // The 257th glob is the exclusion: over the count limit.
+            (
+                [
+                    vec!["\"packages/*\"".to_string(), "\"apps/*\"".to_string()],
+                    fillers(254),
+                    vec!["\"!packages/clock\"".to_string()],
+                ]
+                .concat()
+                .join(", "),
+                Some(CoverageMatchTier::Low),
+            ),
+            // The exclusion is longer than the length limit.
+            (
+                format!("\"packages/*\", \"apps/*\", {long_exclusion}"),
+                Some(CoverageMatchTier::Low),
+            ),
+            // A non-string entry cannot be read.
+            (
+                "\"packages/*\", \"apps/*\", 42".to_string(),
+                Some(CoverageMatchTier::Low),
+            ),
+        ];
+        for (globs, expected) in cases {
+            let root =
+                format!("{{ \"name\": \"repo\", \"private\": true, \"workspaces\": [{globs}] }}\n");
+            let signal = js_ts_pairing_signal(
+                &[
+                    ("package.json", root.as_str()),
+                    (
+                        "packages/clock/package.json",
+                        "{ \"name\": \"clock-kit\", \"version\": \"1.0.0\" }\n",
+                    ),
+                    (
+                        "apps/web/package.json",
+                        "{ \"name\": \"web\", \"dependencies\": { \"clock-kit\": \"^1.0.0\" } }\n",
+                    ),
+                    (src, src_body),
+                    (test, test_body),
+                ],
+                &[src, test],
+            );
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                signal.covered_files,
+                expected,
+                "{}",
+                &globs[..globs.len().min(120)]
+            );
+        }
+    }
+
+    #[test]
+    fn ts_pairing_regression_external_import_actual_never_unmocks_a_local_file() {
+        let test = "tests/fs.test.ts";
+        let src_body = "export async function readFile(p: string) { return p; }\n";
+        for (src, import, manifest, actual, expected) in [
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "fs/promises",
+                None,
+            ),
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "node:fs/promises",
+                None,
+            ),
+            (
+                "src/lodash/debounce.ts",
+                "../src/lodash/debounce",
+                Some("{ \"name\": \"app\", \"dependencies\": { \"lodash\": \"^4.17.0\" } }\n"),
+                "lodash/debounce",
+                None,
+            ),
+            // Controls: a path alias, and the relative path itself, keep it.
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "@/fs/promises",
+                Some(CoverageMatchTier::Medium),
+            ),
+            (
+                "src/fs/promises.ts",
+                "../src/fs/promises",
+                None,
+                "../src/fs/promises",
+                Some(CoverageMatchTier::Medium),
+            ),
+        ] {
+            let body = format!(
+                "import {{ vi, test, expect }} from \"vitest\";\nimport {{ readFile }} from \"{import}\";\nvi.mock(\"{import}\");\nawait vi.importActual(\"{actual}\");\ntest('t', async () => {{ expect(await readFile('a')).toBe('a'); }});\n"
+            );
+            let mut files = vec![(src, src_body), (test, body.as_str())];
+            if let Some(manifest) = manifest {
+                files.push(("package.json", manifest));
+            }
+            let signal = js_ts_pairing_signal(&files, &[src, test]);
+            let expected: Vec<_> = expected
+                .map(|tier| js_ts_pair(src, test, tier))
+                .into_iter()
+                .collect();
+            assert_eq!(signal.covered_files, expected, "importActual {actual}");
+        }
     }
 }

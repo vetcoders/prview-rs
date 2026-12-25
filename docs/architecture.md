@@ -4655,7 +4655,7 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/subprocess-call-v14` definition extends `script-path-v10`
+`source_test_change_match/js-hop-v15` definition (`subprocess-call-v14` plus the final JS/TS hop and resolved-mock rules described above, which replace the earlier `ts-import-v9` reading) extends `script-path-v10`
 with Rust declared test modules: a changed Rust source is paired at `High` with
 a changed test file it declares as one of its own out-of-line modules — `mod
 name;` or `#[path = "file.rs"] mod name;` at the file's top level (not inside an
@@ -4723,29 +4723,56 @@ with `sub` being the source path relative to the package directory or its
 `src/` (an explicit extension must be NodeNext-compatible with the source's,
 `.mjs`/`.mts` never matching `.cjs`/`.cts`, and never names a directory index;
 mock comparisons keep the same distinction; a bare `name` pairs with the `index`, `src/index`, `main`, `module` or
-`source` entry and the modules its entry barrel re-exports). Without reading
+`source` entry, resolved from the package directory like a relative import so
+an explicit entry extension is kept, and the modules its entry barrel
+re-exports). Every route is a chain of hops judged by one function
+(`JsTsTestIndex::hop_reach`): the importer of each hop must not fully mock the
+hop's specifier or the file it reaches, and a test must not mock a barrel or
+package entry its route passes through. Mocks and imports are compared by the
+file each resolves to through one resolver (`spec_names_file`: a relative
+specifier, or the package reading an import gets, every entry or the subpath
+of a real local package that is not external for the importer), so a barrel that mocks `../time` while re-exporting
+`@/time`, a test that imports `../src/index` and mocks `clock-kit`, and a test
+that imports `clock-kit` and mocks `../src/index` all pass no link; an alias
+mock names no file and only replaces the identical specifier; a partial mock
+or an `importActual` resolving to the file keeps it, a relative specifier is resolved at the reviewed
+revision, and a non-relative one is classified as external or not before its
+alias and package readings. A chain is as strong as its weakest hop. Without reading
 `tsconfig.json` `paths` an alias cannot be disproved, only blocked: an alias
 into another named package, or one whose subpath also exists as a different
 module under one of the test's own directories (unless the test imports that
 module itself by a relative specifier), gives no `Medium` pair but stays a
 weak hint. Only a specifier proven external is ruled out: a Node.js built-in
-(`fs`, `node:path`, `fs/promises`, ...) or a package the test's manifests
+(`fs`, `node:path`, `fs/promises`, ...) or a package the importer's manifests
 declare as a dependency (a `workspace:`, `file:`, `link:` or `portal:` version
-points into the repository and is not external). When no sound link exists, a test's runtime, not
-fully mocked, non-relative specifier that resolves to no changed source, is
-not proven external, and ends in the source's module name (stem, or directory
-for `index.*`) gives a `Low` (`WEAK_TEST_MATCH`) pair. This is a match on the last path segment only, not a resolution. A `Low` JS/TS
+points into the repository and is not external). A declared registry
+dependency named like the source's own package is external only when its
+range provably excludes the local `version` or it comes from git or a URL.
+When the range admits the local version (`*` admits a package without one)
+and the importer and the package belong to the same npm/Yarn workspace root
+(the root package itself, or a package its `workspaces` globs cover; roots do
+not nest), npm and Yarn link it locally and the hop is judged like a local
+one; otherwise (separate or no workspace roots, as with pnpm, which links a semver range only with
+`link-workspace-packages`, or an unreadable range) the hop is weak. When no sound link exists, a
+weak route, or a test's runtime, not fully mocked, non-relative specifier
+that resolves to no changed source, is not proven external, carries no
+incompatible explicit extension, and ends in the source's module name (stem,
+or directory for `index.*`), gives a `Low` (`WEAK_TEST_MATCH`) pair unless the
+test fully mocks the source. This is a match on the last path segment only,
+not a resolution; relative specifiers never enter it. A `Low` JS/TS
 filename pair is upgraded to `Medium` by a sound link; otherwise each filename
 candidate (stem and path-mirrored matches in test order, then keyword overlap)
 is tried in turn and the first that is not vetoed is kept, so the result does
 not depend on the order of the changed tests. A candidate is vetoed only when the
-test fully mocks the source through a relative specifier, or relatively
+test fully mocks the source through a relative or real package-name
+specifier, or relatively
 imports a different existing JS/TS module with the same module name (directly
 or through a resolved 1-hop barrel) without importing the source; for a
 browser end-to-end spec (importing `@playwright/test` or `cypress`, a `*.cy.*`
 file, or one under a `cypress/` or `playwright/` directory) a same-named page
-object or helper in the test tree is not such a module. Helpers, assets and
-packages never veto, and a weak hint naming the source blocks the veto, so an
+object or helper in the test tree is not such a module. A same-named helper
+of a unit test does veto; differently named helpers, assets and packages
+never veto, and a weak hint naming the source blocks the veto, so an
 alias verdict never weakens an existing weak pair. A `vi.mock(spec, factory)`
 is a partial mock, which keeps the module loaded, when the factory calls its
 first (`importOriginal`) parameter, or passes it as a call argument, in a scope
@@ -4753,12 +4780,16 @@ where it is not rebound (nested function parameters, block `let`/`const`,
 function and class declarations, loop heads, `catch` parameters and `switch`
 cases shadow it), or when its options are `{ spy: true }`;
 `vi.importActual`/`jest.requireActual` of the path likewise override a mock.
-Mocking a barrel does not mock a module the test imports by its own path, and a
-package mock never marks a local file as mocked. `__mocks__/` and
+Mocking a barrel does not mock a module the test imports by its own path, and an
+alias or foreign package mock never marks a local file as mocked. Workspace
+globs are matched in polynomial time (`*` within a segment, `**` across
+segments) and bounded in length and number, as are version ranges. `__mocks__/` and
 `__fixtures__/` files remain test files for classification and filename
 matching but are never import evidence. Sources still unmatched may pair at
 `Low` through a strict 1-hop indirect link (test → intermediate → source, no
-mocks on the path, and the test referencing an exported symbol of the source).
+mocks on the path, the intermediate's import judged as a hop, so a Node.js
+built-in such as `fs/promises` never reaches a local `fs/promises.ts`, and the
+test referencing an exported symbol of the source).
 What remains heuristic without `tsconfig.json` `paths` and package `exports`
 maps: an alias whose subpath ends several files of one package pairs with each
 of them (`@/utils/time` also with `src/legacy/utils/time.ts`, and `@/time` from

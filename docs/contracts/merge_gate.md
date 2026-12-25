@@ -1500,7 +1500,7 @@ base commit.
 
 `regression.tests` additionally carries `metric_fingerprint` (the current
 definition of the test-file classifier and matching,
-`source_test_change_match/subprocess-call-v14`), `comparison_status` (`comparable`,
+`source_test_change_match/js-hop-v15`), `comparison_status` (`comparable`,
 `not_comparable`, `unavailable`), `comparison_reason` (present only when the
 status is not `comparable`) and `low_test_match_detected`. A comparison is
 `comparable` only when both runs record the same repository
@@ -1523,8 +1523,13 @@ with a non-empty `name`), or package import matched by the real
 `package.json` name; aliases blocked by another package or a same-subpath
 module in the test's directories, and unresolved non-relative specifiers ending
 in the source's module name, give `Low` unless proven external (Node.js
-built-in or declared dependency); `Low` filename pairs vetoed only by a
-relative full mock of the source or an import of a different existing
+built-in or declared dependency; a registry dependency named like the source's
+own package whose range admits the local version is local when the importer
+shares its npm/Yarn workspace root and gives `Low` otherwise), with mocks
+compared by resolved file,
+extensions, package boundaries and external classification applied to every
+hop of every route; `Low` filename pairs vetoed only by a
+full mock of the source (relative or real package name) or an import of a different existing
 same-named module, not by a page object or helper of a Playwright or Cypress
 spec; Vitest `importOriginal` calls or hand-offs and `{ spy: true }` as partial
 mocks; `__mocks__/`/`__fixtures__/` files excluded as import evidence; strict

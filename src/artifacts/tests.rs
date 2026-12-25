@@ -15143,8 +15143,7 @@ fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_ts_
         "{report}"
     );
     assert_eq!(
-        report["regression"]["tests"]["metric_fingerprint"],
-        "source_test_change_match/subprocess-call-v14",
+        report["regression"]["tests"]["metric_fingerprint"], "source_test_change_match/js-hop-v15",
         "{report}"
     );
     assert_eq!(

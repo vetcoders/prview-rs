@@ -54,11 +54,14 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// integration test pairing) with comment/string-aware JS/TS import, re-export, and mock
 /// resolution (multiline ES imports, NodeNext `.js`/`.jsx`/`.mjs`/`.cjs` extension mapping,
 /// 1-hop barrel pass-through, aliases confirmed inside the nearest named `package.json`,
-/// package imports matched by real `package.json` names, weak `Low` pairs for blocked aliases
-/// and unresolved specifiers naming the source unless proven external (Node.js built-in or
-/// declared dependency), `Low` vetoes only for relative full mocks and same-named twin imports,
-/// Vitest `importOriginal`/`spy` partial mocks, `__mocks__`/`__fixtures__` excluded as import
-/// evidence, and strict 1-hop indirect JS/TS matching at `Low`), plus same-module filename
+/// package imports matched by real `package.json` names (entries resolved with their explicit
+/// extension), the same mock, extension, package-boundary and external checks on every hop of
+/// every route, weak `Low` pairs for blocked aliases, registry dependencies that may or may not
+/// be linked locally (no shared npm/Yarn workspace root), and unresolved non-relative specifiers
+/// naming the source unless proven external (Node.js built-in or declared dependency), mocks
+/// compared with imports by resolved file, `Low` vetoes only for full mocks of the source and
+/// same-named twin imports, Vitest `importOriginal`/`spy` partial mocks, `__mocks__`/
+/// `__fixtures__` excluded as import evidence, and strict 1-hop indirect JS/TS matching at `Low`), plus same-module filename
 /// matches preferred over earlier cross-module ones in every language. Earlier `pwsh-test-v8`,
 /// `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no
 /// longer comparable.
@@ -98,7 +101,16 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// `subprocess.run(str(HOOK), shell=True)`) is in command position, so such a
 /// pair is `Medium`, not `Low`. `script-argv-v13` runs are no longer
 /// comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/subprocess-call-v14";
+///
+/// `js-hop-v15`: `subprocess-call-v14` combined with the final JS/TS pairing
+/// that shipped under `ts-import-v9` on the main line (every route hop judged
+/// by one shared check, mocks compared by resolved file, registry ranges
+/// linked inside a shared npm/Yarn workspace, partly unreadable workspace
+/// globs as unknown membership, `importActual` specifiers classified as
+/// external before alias fallback). Neither side's value describes the
+/// combination, so `subprocess-call-v14` and `ts-import-v9` runs are no longer
+/// comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/js-hop-v15";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -993,12 +1005,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn subprocess_call_v14_rejects_v13_and_older_history() {
+    fn js_hop_v15_rejects_v14_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/subprocess-call-v14"
+            "source_test_change_match/js-hop-v15"
         );
         for prior in [
+            "source_test_change_match/subprocess-call-v14",
             "source_test_change_match/script-argv-v13",
             "source_test_change_match/run-evidence-v12",
             "source_test_change_match/rust-mod-v11",
