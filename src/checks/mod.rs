@@ -4780,10 +4780,32 @@ test result: ok. 2 passed; 0 failed
         );
 
         let config = exact_js_config(root, &target);
-        let result = typescript::ESLintCheck
-            .run(&config)
-            .await
-            .expect("exact ESLint run");
+        // The run checks the reviewed commit out into a fresh snapshot and
+        // execs the eslint written there. A parallel test's fork can inherit
+        // that write descriptor for a moment, so the exec fails with "Text
+        // file busy" (ETXTBSY). Retry the whole run, only for that error and
+        // within a bounded budget; each retry checks out a new snapshot.
+        let mut result = None;
+        for attempt in 0..40u32 {
+            match typescript::ESLintCheck.run(&config).await {
+                Ok(run) => {
+                    result = Some(run);
+                    break;
+                }
+                Err(e)
+                    if attempt < 39
+                        && e.chain().any(|cause| {
+                            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                io.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            }) || cause.to_string().contains("Text file busy")
+                        }) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("exact ESLint run: {e:#}"),
+            }
+        }
+        let result = result.expect("exact ESLint run within the ETXTBSY retry budget");
 
         let provenance = result.provenance.expect("ESLint provenance");
         let executed = format!("{}/node_modules/.bin/eslint", provenance.cwd);

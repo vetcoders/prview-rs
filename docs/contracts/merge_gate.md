@@ -1500,7 +1500,7 @@ base commit.
 
 `regression.tests` additionally carries `metric_fingerprint` (the current
 definition of the test-file classifier and matching,
-`source_test_change_match/pwsh-test-v8`), `comparison_status` (`comparable`,
+`source_test_change_match/ts-import-v9`), `comparison_status` (`comparable`,
 `not_comparable`, `unavailable`), `comparison_reason` (present only when the
 status is not `comparable`) and `low_test_match_detected`. A comparison is
 `comparable` only when both runs record the same repository
@@ -1510,15 +1510,35 @@ repositories, and a repository without a GitHub `origin` is `not_comparable`
 because its identity is not recorded), both carry a
 measured ratio in `0..=1` (a count-only or 0/0 record of a run without changed
 source files is provenance, not a measurement) and the previous run carries
-the identical fingerprint. The v8 definition extends v7 (`.sh` scripts as code,
-`-selftest`/`_selftest`/`.selftest` test stem suffixes, changed Rust inline test
-hunks for inline `#[cfg(test)]` recovery, Rust internal test-module and
-same-crate integration test pairing via crate/symbol evidence, and
-case-insensitive Swift source and XCTest pair matching) with PowerShell `.ps1`
-test classification (`*.Tests.ps1` and `test-*.ps1`, case-insensitive, without
-adding `.ps1` to `CODE_EXTENSIONS`); v2/v3/v4/v5/v6/v7 (`selftest-v6`,
-`rust-hunk-v6`, `rust-hunk-v7`) previous runs retain their source and raw ratio
-but are not comparable to v8. A different review range alone does
+the identical fingerprint. The v9 definition extends v8 (PowerShell `.ps1`
+test classification `*.Tests.ps1` and `test-*.ps1` without adding `.ps1` to
+`CODE_EXTENSIONS`, `.sh` scripts as code, `-selftest`/`_selftest`/`.selftest`
+test stem suffixes, changed Rust inline test hunks for inline `#[cfg(test)]`
+recovery, Rust internal test-module and same-crate integration test pairing via
+crate/symbol evidence, and case-insensitive Swift source and XCTest pair
+matching) with comment/string-aware JS/TS import, re-export, and mock
+resolution (`Medium` only on a sound, not fully mocked link: relative import or
+1-hop barrel, path alias inside the test's own package (nearest `package.json`
+with a non-empty `name`), or package import matched by the real
+`package.json` name; aliases blocked by another package or a same-subpath
+module in the test's directories, and unresolved non-relative specifiers ending
+in the source's module name, give `Low` unless proven external (Node.js
+built-in or declared dependency; a registry dependency named like the source's
+own package whose range admits the local version is local when the importer
+shares its npm/Yarn workspace root and gives `Low` otherwise), with mocks
+compared by resolved file,
+extensions, package boundaries and external classification applied to every
+hop of every route; `Low` filename pairs vetoed only by a
+full mock of the source (relative or real package name) or an import of a different existing
+same-named module, not by a page object or helper of a Playwright or Cypress
+spec; Vitest `importOriginal` calls or hand-offs and `{ spy: true }` as partial
+mocks; `__mocks__/`/`__fixtures__/` files excluded as import evidence; strict
+1-hop indirect JS/TS matching at `Low`), and, for every language, stem and
+path-mirrored matching that prefers a later same-module (`High`) test over an
+earlier cross-module (`Low`) one;
+v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
+`pwsh-test-v8`) previous runs retain their source and raw ratio but are not
+comparable to v9. A different review range alone does
 not break
 comparability. `coverage_comparison` repeats the current fingerprint as
 `current_metric_fingerprint`, the status as `comparison_status`, and the
