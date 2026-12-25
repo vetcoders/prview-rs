@@ -689,6 +689,8 @@ fn summary_and_review_count_the_same_commits_with_several_bases() {
         .lines()
         .find(|line| line.starts_with("Commits:"))
         .expect("the summary counts commits");
-    assert!(has_number(line, 2), "{line}");
-    assert!(!has_number(line, 5), "commits summed over bases: {line}");
+    assert!(
+        line.starts_with("Commits: 2 "),
+        "the first base has two commits, both bases together have five: {line}"
+    );
 }
