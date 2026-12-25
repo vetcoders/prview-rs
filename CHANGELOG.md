@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reports say when no pull request was queried. Skipped or incomplete analysis
+  no longer gives a low risk rating.
+
 - The performance report now shows the file, new line number and source excerpt
   for each clone or collect near a loop. It counts test and production files separately.
 

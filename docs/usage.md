@@ -1689,3 +1689,16 @@ Only production hits affect scoring. For compatibility,
 `clone_collect_in_loop_count` still counts production hunks and
 `skipped_test_hits_count` counts excluded test paths plus inline-test-only
 suspect files across patterns. It never counts skipped test executions.
+
+### Pull request identity and risk
+
+In `report.json`, `meta.pr_display` matches the Markdown PR label and
+`meta.pr_status` distinguishes `resolved`, `provided_url` and `not_queried`.
+A supplied URL does not imply a lookup. The existing `meta.pr` object remains
+available for numbered pull requests.
+
+Use `quality.risk_heatmap.summary` for display and `fully_assessed` to check
+completeness. The existing `risk_level` field now returns `not_fully_assessed`
+instead of `low` when analysis was skipped or incomplete. Medium and high
+warnings remain visible with a qualification. The numeric `total_risk_score`
+and zone data still describe the observed changes.

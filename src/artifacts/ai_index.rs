@@ -412,14 +412,14 @@ pub(crate) fn sanitize_pr_url(pr_url: Option<&str>) -> Option<&str> {
 ///
 /// Reviewing a local SHA with `--pr-url` populates `pr_url` without a
 /// `pr_number`, so showing `pr_url` prevents `AI_INDEX.md` from falling back
-/// to `PR: n/a` while keeping the displayed URL aligned with `pr-metadata.txt`.
+/// to `PR: not queried` while keeping the displayed URL aligned with `pr-metadata.txt`.
 pub(crate) fn pr_display(pr_number: Option<u64>, pr_url: Option<&str>) -> String {
     let pr_url = sanitize_pr_url(pr_url);
     match (pr_number, pr_url) {
         (Some(num), Some(url)) => format!("{num} ({url})"),
         (Some(num), None) => num.to_string(),
         (None, Some(url)) => url.to_string(),
-        (None, None) => "n/a".to_string(),
+        (None, None) => "not queried".to_string(),
     }
 }
 
