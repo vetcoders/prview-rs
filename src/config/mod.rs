@@ -201,13 +201,17 @@ pub fn resolve_gate_command_caps(cli: &Cli) -> CommandCaps {
 }
 
 /// The per-command caps for a front end that only holds a resolved [`Config`]
-/// — the TUI. `--ci` is the only automation mode a TUI can be started in, so
-/// the mode's default follows the execution mode; the gate never gets here.
+/// — the TUI. `--ci` is the only automation mode a TUI can be started in; the
+/// gate never gets here. `--ci` is read from the enforcement mode it leaves on
+/// the config, not from the execution mode, because a mode flag that takes
+/// precedence (`--update --ci`) leaves the run's CI deadline in place.
 #[must_use]
 pub fn command_caps_for_config(config: &Config) -> CommandCaps {
     CommandCaps::for_run(
         config.deadline,
-        default_deadline(config.execution_mode == ExecutionMode::Ci),
+        default_deadline(
+            config.execution_mode == ExecutionMode::Ci || config.enforcement_mode.is_ci(),
+        ),
     )
 }
 
@@ -2468,6 +2472,37 @@ mod tests {
         assert_eq!(command_caps_for_config(&config), CommandCaps::Default);
         config.deadline = None;
         assert!(command_caps_for_config(&config).is_unbounded());
+
+        // `--update` takes precedence over `--ci` as the execution mode, but
+        // the run still has the CI deadline by default, and that default is
+        // no extension: the TUI keeps the default caps, as headless does.
+        for (args, deadline) in [
+            (
+                &[
+                    "prview",
+                    "--tui",
+                    "--ci",
+                    "--update",
+                    "--with-tests",
+                    "--allow-project-execution",
+                ][..],
+                DEFAULT_CI_DEADLINE,
+            ),
+            (&["prview", "--tui", "--update"][..], DEFAULT_RUN_DEADLINE),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parses");
+            let mut config = test_config();
+            config.execution_mode = cli.execution_mode();
+            config.enforcement_mode = EnforcementMode::from_ci_flags(cli.ci, cli.fail_on_warnings);
+            config.deadline = resolve_run_deadline(&cli);
+            assert_eq!(config.deadline, Some(deadline), "{args:?}");
+            assert_eq!(
+                command_caps_for_config(&config),
+                CommandCaps::Default,
+                "{args:?}"
+            );
+            assert_eq!(resolve_command_caps(&cli), CommandCaps::Default, "{args:?}");
+        }
     }
 
     #[cfg(unix)]
