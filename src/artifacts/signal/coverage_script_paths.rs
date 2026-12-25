@@ -423,6 +423,14 @@ struct PythonScopes {
     of_line: Vec<Option<usize>>,
     /// For each function (by its `def` line), the function it is nested in.
     parent: HashMap<usize, Option<usize>>,
+    /// For each source line, the innermost class (by its `class` line) whose
+    /// body holds it, through any methods: where `self.NAME` is looked up.
+    class_of_line: Vec<Option<usize>>,
+    /// For each source line directly in a class body, that class: an
+    /// assignment there is a class attribute.
+    class_body_of_line: Vec<Option<usize>>,
+    /// Classes by name, for `ClassName.NAME`.
+    class_names: HashMap<String, usize>,
 }
 
 impl PythonScopes {
@@ -448,29 +456,64 @@ impl PythonScopes {
                 _ => {}
             }
         }
-        let mut stack: Vec<(usize, usize)> = Vec::new();
+        // (indent, header line, is a class)
+        let mut stack: Vec<(usize, usize, bool)> = Vec::new();
+        let innermost = |stack: &[(usize, usize, bool)], class: bool| {
+            stack
+                .iter()
+                .rev()
+                .find(|&&(_, _, is_class)| is_class == class)
+                .map(|&(_, line, _)| line)
+        };
         let mut of_line = Vec::new();
+        let mut class_of_line = Vec::new();
+        let mut class_body_of_line = Vec::new();
         let mut parent = HashMap::new();
+        let mut class_names = HashMap::new();
         for (idx, line) in source.lines().enumerate() {
             let trimmed = line.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with('#') || !logical_start[idx] {
-                of_line.push(stack.last().map(|&(_, def)| def));
+            let opens_line =
+                !(trimmed.is_empty() || trimmed.starts_with('#') || !logical_start[idx]);
+            if opens_line {
+                let indent = line.len() - trimmed.len();
+                while stack
+                    .last()
+                    .is_some_and(|&(header_indent, _, _)| header_indent >= indent)
+                {
+                    stack.pop();
+                }
+            }
+            of_line.push(innermost(&stack, false));
+            class_of_line.push(innermost(&stack, true));
+            class_body_of_line.push(
+                stack
+                    .last()
+                    .filter(|&&(_, _, is_class)| is_class)
+                    .map(|&(_, line, _)| line),
+            );
+            if !opens_line {
                 continue;
             }
             let indent = line.len() - trimmed.len();
-            while stack
-                .last()
-                .is_some_and(|&(def_indent, _)| def_indent >= indent)
-            {
-                stack.pop();
-            }
-            of_line.push(stack.last().map(|&(_, def)| def));
             if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
-                parent.insert(idx, stack.last().map(|&(_, def)| def));
-                stack.push((indent, idx));
+                parent.insert(idx, innermost(&stack, false));
+                stack.push((indent, idx, false));
+            } else if let Some(rest) = trimmed.strip_prefix("class ") {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                class_names.insert(name, idx);
+                stack.push((indent, idx, true));
             }
         }
-        Self { of_line, parent }
+        Self {
+            of_line,
+            parent,
+            class_of_line,
+            class_body_of_line,
+            class_names,
+        }
     }
 
     fn of(&self, line: usize) -> Option<usize> {
@@ -1012,6 +1055,7 @@ fn python_runner_helpers(
     tokens: &[Token],
     scope_of: &[Option<usize>],
     def_names: &HashMap<usize, String>,
+    class_names: &HashMap<String, usize>,
     imported: &[String],
 ) -> HashSet<String> {
     let mut direct: HashSet<usize> = HashSet::new();
@@ -1024,12 +1068,18 @@ fn python_runner_helpers(
             continue;
         };
         let attribute = open >= 2 && tokens[open - 2] == Token::Punct('.');
+        // `self._invoke(…)`, `cls.run(…)`, `TestDeploy.run(…)` call a
+        // function of this file; another object's method is not one.
+        let own_method = attribute
+            && open >= 3
+            && matches!(&tokens[open - 3], Token::Ident(owner)
+                if owner == "self" || owner == "cls" || class_names.contains_key(owner));
         let runs = is_subprocess_running_call(tokens, open)
             || (callee != "subprocess" && PYTHON_RUNNERS.contains(&callee.as_str()))
             || (!attribute && imported.iter().any(|bound| bound == callee));
         if runs {
             direct.insert(def);
-        } else if !attribute {
+        } else if !attribute || own_method {
             calls.push((def, callee));
         }
     }
@@ -1104,20 +1154,43 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
             *scope = Some(def_line);
         }
     }
-    let helpers = python_runner_helpers(&tokens, &scope_of, &def_names, &imported);
+    let helpers = python_runner_helpers(
+        &tokens,
+        &scope_of,
+        &def_names,
+        &scopes.class_names,
+        &imported,
+    );
     let is_runner = |name: &str| {
         PYTHON_RUNNERS.contains(&name)
             || helpers.contains(name)
             || imported.iter().any(|bound| bound == name)
     };
     let bindings = python_bindings(&tokens, &statements, &token_lines, &scopes);
-    // Bindings by (name, scope), in statement order.
+    // Bindings by (name, scope), in statement order, and class attributes:
+    // the last binding of each name directly in each class body. A class
+    // attribute is not a bare name to the functions around or inside it.
     let mut by_key: HashMap<BindingKey<'_>, Vec<(usize, usize)>> = HashMap::new();
+    let mut class_attributes: HashMap<(&str, usize), usize> = HashMap::new();
     for binding in &bindings {
-        by_key
-            .entry((binding.name.as_str(), binding.scope))
-            .or_default()
-            .push((binding.from, binding.to));
+        let line = line_of(binding.from);
+        // A method's parameters belong to the method, not the class.
+        let parameter = binding.scope == Some(line);
+        let class_body = scopes
+            .class_body_of_line
+            .get(line)
+            .copied()
+            .flatten()
+            .filter(|_| !parameter);
+        match class_body {
+            Some(class) => {
+                class_attributes.insert((binding.name.as_str(), class), binding.from);
+            }
+            None => by_key
+                .entry((binding.name.as_str(), binding.scope))
+                .or_default()
+                .push((binding.from, binding.to)),
+        }
     }
     // The binding statement a read of `name` at `use_at` sees. In its own
     // function (or an enclosing one) that is the latest binding written
@@ -1154,10 +1227,16 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
             continue;
         }
         let attribute = idx >= 1 && tokens[idx - 1] == Token::Punct('.');
-        let of_class = attribute
-            && idx >= 2
-            && matches!(&tokens[idx - 2], Token::Ident(owner) if owner == "self" || owner == "cls");
-        if attribute && !of_class {
+        // `self.NAME` / `cls.NAME` read the enclosing class's attribute,
+        // `ClassName.NAME` that class's.
+        let of_class = match (attribute, idx.checked_sub(2).map(|owner| &tokens[owner])) {
+            (true, Some(Token::Ident(owner))) if owner == "self" || owner == "cls" => {
+                scopes.class_of_line.get(line_of(idx)).copied().flatten()
+            }
+            (true, Some(Token::Ident(owner))) => scopes.class_names.get(owner).copied(),
+            _ => None,
+        };
+        if attribute && of_class.is_none() {
             continue;
         }
         let mut next = idx + 1;
@@ -1178,13 +1257,10 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         ) {
             continue;
         }
-        let binding = if of_class {
-            by_key
-                .get(&(name.as_str(), None))
-                .and_then(|defs| defs.last())
-                .map(|&(from, _)| from)
-        } else {
-            reaching(name, idx)
+        let binding = match of_class {
+            // A method runs after the class body: it sees the last binding.
+            Some(class) => class_attributes.get(&(name.as_str(), class)).copied(),
+            None => reaching(name, idx),
         };
         if let Some(binding) = binding {
             running_bindings.insert(binding);
@@ -2439,6 +2515,8 @@ mod tests {
 
     const PY_HEAD: &str = "import subprocess\nimport os\nimport sys\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parents[1]\n";
 
+    const TWO_CLASSES: &str = "import subprocess\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parents[1]\n\n\nclass TestDeploy:\n    SCRIPT = ROOT / \"scripts\" / \"deploy.sh\"\n\n    def test_runs(self):\n        subprocess.run([str(self.SCRIPT)], check=True)\n\n\nclass TestLint:\n    SCRIPT = ROOT / \"scripts\" / \"lint.sh\"\n\n    def test_lint(self):\n        subprocess.run([\"shellcheck\", str(self.SCRIPT)], check=True)\n";
+
     /// The review probes for Python: reads through class attributes, path
     /// methods and one-line functions run the script; parameters, syntax
     /// checks and result constructors do not.
@@ -2467,6 +2545,10 @@ mod tests {
             ("P19 multi-line parameter shadows", format!("{PY_HEAD}\nscript = ROOT / \"scripts\" / \"deploy.sh\"\n\n\ndef run(\n    script,\n):\n    return subprocess.run([script])\n\n\ndef test_x():\n    run(ROOT / \"fixtures\" / \"other.sh\")\n"), Some(Low)),
             ("P19b one-line parameter shadows", format!("{PY_HEAD}\nscript = ROOT / \"scripts\" / \"deploy.sh\"\n\ndef run(script): return subprocess.run([script])\n\n\ndef test_x():\n    run(ROOT / \"fixtures\" / \"other.sh\")\n"), Some(Low)),
             ("P20 docstring at column 0", format!("{PY_HEAD}\n\ndef test_x():\n    script = ROOT / \"scripts\" / \"deploy.sh\"\n    doc = \"\"\"\nnot code\n\"\"\"\n    subprocess.run([script], check=True)\n"), Some(Medium)),
+            ("P30 helper method through self", format!("{PY_HEAD}\nSCRIPT = ROOT / \"scripts\" / \"deploy.sh\"\n\n\nclass TestDeploy:\n    def _invoke(self, cmd):\n        return subprocess.run(cmd, capture_output=True)\n\n    def run_script(self, path):\n        return self._invoke([str(path)])\n\n    def test_x(self):\n        assert self.run_script(SCRIPT).returncode == 0\n"), Some(Medium)),
+            ("P31 attribute through the class name", format!("{PY_HEAD}\n\nclass TestDeploy:\n    SCRIPT = ROOT / \"scripts\" / \"deploy.sh\"\n\n    def test_x(self):\n        subprocess.run([str(TestDeploy.SCRIPT)], check=True)\n"), Some(Medium)),
+            ("P32 instance attribute is not the module constant", format!("{PY_HEAD}\nSCRIPT = ROOT / \"scripts\" / \"deploy.sh\"\n\n\nclass TestOther:\n    def setup_method(self):\n        self.SCRIPT = ROOT / \"fixtures\" / \"other.sh\"\n\n    def test_x(self):\n        subprocess.run([str(self.SCRIPT)], check=True)\n"), Some(Low)),
+            ("P33a attribute of its own class", TWO_CLASSES.to_string(), Some(Medium)),
             ("P21 python -m takes a module", format!("{PY_HEAD}\nSCRIPT = ROOT / \"scripts\" / \"deploy.sh\"\n\ndef test_x():\n    subprocess.run(\"python3 -m \" + str(SCRIPT), shell=True)\n"), Some(Low)),
             ("P22 bash -c runs its command", format!("{PY_HEAD}\nSCRIPT = ROOT / \"scripts\" / \"deploy.sh\"\n\ndef test_x():\n    subprocess.run(\"bash -c \" + str(SCRIPT), shell=True)\n"), Some(Medium)),
         ];
@@ -2475,6 +2557,11 @@ mod tests {
             .map(|(name, content, tier)| (*name, content.as_str(), *tier))
             .collect();
         check_tiers("scripts/deploy.sh", "tests/test_deploy.py", &cases);
+        // The other class's same-named attribute is only shellchecked.
+        assert_eq!(
+            pair("scripts/lint.sh", "tests/test_deploy.py", TWO_CLASSES),
+            Some(Low)
+        );
     }
 
     /// Paths written where no value is assigned must not break the reader.
