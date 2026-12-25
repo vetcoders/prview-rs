@@ -2912,6 +2912,15 @@ async fn drain_pipe_into(
     }
 }
 
+/// Stop a pipe reader and wait until it has stopped, unless `ended` says its
+/// result was already taken: awaiting a spent `JoinHandle` again panics.
+async fn stop_reader(task: &mut tokio::task::JoinHandle<()>, ended: bool) {
+    if !ended {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 fn take_captured(buffer: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
     std::mem::take(
         &mut *buffer
@@ -3018,11 +3027,18 @@ async fn run_capture_with_timeout_after_spawn(
                     None => std::future::pending().await,
                 }
             };
+            // A reader whose result the drain already took must never be
+            // awaited again (a spent `JoinHandle` panics when polled), so the
+            // cleanup below stops only the readers still running.
+            let mut stdout_ended = false;
+            let mut stderr_ended = false;
             let drained = tokio::select! {
                 biased;
                 drained = tokio::time::timeout_at(drain_started + grace, async {
                     let _ = (&mut stdout_task).await;
+                    stdout_ended = true;
                     let _ = (&mut stderr_task).await;
+                    stderr_ended = true;
                 }) => Some(drained),
                 () = run_cancelled => None,
             };
@@ -3030,10 +3046,8 @@ async fn run_capture_with_timeout_after_spawn(
                 // The cancel cut this command's result short: never a
                 // finished check.
                 crate::governor::mark_current_child_scope_stopped();
-                stdout_task.abort();
-                stderr_task.abort();
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
+                stop_reader(&mut stdout_task, stdout_ended).await;
+                stop_reader(&mut stderr_task, stderr_ended).await;
                 return Err(scoped_governor.as_ref().map_or_else(
                     || crate::governor::Cancelled.into(),
                     |governor| governor.cancellation_error(),
@@ -3046,10 +3060,8 @@ async fn run_capture_with_timeout_after_spawn(
                     stderr: take_captured(&stderr_buffer),
                 }),
                 Err(_) => {
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
+                    stop_reader(&mut stdout_task, stdout_ended).await;
+                    stop_reader(&mut stderr_task, stderr_ended).await;
                     Err(OutputNotDrained {
                         label: label.to_string(),
                         status,
@@ -4205,6 +4217,81 @@ mod tests {
             stopped,
             "the cancel cut the check short: never a finished one"
         );
+    }
+
+    /// An escaped holder that closed stdout and keeps only stderr open: the
+    /// drain has already taken the stdout reader's result when its grace runs
+    /// out, and must stop only the stderr reader instead of awaiting the spent
+    /// stdout handle again (which panics).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_holder_of_stderr_alone_ends_the_drain_as_not_drained() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script_doing(
+            &pidfile,
+            "close(STDOUT); kill(\"STOP\", $$); sleep 60",
+        ));
+        let _grace = override_output_drain_grace(Duration::from_secs(2));
+        let result =
+            run_capture_with_timeout_keeping_partial(cmd, Duration::from_secs(60), "sh", |_| {
+                anyhow::anyhow!("timed out")
+            })
+            .await;
+        kill_escaped_holder(&pidfile);
+        let error = result.expect_err("possibly truncated output is not a result");
+        let not_drained = error
+            .downcast_ref::<OutputNotDrained>()
+            .expect("typed OutputNotDrained");
+        assert_eq!(not_drained.captured.stdout, b"root-said");
+        assert_eq!(not_drained.captured.stderr, b"root-err");
+    }
+
+    /// The same stderr-only holder, with the run's deadline ending the drain:
+    /// the cancel stops only the reader still running and the command ends
+    /// in the run's typed deadline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_while_only_stderr_is_held_ends_in_the_deadline() {
+        use std::sync::Arc;
+
+        let _grace = override_output_drain_grace(Duration::from_secs(60));
+        let budget = Duration::from_secs(7200);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script_doing(
+            &pidfile,
+            "close(STDOUT); kill(\"STOP\", $$); sleep 60",
+        ));
+        let governor = Arc::new(crate::governor::ResourceGovernor::new());
+        let canceller = Arc::clone(&governor);
+        let marker = pidfile.clone();
+        let cancel = tokio::spawn(async move {
+            while read_published_unix_pid(&marker).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            canceller.cancel_with(crate::governor::CancelReason::Deadline { budget });
+        });
+        let (result, stopped) = crate::governor::with_child_scope_observed(
+            Arc::clone(&governor),
+            "held-stderr",
+            run_capture_with_timeout(cmd, Duration::from_secs(600), "sh", || {
+                anyhow::anyhow!("timed out")
+            }),
+        )
+        .await;
+        cancel.await.expect("canceller");
+        kill_escaped_holder(&pidfile);
+        let error = result.expect_err("a cancelled drain is no result");
+        assert_eq!(
+            crate::governor::deadline_exceeded(&error),
+            Some(budget),
+            "{error:#}"
+        );
+        assert!(stopped, "the cancel cut the command short");
     }
 
     /// The synchronous runner: Ctrl-C ends the wait for an escaped holder.
