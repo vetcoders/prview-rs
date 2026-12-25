@@ -479,6 +479,36 @@ explicit mutating `prview fix` command still invokes formatter/fixer toolchains
 synchronously and is not yet governed by `--resource-budget`; do not treat the
 review envelope as a product-wide cap for that separate command.
 
+### Keep snapshot build output separate from review artifacts
+
+For automated review runs with a dedicated artifacts directory, opt in to a
+separate PrView state directory and pass an explicit pack destination:
+
+```bash
+# Capture the real home before any test harness overrides HOME.
+real_home="$HOME"
+line=field-a  # Use a distinct name for each independent review line.
+run=run-001   # Choose a fresh name for every invocation.
+artifact_root="$real_home/review-artifacts"
+
+export PRVIEW_HOME="$real_home/.cache/cargo-targets/prview-$line"
+prview --pr 123 --output-dir "$artifact_root/$line/$run"
+```
+
+The review pack is written to the explicit output directory. The run index
+(`$PRVIEW_HOME/index.jsonl`), result cache, diagnostics, and other PrView state
+remain in the selected home. Pass your usual review and execution flags when
+using this layout. Use the same `PRVIEW_HOME` for subsequent history
+queries. Existing pack retention rules still apply to explicit output paths.
+
+Snapshot Cargo checks set their own `CARGO_TARGET_DIR` to
+`$PRVIEW_HOME/cargo-target/<repo>`, so an inherited `CARGO_TARGET_DIR` alone
+cannot redirect these checks. Leave creation of the actual per-repository
+Cargo target directory to Cargo. When cleaning a finished review line, use
+`cargo clean --target-dir` on that per-repository directory (with a suitable
+manifest); preserve the surrounding PrView state. This setup performs no
+cleanup or migration of existing caches.
+
 ### Change-scoped test runs
 
 prview decides, per ecosystem, how much of a test suite a change actually
