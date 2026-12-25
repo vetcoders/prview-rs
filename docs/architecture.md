@@ -2919,7 +2919,7 @@ App::run_inner ── park_interrupted_checks: downcast the context into a share
       │           finished), return the governor's typed cancellation
 with_cancellation_after_commit_if returns ── the supervisor has stopped, so the
       │                                      governor has killed every child group
-main::keep_interrupted_checks (deadline only) ── artifacts::interrupted::write_bounded
+main::keep_interrupted_checks (deadline only) ── artifacts::interrupted::write_bounded_unless
       └─► thread + 20 s limit: INCOMPLETE.json first, then 20_quality/<id>.result.json
           and <id>.log for each finished check; exit 3 either way
 ```
@@ -2938,7 +2938,17 @@ vouched for, so it counts as interrupted (`cut_short_by_cancel`). On a cancel
 the dispatcher does not drop the checks still outstanding; it gives them up to
 10 s to settle (`settle_cancelled_checks`) — their processes are already dead
 and their admissions refused — keeps the genuine results, and leaves the rest
-on the board as interrupted or not started. The same `stopped` flag keeps a
+on the board as interrupted or not started. A check that fails with another
+error while settling stays interrupted, and the first such error is kept typed
+in `ChecksInterrupted::settle_error`. If it is a caller drift — or the run's
+caller guard reports one when the evidence is parked — the finished results
+were reached against a checkout that changed, so the evidence follows the
+caller-drift policy of an artifact-stage pack: `INCOMPLETE.json` says
+`reason: "caller drift"` with the `caller_drift` text and
+`partial_output_dir`, lists those checks under `checks_untrusted`
+(`reported_status`, `<id>.untrusted.log`, no `result.json`) with an empty
+`checks_finished`, records no `artifacts_root`, and the terminal says the
+results are not trusted. Any other settle error keeps the finished results. The same `stopped` flag keeps a
 cut-short result out of the check cache, or the re-run the expired deadline
 asks for would replay it. The TUI dispatcher shares the classification and
 never shows a cut-short check as completed. And the directory carries no

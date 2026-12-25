@@ -102,7 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A check failing while a cancelled run settles no longer loses the
   evidence.** Any error other than the cancellation from a check still
   settling made the whole checks stage fail, so the checks that had finished
-  were lost. That check is now recorded as interrupted and the others are kept.
+  were lost. That check is now recorded as interrupted and the others are kept,
+  unless the error is a caller drift (the reviewed checkout changed during
+  the run, also checked when the evidence is kept): then `INCOMPLETE.json`
+  says `reason: "caller drift"`, the checks that finished are listed as
+  `checks_untrusted` with logs only and no result, the directory is never
+  pruned by retention, and the terminal says the results are not trusted.
 
 - **A run stopped by its deadline keeps the checks it finished.** A deadline
   that fired during the checks (or the heuristics after them) published

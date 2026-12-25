@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::check_id::check_id_from_name;
 use crate::checks::{CheckStatus, ChecksInterrupted};
@@ -72,6 +72,11 @@ pub struct KeptEvidence {
     pub not_started: Vec<String>,
     /// Interrupted checks with the slow tests they were still running.
     pub still_running: Vec<(String, Vec<String>)>,
+    /// The caller drift that voided the finished results, if any.
+    pub caller_drift: Option<String>,
+    /// `(name, reported status)` of checks that finished against a caller
+    /// that drifted: kept as logs only, never as results.
+    pub untrusted: Vec<(String, CheckStatus)>,
 }
 
 impl KeptEvidence {
@@ -91,16 +96,31 @@ impl KeptEvidence {
             .iter()
             .map(|(name, status)| format!("{name} ({})", status.as_str()))
             .collect();
-        vec![
-            format!(
-                "incomplete evidence kept in {} (no verdict)",
-                self.dir.display()
-            ),
+        let untrusted: Vec<String> = self
+            .untrusted
+            .iter()
+            .map(|(name, status)| format!("{name} (reported {})", status.as_str()))
+            .collect();
+        let drift = self.caller_drift.iter().flat_map(|drift| {
+            [
+                format!("  caller drift: {drift}"),
+                format!(
+                    "  untrusted (finished against a checkout that changed; logs only, no results): {}",
+                    list(&untrusted)
+                ),
+            ]
+        });
+        vec![format!(
+            "incomplete evidence kept in {} (no verdict)",
+            self.dir.display()
+        )]
+        .into_iter()
+        .chain(drift)
+        .chain([
             format!("  finished: {}", list(&finished)),
             format!("  interrupted: {}", list(&self.interrupted)),
             format!("  not started: {}", list(&self.not_started)),
-        ]
-        .into_iter()
+        ])
         .chain(
             self.still_running
                 .iter()
@@ -110,27 +130,27 @@ impl KeptEvidence {
     }
 }
 
+/// Test helper: write `pending` under `prview_home` on the calling thread.
+#[cfg(test)]
+pub(crate) fn write_now(
+    pending: PendingChecksEvidence,
+    prview_home: PathBuf,
+    deadline: Duration,
+) -> Result<KeptEvidence> {
+    write(&pending, &prview_home, deadline)
+}
+
 /// Write `pending` under `prview_home` on a thread of its own, giving up after
-/// `limit`.
+/// `limit`, for the process that is about to exit 3, which must still answer
+/// the operator: `None` when `interrupt` resolves first — a Ctrl-C while the
+/// evidence is being written — so the caller can exit at once instead of
+/// waiting out the limit.
 ///
 /// `prview_home` is resolved by the caller: a writer thread must not
 /// rediscover it. A writer that has not finished by `limit` is abandoned —
 /// the process is about to exit, and an incomplete-evidence directory it may
 /// leave half-written already carries its `INCOMPLETE.json`, which is written
-/// first for that reason.
-pub fn write_bounded(
-    pending: PendingChecksEvidence,
-    prview_home: PathBuf,
-    deadline: Duration,
-    limit: Duration,
-) -> Result<KeptEvidence> {
-    run_bounded(limit, move || write(&pending, &prview_home, deadline))
-}
-
-/// [`write_bounded`] for the process that is about to exit 3, which must still
-/// answer the operator: `None` when `interrupt` resolves first — a Ctrl-C while
-/// the evidence is being written — so the caller can exit at once instead of
-/// waiting out the limit. A directory left half-written already carries its
+/// first for that reason. A directory left half-written already carries its
 /// `INCOMPLETE.json` if it got that far, and an empty one is never mistaken
 /// for a run (`RunIndex::rebuild` registers only directories with a report).
 pub async fn write_bounded_unless(
@@ -180,30 +200,6 @@ async fn run_bounded_unless<T: Send + 'static>(
     }
 }
 
-/// Run `work` on its own thread and wait at most `limit` for it.
-fn run_bounded<T: Send + 'static>(
-    limit: Duration,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("prview-evidence".into())
-        .spawn(move || {
-            let _ = sender.send(work());
-        })
-        .context("start the incomplete-evidence writer")?;
-    match receiver.recv_timeout(limit) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => anyhow::bail!(
-            "writing the incomplete evidence did not finish within {}s",
-            limit.as_secs()
-        ),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            anyhow::bail!("the incomplete-evidence writer stopped without a result")
-        }
-    }
-}
-
 fn write(
     pending: &PendingChecksEvidence,
     prview_home: &Path,
@@ -223,6 +219,9 @@ fn write(
     };
 
     let checks = &pending.checks;
+    // A drifted caller follows the caller-drift pack policy: diagnostics kept
+    // for a person, never named for retention.
+    let managed_root = managed_root && checks.caller_drift.is_none();
     let summary_dir = out_dir.join("00_summary");
     std::fs::create_dir_all(&summary_dir)?;
     // First, so that a directory this writer could not finish is already
@@ -234,9 +233,26 @@ fn write(
 
     let quality_dir = out_dir.join("20_quality");
     std::fs::create_dir_all(&quality_dir)?;
-    super::generate_gate_results_with_partial(&quality_dir, &checks.finished, &|name| {
-        checks.partial_outputs.get(name).cloned()
-    })?;
+    if checks.caller_drift.is_none() {
+        super::generate_gate_results_with_partial(&quality_dir, &checks.finished, &|name| {
+            checks.partial_outputs.get(name).cloned()
+        })?;
+    } else {
+        // Results reached against a checkout that changed are not results:
+        // no result.json, only the log under a name that says so.
+        for check in &checks.finished {
+            std::fs::write(
+                quality_dir.join(untrusted_log_name(&check.name)),
+                format!(
+                    "{} finished against a reviewed checkout that changed during the run \
+                     (caller drift). It reported `{}`; that is not a trusted result.\n\n{}",
+                    check.name,
+                    check.status.as_str(),
+                    check.output
+                ),
+            )?;
+        }
+    }
     // An interrupted check gets its partial output in a log of its own and no
     // result.json, so nothing can read it as a finished check.
     for name in &checks.interrupted {
@@ -248,13 +264,21 @@ fn write(
         }
     }
 
+    let reached: Vec<(String, CheckStatus)> = checks
+        .finished
+        .iter()
+        .map(|check| (check.name.clone(), check.status))
+        .collect();
+    let (finished, untrusted) = if checks.caller_drift.is_none() {
+        (reached, Vec::new())
+    } else {
+        (Vec::new(), reached)
+    };
     Ok(KeptEvidence {
         dir: out_dir,
-        finished: checks
-            .finished
-            .iter()
-            .map(|check| (check.name.clone(), check.status))
-            .collect(),
+        finished,
+        untrusted,
+        caller_drift: checks.caller_drift.clone(),
         interrupted: checks.interrupted.clone(),
         not_started: checks.not_started.clone(),
         still_running: checks
@@ -266,6 +290,10 @@ fn write(
             })
             .collect(),
     })
+}
+
+fn untrusted_log_name(name: &str) -> String {
+    format!("{}.untrusted.log", check_id_from_name(name))
 }
 
 fn partial_log_name(name: &str) -> String {
@@ -360,6 +388,31 @@ fn marker(
             "reason": skipped.reason,
         })).collect::<Vec<_>>(),
     });
+    if let Some(drift) = &checks.caller_drift {
+        // The caller-drift policy of an artifact-stage pack: the reason says
+        // so, the results are not presented as finished, and the directory is
+        // never named for retention.
+        marker["reason"] = serde_json::json!("caller drift");
+        marker["caller_drift"] = serde_json::json!(drift);
+        marker["partial_output_dir"] = serde_json::json!(out_dir.display().to_string());
+        marker["checks_untrusted"] = marker["checks_finished"].take();
+        marker["checks_finished"] = serde_json::json!([]);
+        if let Some(untrusted) = marker["checks_untrusted"].as_array_mut() {
+            for entry in untrusted {
+                let gate = entry["gate"].as_str().unwrap_or_default().to_string();
+                let object = entry.as_object_mut().expect("check entry");
+                object.remove("result");
+                if let Some(status) = object.remove("status") {
+                    object.insert("reported_status".to_string(), status);
+                }
+                object.insert(
+                    "log".to_string(),
+                    serde_json::json!(format!("20_quality/{gate}.untrusted.log")),
+                );
+            }
+        }
+        return marker;
+    }
     if managed_root {
         marker["artifacts_root"] = serde_json::json!(out_dir.display().to_string());
     }
@@ -411,8 +464,55 @@ mod tests {
                 )]
                 .into_iter()
                 .collect(),
+                settle_error: None,
+                caller_drift: None,
             },
         )
+    }
+
+    /// A deadline and a caller drift together: the finished checks are not
+    /// presented as finished or trusted (no result.json, an untrusted log
+    /// each), INCOMPLETE.json names the drift, the directory is never named
+    /// for retention, and the terminal says so.
+    #[test]
+    fn a_caller_drift_with_the_deadline_voids_the_finished_results() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("evidence");
+        let mut pending = pending(&out);
+        pending.checks.caller_drift =
+            Some("caller drift: reviewed checkout changed (HEAD moved)".to_string());
+        let kept = write_now(pending, root.path().join("home"), Duration::from_secs(90))
+            .expect("evidence is written");
+        let marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("00_summary/INCOMPLETE.json")).unwrap())
+                .unwrap();
+        assert_eq!(marker["reason"], "caller drift");
+        assert_eq!(marker["deadline_secs"], 90);
+        assert!(
+            marker["caller_drift"]
+                .as_str()
+                .unwrap()
+                .contains("HEAD moved")
+        );
+        assert_eq!(marker["checks_finished"], serde_json::json!([]));
+        assert_eq!(marker["checks_untrusted"][1]["name"], "Cargo clippy");
+        assert_eq!(marker["checks_untrusted"][1]["reported_status"], "failed");
+        assert!(marker["checks_untrusted"][1].get("result").is_none());
+        assert!(marker.get("artifacts_root").is_none());
+        assert!(!out.join("20_quality/cargo.result.json").exists());
+        assert!(!out.join("20_quality/cargo.log").exists());
+        assert!(!out.join("20_quality/cargo_clippy.result.json").exists());
+        assert!(
+            std::fs::read_to_string(out.join("20_quality/cargo.untrusted.log"))
+                .unwrap()
+                .contains("not a trusted result")
+        );
+        assert!(kept.finished.is_empty());
+        assert_eq!(kept.untrusted.len(), 2);
+        let lines = kept.describe().join("\n");
+        assert!(lines.contains("caller drift: caller drift: reviewed checkout changed"));
+        assert!(lines.contains("untrusted"));
+        assert!(lines.contains("finished: none"));
     }
 
     /// Only a directory prview owns under its runs root names itself as
@@ -436,11 +536,10 @@ mod tests {
     fn a_checks_stage_deadline_keeps_typed_incomplete_evidence() {
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("evidence");
-        let kept = write_bounded(
+        let kept = write_now(
             pending(&out),
             root.path().join("home"),
             Duration::from_secs(90),
-            EVIDENCE_WRITE_LIMIT,
         )
         .expect("evidence is written");
         assert_eq!(kept.dir, out);
@@ -548,13 +647,19 @@ mod tests {
 
     /// The writer runs while the process is on its way to exit 3. A stuck
     /// filesystem may cost it the evidence, never the exit.
-    #[test]
-    fn a_stuck_evidence_writer_is_abandoned_within_its_limit() {
+    #[tokio::test]
+    async fn a_stuck_evidence_writer_is_abandoned_within_its_limit() {
         let started = std::time::Instant::now();
-        let outcome: Result<()> = run_bounded(Duration::from_millis(200), || {
-            std::thread::sleep(Duration::from_secs(30));
-            Ok(())
-        });
+        let outcome: Result<()> = run_bounded_unless(
+            Duration::from_millis(200),
+            || {
+                std::thread::sleep(Duration::from_secs(30));
+                Ok(())
+            },
+            std::future::pending(),
+        )
+        .await
+        .expect("no interrupt");
         let error = outcome.expect_err("a writer past its limit is abandoned");
         assert!(error.to_string().contains("did not finish"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));

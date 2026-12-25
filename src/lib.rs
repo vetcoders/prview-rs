@@ -211,6 +211,13 @@ impl App {
                 Err(error) => return error,
             },
         };
+        // A caller that drifted voids the finished results, whether the drift
+        // surfaced while the checks settled or only the guard knows it now.
+        if evidence.caller_drift.is_none()
+            && let Err(drift) = ledger.ensure_caller_valid()
+        {
+            evidence.caller_drift = Some(format!("{drift:#}"));
+        }
         // A finished check whose command hit its own limit has its captured
         // output on the ledger, for its log.
         for check in &evidence.finished {
@@ -540,6 +547,8 @@ impl App {
                     not_started: Vec::new(),
                     skipped: skipped_checks,
                     partial_outputs: std::collections::BTreeMap::new(),
+                    settle_error: None,
+                    caller_drift: None,
                 };
                 return Err(self.park_interrupted_checks(
                     error,
@@ -2577,7 +2586,7 @@ mod tests {
         let evidence = evidence_root.path().join("run");
         let mut evidence_config = config.clone();
         evidence_config.output_dir = Some(evidence.clone());
-        crate::artifacts::interrupted::write_bounded(
+        crate::artifacts::interrupted::write_now(
             crate::artifacts::interrupted::PendingChecksEvidence::new(
                 evidence_config,
                 head.clone(),
@@ -2595,11 +2604,12 @@ mod tests {
                     not_started: Vec::new(),
                     skipped: Vec::new(),
                     partial_outputs: std::collections::BTreeMap::new(),
+                    settle_error: None,
+                    caller_drift: None,
                 },
             ),
             evidence_root.path().join("home"),
             std::time::Duration::from_secs(60),
-            crate::artifacts::interrupted::EVIDENCE_WRITE_LIMIT,
         )
         .expect("evidence is written");
 

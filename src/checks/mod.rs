@@ -492,6 +492,25 @@ pub struct ChecksInterrupted {
     /// rendered for a log (labelled partial, tail-bounded). Keyed by check
     /// name; shown only, never parsed or cached.
     pub partial_outputs: std::collections::BTreeMap<String, String>,
+    /// The first error other than the cancellation that a check still
+    /// settling returned, kept as it was raised (typed). Such a check stays
+    /// interrupted; the finished ones are kept unless the error is a caller
+    /// drift.
+    pub settle_error: Option<anyhow::Error>,
+    /// Set when the reviewed checkout changed under the run (a caller drift
+    /// seen while settling or by the run's caller guard afterwards): the
+    /// finished results were produced against a tree that moved, so they are
+    /// kept only as untrusted diagnostics, never as finished results.
+    pub caller_drift: Option<String>,
+}
+
+/// Whether `error` is the caller guard's drift error anywhere in its chain.
+pub(crate) fn is_caller_drift(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<caller_integrity::CallerDriftError>()
+            .is_some()
+    })
 }
 
 impl ChecksInterrupted {
@@ -521,7 +540,12 @@ fn checks_interrupted_from_board(
     finished: Vec<CheckResult>,
     skipped: Vec<SkippedCheck>,
     partial_outputs: std::collections::BTreeMap<String, String>,
+    settle_error: Option<anyhow::Error>,
 ) -> anyhow::Error {
+    let caller_drift = settle_error
+        .as_ref()
+        .filter(|error| is_caller_drift(error))
+        .map(|error| format!("{error:#}"));
     let names = |running: bool| {
         board
             .names_where(running)
@@ -535,6 +559,8 @@ fn checks_interrupted_from_board(
         not_started: names(false),
         skipped,
         partial_outputs,
+        settle_error,
+        caller_drift,
     }
     .into_error()
 }
@@ -578,14 +604,16 @@ async fn settle_cancelled_checks<S>(
     results: &mut Vec<CheckResult>,
     partials: &mut std::collections::BTreeMap<String, String>,
     mut on_finished: impl FnMut(&CheckResult),
-) where
+) -> Option<anyhow::Error>
+where
     S: futures::Stream<Item = Result<(String, CheckResult, bool)>> + Unpin,
 {
     use futures::StreamExt;
     let limit = tokio::time::Instant::now() + CANCEL_SETTLE_LIMIT;
+    let mut first_error = None;
     loop {
         match tokio::time::timeout_at(limit, futs.next()).await {
-            Err(_) | Ok(None) => return,
+            Err(_) | Ok(None) => return first_error,
             Ok(Some(Ok((queued_name, result, false)))) => {
                 lock_board(board).finish(&queued_name);
                 on_finished(&result);
@@ -597,10 +625,12 @@ async fn settle_cancelled_checks<S>(
             }
             Ok(Some(Err(error))) if crate::governor::is_cancellation(&error) => {}
             // A check that failed while settling did not finish: it stays on
-            // the board and is recorded as interrupted. Returning the error
-            // instead would throw away every check that did finish.
+            // the board and is recorded as interrupted. The first such error
+            // is handed back, typed, for the stage's evidence: a caller drift
+            // must void the finished results, anything else keeps them.
             Ok(Some(Err(error))) => {
                 eprintln!("prview: a check failed while the cancelled run settled: {error:#}");
+                first_error.get_or_insert(error);
             }
         }
     }
@@ -1095,6 +1125,8 @@ async fn run_all_checks_inner(
                         .collect(),
                     skipped,
                     partial_outputs: std::collections::BTreeMap::new(),
+                    settle_error: None,
+                    caller_drift: None,
                 }
                 .into_error());
             }
@@ -1205,7 +1237,8 @@ async fn run_all_checks_inner(
         };
         let interrupted_stage = |results: Vec<CheckResult>,
                                  skipped: Vec<SkippedCheck>,
-                                 partials: std::collections::BTreeMap<String, String>|
+                                 partials: std::collections::BTreeMap<String, String>,
+                                 settle_error: Option<anyhow::Error>|
          -> anyhow::Error {
             let board = lock_board(&board);
             if emit {
@@ -1217,7 +1250,13 @@ async fn run_all_checks_inner(
                     board.names_where(false).len(),
                 );
             }
-            checks_interrupted_from_board(&board, results, skipped, partials)
+            if emit && let Some(error) = settle_error.as_ref().filter(|e| is_caller_drift(e)) {
+                println!(
+                    "  {} Caller drift while stopping — finished results are not trusted: {error:#}",
+                    "✗".red(),
+                );
+            }
+            checks_interrupted_from_board(&board, results, skipped, partials, settle_error)
         };
 
         loop {
@@ -1243,13 +1282,13 @@ async fn run_all_checks_inner(
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
                             keep_cut_short_output(&mut partials, queued_name, &result);
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
-                            return Err(interrupted_stage(results, skipped, partials));
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
+                            return Err(interrupted_stage(results, skipped, partials, settle_error));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
-                            return Err(interrupted_stage(results, skipped, partials));
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
+                            return Err(interrupted_stage(results, skipped, partials, settle_error));
                         }
                         Err(error) => return Err(error),
                     };
@@ -1293,8 +1332,8 @@ async fn run_all_checks_inner(
                 // dropped — an aborted process leaves both on disk.
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
-                    return Err(interrupted_stage(results, skipped, partials));
+                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, print_finished).await;
+                    return Err(interrupted_stage(results, skipped, partials, settle_error));
                 }
 
                 _ = timer.tick(), if (emit || heartbeat_on_stderr) && !lock_board(&board).is_empty() => {
@@ -1779,13 +1818,13 @@ where
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
                             keep_cut_short_output(&mut partials, queued_name, &result);
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
-                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
-                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
+                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                         }
                         Err(error) => return Err(error),
                     };
@@ -1796,8 +1835,8 @@ where
 
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
-                    return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials));
+                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, completed).await;
+                    return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                 }
             }
         }
@@ -8576,10 +8615,82 @@ fi
         ]);
         let mut results = Vec::new();
         let mut partials = std::collections::BTreeMap::new();
-        settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, |_| {}).await;
+        let error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, |_| {})
+            .await
+            .expect("the error is handed back, typed");
+        assert_eq!(error.to_string(), "mypy cache unreadable");
         let kept: Vec<_> = results.iter().map(|result| result.name.as_str()).collect();
         assert_eq!(kept, ["Ruff", "Pytest"]);
         assert_eq!(lock_board(&board).names_where(true), ["Mypy"]);
+
+        // Not a drift: the finished results stand.
+        let stage = checks_interrupted_from_board(
+            &lock_board(&board),
+            results.clone(),
+            Vec::new(),
+            partials.clone(),
+            Some(error),
+        );
+        let evidence = stage
+            .downcast::<ChecksInterrupted>()
+            .expect("stage evidence");
+        assert!(evidence.caller_drift.is_none());
+        assert_eq!(evidence.finished.len(), 2);
+        assert!(evidence.settle_error.is_some());
+    }
+
+    /// A caller drift raised while a cancelled run settles is kept typed and
+    /// marks the stage's evidence as drifted, so the finished results are not
+    /// presented as trusted.
+    #[tokio::test]
+    async fn a_caller_drift_while_settling_marks_the_evidence_drifted() {
+        let names = ["Ruff", "Mypy"];
+        let board = std::sync::Mutex::new(RunBoard::new(names.into_iter()));
+        let at = std::time::Instant::now();
+        for name in names {
+            lock_board(&board).mark_running(name, at);
+        }
+        let mut futs = futures::stream::iter(vec![
+            Ok((
+                "Ruff".to_string(),
+                CheckResult {
+                    name: "Ruff".to_string(),
+                    status: CheckStatus::Passed,
+                    duration: Duration::from_millis(1),
+                    output: String::new(),
+                    cached: false,
+                    provenance: None,
+                },
+                false,
+            )),
+            Err(
+                anyhow::Error::new(caller_integrity::CallerDriftError::for_test("HEAD moved"))
+                    .context("before-check verification"),
+            ),
+        ]);
+        let mut results = Vec::new();
+        let mut partials = std::collections::BTreeMap::new();
+        let error =
+            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, |_| {}).await;
+        let stage = checks_interrupted_from_board(
+            &lock_board(&board),
+            results,
+            Vec::new(),
+            partials,
+            error,
+        );
+        assert!(crate::governor::is_cancellation(&stage));
+        let evidence = stage
+            .downcast::<ChecksInterrupted>()
+            .expect("stage evidence");
+        assert!(
+            evidence
+                .caller_drift
+                .as_deref()
+                .is_some_and(|drift| drift.contains("caller drift: HEAD moved"))
+        );
+        assert!(is_caller_drift(evidence.settle_error.as_ref().unwrap()));
+        assert_eq!(evidence.interrupted, ["Mypy"]);
     }
 
     /// A tool that exited while a process it started escaped its tree and kept
