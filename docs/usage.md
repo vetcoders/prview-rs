@@ -1637,10 +1637,59 @@ imports plus symbol or external `mod tests;` evidence (medium confidence), and
 same-crate integration tests pair only with both `Cargo.toml` crate identifier
 and declared symbol evidence (low confidence). Unrelated test names do not cover
 a source file merely by sharing the test directory. PowerShell `.ps1` test files (`*.Tests.ps1` and `test-*.ps1`, case-insensitive)
-count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. This
-definition uses fingerprint `source_test_change_match/pwsh-test-v8`; previous
-v2/v3/v4/v5/v6/v7 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`) metrics retain
-provenance and are not compared to v8.
+count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. JS/TS
+pairing parses each changed test once and pairs with medium confidence only on
+a sound import link that is not fully mocked: a relative import or 1-hop
+barrel resolving to the source, a path alias (`@/`, `~/`, `#`, `$`, `@name/`)
+naming it inside the test's own package, or a package import whose name equals
+the source package's real `package.json` `name` (a bare name reaching the
+`index`, `src/index`, `main`, `module` or `source` entry, resolved with its
+explicit extension so `main: "./entry.cjs"` never names `entry.mjs`, or a
+module its entry barrel re-exports). Every route, direct, barrel, package,
+package barrel and indirect, applies the same checks to each hop: mocks (a
+barrel that fully mocks the source, by the re-exported specifier or another
+one resolving to it, passes no link), extensions, package boundaries and
+external classification. A package boundary is the
+nearest `package.json` with a non-empty `name`; nameless or malformed manifests
+only contribute their declared dependencies. Without reading `tsconfig.json`
+`paths` an alias is never disproved: an alias into another package, or one
+whose subpath also exists in the test's own directories, gives a weak match.
+A non-relative import that cannot be resolved but whose last segment names the
+source (for example `@acme/ui/button` for `button.ts` with no `package.json` to
+decide) also gives a weak match instead of none, unless the test fully mocks
+the source or an explicit extension rules it out; relative imports never enter
+this fallback, so a missing `./button` does not pair with `src/button.ts`. Node.js
+built-ins and declared dependencies (other than `workspace:`, `file:`, `link:`
+or `portal:` ones) are excluded as proven external, except a registry
+dependency named like the source's own package whose range admits the local
+`version` (`*` also admits a package without one): when the importer and that
+package belong to the same npm/Yarn `workspaces` root it is linked locally and
+counts like a local import; otherwise, or when the range cannot be read (a dist tag, an
+`npm:` alias), it gives a weak match, never a medium one. When several tests match by filename, each is tried in
+turn, so the order of changed tests does not matter. A weak filename match is
+dropped only when the test fully mocks the source through a relative path or its
+real package name, or imports a
+different existing module with the same name, a same-named helper included (for
+Playwright or Cypress specs, not a same-named page object or helper in the test
+tree); differently named helpers, assets and packages never drop it. Vitest partial mocks (a factory that calls its
+`importOriginal` parameter, under any name and not shadowed by a local binding,
+or passes it to a helper, or
+`{ spy: true }`) keep the original module, a barrel mock does not hide a direct
+import, and mocks are compared with imports by the file each resolves to, at
+every file a route passes through (test, barrel, package entry): a mock by
+relative path or by the real local package name replaces every file that
+spelling can load (each entry of a bare name) under any import spelling, while an alias or foreign package mock (`@/time`,
+`@tauri-apps/api/core`) never marks a local file as mocked and only replaces
+the identical specifier. `__mocks__/` and
+`__fixtures__/` files still count as test files but never serve as import
+evidence. Remaining sources may pair at low confidence through a strict 1-hop
+indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers
+without a declaring manifest, and `exports` subpath maps (not read) stay
+heuristic. In every language, a same-module stem match wins over an earlier
+cross-module one. This definition uses
+fingerprint `source_test_change_match/ts-import-v9`; previous
+v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
+`pwsh-test-v8`) metrics retain provenance and are not compared to v9.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 
