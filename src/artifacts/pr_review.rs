@@ -301,6 +301,11 @@ fn reviewed_a_rewritten_range(config: &Config, base_commit: &str, target_commit:
     !repo.is_ancestor(base_commit, target_commit).unwrap_or(true)
 }
 
+/// The review lists commits for the first base, even when files span several bases.
+pub(super) fn review_commit_count(diffs: &[Diff]) -> usize {
+    diffs.first().map_or(0, |diff| diff.commits.len())
+}
+
 pub(crate) fn generate_pr_review(
     dir: &Path,
     config: &Config,
@@ -359,7 +364,7 @@ pub(crate) fn generate_pr_review(
     }
 
     // Commits
-    let commit_count = diffs.first().map(|d| d.commits.len()).unwrap_or(0);
+    let commit_count = review_commit_count(diffs);
 
     // Diff stat line
     let total_adds: usize = diffs.iter().map(|d| d.stats.additions).sum();

@@ -906,7 +906,8 @@ array, which also carries any verdict the reader had to normalize.
 The **Review** section of `REVIEW_SUMMARY.md` shows the PR label, risk,
 commit and file counts, and up to three files ranked by additions plus
 deletions, in `report.json` order (`regression.diff.top_hotspots`). It links
-to `PR_REVIEW.md` when present for the full narrative and evidence.
+to `PR_REVIEW.md` when present for the full narrative and evidence. With
+multiple bases, both Markdown files count commits against the first base.
 
 `REVIEW_SUMMARY.md` and its rendered view in `review.html` include an
 **Available Artifacts** section only when at least one listed context artifact
@@ -1045,10 +1046,10 @@ $HOME/.prview/runs/my-repo/feature-x/20260225-185357/
 ```
 
 With `--no-dashboard`, the root contains `review.html` instead of
-`dashboard.html`. The static export is an explicit fallback, not a second
-default dashboard. `MERGE_GATE.json` follows the selection: its
-`files.dashboard` names `review.html` for such a run, so the canonical decision
-never points at an HTML file the pack does not contain.
+`dashboard.html`. When `PR_REVIEW.md` is present, the static page embeds it
+in a collapsed **Full Review** section immediately after **Review Summary**.
+You can expand it without opening a separate file. In this mode, the
+`files.dashboard` field in `MERGE_GATE.json` points to `review.html`.
 
 ### Identify the generator of a copied pack
 

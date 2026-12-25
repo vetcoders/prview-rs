@@ -228,6 +228,16 @@ pub(crate) fn generate_standard_review_html(out_dir: &Path) -> Result<()> {
 
     let theme = brand_theme();
     let root_css = brand::root_css();
+    let review_path = Path::new("PR_REVIEW.md");
+    let full_review = if out_dir.join(review_path).try_exists()? {
+        let review = read_to_string_within(out_dir, review_path)?;
+        format!(
+            r#"<details><summary>Full Review</summary><div class="body">{}</div></details>"#,
+            mdrender::render(&review, &theme)
+        )
+    } else {
+        String::new()
+    };
 
     let html = format!(
         r#"<!doctype html>
@@ -283,6 +293,7 @@ code, pre {{ font-family:var(--mono); }}
 </section>
 <nav>{dashboard_link}<a href="report.json">report.json</a><a href="00_summary/MERGE_GATE.json">MERGE_GATE.json</a>{inline_link}</nav>
 <details open><summary>Review Summary</summary><div class="body">{summary_html}</div></details>
+{full_review}
 <details><summary>Merge Gate</summary><div class="body">{gate_html}</div></details>
 <details><summary>Failures Summary</summary><div class="body">{failures_html}</div></details>
 <details><summary>AI Index</summary><div class="body">{ai_index_html}</div></details>

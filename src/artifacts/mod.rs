@@ -1430,7 +1430,7 @@ fn generate_guarded(
         &out_dir,
         &context_command_timings,
         &headline,
-        diffs.iter().map(|diff| diff.commits.len()).sum(),
+        pr_review::review_commit_count(diffs),
         &regression_report.diff,
     )?;
     // Root-level report.json (generated first so dashboard can embed it)
