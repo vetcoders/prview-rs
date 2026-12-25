@@ -9,6 +9,7 @@
 //! reimplemented per consumer.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// Line-by-line source reader that remembers a construct left open.
 ///
@@ -48,6 +49,22 @@ impl SourceScanner {
     /// value change away as an unchanged re-add.
     pub(crate) fn code_with_literals<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
         scan(line, &mut self.state, Literals::Keep)
+    }
+
+    /// The literal-keeping view, with the byte range in it of every literal
+    /// fragment (a literal, or the part of one that this line holds).
+    ///
+    /// For callers that read code and values apart: a `#[path = "…"]` value
+    /// is wanted verbatim, while a brace in `'{'` or a declaration inside a
+    /// multi-line raw string is not code. The ranges come from the same pass
+    /// that resolves the literals, so the caller never re-lexes the output.
+    pub(crate) fn code_with_literal_spans<'a>(
+        &mut self,
+        line: &'a str,
+    ) -> (Cow<'a, str>, Vec<Range<usize>>) {
+        let mut spans = Vec::new();
+        let code = scan_with_spans(line, &mut self.state, Literals::Keep, Some(&mut spans));
+        (code, spans)
     }
 
     /// The same again, with whitespace OUTSIDE the literals removed.
@@ -151,6 +168,24 @@ enum OpenLiteral {
 /// literal is a lifetime and is left alone. A char literal cannot span lines,
 /// so only strings are carried.
 fn scan<'a>(line: &'a str, state: &mut ScanState, literals: Literals) -> Cow<'a, str> {
+    scan_with_spans(line, state, literals, None)
+}
+
+/// [`scan`], also recording in `spans` the byte range each literal fragment
+/// occupies in the output.
+fn scan_with_spans<'a>(
+    line: &'a str,
+    state: &mut ScanState,
+    literals: Literals,
+    mut spans: Option<&mut Vec<Range<usize>>>,
+) -> Cow<'a, str> {
+    let mut emit = |out: &mut String, literal: &str| {
+        let start = out.len();
+        literals.emit(out, literal);
+        if let Some(spans) = spans.as_deref_mut() {
+            spans.push(start..out.len());
+        }
+    };
     let bytes = line.as_bytes();
     if literals.keeps_spacing()
         && state.block_comment_depth == 0
@@ -169,11 +204,11 @@ fn scan<'a>(line: &'a str, state: &mut ScanState, literals: Literals) -> Cow<'a,
         match literal_close(line, 0, open) {
             Some(end) => {
                 state.open_literal = None;
-                literals.emit(&mut out, &line[..end]);
+                emit(&mut out, &line[..end]);
                 i = end;
             }
             None => {
-                literals.emit(&mut out, line);
+                emit(&mut out, line);
                 return Cow::Owned(out);
             }
         }
@@ -196,12 +231,12 @@ fn scan<'a>(line: &'a str, state: &mut ScanState, literals: Literals) -> Cow<'a,
         if let Some(raw) = raw_string_start(line, i) {
             match literal_close(line, raw.body_start, raw.open) {
                 Some(end) => {
-                    literals.emit(&mut out, &line[i..end]);
+                    emit(&mut out, &line[i..end]);
                     i = end;
                 }
                 None => {
                     state.open_literal = Some(raw.open);
-                    literals.emit(&mut out, &line[i..]);
+                    emit(&mut out, &line[i..]);
                     return Cow::Owned(out);
                 }
             }
@@ -211,18 +246,18 @@ fn scan<'a>(line: &'a str, state: &mut ScanState, literals: Literals) -> Cow<'a,
         match bytes[i] {
             b'"' => match literal_close(line, i + 1, OpenLiteral::Normal) {
                 Some(end) => {
-                    literals.emit(&mut out, &line[i..end]);
+                    emit(&mut out, &line[i..end]);
                     i = end;
                 }
                 None => {
                     state.open_literal = Some(OpenLiteral::Normal);
-                    literals.emit(&mut out, &line[i..]);
+                    emit(&mut out, &line[i..]);
                     return Cow::Owned(out);
                 }
             },
             b'\'' => match char_literal_end(line, i) {
                 Some(end) => {
-                    literals.emit(&mut out, &line[i..end]);
+                    emit(&mut out, &line[i..end]);
                     i = end;
                 }
                 None => {
@@ -435,6 +470,24 @@ mod tests {
         );
         // A lifetime is not a literal and is untouched by either view.
         assert_eq!(kept("fn f<'a>(x: &'a str) {"), "fn f<'a>(x: &'a str) {");
+    }
+
+    #[test]
+    fn literal_spans_mark_every_value_and_no_lifetime() {
+        let mut scanner = SourceScanner::default();
+        let line = "f::<'a>('{', b'}', r#\"x\"#, \"y\"); // \"z\"";
+        let (code, spans) = scanner.code_with_literal_spans(line);
+        let literals: Vec<&str> = spans.iter().map(|span| &code[span.clone()]).collect();
+        assert_eq!(literals, vec!["'{'", "'}'", "r#\"x\"#", "\"y\""]);
+
+        // A raw string carried across lines is one span per line it covers.
+        let (first, spans) = scanner.code_with_literal_spans("let s = r##\"open {");
+        assert_eq!(&first[spans[0].clone()], "r##\"open {");
+        let (middle, spans) = scanner.code_with_literal_spans("\"# mod x; }");
+        assert_eq!(spans, vec![0..middle.len()]);
+        let (last, spans) = scanner.code_with_literal_spans("end\"##; {");
+        assert_eq!(&last[spans[0].clone()], "end\"##");
+        assert_eq!(&last[spans[0].end..], "; {");
     }
 
     #[test]

@@ -1403,40 +1403,32 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
     let mut scanner = SourceScanner::default();
     let mut top_level = String::new();
     let mut depth = 0usize;
-    // Bracket depth inside a `#[…]` attribute: only there is a string kept,
+    // Bracket depth inside a `#[…]` attribute: only there is a literal kept,
     // so `"mod fake;"` in a constant cannot read as a declaration.
     let mut attr_depth = 0usize;
     let mut prev = '\0';
     for line in src_content.lines() {
-        let code = scanner.code_with_literals(line);
-        let mut in_string = false;
-        let mut escaped = false;
-        for ch in code.chars() {
-            if in_string {
+        // The scanner says which bytes are literal values — strings carried
+        // across lines, raw strings with any number of hashes, byte strings,
+        // char literals — so a brace in `'{'` is not a block and a
+        // declaration inside a multi-line string is not a declaration. A
+        // lifetime (`'a`) stays code.
+        let (code, spans) = scanner.code_with_literal_spans(line);
+        let mut spans = spans.into_iter().peekable();
+        for (pos, ch) in code.char_indices() {
+            while spans.next_if(|span| span.end <= pos).is_some() {}
+            if let Some(span) = spans.peek().filter(|span| span.start <= pos) {
                 if depth == 0 {
-                    top_level.push(if attr_depth > 0 { ch } else { '_' });
-                }
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_string = false;
-                    if depth == 0 && attr_depth == 0 {
-                        top_level.pop();
-                        top_level.push('"');
+                    if attr_depth > 0 {
+                        top_level.push(ch);
+                    } else if span.start == pos {
+                        top_level.push_str("\"\"");
                     }
                 }
-                prev = ch;
+                prev = '"';
                 continue;
             }
             match ch {
-                '"' => {
-                    in_string = true;
-                    if depth == 0 {
-                        top_level.push(ch);
-                    }
-                }
                 '[' if depth == 0 && (attr_depth > 0 || prev == '#') => {
                     attr_depth += 1;
                     top_level.push(ch);
@@ -3421,6 +3413,68 @@ mod tests {
         assert_eq!(
             declared("src/a.rs", "#[path = \"../shared/a_tests.rs\"] mod t;\n"),
             vec![("shared/a_tests.rs".to_string(), false)]
+        );
+    }
+
+    /// A declaration spelled inside a literal that spans lines is text, and a
+    /// brace inside a char literal opens no block; a lifetime stays code.
+    #[test]
+    fn declared_modules_skip_literal_text_and_char_braces() {
+        let declared = |source: &str, content: &str| -> Vec<String> {
+            rust_declared_module_files(source, content)
+                .into_iter()
+                .map(|module| module.path)
+                .collect()
+        };
+        for fixture in [
+            "const EXAMPLE: &str = r#\"\n#[cfg(test)]\n#[path = \"unrelated_tests.rs\"]\nmod cases;\n\"#;\n",
+            "const EXAMPLE: &str = r##\"\n\"# still inside\n#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod cases;\n\"##;\n",
+            "const EXAMPLE: &[u8] = b\"\n#[cfg(test)] #[path = \\\"unrelated_tests.rs\\\"] mod cases;\n\";\n",
+            "const EXAMPLE: &str = \"first \\\"\n#[cfg(test)] #[path = \\\"unrelated_tests.rs\\\"] mod cases;\n\";\n",
+        ] {
+            assert_eq!(
+                declared("src/lexer.rs", fixture),
+                Vec::<String>::new(),
+                "{fixture}"
+            );
+        }
+        let real = "pub fn next<'a>(s: &'a str) -> &'a str { s }\nconst OPEN: char = '{';\nconst CLOSE: u8 = b'}';\nconst RAW: &str = r#\"a \"quoted\" }\"#;\n#[cfg(test)]\n#[path = \"edge_cases_tests.rs\"]\nmod checks;\n";
+        assert_eq!(
+            declared("src/lexer.rs", real),
+            vec!["src/edge_cases_tests.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_declared_test_module_after_a_char_brace_pairs_at_high() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/lexer.rs",
+                "pub fn start() {}\n",
+                "pub fn start() -> char { OPEN }\nconst OPEN: char = '{';\n\n#[cfg(test)]\n#[path = \"edge_cases_tests.rs\"]\nmod checks;\n",
+            ),
+            (
+                "src/edge_cases_tests.rs",
+                "use super::*;\n",
+                "use super::*;\n\n#[test]\nfn opens() { assert_eq!(start(), '{'); }\n",
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("src/lexer.rs", FileStatus::Modified, 5, 1),
+                mock_file_change("src/edge_cases_tests.rs", FileStatus::Modified, 3, 0),
+            ],
+        );
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                "src/lexer.rs".to_string(),
+                "src/edge_cases_tests.rs".to_string(),
+                CoverageMatchTier::High
+            )]
         );
     }
 
