@@ -1726,11 +1726,31 @@ fn freeze_hardened_descendant_groups(
 /// reparented, so documentation deliberately limits the claim to live ancestry.
 #[cfg(unix)]
 pub fn terminate_hardened_process_tree(pid: u32) -> bool {
+    terminate_hardened_process_tree_settling(pid, || close_exited_child_process_group(pid))
+}
+
+/// [`terminate_hardened_process_tree`] with the census that settles a group
+/// the suspend could not signal handed in, so a test can give it a budget
+/// that a loaded machine cannot exhaust.
+#[cfg(unix)]
+fn terminate_hardened_process_tree_settling(
+    pid: u32,
+    settle_unsignalled_group: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
     if !unix_process_group_exists(pid) {
         return true;
     }
 
     let root_suspended = suspend_process_group(pid);
+    // macOS refuses any signal to a group whose only members are zombies (a
+    // cancelled tool's child waiting for launchd to reap it, say), so a failed
+    // suspend is not yet evidence that anything is alive. When the census
+    // finds no live member, nothing is left to contain or kill: the same
+    // settlement as for an exited child's group, and still fail-closed on a
+    // live member or an unreadable census.
+    if !root_suspended && settle_unsignalled_group().is_ok() {
+        return true;
+    }
     let descendants = if root_suspended {
         freeze_hardened_descendant_groups(pid, Duration::from_secs(1))
     } else {
@@ -4921,6 +4941,43 @@ mod tests {
         );
         assert!(crate::governor::is_cancellation(&error), "{error:#}");
         assert_eq!(governor.inflight_count(), 0);
+    }
+
+    /// A group whose only member is an unreaped zombie is already terminated.
+    /// macOS rejects every signal to such a group, which used to read as a
+    /// failure to contain the tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_left_with_only_a_zombie_counts_as_terminated() {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = std::process::Command::new("true");
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn true");
+        let pid = child.id();
+        // Wait for the exit without reaping it, so the leader stays a zombie.
+        // SAFETY: waitid on our own child with WNOWAIT only observes its state.
+        let waited = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0, "{}", std::io::Error::last_os_error());
+        // The production census, with a budget a loaded machine cannot
+        // exhaust: the question here is the zombie, not the census deadline.
+        let settled = terminate_hardened_process_tree_settling(pid, || {
+            close_exited_child_process_group_with(
+                pid,
+                || sigkill_process_group_result(pid),
+                || bounded_unix_process_table(Duration::from_secs(10)),
+            )
+        });
+        assert!(settled, "a zombie-only group has nothing left to terminate");
+        child.wait().expect("reap the zombie");
     }
 
     /// Direct primitive test: `sigkill_process_group` reaps a grandchild through
