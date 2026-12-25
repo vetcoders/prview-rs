@@ -250,6 +250,19 @@ pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
         .find(|line| line.contains("FAILED"))
         .map(String::as_str);
     let last_summary = failures.summary_lines.last().map(String::as_str);
+    // When the parser could place no summary (a binary's result it could not
+    // attribute, which makes its count a floor), the log's own last failing
+    // summary is still the best line to quote.
+    let (failed_summary, last_summary) = if failures.summary_lines.is_empty() {
+        let raw = |failing: bool| {
+            output.lines().rev().find(|line| {
+                line.starts_with("test result:") && (!failing || line.contains("FAILED"))
+            })
+        };
+        (raw(true), raw(false))
+    } else {
+        (failed_summary, last_summary)
+    };
 
     if failures.count == 0 {
         let error_line = output.lines().find(|line| {
@@ -761,6 +774,40 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(
             root.hint,
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s"
+        );
+    }
+
+    /// `--nocapture` output the parser cannot attribute leaves the count a
+    /// floor; the hint still quotes the log's own failing summary.
+    #[test]
+    fn cargo_test_hint_quotes_the_summary_of_an_unattributed_run() {
+        let output = r##"
+running 2 tests
+test a ... hello from a
+FAILED
+test b ... FAILED
+
+failures:
+
+failures:
+    a
+    b
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+thread 'a' panicked at src/lib.rs:3:5:
+a broke
+thread 'b' panicked at src/lib.rs:8:5:
+b broke
+error: test failed, to rerun pass `--lib`
+"##;
+        let root = extract_cargo_test_root_cause(output).expect("a named failure");
+        assert!(root.cause.starts_with("at least"), "{}", root.cause);
+        assert!(
+            root.hint
+                .starts_with("test result: FAILED. 0 passed; 2 failed; 0 ignored"),
+            "{}",
+            root.hint
         );
     }
 
