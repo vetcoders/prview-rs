@@ -7597,41 +7597,35 @@ fi
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     output
                 }
-                CancelScript::KilledWhileRunning | CancelScript::PrintsThenKilled => {
-                    let script = if matches!(self.0, CancelScript::PrintsThenKilled) {
-                        "echo 'test api::slow has been running for over 60 seconds' >&2; sleep 30"
-                    } else {
-                        "sleep 30"
+                CancelScript::KilledWhileRunning
+                | CancelScript::PrintsThenKilled
+                | CancelScript::PrintsThenOutputHeld => {
+                    // The tool says when it is running (after printing, if it
+                    // prints), and only then does the deadline fire: a cancel
+                    // on a timer could land before the spawn on a loaded
+                    // machine and test a refused command instead.
+                    let script = match self.0 {
+                        CancelScript::PrintsThenKilled => {
+                            "echo 'test api::slow has been running for over 60 seconds' >&2; \
+                             : > \"$1\"; sleep 30"
+                        }
+                        CancelScript::PrintsThenOutputHeld => {
+                            "echo 'test api::slow has been running for over 60 seconds' >&2; \
+                             perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
+                             open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; close $f; \
+                             kill(\"STOP\", $$); sleep 60' \"$2\"; \
+                             while [ ! -s \"$2\" ]; do sleep 0.01; done; : > \"$1\"; exit 0"
+                        }
+                        _ => ": > \"$1\"; sleep 30",
                     };
-                    let governor = crate::governor::current_child_governor()
-                        .expect("checks run inside the governor's child scope");
-                    let killer = tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        governor.cancel_with(crate::governor::CancelReason::Deadline {
-                            budget: Duration::from_secs(1),
-                        });
-                    });
-                    let output =
-                        run_command_with_timeout("sh", &["-c", script], &self.1, 60).await?;
-                    killer.await.expect("killer task");
-                    output
-                }
-                CancelScript::PrintsThenOutputHeld => {
-                    // The tool prints and exits; the process it left behind
-                    // holds its output open. The deadline fires only once the
-                    // holder is known, so the cancel ends the wait for output.
-                    let script = "echo 'test api::slow has been running for over 60 seconds' >&2; \
-                         perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
-                         open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; close $f; \
-                         kill(\"STOP\", $$); sleep 60' \"$1\"; \
-                         while [ ! -s \"$1\" ]; do sleep 0.01; done; exit 0";
                     let marks = tempfile::tempdir().expect("tempdir");
+                    let running = marks.path().join("running");
                     let holder = marks.path().join("holder.pid");
                     let governor = crate::governor::current_child_governor()
                         .expect("checks run inside the governor's child scope");
-                    let seen = holder.clone();
+                    let seen = running.clone();
                     let killer = tokio::spawn(async move {
-                        while std::fs::metadata(&seen).map_or(true, |meta| meta.len() == 0) {
+                        while !seen.exists() {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                         governor.cancel_with(crate::governor::CancelReason::Deadline {
@@ -7642,6 +7636,7 @@ fi
                         "-c",
                         script,
                         "sh",
+                        running.to_str().expect("utf-8 temp path"),
                         holder.to_str().expect("utf-8 temp path"),
                     ];
                     let output = run_command_with_timeout("sh", &args, &self.1, 60).await;
@@ -7810,7 +7805,20 @@ fi
                 ),
             )
             .await;
-            assert_eq!(result.status, CheckStatus::Failed);
+            if expect_stopped {
+                // The killed tool has no result. Whether its command hands
+                // back the killed exit or the run's cancellation depends on
+                // whether its pipe readers or the already-fired cancel are
+                // seen first; either way it is no pass and no cached result.
+                assert!(
+                    matches!(result.status, CheckStatus::Failed | CheckStatus::Error),
+                    "{:?}: {}",
+                    result.status,
+                    result.output
+                );
+            } else {
+                assert_eq!(result.status, CheckStatus::Failed, "{}", result.output);
+            }
             assert_eq!(stopped, expect_stopped);
             assert_eq!(
                 cache.get("Scripted", "scripted-key").is_some(),
