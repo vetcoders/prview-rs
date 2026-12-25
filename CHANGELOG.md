@@ -31,8 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   up to its own `test result:` line, its panics included; a replayed run that
   never prints its result (killed, or only text) no longer hides the binaries
   after it — the binary's own result is the line with its own totals, and a
-  `running` header right after a result line starts the next binary, leaving
-  an unresolved binary's count "at least". A panic location is
+  `running` header right after a result line starts the next binary unless
+  that own result is still to come (a replayed run of several binaries),
+  leaving an unresolved binary's count "at least" and quoting the log's
+  failing summary in the hint. A panic location is
   no longer borrowed from another binary: a captured panic belongs to its own
   binary, and a panic printed outside every binary locates a test only when
   just one binary failed that name. The root-cause hint quotes the summary of
@@ -51,12 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shadowing respected, nested functions see their enclosing scope), heredoc
   bodies are data, and a shell variable runs only through the assignment its
   read sees. Each of those cases is now `Low`. Reads through a class
-  attribute (`self.SCRIPT`, `cls.script`), a path method
-  (`SCRIPT.resolve()`) or a one-line function run the script; a helper is a
-  runner only when it makes a running call (not `subprocess.CompletedProcess`),
+  attribute (`self.SCRIPT`, `cls.script`, `TestDeploy.SCRIPT`, resolved in
+  the class that holds it), a path method
+  (`SCRIPT.resolve()`) or a one-line function run the script; a helper (also one
+  called as `self._invoke(…)`) is a runner only when it makes a running call
+  (not `subprocess.CompletedProcess`),
   and `bash -n`, `python -m` and `python -c` do not run the path. Shell tests
   are read by one scanner that carries quotes, substitutions and heredocs
-  across lines, so a quoted `1 << 2` opens no heredoc, a heredoc inside
+  across lines, so a quoted `1 << 2`, `$'don\'t'` and
+  `if (( 1 << 2 ))` open no heredoc, a heredoc inside
   `"$(cat <<EOF` is seen, `bash <<EOF` runs its body, and a helper function
   reads the assignment of each test that calls it. A test file costs work
   linear in its size.
@@ -78,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stops at the end of the enclosing block, a rebind or reassignment, and the
   first other consumption of the result. It reads code through the shared
   Rust source scanner (literals, comments and non-ASCII text are not code),
-  keeps the shadowing idiom `let token = token.expect(…)` as required, and a
+  keeps the shadowing idiom `let token = token.expect(…)` as required, also
+  when rustfmt splits it over lines, and a
   `ref` pattern does not consume the result.
 - **A script handed straight to a `subprocess` call counts as run.**
   `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and

@@ -4706,9 +4706,10 @@ imported from `subprocess` count only if they start a process
 (`CompletedProcess` does not). In a shell test a heredoc body (`<<EOF`,
 `<<-EOF`, quoted, several on one line) is data, and a shell variable runs only
 through the assignment its read sees. A class attribute read through
-`self.`/`cls.`, a path method (`resolve()`, `as_posix()`) and the body of a
-one-line function count as reads; a test helper is a runner only if its body
-makes a running call, and an interpreter flag that does not run its argument
+`self.`/`cls.` (in the enclosing class) or `ClassName.` (in that class), a path method (`resolve()`, `as_posix()`) and the body of a
+one-line function count as reads; a test helper (also a method called on
+`self`/`cls`/a class of the file) is a runner only if its body makes a
+running call, and an interpreter flag that does not run its argument
 (`bash -n`, `python -m`/`-c`) leaves the path data. Shell tests go through one
 pre-scan that carries quotes, command and arithmetic substitutions and
 heredocs across lines; a heredoc body is data unless it feeds a shell
