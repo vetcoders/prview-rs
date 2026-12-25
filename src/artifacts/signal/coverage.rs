@@ -3450,6 +3450,23 @@ mod tests {
         );
     }
 
+    /// Every char-boundary prefix of non-ASCII Rust: the declaration reader
+    /// and the scanner under it must not panic, whatever they cut through.
+    #[test]
+    fn declared_modules_survive_every_prefix_of_non_ascii_source() {
+        let sample = "const S: char = '\u{142}'; /* za\u{17c}\u{f3}\u{142}\u{107} \" { */\nconst R: &str = r##\"\u{142}\u{f3}d\u{17a} }\"# \"##;\nconst B: &[u8] = b\"\\\"{\";\nfn f<'a>(x: &'a str) -> char { '\\'' }\n#[cfg(test)]\n#[path = \"g\u{119}\u{15b}_tests.rs\"]\nmod t;\n";
+        for (end, _) in sample.char_indices().chain([(sample.len(), ' ')]) {
+            let _ = rust_declared_module_files("src/lexer.rs", &sample[..end]);
+        }
+        assert_eq!(
+            rust_declared_module_files("src/lexer.rs", sample)
+                .into_iter()
+                .map(|module| module.path)
+                .collect::<Vec<_>>(),
+            vec!["src/g\u{119}\u{15b}_tests.rs".to_string()]
+        );
+    }
+
     #[test]
     fn a_declared_path_above_the_repository_root_names_no_file() {
         let declared = |source: &str, content: &str| -> Vec<String> {
