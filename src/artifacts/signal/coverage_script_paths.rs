@@ -1300,8 +1300,212 @@ fn statement_end(tokens: &[Token], index: usize) -> usize {
 
 // ── Shell ────────────────────────────────────────────────────────────
 
+/// One piece of a shell file as the command scanner reads it.
+struct ShellSegment {
+    /// A whole command line — physical lines joined while a quote or a
+    /// command substitution is open — or one heredoc body line.
+    text: String,
+    /// A heredoc body that is input to a program: nothing in it runs.
+    data: bool,
+}
+
+/// What the pre-scan is inside of, carried across physical lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellContext {
+    Single,
+    Double,
+    Backtick,
+    /// `$( … )`, with its own unmatched `(` count.
+    Substitution(usize),
+    /// `$(( … ))` / `(( … ))`: `<<` is a shift here.
+    Arithmetic,
+}
+
+/// A heredoc waiting for its body.
+struct PendingHeredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    /// `bash <<EOF`: the body is a script the shell runs.
+    feeds_shell: bool,
+}
+
 /// Shells that run a script read from standard input.
 const STDIN_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// Split a shell file into command lines and heredoc bodies with one scanner
+/// whose quote, substitution and heredoc state carries across lines. A
+/// multi-line `'…'` holding `1 << 2` opens no heredoc, a heredoc opened
+/// inside `"$(cat <<EOF` does, and its body is data unless the heredoc feeds
+/// a shell (`bash <<EOF`).
+fn shell_segments(source: &str) -> Vec<ShellSegment> {
+    let mut segments = Vec::new();
+    let mut stack: Vec<ShellContext> = Vec::new();
+    let mut logical = String::new();
+    let mut heredocs: std::collections::VecDeque<PendingHeredoc> = Default::default();
+    for line in source.lines() {
+        if let Some(heredoc) = heredocs.front() {
+            let body = if heredoc.strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if body == heredoc.delimiter {
+                heredocs.pop_front();
+            } else {
+                segments.push(ShellSegment {
+                    text: body.to_string(),
+                    data: !heredoc.feeds_shell,
+                });
+            }
+            continue;
+        }
+        let mut kept = line.len();
+        let mut chars = line.char_indices().peekable();
+        let mut command_start = 0;
+        while let Some((pos, ch)) = chars.next() {
+            count_work(1);
+            let next = chars.peek().map(|&(_, c)| c);
+            match stack.last().copied() {
+                Some(ShellContext::Single) => {
+                    if ch == '\'' {
+                        stack.pop();
+                    }
+                    continue;
+                }
+                Some(ShellContext::Double) => {
+                    match ch {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => {
+                            stack.pop();
+                        }
+                        '`' => stack.push(ShellContext::Backtick),
+                        '$' if next == Some('(') => {
+                            chars.next();
+                            if chars.peek().map(|&(_, c)| c) == Some('(') {
+                                chars.next();
+                                stack.push(ShellContext::Arithmetic);
+                            } else {
+                                stack.push(ShellContext::Substitution(0));
+                                command_start = pos + 2;
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                Some(ShellContext::Arithmetic) => {
+                    if ch == ')' && next == Some(')') {
+                        chars.next();
+                        stack.pop();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            // Top level, a backtick or a `$( … )`: shell syntax.
+            match ch {
+                '\\' => {
+                    chars.next();
+                }
+                '\'' => stack.push(ShellContext::Single),
+                '"' => stack.push(ShellContext::Double),
+                '`' => {
+                    if stack.last() == Some(&ShellContext::Backtick) {
+                        stack.pop();
+                    } else {
+                        stack.push(ShellContext::Backtick);
+                    }
+                }
+                '#' if pos == 0
+                    || line[..pos].chars().next_back().is_some_and(|c| {
+                        c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(')
+                    }) =>
+                {
+                    kept = pos;
+                    break;
+                }
+                '$' if next == Some('(') => {
+                    chars.next();
+                    if chars.peek().map(|&(_, c)| c) == Some('(') {
+                        chars.next();
+                        stack.push(ShellContext::Arithmetic);
+                    } else {
+                        stack.push(ShellContext::Substitution(0));
+                        command_start = pos + 2;
+                    }
+                }
+                '(' if next == Some('(') && line[..pos].trim().is_empty() => {
+                    chars.next();
+                    stack.push(ShellContext::Arithmetic);
+                }
+                '(' => {
+                    if let Some(ShellContext::Substitution(depth)) = stack.last_mut() {
+                        *depth += 1;
+                    }
+                    command_start = pos + 1;
+                }
+                ')' => match stack.last_mut() {
+                    Some(ShellContext::Substitution(0)) => {
+                        stack.pop();
+                    }
+                    Some(ShellContext::Substitution(depth)) => *depth -= 1,
+                    _ => {}
+                },
+                ';' | '|' | '&' => command_start = pos + 1,
+                '<' if next == Some('<')
+                    && !line[pos + 2..].starts_with('<')
+                    && !line[..pos].ends_with('<') =>
+                {
+                    let after = &line[pos + 2..];
+                    let (strip_tabs, after) = match after.strip_prefix('-') {
+                        Some(after) => (true, after),
+                        None => (false, after),
+                    };
+                    let Some((delimiter, remainder)) =
+                        super::coverage::parse_shell_word(after.trim_start_matches([' ', '\t']))
+                    else {
+                        chars.next();
+                        continue;
+                    };
+                    let command: Vec<&str> = line[command_start.min(pos)..pos]
+                        .split_whitespace()
+                        .filter(|word| !word.starts_with('-'))
+                        .collect();
+                    let feeds_shell = matches!(command.as_slice(), [program]
+                        if STDIN_SHELLS.contains(&program.rsplit('/').next().unwrap_or(program)));
+                    heredocs.push_back(PendingHeredoc {
+                        delimiter,
+                        strip_tabs,
+                        feeds_shell,
+                    });
+                    let resume = line.len() - remainder.len();
+                    while chars.peek().is_some_and(|&(at, _)| at < resume) {
+                        chars.next();
+                    }
+                }
+                _ => {}
+            }
+        }
+        logical.push_str(&line[..kept]);
+        if stack.is_empty() {
+            segments.push(ShellSegment {
+                text: std::mem::take(&mut logical),
+                data: false,
+            });
+        } else {
+            logical.push('\n');
+        }
+    }
+    if !logical.is_empty() {
+        segments.push(ShellSegment {
+            text: logical,
+            data: false,
+        });
+    }
+    segments
+}
 
 /// An interpreter flag after which the next path is not run as a script:
 /// for a shell, `-n` only parses it; for Python, `-c` runs a command string
@@ -1324,6 +1528,9 @@ fn stops_execution(program: &str, flag: &str) -> bool {
     }
 }
 
+/// Reserved words after which a command starts.
+const SHELL_RESERVED: &[&str] = &["if", "then", "else", "elif", "do", "while", "until", "!"];
+
 fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
     // Each literal, with the assignment that bound it to a variable.
     let mut found: Vec<(PathLiteral, Option<usize>)> = Vec::new();
@@ -1331,29 +1538,20 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
     // read sees.
     let mut assigned: Vec<String> = Vec::new();
     let mut latest: HashMap<String, usize> = HashMap::new();
-    // Reads in run position (`"$X" args`, `bash "$X"`) and the assignment
-    // each one sees, `None` before any.
-    let mut run_reads: Vec<(String, Option<usize>)> = Vec::new();
-    // Heredocs opened and not yet closed, in order: (delimiter, `<<-`).
-    let mut heredocs: std::collections::VecDeque<(String, bool)> = Default::default();
-    for line in source.lines() {
-        // A heredoc body is input to a command, not a command: what it spells
-        // is data, so nothing in it runs.
-        let data = if let Some((delimiter, strip_tabs)) = heredocs.front() {
-            let body_line = if *strip_tabs {
-                line.trim_start_matches('\t')
-            } else {
-                line
-            };
-            if body_line == delimiter {
-                heredocs.pop_front();
-                continue;
-            }
-            true
-        } else {
-            false
-        };
-        let mut rest = line.trim_start();
+    // Assignments a read in run position (`"$X" args`, `bash "$X"`) saw, and
+    // variables read before any assignment.
+    let mut reached: HashSet<usize> = HashSet::new();
+    let mut read_unassigned: HashSet<String> = HashSet::new();
+    // Brace blocks open, each with the function it defines, and the
+    // variables each function reads in run position. A function reads the
+    // assignment its caller made: `run_deploy() { bash "$SCRIPT"; }` called
+    // from two tests runs each test's `SCRIPT`.
+    let mut blocks: Vec<Option<String>> = Vec::new();
+    let mut function_reads: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pending_function: Option<String> = None;
+    for segment in shell_segments(source) {
+        let data = segment.data;
+        let mut rest = segment.text.trim_start();
         if rest.starts_with('#') {
             continue;
         }
@@ -1361,16 +1559,18 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
         // command word do not count, an interpreter hands the run position on
         // to its first non-flag argument.
         let mut command_seen = false;
-        let mut interpreter = false;
+        let mut interpreter: Option<String> = None;
         let mut skip_duration = false;
+        let mut function_keyword = false;
         while !rest.is_empty() {
+            count_work(1);
             rest = rest.trim_start_matches([' ', '\t']);
-            if rest.starts_with([';', '&', '|', '(', ')']) {
+            if rest.starts_with([';', '&', '|', '(', ')', '\n']) {
                 command_seen = false;
-                interpreter = false;
+                interpreter = None;
                 skip_duration = false;
             }
-            rest = rest.trim_start_matches([' ', '\t', ';', '&', '|', '(', ')', '<', '>']);
+            rest = rest.trim_start_matches([' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>']);
             if rest.is_empty() || rest.starts_with('#') {
                 break;
             }
@@ -1378,7 +1578,56 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                 break;
             };
             rest = remainder;
+            if !data && !command_seen {
+                if function_keyword {
+                    function_keyword = false;
+                    let name = word.strip_suffix('(').unwrap_or(&word);
+                    pending_function = Some(name.to_string());
+                    rest = rest.trim_start();
+                    rest = rest
+                        .strip_prefix("()")
+                        .or_else(|| rest.strip_prefix(')'))
+                        .unwrap_or(rest);
+                    continue;
+                }
+                if word == "function" {
+                    function_keyword = true;
+                    continue;
+                }
+                // `name() {` — the word reader stops at the `)`, keeping
+                // the `(` on the name.
+                if let Some(name) = word.strip_suffix('(').filter(|name| !name.is_empty())
+                    && let Some(after) = rest.strip_prefix(')')
+                {
+                    pending_function = Some(name.to_string());
+                    rest = after;
+                    continue;
+                }
+                if let Some(after) = rest.trim_start().strip_prefix("()") {
+                    pending_function = Some(word.clone());
+                    rest = after;
+                    continue;
+                }
+            }
+            if !data && word == "{" {
+                blocks.push(pending_function.take());
+                command_seen = false;
+                continue;
+            }
+            if !data && word == "}" && !command_seen {
+                blocks.pop();
+                continue;
+            }
+            if !data && !command_seen && SHELL_RESERVED.contains(&word.as_str()) {
+                continue;
+            }
             if word.starts_with('-') {
+                if interpreter
+                    .as_deref()
+                    .is_some_and(|program| stops_execution(program, &word))
+                {
+                    interpreter = None;
+                }
                 continue;
             }
             let assignment = (!data && !command_seen)
@@ -1401,19 +1650,48 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                 }
             }
             let prefix = !command_seen && assignment.is_none() && SHELL_PREFIXES.contains(&value);
-            let run_position =
-                !data && assignment.is_none() && !prefix && (!command_seen || interpreter);
-            if run_position && let Some(name) = shell_variable_use(value) {
-                run_reads.push((name.to_string(), latest.get(name).copied()));
+            let run_position = !data
+                && assignment.is_none()
+                && !prefix
+                && (!command_seen || interpreter.is_some());
+            let function = blocks.iter().rev().find_map(Option::as_ref).cloned();
+            if run_position {
+                // A variable read here, or the variables a called function
+                // reads, see the assignments made so far.
+                let mut reads: Vec<String> = Vec::new();
+                if let Some(name) = shell_variable_use(value) {
+                    reads.push(name.to_string());
+                }
+                if !command_seen && let Some(called) = function_reads.get(value) {
+                    reads.extend(called.iter().cloned());
+                }
+                for name in reads {
+                    match latest.get(&name) {
+                        Some(&id) => {
+                            reached.insert(id);
+                        }
+                        None => {
+                            read_unassigned.insert(name.clone());
+                        }
+                    }
+                    if let Some(function) = &function {
+                        function_reads
+                            .entry(function.clone())
+                            .or_default()
+                            .push(name);
+                    }
+                }
             }
             if prefix {
                 skip_duration = value == "timeout";
             } else if assignment.is_none() {
                 if command_seen {
-                    interpreter = false;
+                    interpreter = None;
                 } else {
                     command_seen = true;
-                    interpreter = SHELL_INTERPRETERS.contains(&value);
+                    interpreter = SHELL_INTERPRETERS
+                        .contains(&value)
+                        .then(|| value.to_string());
                 }
             }
             let (expanded_base, literal) = strip_shell_expansion_prefix(value);
@@ -1434,95 +1712,28 @@ fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
                 ));
             }
         }
-        if !data {
-            heredocs.extend(heredoc_delimiters(line));
-        }
     }
-    // A read seen before any assignment (a function defined above the
-    // variable) sees the variable's only assignment, if it has just one;
-    // with several, which one it sees is unknown.
-    let sees = |name: &str, seen: Option<usize>, id: usize| match seen {
-        Some(seen) => seen == id,
-        None => assigned.iter().filter(|bound| *bound == name).count() == 1,
-    };
+    // A read made before any assignment (a function defined above the
+    // variable, and never called after one) sees the variable's only
+    // assignment, if it has just one; with several, which one is unknown.
+    let mut assignments_of: HashMap<&str, usize> = HashMap::new();
+    for name in &assigned {
+        *assignments_of.entry(name.as_str()).or_default() += 1;
+    }
     found
         .into_iter()
         .map(|(mut literal, binding)| {
-            if let Some(id) = binding
-                && run_reads
-                    .iter()
-                    .any(|(name, seen)| *name == assigned[id] && sees(name, *seen, id))
-            {
-                literal.run = true;
+            if let Some(id) = binding {
+                let name = assigned[id].as_str();
+                if reached.contains(&id)
+                    || (read_unassigned.contains(name) && assignments_of.get(name) == Some(&1))
+                {
+                    literal.run = true;
+                }
             }
             literal
         })
         .collect()
-}
-
-/// The heredocs a shell line opens, in order: each delimiter word (quotes
-/// removed) and whether it is `<<-` (leading tabs stripped from the body).
-/// `<<<` is a here-string, and `<<` inside `(( … ))` is a shift.
-fn heredoc_delimiters(line: &str) -> Vec<(String, bool)> {
-    let bytes = line.as_bytes();
-    let mut delimiters = Vec::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut arithmetic = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            in_single = b != b'\'';
-            i += 1;
-            continue;
-        }
-        if in_double {
-            match b {
-                b'\\' => i += 1,
-                b'"' => in_double = false,
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\\' => i += 1,
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
-            b'(' if bytes.get(i + 1) == Some(&b'(') => {
-                arithmetic += 1;
-                i += 1;
-            }
-            b')' if bytes.get(i + 1) == Some(&b')') && arithmetic > 0 => {
-                arithmetic -= 1;
-                i += 1;
-            }
-            b'<' if arithmetic == 0
-                && bytes.get(i + 1) == Some(&b'<')
-                && bytes.get(i + 2) != Some(&b'<')
-                && (i == 0 || bytes[i - 1] != b'<') =>
-            {
-                let after = &line[i + 2..];
-                let (strip_tabs, after) = match after.strip_prefix('-') {
-                    Some(after) => (true, after),
-                    None => (false, after),
-                };
-                if let Some((word, remainder)) =
-                    super::coverage::parse_shell_word(after.trim_start_matches([' ', '\t']))
-                {
-                    delimiters.push((word, strip_tabs));
-                    i = line.len() - remainder.len();
-                    continue;
-                }
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    delimiters
 }
 
 /// `NAME=value` → (`NAME`, `value`).
@@ -2281,6 +2492,88 @@ mod tests {
         }
     }
 
+    /// The review probes for shell tests.
+    #[test]
+    fn shell_probe_cases_get_their_tier() {
+        use CoverageMatchTier::{Low, Medium};
+        check_tiers(
+            "scripts/deploy.sh",
+            "tests/deploy.bats",
+            &[
+                (
+                    "S01 quoted heredoc",
+                    "@test \"x\" {\n  cat > \"$BATS_TMPDIR/doc\" <<'EOF'\nbash scripts/deploy.sh\nEOF\n  [ -f \"$BATS_TMPDIR/doc\" ]\n}\n",
+                    Some(Low),
+                ),
+                (
+                    "S02 heredoc in a quoted substitution",
+                    "@test \"x\" {\n  doc=\"$(cat <<EOF\nbash scripts/deploy.sh\nEOF\n)\"\n  [ -n \"$doc\" ]\n}\n",
+                    Some(Low),
+                ),
+                (
+                    "S03 helper above two assigning tests",
+                    "run_deploy() {\n  bash \"$SCRIPT\" \"$@\"\n}\n\n@test \"a\" {\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n  run run_deploy\n}\n\n@test \"b\" {\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n  run run_deploy --flag\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S03b one-line helper",
+                    "run_deploy() { bash \"$SCRIPT\" \"$@\"; }\n\n@test \"a\" {\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n  run run_deploy\n}\n\n@test \"b\" {\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n  run run_deploy\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S04 direct",
+                    "@test \"x\" {\n  run bash \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\" --dry-run\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S05 heredoc fed to bash",
+                    "@test \"x\" {\n  bash <<EOF\n$BATS_TEST_DIRNAME/../scripts/deploy.sh\nEOF\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S06 backslash delimiter",
+                    "@test \"x\" {\n  cat > out <<\\EOF\nbash scripts/deploy.sh\nEOF\n}\n",
+                    Some(Low),
+                ),
+                (
+                    "S07 multi-line quote holding a shift",
+                    "@test \"x\" {\n  run python3 -c '\nx = 1 << 2\nprint(x)\n'\n  run \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n  [ \"$status\" -eq 0 ]\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S08 arithmetic shift",
+                    "@test \"x\" {\n  n=$(( 1 << 2 ))\n  run \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\" \"$n\"\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S08b quoted arithmetic shift",
+                    "@test \"x\" {\n  n=\"$(( 1 << 2 ))\"\n  run \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\" \"$n\"\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S09 setup variable",
+                    "setup() {\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n\n@test \"a\" {\n  run \"$SCRIPT\"\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S10 tab-stripped heredoc",
+                    "@test \"x\" {\n\tcat > out <<-EOF\n\tbash scripts/deploy.sh\n\tEOF\n\trun \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "S11 bash -n only parses",
+                    "@test \"x\" {\n  run bash -n \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    Some(Low),
+                ),
+                (
+                    "S12 bash -c runs its command",
+                    "@test \"x\" {\n  run bash -c \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    Some(Medium),
+                ),
+            ],
+        );
+    }
+
     /// Ordinary tests that drive a script, the way projects write them. Run
     /// against the previous revision, none of these may lose its tier.
     #[test]
@@ -2316,6 +2609,98 @@ mod tests {
             .map(|(name, content, tier)| (*name, content.as_str(), *tier))
             .collect();
         check_tiers("scripts/deploy.sh", "tests/test_deploy.py", &py);
+        check_tiers(
+            "scripts/deploy.sh",
+            "tests/deploy.bats",
+            &[
+                (
+                    "bats run with options",
+                    "@test \"help\" {\n  run \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\" --help\n  [ \"$status\" -eq 0 ]\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "bats setup variable",
+                    "setup() {\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n\n@test \"runs\" {\n  run \"$SCRIPT\" --dry-run\n  [ \"$status\" -eq 0 ]\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "bats source",
+                    "setup() {\n  source \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "bats timeout",
+                    "@test \"t\" {\n  run timeout 30 \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "bats pipeline in a command string",
+                    "@test \"t\" {\n  run bash -c \"echo y | $BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    None,
+                ),
+                (
+                    "bats if guard",
+                    "@test \"t\" {\n  if bash \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"; then\n    true\n  fi\n}\n",
+                    Some(Medium),
+                ),
+                (
+                    "bats chmod only",
+                    "@test \"t\" {\n  chmod +x \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\"\n}\n",
+                    Some(Low),
+                ),
+                (
+                    "bats copy only",
+                    "@test \"t\" {\n  cp \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\" \"$BATS_TMPDIR/\"\n}\n",
+                    Some(Low),
+                ),
+                (
+                    "bats executable check",
+                    "@test \"t\" {\n  [ -x \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\" ]\n}\n",
+                    Some(Low),
+                ),
+                (
+                    "bats run with a comment",
+                    "@test \"t\" {\n  # runs the deploy script\n  run \"$BATS_TEST_DIRNAME/../scripts/deploy.sh\" # dry run\n}\n",
+                    Some(Medium),
+                ),
+            ],
+        );
+        check_tiers(
+            "scripts/deploy.sh",
+            "tests/deploy-test.sh",
+            &[
+                (
+                    "plain sh run",
+                    "#!/bin/sh\nset -eu\nROOT=$(cd \"$(dirname \"$0\")/..\" && pwd)\nsh \"$ROOT/scripts/deploy.sh\" >/dev/null\n",
+                    Some(Medium),
+                ),
+                (
+                    "plain sh dot-source",
+                    "#!/bin/sh\n. \"$ROOT/scripts/deploy.sh\"\n",
+                    Some(Medium),
+                ),
+                (
+                    "plain sh env prefix",
+                    "#!/bin/sh\nenv -i PATH=\"$PATH\" \"$ROOT/scripts/deploy.sh\"\n",
+                    Some(Medium),
+                ),
+                (
+                    "plain sh piped into the script",
+                    "#!/bin/sh\necho yes | \"$ROOT/scripts/deploy.sh\"\n",
+                    Some(Medium),
+                ),
+                (
+                    "plain sh variable",
+                    "#!/bin/sh\nDEPLOY=\"$ROOT/scripts/deploy.sh\"\n\"$DEPLOY\" --check\n",
+                    Some(Medium),
+                ),
+                (
+                    "plain sh function",
+                    "#!/bin/sh\nrun_it() {\n  \"$DEPLOY\" \"$@\"\n}\nDEPLOY=\"$ROOT/scripts/deploy.sh\"\nrun_it --check\n",
+                    Some(Medium),
+                ),
+            ],
+        );
     }
 
     /// Every char-boundary prefix of non-ASCII Python and shell tests: no
@@ -2330,6 +2715,7 @@ mod tests {
             for (end, _) in sample.char_indices().chain([(sample.len(), ' ')]) {
                 let prefix = &sample[..end];
                 let _ = python_path_literals(prefix);
+                let _ = shell_path_literals(prefix);
             }
         }
     }
@@ -2361,6 +2747,13 @@ mod tests {
             }
             source + "]\n"
         };
+        let bats = |n: usize| {
+            let mut source = String::from("run_it() { bash \"$SCRIPT\"; }\n");
+            for i in 0..n {
+                source.push_str(&format!("@test \"t{i}\" {{\n  SCRIPT=\"$BATS_TEST_DIRNAME/../scripts/t{i}.sh\"\n  run run_it\n}}\n"));
+            }
+            source
+        };
         for (name, build, python) in [
             (
                 "local variables",
@@ -2368,6 +2761,7 @@ mod tests {
                 true,
             ),
             ("one long list", &big_list, true),
+            ("bats helper", &bats, false),
         ] {
             let measure = |n: usize| {
                 let source = build(n);
