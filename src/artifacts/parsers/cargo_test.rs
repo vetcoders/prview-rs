@@ -97,6 +97,18 @@ fn failed_progress_name(trimmed: &str) -> Option<&str> {
     )
 }
 
+/// The block a line outside any captured output belongs to: the innermost
+/// binary still running. A nested, uncaptured libtest that already printed its
+/// own result has closed, so what follows is the outer binary's again. Lines
+/// after every binary finished stay with the last one.
+fn current_block(blocks: &mut [BinaryBlock]) -> &mut BinaryBlock {
+    let current = blocks
+        .iter()
+        .rposition(|block| block.started && !block.finished)
+        .unwrap_or(blocks.len() - 1);
+    &mut blocks[current]
+}
+
 fn is_running_header(trimmed: &str) -> bool {
     trimmed
         .strip_prefix("running ")
@@ -152,7 +164,7 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
 
         if in_captured_output && trimmed != "failures:" {
             if let Some(caps) = PANIC_RE.captures(line) {
-                let block = blocks.last_mut().expect("at least one block");
+                let block = current_block(&mut blocks);
                 all_panics.insert(
                     caps[1].to_string(),
                     (
@@ -180,7 +192,7 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             });
             continue;
         }
-        let block = blocks.last_mut().expect("at least one block");
+        let block = current_block(&mut blocks);
 
         if let Some(caps) = PANIC_RE.captures(line) {
             all_panics.insert(
@@ -257,7 +269,7 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             // it reported failing; a list naming anything else belongs to the
             // replayed run, and the captured span goes on. Without progress
             // lines to compare against, the list is taken as this binary's.
-            let block = blocks.last_mut().expect("at least one block");
+            let block = current_block(&mut blocks);
             let own_list = block.progress_names.is_empty()
                 || listed
                     .iter()
@@ -665,6 +677,48 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "every binary printed its result"
         );
         assert!(!failures.is_lower_bound());
+    }
+
+    /// The outer binary reports its failure AFTER the nested run closed: the
+    /// name and the `1 failed` summary are the same failure of one binary.
+    #[test]
+    fn a_failure_after_a_nested_uncaptured_run_is_counted_once() {
+        let output = "\
+running 3 tests
+test spawns_a_child ... 
+running 1 test
+test child ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s
+
+ok
+test breaks ... FAILED
+test fine ... ok
+
+failures:
+
+---- breaks stdout ----
+
+thread 'breaks' (7) panicked at src/lib.rs:9:5:
+boom
+
+
+failures:
+    breaks
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+error: test failed, to rerun pass `--lib`
+error: 1 target failed:
+    `--lib`
+";
+        let failures = parse_cargo_test_failures(output);
+        assert_eq!(failures.count, 1, "{failures:?}");
+        assert_eq!(failures.failed_binaries, 1);
+        assert!(failures.all_named());
+        assert!(!failures.is_lower_bound());
+        assert_eq!(failures.tests[0].name, "breaks");
+        assert_eq!(failures.tests[0].line, Some(9));
     }
 
     /// An outer test whose captured stdout replays a whole nested libtest run
