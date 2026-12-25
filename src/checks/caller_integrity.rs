@@ -85,6 +85,18 @@ struct OwnedLeaf {
     held_publication_file: Option<Weak<Mutex<File>>>,
 }
 
+impl OwnedLeaf {
+    /// A publication lock this run held and has since released. Every prview
+    /// process writes its own token into that shared file while it holds the
+    /// kernel lock, so once this run let go, what the file says is another
+    /// run's postimage, not a change to anything this run owns.
+    fn released_publication(&self) -> bool {
+        self.held_publication_file
+            .as_ref()
+            .is_some_and(|file| file.strong_count() == 0)
+    }
+}
+
 #[derive(Clone)]
 enum OwnedState {
     ActiveProducer,
@@ -460,7 +472,12 @@ impl CallerGuard {
             .owned_outputs
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let previous = owned.get(&path);
+        // Shared state outside the checkout that this run held and released
+        // is not compared with what this run last wrote: another prview run
+        // may have taken the lock since (or between two attempts of this one).
+        let previous = owned
+            .get(&path)
+            .filter(|leaf| key.is_some() || !leaf.released_publication());
         let expected = match previous {
             Some(leaf) if !matches!(leaf.state, OwnedState::ActiveProducer) => {
                 leaf.state.expected().cloned()
@@ -591,6 +608,13 @@ impl CallerGuard {
 
     fn check_owned_preimage(&self, path: &Path, leaf: &OwnedLeaf) -> Result<()> {
         if matches!(leaf.state, OwnedState::ActiveProducer) {
+            return Ok(());
+        }
+        // A released publication lock outside the checkout belongs to whichever
+        // prview run holds it now (see `OwnedLeaf::released_publication`).
+        if leaf.released_publication()
+            && fs::canonicalize(&self.root).is_ok_and(|root| !path.starts_with(root))
+        {
             return Ok(());
         }
         let actual = match leaf.held_publication_file.as_ref().and_then(Weak::upgrade) {

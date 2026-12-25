@@ -412,3 +412,35 @@ async fn a_drift_coinciding_with_the_deadline_keeps_the_evidence() {
         assert_eq!(finished, ["Done"], "events={events}");
     }
 }
+
+/// Two prview runs share the index lock under the prview home: each writes its
+/// token into `index.jsonl.lock.v2` while it holds the kernel lock. Another
+/// run taking the lock after this one released it (between two attempts of
+/// this run, or after its publication) is not a change to the caller and must
+/// not read as caller drift; the checkout itself is still watched.
+#[test]
+fn another_run_taking_the_shared_index_lock_is_not_caller_drift() {
+    let (root, home, config) = fixture();
+    let prview_home = home.path().join("prview-home");
+    std::fs::create_dir_all(&prview_home).unwrap();
+    let lock = prview_home.join("index.jsonl.lock");
+    let guard = crate::checks::caller_integrity::CallerGuard::capture_sync(
+        config.repo_root.clone(),
+        home.path().join("diagnostics"),
+    );
+    let _scope = crate::owned_output::enter(Arc::clone(&guard), None);
+    let v2 = prview_home.join("index.jsonl.lock.v2");
+
+    drop(crate::storage::acquire_lock_at(&lock).expect("first acquisition"));
+    // Another prview run takes the lock and leaves its own token.
+    std::fs::write(&v2, format!("{}:{}:{}", 4242, u128::MAX, 1)).unwrap();
+    guard
+        .verify_sync("after-another-run-locked", None)
+        .expect("another run's token is not caller drift");
+    drop(crate::storage::acquire_lock_at(&lock).expect("this run locks again"));
+    guard.verify_sync("after-second-acquisition", None).unwrap();
+
+    // A change to the checkout itself is still caller drift.
+    std::fs::write(root.path().join("source.txt"), "modified\n").unwrap();
+    assert!(guard.verify_sync("after-source-edit", None).is_err());
+}
