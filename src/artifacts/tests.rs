@@ -6741,8 +6741,8 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
         (None, Some(url), format!("- PR: {url}")),
         (Some(86), None, "- PR: 86".to_string()),
         (Some(86), Some(url), format!("- PR: 86 ({url})")),
-        (None, None, "- PR: n/a".to_string()),
-        (None, Some("   "), "- PR: n/a".to_string()),
+        (None, None, "- PR: not queried".to_string()),
+        (None, Some("   "), "- PR: not queried".to_string()),
         (Some(86), Some(""), "- PR: 86".to_string()),
     ];
 
@@ -6760,7 +6760,7 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
             .expect("AI_INDEX.md must include a - PR: line");
         assert_eq!(pr_line, expected_pr_line);
         if pr_url.is_some_and(|raw| !raw.trim().is_empty()) {
-            assert_ne!(pr_line, "- PR: n/a");
+            assert_ne!(pr_line, "- PR: not queried");
         }
         assert!(index.contains("- Base: `main` (`111122223333`)"));
         assert!(index.contains("- Head: `deadbeef1234567890abcdef`"));
@@ -6811,8 +6811,8 @@ fn ai_index_sanitize_pr_url_handles_valid_whitespace_and_control_chars() {
         );
         assert_eq!(
             pr_display(None, Some(raw)),
-            "n/a",
-            "expected pr_display without number to fall back to n/a for {raw:?}"
+            "not queried",
+            "expected pr_display without number to report no query for {raw:?}"
         );
         assert_eq!(
             pr_display(Some(94), Some(raw)),
@@ -6918,8 +6918,8 @@ fn ai_index_and_pr_metadata_sanitize_pr_url_consistently() {
                 );
             }
             None => {
-                assert_eq!(pr_line, "- PR: n/a");
-                assert_eq!(metadata_pr_line, "PR_URL: n/a");
+                assert_eq!(pr_line, "- PR: not queried");
+                assert_eq!(metadata_pr_line, "PR_URL: not queried");
                 assert!(!git_meta.lines().any(|line| line.starts_with("pr_url:")));
             }
         }
@@ -7375,16 +7375,6 @@ fn pr_review_top_hotspots_follow_churn_ranking_in_markdown_and_json() {
         None,
     )
     .expect("pr review");
-    super::review_html::generate_review_summary(tmp.path(), &[]).expect("review summary");
-    for artifact in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
-        let content = std::fs::read_to_string(tmp.path().join(artifact)).expect("read markdown");
-        assert!(content.contains(expected_markdown), "{artifact}: {content}");
-        assert!(
-            !content.contains("`src/aa.rs` (81)"),
-            "{artifact}: {content}"
-        );
-    }
-
     let regression = crate::regression::diff::analyze(&RegressionContext {
         files_changed: 4,
         insertions: 368,
@@ -7395,6 +7385,20 @@ fn pr_review_top_hotspots_follow_churn_ranking_in_markdown_and_json() {
             .collect(),
         ..Default::default()
     });
+    super::review_html::generate_review_summary_with_data(
+        tmp.path(),
+        &[],
+        "PR: not queried",
+        0,
+        &regression,
+    )
+    .expect("review summary");
+    let review = fs::read_to_string(tmp.path().join("PR_REVIEW.md")).unwrap();
+    assert!(review.contains(expected_markdown));
+    assert!(!review.contains("`src/aa.rs` (81)"));
+    let summary = fs::read_to_string(tmp.path().join("REVIEW_SUMMARY.md")).unwrap();
+    assert!(summary.contains("- `src/storage.rs` (106 changed lines)\n- `src/logging.rs` (96 changed lines)\n- `src/note.rs` (85 changed lines)"));
+    assert!(!summary.contains("src/aa.rs"));
     let json = serde_json::to_value(regression).expect("serialize diff regression");
     let json_hotspots = json["top_hotspots"].as_array().expect("top hotspots");
     assert_eq!(
@@ -9774,11 +9778,9 @@ fn mixed_failures_include_both_preexisting_and_introduced_in_output() {
     );
 }
 
-/// Contract §7: the human artifacts owe the reader one sentence per test suite
-/// about how much of it ran. All three modes, in both files, from the same
-/// `ScopeReport` the merge gate publishes.
+/// The narrative explains each suite's scope. The summary links to it.
 #[test]
-fn the_human_artifacts_state_the_test_scope_in_every_mode() {
+fn the_narrative_states_the_test_scope_in_every_mode() {
     use crate::checks::scope::{ExecutedScope, ScopeDecision, ScopeDecisions};
 
     fn scoped_result(name: &str, status: CheckStatus, executed: ExecutedScope) -> CheckResult {
@@ -9866,16 +9868,15 @@ fn the_human_artifacts_state_the_test_scope_in_every_mode() {
             ),
         ],
     );
-    for artifact in [&review, &summary] {
-        assert!(
-            artifact.contains(&format!("Cargo test: full run ({escalation}).")),
-            "the full run must name what widened it:\n{artifact}"
-        );
-        assert!(
-            artifact.contains("Vitest: change-scoped — 1 test file related to the diff ran."),
-            "a narrowed run must say how much ran, in test files:\n{artifact}"
-        );
-    }
+    assert!(!summary.contains("## Test Scope"));
+    assert!(
+        review.contains(&format!("Cargo test: full run ({escalation}).")),
+        "the full run must name what widened it:\n{review}"
+    );
+    assert!(
+        review.contains("Vitest: change-scoped — 1 test file related to the diff ran."),
+        "a narrowed run must say how much ran, in test files:\n{review}"
+    );
 
     let (review, summary) = rendered(
         ScopeDecisions {
@@ -9897,16 +9898,15 @@ fn the_human_artifacts_state_the_test_scope_in_every_mode() {
             ExecutedScope::NothingSelected,
         )],
     );
-    for artifact in [&review, &summary] {
-        assert!(
-            artifact.contains("Cargo test: skipped — no tests related to the change."),
-            "an empty selection is a skip, and must never read as a pass:\n{artifact}"
-        );
-        assert!(
-            !artifact.contains("Vitest:"),
-            "a check with no executed result has no run to describe:\n{artifact}"
-        );
-    }
+    assert!(!summary.contains("## Test Scope"));
+    assert!(
+        review.contains("Cargo test: skipped — no tests related to the change."),
+        "an empty selection is a skip, and must never read as a pass:\n{review}"
+    );
+    assert!(
+        !review.contains("Vitest:"),
+        "a check with no executed result has no run to describe:\n{review}"
+    );
 }
 
 // ── generate_review_summary tests ─────────────────────────────────
@@ -9941,7 +9941,8 @@ fn review_summary_includes_gate_and_checks() {
     assert!(summary.contains("## Gate Decision"));
     assert!(summary.contains("PASS"));
     assert!(summary.contains("## Review"));
-    assert!(summary.contains("Looks good overall"));
+    assert!(!summary.contains("Looks good overall"));
+    assert!(summary.contains("PR_REVIEW.md"));
     assert!(summary.contains("## Available Artifacts"));
     assert!(!summary.contains("## Artifact Map"));
     assert!(summary.contains("PATTERN_SCAN.json"));
@@ -10533,6 +10534,7 @@ fn write_provenance_fixture_with_capture(
         resolved_target: &resolved_target,
         resolved_bases: &resolved_bases,
         worktree_clean: worktree.clean,
+        used_for_analysis: None,
         worktree_status_digest: worktree.status_digest.as_deref(),
         worktree_head_sha: worktree.head_sha.as_deref(),
         contradictions: &contradictions,
@@ -14053,7 +14055,14 @@ Caused by:\n  -> An IO error occurred when talking to the server\n  -> error sen
     let review_summary =
         fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
     assert!(review_summary.contains("`BLOCK`"));
-    assert!(review_summary.contains("scanner unavailable"));
+    assert!(review_summary.contains("PR_REVIEW.md"));
+    assert!(
+        !review_summary
+            .split_once("## Review\n")
+            .unwrap()
+            .1
+            .contains("scanner unavailable")
+    );
 
     let ai_index = fs::read_to_string(pack.join("AI_INDEX.md")).expect("AI_INDEX.md");
     assert!(ai_index.contains("`BLOCK`"));

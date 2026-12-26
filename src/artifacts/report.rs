@@ -149,6 +149,8 @@ struct Meta {
     repo: Option<RepoMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pr: Option<PrMeta>,
+    pr_display: String,
+    pr_status: &'static str,
     range: RangeMeta,
 }
 
@@ -635,8 +637,50 @@ struct CoverageSection {
 }
 
 #[derive(Serialize)]
-struct RiskHeatmapSection {
+pub(super) struct RiskAssessment {
     risk_level: &'static str,
+    fully_assessed: bool,
+    pub(super) summary: &'static str,
+}
+
+pub(super) fn assess_risk(input: &ReportInput<'_>, score_level: &'static str) -> RiskAssessment {
+    use super::QualityEvaluationStatus;
+    use crate::policy::engine::AnalysisStatus;
+    let ctx = input.ctx;
+    let measured = input.config.run_heuristics
+        && input.heuristics.is_some_and(|h| {
+            h.summary.total_files > 0 && h.loctree.as_ref().is_some_and(|l| l.available)
+        });
+    let fully_assessed = measured
+        && ctx.analysis_status == AnalysisStatus::Complete
+        && ctx.has_api_comparison
+        && !matches!(
+            ctx.effective_quality_status(),
+            QualityEvaluationStatus::Incomplete | QualityEvaluationStatus::NotEvaluated
+        )
+        && super::summarize_checks(input.checks, &ctx.skipped_checks)
+            .0
+            .skipped
+            == 0
+        && input.inline_status != "not_run"
+        && input.inline_effective_class != "SKIP";
+    let (risk_level, summary) = match (fully_assessed, score_level) {
+        (true, level) => (level, level),
+        (false, "high") => ("high", "high, not fully assessed"),
+        (false, "medium") => ("medium", "medium, not fully assessed"),
+        (false, _) => ("not_fully_assessed", "not fully assessed"),
+    };
+    RiskAssessment {
+        risk_level,
+        fully_assessed,
+        summary,
+    }
+}
+
+#[derive(Serialize)]
+struct RiskHeatmapSection {
+    #[serde(flatten)]
+    assessment: RiskAssessment,
     total_risk_score: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hot_zones: Vec<RiskZoneEntry>,
@@ -779,9 +823,17 @@ fn build_report_for_range(
         repo: config.gh_repo.as_ref().map(|r| RepoMeta {
             full_name: r.clone(),
         }),
+        pr_display: super::pr_display(config.pr_number, config.pr_url.as_deref()),
+        pr_status: if config.pr_number.is_some() {
+            "resolved"
+        } else if super::sanitize_pr_url(config.pr_url.as_deref()).is_some() {
+            "provided_url"
+        } else {
+            "not_queried"
+        },
         pr: config.pr_number.map(|n| PrMeta {
             number: n,
-            url: config.pr_url.clone(),
+            url: super::sanitize_pr_url(config.pr_url.as_deref()).map(str::to_owned),
         }),
         range: RangeMeta {
             base: resolved_bases.first().map(|b| b.name.clone()),
@@ -1186,7 +1238,7 @@ fn build_report_for_range(
         risk_heatmap: {
             let heatmap = compute_risk_heatmap(diffs, &ctx.risk_scores);
             RiskHeatmapSection {
-                risk_level: heatmap.risk_level,
+                assessment: assess_risk(input, heatmap.risk_level),
                 total_risk_score: heatmap.total_risk_score,
                 hot_zones: heatmap
                     .zones
@@ -1584,6 +1636,9 @@ log file: /tmp/eslint.log\n";
         let mut config = test_config();
         config.execution_mode = ExecutionMode::Standard;
 
+        config.pr_number = Some(42);
+        config.pr_url = None;
+
         let checks = vec![CheckResult {
             name: "Cargo test".to_string(),
             status: CheckStatus::Failed,
@@ -1688,6 +1743,13 @@ test result: FAILED. 0 passed; 1 failed
 
         let report = build_report(&input);
         let json = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json["meta"]["pr_status"], "resolved");
+        assert_eq!(json["meta"]["pr_display"], "42");
+        assert_eq!(json["meta"]["pr"]["number"], 42);
+        assert_eq!(
+            assess_risk(&input, "high").summary,
+            "high, not fully assessed"
+        );
         let entry = json["checks"]
             .as_array()
             .and_then(|checks| checks.first())
@@ -2788,6 +2850,42 @@ test result: FAILED. 0 passed; 1 failed
                 "{key} must be absent for a zero-file scan, got {:?}",
                 h.get(key)
             );
+        }
+    }
+
+    #[test]
+    fn report_risk_requires_complete_analysis_for_low() {
+        use crate::heuristics::{HeuristicsResult, HeuristicsSummary, LoctreeAnalysis};
+        let measured = HeuristicsResult {
+            loctree: Some(LoctreeAnalysis {
+                available: true,
+                ..Default::default()
+            }),
+            summary: HeuristicsSummary {
+                total_files: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ctx = skip_as_zero_ctx(coverage_delta(1, 1, None));
+        let full = skip_as_zero_report(&ctx, Some(&measured), true);
+        assert_eq!(full["quality"]["risk_heatmap"]["risk_level"], "low");
+        let disabled = skip_as_zero_report(&ctx, Some(&measured), false);
+        ctx.analysis_status = crate::policy::engine::AnalysisStatus::Incomplete;
+        let partial = skip_as_zero_report(&ctx, Some(&measured), true);
+        ctx.analysis_status = crate::policy::engine::AnalysisStatus::Complete;
+        ctx.skipped_checks.push(crate::checks::SkippedCheck {
+            id: "cargo_test".into(),
+            name: "Cargo test".into(),
+            reason: "tests disabled".into(),
+        });
+        let skipped = skip_as_zero_report(&ctx, Some(&measured), true);
+        for report in [disabled, partial, skipped] {
+            let risk = &report["quality"]["risk_heatmap"];
+            assert_eq!(risk["risk_level"], "not_fully_assessed");
+            assert_eq!(risk["summary"], "not fully assessed");
+            assert_eq!(risk["fully_assessed"], false);
+            assert_eq!(risk["total_risk_score"], 0);
         }
     }
 

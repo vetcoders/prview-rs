@@ -301,6 +301,11 @@ fn reviewed_a_rewritten_range(config: &Config, base_commit: &str, target_commit:
     !repo.is_ancestor(base_commit, target_commit).unwrap_or(true)
 }
 
+/// The review lists commits for the first base, even when files span several bases.
+pub(super) fn review_commit_count(diffs: &[Diff]) -> usize {
+    diffs.first().map_or(0, |diff| diff.commits.len())
+}
+
 pub(crate) fn generate_pr_review(
     dir: &Path,
     config: &Config,
@@ -359,7 +364,7 @@ pub(crate) fn generate_pr_review(
     }
 
     // Commits
-    let commit_count = diffs.first().map(|d| d.commits.len()).unwrap_or(0);
+    let commit_count = review_commit_count(diffs);
 
     // Diff stat line
     let total_adds: usize = diffs.iter().map(|d| d.stats.additions).sum();
@@ -379,6 +384,12 @@ pub(crate) fn generate_pr_review(
         .unwrap_or(serde_json::Value::Null);
     // Header
     writeln!(md, "# PR Review")?;
+    let generator = generator_identity::current();
+    write!(md, "\nGenerator git_sha: `{}`", generator.git_sha)?;
+    if let Some(reason) = generator.git_sha_unavailable_reason {
+        write!(md, " — {reason}")?;
+    }
+    writeln!(md)?;
     writeln!(
         md,
         "\n{}\n\n{}\n",
@@ -999,25 +1010,115 @@ pub(crate) fn append_api_evidence(dir: &Path, evidence: &BreakingEvidence) -> Re
     Ok(())
 }
 
+pub(super) fn append_loop_hits(
+    md: &mut String,
+    perf: &crate::regression::perf::PerfRegression,
+) -> std::fmt::Result {
+    use std::fmt::Write;
+    if perf.clone_collect_hits.is_empty() {
+        return Ok(());
+    }
+    writeln!(md, "\n## Clone or collect near a loop\n")?;
+    writeln!(
+        md,
+        "Files with production hits: {}. Files with test hits: {}.\n",
+        perf.production_files_with_clone_collect, perf.test_files_with_clone_collect
+    )?;
+    const LIMIT: usize = 50;
+    let hits = &perf.clone_collect_hits;
+    let mut seen = std::collections::HashSet::new();
+    for hit in hits
+        .iter()
+        .filter(|hit| !hit.test_context)
+        .chain(hits.iter().filter(|hit| hit.test_context))
+    {
+        if !seen.insert((&hit.file, hit.new_line, &hit.snippet)) || seen.len() > LIMIT {
+            continue;
+        }
+        let context = if hit.test_context {
+            "test"
+        } else {
+            "production"
+        };
+        // Indented code keeps source backticks and markup literal.
+        writeln!(
+            md,
+            "    [{context}] {}:{}  {}",
+            hit.file, hit.new_line, hit.snippet
+        )?;
+    }
+    if seen.len() > LIMIT {
+        writeln!(
+            md,
+            "\n{} more hits omitted. All hits are in `report.json` under `regression.perf.clone_collect_hits`.",
+            seen.len() - LIMIT
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_evidence_matches_json_and_ignores_iterator_chains() {
+    let patch = r#"diff --git a/src/lib.rs b/src/lib.rs
+@@ -3,2 +20,4 @@
+ unchanged
+-old
++for x in xs {
++    use_it(x.clone(), x.iter().collect());
++}
+@@ -90 +101 @@
++let values = xs.map(|x| x.clone()).collect();
+diff --git a/tests/check.rs b/tests/check.rs
+@@ -0,0 +1 @@
++for x in xs { check(x.clone()); }
+"#;
+    let perf = crate::regression::perf::analyze(&crate::regression::RegressionContext {
+        patch_text: Some(patch.into()),
+        ..Default::default()
+    });
+    let json = serde_json::to_value(&perf).unwrap();
+    let hits = json["clone_collect_hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(json["production_files_with_clone_collect"], 1);
+    assert_eq!(json["test_files_with_clone_collect"], 1);
+    assert_eq!(json["clone_collect_in_loop_count"], 1);
+    assert_eq!(json["skipped_test_hits_count"], 1);
+    assert_eq!(hits[0]["new_line"], 22);
+    assert_eq!(hits[1]["new_line"], 22);
+    assert_eq!(hits[2]["new_line"], 1);
+    assert_eq!(hits[2]["test_context"], true);
+    let mut md = String::new();
+    append_loop_hits(&mut md, &perf).unwrap();
+    assert_eq!(md.matches("[production] src/lib.rs:22").count(), 1);
+    assert!(md.contains("[test] tests/check.rs:1"));
+    for hit in hits {
+        assert!(md.contains(hit["snippet"].as_str().unwrap()));
+    }
+    assert!(!md.contains("xs.map"));
+}
+
 #[cfg(test)]
 mod api_evidence_tests {
     use super::*;
 
     #[test]
-    fn api_missing_comparison_reaches_narrative_and_consolidated_summary() {
+    fn api_missing_comparison_stays_in_narrative() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("PR_REVIEW.md"), "# PR Review\n").unwrap();
         append_api_evidence(dir.path(), &breaking_evidence(&[], None, false)).unwrap();
         super::super::review_html::generate_review_summary(dir.path(), &[]).unwrap();
         for file in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
             let md = fs::read_to_string(dir.path().join(file)).unwrap();
-            assert!(md.contains("analysis: NOT_RUN; Rust: NOT_RUN"));
+            assert_eq!(
+                md.contains("analysis: NOT_RUN; Rust: NOT_RUN"),
+                file == "PR_REVIEW.md"
+            );
             assert!(!md.contains("analysis: MEASURED"));
         }
     }
 
     #[test]
-    fn api_unknown_reaches_narrative_and_consolidated_summary() {
+    fn api_unknown_stays_in_narrative() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("PR_REVIEW.md"), "# PR Review\n").unwrap();
         let view = api_delta::ApiArtifactView {
@@ -1040,7 +1141,10 @@ mod api_evidence_tests {
         super::super::review_html::generate_review_summary(dir.path(), &[]).unwrap();
         for file in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
             let md = fs::read_to_string(dir.path().join(file)).unwrap();
-            assert!(md.contains("1 known; 1 unresolved; analysis: UNKNOWN"));
+            assert_eq!(
+                md.contains("1 known; 1 unresolved; analysis: UNKNOWN"),
+                file == "PR_REVIEW.md"
+            );
         }
     }
 }

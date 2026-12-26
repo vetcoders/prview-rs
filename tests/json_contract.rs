@@ -2350,7 +2350,7 @@ fn local_sha_with_pr_url_surfaces_url_in_ai_index_matching_pr_metadata() {
         .find(|line| line.starts_with("- PR:"))
         .expect("AI_INDEX.md must contain - PR:");
     assert_eq!(pr_line_with_url, format!("- PR: {metadata_pr_url}"));
-    assert_ne!(pr_line_with_url, "- PR: n/a");
+    assert_ne!(pr_line_with_url, "- PR: not queried");
 
     let home_without_url = tempfile::tempdir().expect("home without url");
     let without_url_payload =
@@ -2366,7 +2366,26 @@ fn local_sha_with_pr_url_surfaces_url_in_ai_index_matching_pr_metadata() {
         .lines()
         .find(|line| line.starts_with("- PR:"))
         .expect("baseline AI_INDEX.md must contain - PR:");
-    assert_eq!(pr_line_without_url, "- PR: n/a");
+    assert_eq!(pr_line_without_url, "- PR: not queried");
+
+    for (dir, status, display) in [
+        (with_url_dir, "provided_url", pr_url),
+        (without_url_dir, "not_queried", "not queried"),
+    ] {
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["meta"]["pr_status"], status);
+        assert_eq!(report["meta"]["pr_display"], display);
+        let risk = &report["quality"]["risk_heatmap"];
+        assert_ne!(risk["risk_level"], "low");
+        let summary = risk["summary"].as_str().unwrap();
+        assert!(summary.contains("not fully assessed"));
+        for name in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
+            let text = fs::read_to_string(dir.join(name)).unwrap();
+            assert!(text.contains(&format!("PR: {display}")), "{name}");
+            assert!(text.contains(&format!("Risk: {summary}")), "{name}");
+        }
+    }
 
     for prefix in ["- Base:", "- Head:", "- Reviewed range:"] {
         let with_line = index_with_url
@@ -2438,8 +2457,11 @@ fn local_sha_with_control_char_or_whitespace_pr_url_is_sanitized_consistently() 
             .find(|line| line.starts_with("PR_URL:"))
             .expect("pr-metadata.txt must contain PR_URL:");
 
-        assert_eq!(pr_line, "- PR: n/a", "raw_pr_url={raw_pr_url:?}");
-        assert_eq!(metadata_pr_line, "PR_URL: n/a", "raw_pr_url={raw_pr_url:?}");
+        assert_eq!(pr_line, "- PR: not queried", "raw_pr_url={raw_pr_url:?}");
+        assert_eq!(
+            metadata_pr_line, "PR_URL: not queried",
+            "raw_pr_url={raw_pr_url:?}"
+        );
         assert!(
             !git_meta.lines().any(|line| line.starts_with("pr_url:")),
             "git_meta.txt must not emit pr_url for {raw_pr_url:?}"

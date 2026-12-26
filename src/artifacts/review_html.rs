@@ -3,13 +3,21 @@
 use super::*;
 use crate::mdrender::{self, Theme};
 
-/// Consolidated human-readable review summary.
-///
-/// Merges MERGE_GATE.md + PR_REVIEW.md + AI_INDEX.md sections into one file.
-/// Runs AFTER all artifacts exist, so `.exists()` checks are accurate (fixes A4).
+/// Fixtures that exercise gate and artifact rendering without a full review.
+#[cfg(test)]
 pub(super) fn generate_review_summary(
     out_dir: &Path,
     context_timings: &[ContextCommandTiming],
+) -> Result<()> {
+    generate_review_summary_with_data(out_dir, context_timings, "", 0, &Default::default())
+}
+
+pub(super) fn generate_review_summary_with_data(
+    out_dir: &Path,
+    context_timings: &[ContextCommandTiming],
+    headline: &str,
+    commits: usize,
+    diff: &crate::regression::diff::DiffRegression,
 ) -> Result<()> {
     use std::fmt::Write;
 
@@ -42,16 +50,28 @@ pub(super) fn generate_review_summary(
         }
     }
 
-    // Section 2: Review (from PR_REVIEW.md)
-    let review_path = Path::new("PR_REVIEW.md");
-    if out_dir.join(review_path).exists() {
+    let has_review = out_dir.join("PR_REVIEW.md").is_file();
+    if !headline.is_empty() || has_review {
         writeln!(md, "## Review\n")?;
-        let content = read_to_string_within(out_dir, review_path)?;
-        // Skip only the first title line and any blank lines after it
-        for line in content.lines().skip(1).skip_while(|l| l.is_empty()) {
-            writeln!(md, "{}", line)?;
+        if !headline.is_empty() {
+            writeln!(
+                md,
+                "{headline}\n\nCommits: {commits} · Files: {}\n",
+                diff.files_changed
+            )?;
+            for entry in diff.top_hotspots.iter().take(3) {
+                writeln!(
+                    md,
+                    "- `{}` ({} changed lines)",
+                    entry.file.escape_debug(),
+                    entry.churn
+                )?;
+            }
+            writeln!(md)?;
         }
-        writeln!(md)?;
+        if has_review {
+            writeln!(md, "[Full review](PR_REVIEW.md)\n")?;
+        }
     }
 
     let mut available = String::new();
@@ -208,6 +228,16 @@ pub(crate) fn generate_standard_review_html(out_dir: &Path) -> Result<()> {
 
     let theme = brand_theme();
     let root_css = brand::root_css();
+    let review_path = Path::new("PR_REVIEW.md");
+    let full_review = if out_dir.join(review_path).try_exists()? {
+        let review = read_to_string_within(out_dir, review_path)?;
+        format!(
+            r#"<details><summary>Full Review</summary><div class="body">{}</div></details>"#,
+            mdrender::render(&review, &theme)
+        )
+    } else {
+        String::new()
+    };
 
     let html = format!(
         r#"<!doctype html>
@@ -263,6 +293,7 @@ code, pre {{ font-family:var(--mono); }}
 </section>
 <nav>{dashboard_link}<a href="report.json">report.json</a><a href="00_summary/MERGE_GATE.json">MERGE_GATE.json</a>{inline_link}</nav>
 <details open><summary>Review Summary</summary><div class="body">{summary_html}</div></details>
+{full_review}
 <details><summary>Merge Gate</summary><div class="body">{gate_html}</div></details>
 <details><summary>Failures Summary</summary><div class="body">{failures_html}</div></details>
 <details><summary>AI Index</summary><div class="body">{ai_index_html}</div></details>
