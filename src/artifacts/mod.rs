@@ -1350,19 +1350,6 @@ fn generate_guarded(
         regression::compute_regression(&reg_ctx)
     };
 
-    // The previous-run notice needs the computed comparison status, so the
-    // review-range caveats and that notice are written once the regression
-    // report exists. The header replacement does not depend on what the
-    // narrative generators appended before it.
-    let mut range_notices = review_range.review_caveats();
-    range_notices.push(prev_coverage.description(&regression_report.tests));
-    if !range_notices.is_empty() {
-        let path = out_dir.join("PR_REVIEW.md");
-        let narrative = fs::read_to_string(&path)?;
-        let notice = format!("# PR Review\n\n{}\n", range_notices.join("\n\n"));
-        fs::write(path, narrative.replacen("# PR Review\n", &notice, 1))?;
-    }
-
     let file_paths: Vec<String> = diffs
         .iter()
         .flat_map(|d| d.files.iter().map(|f| f.path.clone()))
@@ -1395,32 +1382,51 @@ fn generate_guarded(
         scope,
     });
 
+    let report_input = report::ReportInput {
+        dir: &out_dir,
+        config,
+        diffs,
+        checks: &all_checks,
+        resolved_target,
+        resolved_bases,
+        ctx: &dash_ctx,
+        inline_status: &inline_summary.status,
+        inline_effective_class,
+        run_started_at: &run_started_at,
+        heuristics,
+        regression: Some(&regression_report),
+        coverage_history: Some(&prev_coverage),
+        provenance: &provenance_consistency,
+        scope,
+    };
+    // The previous-run notice needs the computed comparison status, so the
+    // review-range caveats and that notice are written once the regression
+    // report exists. The header replacement does not depend on what the
+    // narrative generators appended before it.
+    let mut range_notices = review_range.review_caveats();
+    range_notices.push(prev_coverage.description(&regression_report.tests));
+    let heatmap = signal::compute_risk_heatmap(diffs, &dash_ctx.risk_scores);
+    let assessment = report::assess_risk(&report_input, heatmap.risk_level);
+    range_notices.push(format!(
+        "PR: {}\n\nRisk: {}",
+        pr_display(config.pr_number, config.pr_url.as_deref()),
+        assessment.summary
+    ));
+    {
+        let path = out_dir.join("PR_REVIEW.md");
+        let mut narrative = fs::read_to_string(&path)?;
+        pr_review::append_loop_hits(&mut narrative, &regression_report.perf)?;
+        let notice = format!("# PR Review\n\n{}\n", range_notices.join("\n\n"));
+        fs::write(path, narrative.replacen("# PR Review\n", &notice, 1))?;
+    }
+
     // Render REVIEW_SUMMARY.md before report.json and CONSISTENCY_CHECK.json so
     // both consistency surfaces can independently audit narrative coverage claims
     // in both PR_REVIEW.md and REVIEW_SUMMARY.md during the live pack run.
     let t = Instant::now();
     generate_review_summary(&out_dir, &context_command_timings)?;
     // Root-level report.json (generated first so dashboard can embed it)
-    report::generate_for_range(
-        &report::ReportInput {
-            dir: &out_dir,
-            config,
-            diffs,
-            checks: &all_checks,
-            resolved_target,
-            resolved_bases,
-            ctx: &dash_ctx,
-            inline_status: &inline_summary.status,
-            inline_effective_class,
-            run_started_at: &run_started_at,
-            heuristics,
-            regression: Some(&regression_report),
-            coverage_history: Some(&prev_coverage),
-            provenance: &provenance_consistency,
-            scope,
-        },
-        &review_range,
-    )?;
+    report::generate_for_range(&report_input, &review_range)?;
     generate_consistency_check(&summary_dir, &out_dir, diffs, &provenance_consistency)?;
     stage_timings.push(finish_timing(emit_human_stdout, "report.json", t));
     ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::ReportJson)?;
@@ -2043,7 +2049,12 @@ fn generate_metadata(
 
     content.push_str(&format!(
         "PR_URL: {}\n\n",
-        sanitize_pr_url(config.pr_url.as_deref()).unwrap_or("n/a")
+        sanitize_pr_url(config.pr_url.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| config.pr_number.map_or_else(
+                || "not queried".to_string(),
+                |n| format!("unavailable for PR #{n}")
+            ))
     ));
 
     // Identity exists even when generate_diffs omitted every comparison.

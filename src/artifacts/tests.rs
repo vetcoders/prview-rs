@@ -6741,8 +6741,8 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
         (None, Some(url), format!("- PR: {url}")),
         (Some(86), None, "- PR: 86".to_string()),
         (Some(86), Some(url), format!("- PR: 86 ({url})")),
-        (None, None, "- PR: n/a".to_string()),
-        (None, Some("   "), "- PR: n/a".to_string()),
+        (None, None, "- PR: not queried".to_string()),
+        (None, Some("   "), "- PR: not queried".to_string()),
         (Some(86), Some(""), "- PR: 86".to_string()),
     ];
 
@@ -6760,7 +6760,7 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
             .expect("AI_INDEX.md must include a - PR: line");
         assert_eq!(pr_line, expected_pr_line);
         if pr_url.is_some_and(|raw| !raw.trim().is_empty()) {
-            assert_ne!(pr_line, "- PR: n/a");
+            assert_ne!(pr_line, "- PR: not queried");
         }
         assert!(index.contains("- Base: `main` (`111122223333`)"));
         assert!(index.contains("- Head: `deadbeef1234567890abcdef`"));
@@ -6811,8 +6811,8 @@ fn ai_index_sanitize_pr_url_handles_valid_whitespace_and_control_chars() {
         );
         assert_eq!(
             pr_display(None, Some(raw)),
-            "n/a",
-            "expected pr_display without number to fall back to n/a for {raw:?}"
+            "not queried",
+            "expected pr_display without number to report no query for {raw:?}"
         );
         assert_eq!(
             pr_display(Some(94), Some(raw)),
@@ -6918,8 +6918,8 @@ fn ai_index_and_pr_metadata_sanitize_pr_url_consistently() {
                 );
             }
             None => {
-                assert_eq!(pr_line, "- PR: n/a");
-                assert_eq!(metadata_pr_line, "PR_URL: n/a");
+                assert_eq!(pr_line, "- PR: not queried");
+                assert_eq!(metadata_pr_line, "PR_URL: not queried");
                 assert!(!git_meta.lines().any(|line| line.starts_with("pr_url:")));
             }
         }
