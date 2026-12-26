@@ -1,9 +1,10 @@
 //! Rust/Cargo checks
 
 use super::{
-    Check, CheckResult, CheckStatus, ProvenanceBuilder, ReviewSubstrate, TEST_TIMEOUT_SECS,
-    bounded_descendant_limit, exact_target_commit, has_tool_crash, plan_check_run,
-    review_substrate, run_command_with_env, run_command_with_timeout_and_env,
+    CHECK_TIMEOUT_SECS, COMPILE_TIMEOUT_SECS, Check, CheckResult, CheckStatus, ProvenanceBuilder,
+    ReviewSubstrate, TEST_TIMEOUT_SECS, bounded_descendant_limit, command_cap_secs,
+    exact_target_commit, has_tool_crash, plan_check_run, review_substrate,
+    run_command_with_timeout_and_env,
 };
 use crate::Config;
 use crate::cache;
@@ -457,6 +458,73 @@ fn cargo_literal_test_filter(pattern: &str) -> Result<&str> {
     Ok(pattern)
 }
 
+/// Which packages a whole-project cargo command (`check`, `clippy`, a full
+/// `test`) selects.
+///
+/// Without a package flag, cargo selects the package in the current directory
+/// — or, at a workspace root, `default-members` when declared and only the
+/// root package when the root manifest also carries a `[package]`. A changed
+/// member the root package does not depend on was therefore never compiled,
+/// linted or tested, while all three checks reported green.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CargoSelection {
+    /// The manifest cargo reads is provably not a workspace root, so cargo's
+    /// default selection is that one package and the command stays unchanged.
+    /// This is also the case for a configured cargo root that is a MEMBER of a
+    /// larger workspace: the operator scoped the review to it.
+    CurrentPackage,
+    /// The manifest declares `[workspace]`, or cannot be read and parsed:
+    /// `--workspace`, every member. Doubt widens; on a plain package the flag
+    /// selects the same single package.
+    Workspace,
+}
+
+/// Bump whenever [`CargoSelection`] changes what a cached `check`/`clippy`
+/// result covered, so a green earned by a narrower command is never replayed
+/// as the verdict of a wider one.
+const CARGO_SELECTION_KEY: &str = "sel-workspace-v1";
+
+impl CargoSelection {
+    /// The flag inserted right after the cargo subcommand, if any.
+    fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::CurrentPackage => None,
+            Self::Workspace => Some("--workspace"),
+        }
+    }
+}
+
+/// Resolve the selection from the manifest cargo will read in `cwd`.
+///
+/// Uses the same bounded, no-follow reader as Cargo config: the manifest is
+/// reviewed-commit content and is read before any governed child exists.
+/// Only a manifest that parses AND has no `workspace` table keeps the default
+/// selection; anything unproven runs the whole workspace.
+fn cargo_selection(cwd: &Path) -> CargoSelection {
+    let Ok(contents) = read_bounded_regular_cargo_config(&cwd.join("Cargo.toml")) else {
+        return CargoSelection::Workspace;
+    };
+    match toml::from_str::<toml::Value>(&contents) {
+        Ok(document) if !document.get("workspace").is_some_and(toml::Value::is_table) => {
+            CargoSelection::CurrentPackage
+        }
+        _ => CargoSelection::Workspace,
+    }
+}
+
+/// `subcommand` followed by the selection flag, then `rest`.
+fn cargo_args_with_selection(
+    subcommand: &str,
+    selection: CargoSelection,
+    rest: &[&str],
+) -> Vec<String> {
+    std::iter::once(subcommand)
+        .chain(selection.flag())
+        .chain(rest.iter().copied())
+        .map(str::to_string)
+        .collect()
+}
+
 /// What `cargo test` will run, and the evidence of it, given this run's scope
 /// decision.
 enum CargoTestPlan {
@@ -486,10 +554,18 @@ fn cargo_package_selector(packages: &[String]) -> String {
 
 /// `tree_dir` is the root of the tree the command will read (`CargoRun::scan_dir`);
 /// the decision's `selector_inputs` are repo-relative paths inside it.
-fn plan_cargo_test(config: &Config, tree_dir: &Path) -> Result<CargoTestPlan> {
+/// `selection` applies to the FULL run only: a narrowed run names its packages
+/// with `-p`, and cargo lets `--workspace` override `-p`.
+fn plan_cargo_test(
+    config: &Config,
+    tree_dir: &Path,
+    selection: CargoSelection,
+) -> Result<CargoTestPlan> {
     use crate::checks::scope::{Ecosystem, ExecutedScope, ScopeDecision, reason};
 
-    let full = |executed| cargo_test_args(config).map(|args| CargoTestPlan::Run { args, executed });
+    let full = |executed| {
+        cargo_test_args(config, selection).map(|args| CargoTestPlan::Run { args, executed })
+    };
     let Some(ScopeDecision::ChangeScoped {
         selected,
         selector_inputs,
@@ -533,7 +609,7 @@ fn plan_cargo_test(config: &Config, tree_dir: &Path) -> Result<CargoTestPlan> {
             )),
         }));
     }
-    let mut args = cargo_test_args(config)?;
+    let mut args = cargo_test_args(config, CargoSelection::CurrentPackage)?;
     // Inserted before the optional literal test filter, which `cargo test`
     // reads as a positional argument: options after it would be handed to the
     // test binaries instead of to cargo.
@@ -552,12 +628,9 @@ fn plan_cargo_test(config: &Config, tree_dir: &Path) -> Result<CargoTestPlan> {
     })
 }
 
-fn cargo_test_args(config: &Config) -> Result<Vec<String>> {
-    let mut args = vec![
-        "test".to_string(),
-        "--all-targets".to_string(),
-        "--no-fail-fast".to_string(),
-    ];
+fn cargo_test_args(config: &Config, selection: CargoSelection) -> Result<Vec<String>> {
+    let mut args =
+        cargo_args_with_selection("test", selection, &["--all-targets", "--no-fail-fast"]);
     if let Some(pattern) = &config.tests_pattern {
         match cargo_literal_test_filter(pattern) {
             Ok(pattern) => args.push(pattern.to_string()),
@@ -1699,7 +1772,7 @@ impl Check for CargoCheck {
     }
 
     fn cache_key(&self, config: &Config) -> Option<String> {
-        cargo_content_hash(config)
+        cargo_content_hash(config).map(|hash| format!("{hash}-{CARGO_SELECTION_KEY}"))
     }
 
     async fn run(&self, config: &Config) -> Result<CheckResult> {
@@ -1712,8 +1785,17 @@ impl Check for CargoCheck {
         let run = plan_cargo_run(config)?;
         let cwd = run.cwd.as_path();
 
-        let args = &["check", "--message-format=short"];
-        let output = run_command_with_env("cargo", args, cwd, &run.env).await?;
+        let owned_args =
+            cargo_args_with_selection("check", cargo_selection(cwd), &["--message-format=short"]);
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            &args,
+            cwd,
+            command_cap_secs(COMPILE_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1736,7 +1818,7 @@ impl Check for CargoCheck {
                 ProvenanceBuilder {
                     check: self.name(),
                     cmd: "cargo",
-                    args,
+                    args: &args,
                     cwd,
                     repo_root: &config.repo_root,
                     exit_code: output.status.code(),
@@ -1789,7 +1871,7 @@ impl Check for ClippyCheck {
     }
 
     fn cache_key(&self, config: &Config) -> Option<String> {
-        cargo_content_hash(config).map(|hash| format!("clippy-{hash}"))
+        cargo_content_hash(config).map(|hash| format!("clippy-{hash}-{CARGO_SELECTION_KEY}"))
     }
 
     async fn run(&self, config: &Config) -> Result<CheckResult> {
@@ -1802,8 +1884,23 @@ impl Check for ClippyCheck {
         let run = plan_cargo_run(config)?;
         let cwd = run.cwd.as_path();
 
-        let args = &["clippy", "--message-format=short", "--", "-D", "warnings"];
-        let output = run_command_with_env("cargo", args, cwd, &run.env).await?;
+        // Clippy lints only what it compiles, so it needs the same selection
+        // as `cargo check`; the flag goes before `--`, which hands the rest to
+        // the linter.
+        let owned_args = cargo_args_with_selection(
+            "clippy",
+            cargo_selection(cwd),
+            &["--message-format=short", "--", "-D", "warnings"],
+        );
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            &args,
+            cwd,
+            command_cap_secs(COMPILE_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1830,7 +1927,7 @@ impl Check for ClippyCheck {
                 ProvenanceBuilder {
                     check: self.name(),
                     cmd: "cargo",
-                    args,
+                    args: &args,
                     cwd,
                     repo_root: &config.repo_root,
                     exit_code: output.status.code(),
@@ -1930,7 +2027,9 @@ impl Check for CargoTestCheck {
         let run = plan_cargo_run(config)?;
         let cwd = run.cwd.as_path();
 
-        let (owned_args, executed_scope) = match plan_cargo_test(config, &run.scan_dir)? {
+        let selection = cargo_selection(cwd);
+        let (owned_args, executed_scope) = match plan_cargo_test(config, &run.scan_dir, selection)?
+        {
             CargoTestPlan::Run { args, executed } => (args, executed),
             // No cargo process at all: the decision proved no package in this
             // workspace can be affected by the change. That is a finding, not a
@@ -1960,8 +2059,14 @@ impl Check for CargoTestCheck {
         let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
         let mut env = run.env.clone();
         env.push(cargo_test_thread_env(config));
-        let output =
-            run_command_with_timeout_and_env("cargo", &args, cwd, TEST_TIMEOUT_SECS, &env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            &args,
+            cwd,
+            command_cap_secs(TEST_TIMEOUT_SECS),
+            &env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2054,7 +2159,14 @@ impl Check for RustfmtCheck {
         let cwd = run.cwd.as_path();
 
         let args = &["fmt", "--check"];
-        let output = run_command_with_env("cargo", args, cwd, &run.env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            args,
+            cwd,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2202,7 +2314,14 @@ impl Check for CargoAuditCheck {
         let cwd = run.cwd.as_path();
 
         let args = &["audit", "--json"];
-        let output = run_command_with_env("cargo", args, cwd, &run.env).await?;
+        let output = run_command_with_timeout_and_env(
+            "cargo",
+            args,
+            cwd,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+            &run.env,
+        )
+        .await?;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2405,7 +2524,7 @@ impl Check for CargoGeigerCheck {
             "cargo",
             args,
             cwd,
-            GEIGER_TIMEOUT_SECS,
+            command_cap_secs(GEIGER_TIMEOUT_SECS),
             &run.env,
         )
         .await
@@ -3146,7 +3265,7 @@ mod tests {
         config.resource_plan.worker_limit = 1;
 
         assert_eq!(
-            cargo_test_args(&config).unwrap(),
+            cargo_test_args(&config, CargoSelection::CurrentPackage).unwrap(),
             vec!["test", "--all-targets", "--no-fail-fast"]
         );
         assert_eq!(
@@ -3162,7 +3281,7 @@ mod tests {
         config.tests_pattern = Some("critical path".to_string());
 
         assert_eq!(
-            cargo_test_args(&config).unwrap(),
+            cargo_test_args(&config, CargoSelection::CurrentPackage).unwrap(),
             vec!["test", "--all-targets", "--no-fail-fast", "critical path"]
         );
         assert_eq!(
@@ -3187,7 +3306,7 @@ mod tests {
             let mut config = create_test_config(true, false, true);
             config.tests_pattern = Some(pattern.to_string());
             assert!(
-                cargo_test_args(&config).is_err(),
+                cargo_test_args(&config, CargoSelection::CurrentPackage).is_err(),
                 "unsupported Cargo selector must fail before spawn: {pattern:?}"
             );
         }
@@ -3195,7 +3314,7 @@ mod tests {
         for pattern in ["critical_path", "module::critical_path", "critical path"] {
             let mut config = create_test_config(true, false, true);
             config.tests_pattern = Some(pattern.to_string());
-            let args = cargo_test_args(&config).unwrap();
+            let args = cargo_test_args(&config, CargoSelection::CurrentPackage).unwrap();
             assert_eq!(args.last().map(String::as_str), Some(pattern));
         }
     }
@@ -3207,7 +3326,8 @@ mod tests {
         config.profile.has_package_json = true;
         config.tests_pattern = Some("critical.*path".to_string());
 
-        let error = cargo_test_args(&config).expect_err("mixed regex must fail closed");
+        let error = cargo_test_args(&config, CargoSelection::CurrentPackage)
+            .expect_err("mixed regex must fail closed");
         let message = error.to_string();
         assert!(message.contains("Mixed JS/Rust"), "got: {message}");
         assert!(message.contains("common portable subset"), "got: {message}");
@@ -5376,7 +5496,8 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
     /// resolved against — the same directory `CargoRun::scan_dir` names at
     /// runtime.
     fn planned_in(config: &Config, tree_dir: &Path) -> CargoTestPlan {
-        plan_cargo_test(config, tree_dir).expect("planning a cargo test run")
+        plan_cargo_test(config, tree_dir, CargoSelection::CurrentPackage)
+            .expect("planning a cargo test run")
     }
 
     /// For decisions with no selector inputs, where the tree is irrelevant.
@@ -5627,5 +5748,356 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
             ],
             "the dependent package must run, and `unrelated` must not",
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Workspace coverage: a green check must not hide an uncovered member
+    // -----------------------------------------------------------------------
+
+    const MEMBER_FAILING_TEST: &str = "pub fn value() -> u8 {\n    1\n}\n\n#[test]\nfn member_value_is_two() {\n    assert_eq!(value(), 2);\n}\n";
+    const MEMBER_CLIPPY_WARNING: &str =
+        "pub fn value() -> u8 {\n    let x = 1;\n    return x;\n}\n";
+    const MEMBER_COMPILE_ERROR: &str = "pub fn value() -> u8 {\n    \"not a number\"\n}\n";
+
+    /// A workspace whose member `fixture-member` is NOT a dependency of the
+    /// root package. With `virtual_root` there is no root package at all.
+    fn write_split_workspace(dir: &Path, virtual_root: bool, member_lib: &str) {
+        let workspace = "[workspace]\nresolver = \"2\"\nmembers = [\"crates/fixture-member\"]\n";
+        let manifest = if virtual_root {
+            workspace.to_string()
+        } else {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("src/lib.rs"),
+                "pub fn root() -> u8 {\n    1\n}\n\n#[test]\nfn root_is_one() {\n    assert_eq!(root(), 1);\n}\n",
+            )
+            .unwrap();
+            format!(
+                "[package]\nname = \"fixture-root\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n{workspace}"
+            )
+        };
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        let member = dir.join("crates/fixture-member");
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"fixture-member\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(member.join("src/lib.rs"), member_lib).unwrap();
+    }
+
+    /// A local, target-less review of `dir`: the checks run cargo right there.
+    fn local_review_of(dir: &Path) -> Config {
+        let mut config = create_test_config(true, true, true);
+        config.allow_project_execution = true;
+        config.resource_plan.worker_limit = 2;
+        config.repo_root = dir.to_path_buf();
+        config.profile.cargo_root = Some(dir.to_path_buf());
+        config.profile.is_workspace = true;
+        config
+    }
+
+    fn cargo_available() -> bool {
+        which::which("cargo").is_ok()
+    }
+
+    fn clippy_available() -> bool {
+        std::process::Command::new("cargo")
+            .args(["clippy", "--version"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn recorded_command(result: &CheckResult) -> String {
+        result
+            .provenance
+            .as_ref()
+            .expect("an executed cargo check records provenance")
+            .command
+            .clone()
+    }
+
+    #[test]
+    fn the_selection_follows_the_manifest_cargo_will_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // No manifest, or one that does not parse: unproven, so widen.
+        assert_eq!(cargo_selection(root), CargoSelection::Workspace);
+        std::fs::write(root.join("Cargo.toml"), "[package\nname = ").unwrap();
+        assert_eq!(cargo_selection(root), CargoSelection::Workspace);
+
+        // A plain package keeps today's command.
+        write_crate(root, true);
+        assert_eq!(cargo_selection(root), CargoSelection::CurrentPackage);
+
+        // A member pointing at its workspace keeps the operator's scoping.
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"m\"\nversion = \"0.0.0\"\nworkspace = \"..\"\n",
+        )
+        .unwrap();
+        assert_eq!(cargo_selection(root), CargoSelection::CurrentPackage);
+
+        // Root package + workspace, a virtual workspace, and the single-package
+        // `[workspace]` marker all run the whole workspace.
+        write_split_workspace(root, false, MEMBER_FAILING_TEST);
+        assert_eq!(cargo_selection(root), CargoSelection::Workspace);
+        write_split_workspace(root, true, MEMBER_FAILING_TEST);
+        assert_eq!(cargo_selection(root), CargoSelection::Workspace);
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"solo\"\nversion = \"0.0.0\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        assert_eq!(cargo_selection(root), CargoSelection::Workspace);
+    }
+
+    #[test]
+    fn a_full_workspace_run_selects_every_member_before_the_filter() {
+        let mut config = config_with_cargo_scope(ScopeDecision::Full {
+            reason: "manifest or lockfile changed: Cargo.lock".to_string(),
+            inputs: Some(2),
+        });
+        config.tests_pattern = Some("parses".to_string());
+
+        let plan = plan_cargo_test(&config, &config.repo_root, CargoSelection::Workspace)
+            .expect("planning a cargo test run");
+
+        assert_eq!(
+            run_args(&plan),
+            [
+                "test",
+                "--workspace",
+                "--all-targets",
+                "--no-fail-fast",
+                "parses"
+            ],
+        );
+    }
+
+    #[test]
+    fn a_narrowed_run_never_carries_the_workspace_flag() {
+        // cargo lets `--workspace` override `-p`, so carrying both would
+        // silently undo the narrowing.
+        let plan = plan_cargo_test(
+            &config_with_cargo_scope(scoped(&["core"])),
+            &PathBuf::from("."),
+            CargoSelection::Workspace,
+        )
+        .expect("planning a cargo test run");
+
+        assert_eq!(
+            run_args(&plan),
+            ["test", "--all-targets", "--no-fail-fast", "-p", "core"],
+        );
+    }
+
+    #[test]
+    fn check_and_clippy_cache_keys_name_the_workspace_coverage() {
+        // A green cached before the selection widened covered less than the
+        // command that now runs; it must not be replayed under the new one.
+        let config = create_test_config(true, true, false);
+        for key in [
+            CargoCheck.cache_key(&config).expect("check key"),
+            ClippyCheck.cache_key(&config).expect("clippy key"),
+        ] {
+            assert!(
+                key.ends_with(CARGO_SELECTION_KEY),
+                "the key must carry the selection contract: {key}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cargo_check_compiles_a_member_the_root_package_does_not_depend_on() {
+        if !cargo_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_split_workspace(dir.path(), false, MEMBER_COMPILE_ERROR);
+
+        let result = CargoCheck
+            .run(&local_review_of(dir.path()))
+            .await
+            .expect("cargo check run");
+
+        assert_eq!(
+            result.status,
+            CheckStatus::Failed,
+            "the member's compile error must fail the check. Output: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("fixture-member"),
+            "{}",
+            result.output
+        );
+        assert!(recorded_command(&result).contains("--workspace"));
+    }
+
+    #[tokio::test]
+    async fn clippy_lints_a_member_the_root_package_does_not_depend_on() {
+        if !cargo_available() || !clippy_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_split_workspace(dir.path(), false, MEMBER_CLIPPY_WARNING);
+
+        let result = ClippyCheck
+            .run(&local_review_of(dir.path()))
+            .await
+            .expect("clippy run");
+
+        assert_eq!(
+            result.status,
+            CheckStatus::Failed,
+            "the member's lint must fail `-D warnings`. Output: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("fixture-member"),
+            "{}",
+            result.output
+        );
+        let command = recorded_command(&result);
+        assert!(
+            command.contains("clippy --workspace") && command.ends_with("-- -D warnings"),
+            "the selection must reach cargo, not the linter: {command}",
+        );
+    }
+
+    #[tokio::test]
+    async fn cargo_test_runs_a_member_the_root_package_does_not_depend_on() {
+        if !cargo_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_split_workspace(dir.path(), false, MEMBER_FAILING_TEST);
+        let mut config = local_review_of(dir.path());
+        // The real decision for a change that touched the lockfile.
+        let metadata = br#"{"packages":[
+            {"name":"fixture-root","manifest_path":"/w/Cargo.toml",
+             "targets":[{"kind":["lib"],"name":"fixture-root"}],"dependencies":[]},
+            {"name":"fixture-member","manifest_path":"/w/crates/fixture-member/Cargo.toml",
+             "targets":[{"kind":["lib"],"name":"fixture-member"}],"dependencies":[]}
+        ],"workspace_root":"/w"}"#;
+        let workspace = Ok(CargoWorkspace::from_metadata_json(metadata).expect("metadata parses"));
+        let change_set = ChangeSet::new(
+            vec![
+                ChangedPath {
+                    path: "Cargo.lock".to_string(),
+                    status: FileStatus::Modified,
+                    old_path: None,
+                },
+                ChangedPath {
+                    path: "crates/fixture-member/src/lib.rs".to_string(),
+                    status: FileStatus::Added,
+                    old_path: None,
+                },
+            ],
+            true,
+        );
+        let never_generated = |_: &str| false;
+        let decisions = decide(
+            Some(&change_set),
+            &ScopeInputs {
+                reviewed_tree: &ReviewedTree::Snapshot(PathBuf::from("/w")),
+                profile: &config.profile,
+                cargo_workspace: Some(&workspace),
+                is_generated: &never_generated,
+                classifier: &PathClassifier::strict(),
+            },
+        );
+        let ScopeDecision::Full { reason, .. } = decisions.get(Ecosystem::Cargo) else {
+            panic!("a lockfile change must widen the cargo run");
+        };
+        assert!(reason.contains("Cargo.lock"), "{reason}");
+        config.test_scope = Some(decisions);
+
+        let result = CargoTestCheck.run(&config).await.expect("cargo test run");
+
+        assert_eq!(
+            result.status,
+            CheckStatus::Failed,
+            "the full run must execute the member's failing test. Output: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("member_value_is_two"),
+            "{}",
+            result.output
+        );
+        assert!(recorded_command(&result).contains("test --workspace --all-targets"));
+    }
+
+    #[tokio::test]
+    async fn a_virtual_workspace_runs_every_member_explicitly() {
+        if !cargo_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_split_workspace(dir.path(), true, MEMBER_FAILING_TEST);
+
+        let result = CargoTestCheck
+            .run(&local_review_of(dir.path()))
+            .await
+            .expect("cargo test run");
+
+        assert_eq!(result.status, CheckStatus::Failed, "{}", result.output);
+        assert!(recorded_command(&result).contains("--workspace"));
+    }
+
+    #[tokio::test]
+    async fn a_single_package_keeps_todays_commands() {
+        if !cargo_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_crate(dir.path(), true);
+        let mut config = local_review_of(dir.path());
+        config.profile.is_workspace = false;
+
+        let check = CargoCheck.run(&config).await.expect("cargo check run");
+        let test = CargoTestCheck.run(&config).await.expect("cargo test run");
+
+        assert_eq!(check.status, CheckStatus::Passed, "{}", check.output);
+        assert_eq!(
+            recorded_command(&check),
+            "cargo check --message-format=short"
+        );
+        assert_eq!(test.status, CheckStatus::Passed, "{}", test.output);
+        assert_eq!(
+            recorded_command(&test),
+            "cargo test --all-targets --no-fail-fast"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_narrowed_run_still_tests_only_the_selected_member() {
+        if !cargo_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_split_workspace(dir.path(), false, MEMBER_FAILING_TEST);
+
+        // Narrowed to the root package: the member's failure is out of scope.
+        let mut config = local_review_of(dir.path());
+        config.test_scope = config_with_cargo_scope(scoped(&["fixture-root"])).test_scope;
+        let root_only = CargoTestCheck.run(&config).await.expect("cargo test run");
+        assert_eq!(
+            root_only.status,
+            CheckStatus::Passed,
+            "{}",
+            root_only.output
+        );
+        assert!(!recorded_command(&root_only).contains("--workspace"));
+
+        // Narrowed to the member: its failure is found.
+        config.test_scope = config_with_cargo_scope(scoped(&["fixture-member"])).test_scope;
+        let member = CargoTestCheck.run(&config).await.expect("cargo test run");
+        assert_eq!(member.status, CheckStatus::Failed, "{}", member.output);
+        assert!(recorded_command(&member).ends_with("-p fixture-member"));
     }
 }

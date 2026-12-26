@@ -486,7 +486,38 @@ fn cancellation_injection_stops_every_artifact_generation_seam() {
         assert_eq!(incomplete["status"], "incomplete");
         assert_eq!(incomplete["reason"], "cancelled");
         assert_eq!(incomplete["stage"], seam.label());
+        assert!(
+            incomplete.get("artifacts_root").is_none(),
+            "an operator's --output-dir is never named for retention"
+        );
     }
+}
+
+/// A pack prview owns under its runs root (allocated, or MCP-reserved) and
+/// cancelled during generation names itself, so retention can manage it;
+/// a caller-drift pack never does.
+#[test]
+fn a_cancelled_managed_pack_names_itself_for_retention() {
+    let root = tempfile::tempdir().expect("root");
+    let managed = root.path().join("managed");
+    fs::create_dir(&managed).unwrap();
+    mark_generation_cancelled(&managed, true, ArtifactGenerationSeam::MergeGate, None)
+        .expect("marker");
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(managed.join("00_summary/INCOMPLETE.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["artifacts_root"], managed.display().to_string());
+
+    let explicit = root.path().join("explicit");
+    fs::create_dir(&explicit).unwrap();
+    mark_generation_cancelled(&explicit, false, ArtifactGenerationSeam::MergeGate, None)
+        .expect("marker");
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(explicit.join("00_summary/INCOMPLETE.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(marker.get("artifacts_root").is_none());
 }
 
 /// A deadline reaching artifact generation produces the same typed
@@ -643,6 +674,42 @@ fn index_commit_failure_is_fatal_and_does_not_publish_a_completed_run() {
     );
 }
 
+/// The early refusal applies the claim's rule without claiming anything: a new
+/// path passes and is not created, a filled directory fails with the claim's
+/// own message, and an MCP reservation passes without being consumed.
+#[test]
+fn an_explicit_output_dir_is_validated_without_being_claimed() {
+    let tmp = tempfile::tempdir().expect("output root");
+    let fresh = tmp.path().join("fresh");
+    validate_explicit_output_dir_with_reservation(&fresh, None).expect("a new path is fine");
+    assert!(!fresh.exists(), "validation creates nothing");
+
+    let filled = tmp.path().join("filled");
+    fs::create_dir_all(filled.join("00_summary")).unwrap();
+    fs::write(filled.join("00_summary/INCOMPLETE.json"), "{}").unwrap();
+    let error = validate_explicit_output_dir_with_reservation(&filled, None)
+        .expect_err("a directory an earlier run filled can never be claimed");
+    assert!(
+        error
+            .to_string()
+            .contains("--output-dir must name a new directory for one immutable pack"),
+        "{error:#}"
+    );
+
+    let reserved = tmp.path().join("reserved");
+    fs::create_dir(&reserved).unwrap();
+    reserve_mcp_output_dir(&reserved, "nonce").unwrap();
+    fs::write(reserved.join("run.log"), "launcher output").unwrap();
+    validate_explicit_output_dir_with_reservation(&reserved, Some("nonce"))
+        .expect("MCP's reserved directory stays usable");
+    assert!(
+        reserved.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
+        "validation does not consume the reservation"
+    );
+    claim_explicit_output_dir_with_reservation(&reserved, Some("nonce"))
+        .expect("the claim still succeeds afterwards");
+}
+
 #[test]
 fn mcp_output_reservation_is_strict_and_single_use() {
     let tmp = tempfile::tempdir().expect("output root");
@@ -652,8 +719,18 @@ fn mcp_output_reservation_is_strict_and_single_use() {
     fs::write(pack.join("run.log"), "launcher output").expect("allowed log");
     fs::write(pack.join("run.stderr.log"), "").expect("allowed stderr");
 
-    claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
-        .expect("matching reservation claims the fresh directory");
+    assert_eq!(
+        claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
+            .expect("matching reservation claims the fresh directory"),
+        ClaimedOutputDir::McpReservation,
+        "a consumed MCP reservation is prview's own directory"
+    );
+    assert_eq!(
+        claim_explicit_output_dir_with_reservation(&tmp.path().join("operator"), None)
+            .expect("a new operator directory"),
+        ClaimedOutputDir::Created,
+        "an operator's --output-dir is never prview's to manage"
+    );
     assert!(
         !pack.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
         "the one-shot reservation is consumed"
@@ -826,6 +903,7 @@ fn cancellation_that_arrives_during_rollback_remains_typed() {
         Err(anyhow::anyhow!("rollback storage fault")),
         &governor,
         output.path(),
+        false,
     );
 
     assert!(
@@ -5908,6 +5986,184 @@ test result: FAILED. 0 passed; 1 failed
     assert!(!content.contains("Hard failure detected: SIGABRT"));
 }
 
+/// Two failing test binaries, the same test name failing in both.
+fn two_binary_cargo_test_check() -> CheckResult {
+    CheckResult {
+        name: "Cargo test".to_string(),
+        status: CheckStatus::Failed,
+        duration: Duration::from_secs(1),
+        output: "\
+running 2 tests
+test shared::name ... FAILED
+test unit::bad ... FAILED
+
+failures:
+
+---- shared::name stdout ----
+thread 'shared::name' (11) panicked at src/lib.rs:1:1:
+x
+
+failures:
+    shared::name
+    unit::bad
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 1 test
+test shared::name ... FAILED
+
+failures:
+    shared::name
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+"
+        .to_string(),
+        cached: false,
+        provenance: None,
+    }
+}
+
+#[test]
+fn failures_summary_counts_failed_tests_across_test_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let summary_dir = tmp.path().join("00_summary");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+
+    generate_failures_summary(&summary_dir, &[two_binary_cargo_test_check()])
+        .expect("failures summary");
+    let content = std::fs::read_to_string(summary_dir.join("FAILURES_SUMMARY.md")).expect("read");
+
+    assert!(content.contains("3 tests failed"), "{content}");
+    assert!(
+        content.contains("2 test binaries reported failures"),
+        "the first binary's summary is not the run's total: {content}"
+    );
+    assert!(!content.contains("- **Hint:** test result: FAILED. 0 passed; 2 failed"));
+    assert_eq!(content.matches("- `shared::name`").count(), 2, "{content}");
+}
+
+#[test]
+fn gate_result_counts_failed_tests_across_test_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_gate_results(tmp.path(), &[two_binary_cargo_test_check()]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo_test.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert_eq!(result["failed_test_count"], 3);
+    assert_eq!(
+        result["failed_tests"],
+        serde_json::json!(["shared::name", "unit::bad", "shared::name"])
+    );
+}
+
+fn timed_out_cargo_check() -> CheckResult {
+    CheckResult {
+        name: "Cargo check".to_string(),
+        status: CheckStatus::Error,
+        duration: Duration::from_secs(300),
+        output: "timed out after 300s, no result: `cargo check --message-format=short`".to_string(),
+        cached: false,
+        provenance: Some(CheckProvenance {
+            command: "cargo check --message-format=short".to_string(),
+            tool_version: None,
+            cwd: "/tmp/repo".to_string(),
+            exit_code: None,
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            finished_at: "2026-01-01T00:05:00Z".to_string(),
+            hard_fail_signatures: Vec::new(),
+            cache_key: None,
+            target_sha: None,
+            tree_state: None,
+            executed_scope: None,
+        }),
+    }
+}
+
+#[test]
+fn failures_summary_says_a_timed_out_check_has_no_result() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let summary_dir = tmp.path().join("00_summary");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+    generate_failures_summary(&summary_dir, &[timed_out_cargo_check()]).expect("summary");
+    let content = std::fs::read_to_string(summary_dir.join("FAILURES_SUMMARY.md")).expect("read");
+
+    assert!(
+        content.contains("**Command:** `cargo check --message-format=short`"),
+        "{content}"
+    );
+    assert!(
+        content.contains("Timed out after 300s, no result"),
+        "{content}"
+    );
+    assert!(content.contains("Limit: 300s; command: cargo check --message-format=short"));
+    assert!(!content.contains("<no command recorded>"));
+    assert!(!content.contains("Exit code: None"));
+}
+
+/// A timed-out check's log holds the timeout statement first and then, clearly
+/// labelled, what the command printed before the stop. The result, its status
+/// and the failure parse are untouched by it.
+#[test]
+fn a_timed_out_check_log_appends_its_partial_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let check = timed_out_cargo_check();
+    let partial = "--- stdout captured before the time limit (partial output, not a result) ---\n\
+                   test result: FAILED. 0 passed; 3 failed\n";
+    generate_gate_results_with_partial(tmp.path(), std::slice::from_ref(&check), &|name| {
+        (name == check.name).then(|| partial.to_string())
+    })
+    .expect("gate results");
+    let log = std::fs::read_to_string(tmp.path().join("cargo.log")).unwrap();
+    assert!(log.starts_with(&check.output), "{log}");
+    assert!(log.ends_with(partial), "{log}");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["timed_out_after_secs"], 300);
+    assert!(result.get("failed_test_count").is_none());
+
+    // A check that did not time out never gets partial text appended.
+    let mut passed = timed_out_cargo_check();
+    passed.status = CheckStatus::Passed;
+    passed.output = "clean".to_string();
+    generate_gate_results_with_partial(tmp.path(), &[passed], &|_| Some("x".to_string()))
+        .expect("gate results");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("cargo.log")).unwrap(),
+        "clean"
+    );
+}
+
+#[test]
+fn gate_result_records_the_limit_of_a_timed_out_check() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_gate_results(tmp.path(), &[timed_out_cargo_check()]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert_eq!(result["timed_out_after_secs"], 300);
+    assert_eq!(result["command"], "cargo check --message-format=short");
+    assert!(result["exit_code"].is_null());
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["class"], "FAIL");
+
+    // Any other error has no limit to report.
+    let mut crashed = timed_out_cargo_check();
+    crashed.output = "cargo exited unexpectedly".to_string();
+    generate_gate_results(tmp.path(), &[crashed]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert!(result.get("timed_out_after_secs").is_none());
+}
+
 #[test]
 fn root_cause_for_unlaunchable_mypy_reports_missing_tool() {
     // PV-02: when mypy could not be launched (uv spawn-fail), the root cause
@@ -6645,6 +6901,92 @@ fn ai_index_coverage_signal_says_not_measured_for_zero_of_zero() {
         "0/N must render as 0%, got:\n{index}"
     );
     assert!(!index.contains(COVERAGE_NOT_MEASURED));
+}
+
+#[test]
+fn an_unavailable_loctree_says_why_in_the_check_row() {
+    use crate::heuristics::HeuristicsResult;
+    let mut config = create_test_config(PolicyConfig::default());
+    config.run_heuristics = true;
+    let heuristics = HeuristicsResult {
+        loctree_error: Some("loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s".to_string()),
+        ..Default::default()
+    };
+    let check = build_heuristics_check(Some(&heuristics), &config);
+    assert_eq!(check.status, CheckStatus::Skipped);
+    assert_eq!(
+        check.output,
+        "heuristics unavailable: loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s"
+    );
+    // Without a recorded cause the old wording stays.
+    let check = build_heuristics_check(Some(&HeuristicsResult::default()), &config);
+    assert_eq!(check.output, "heuristics unavailable");
+}
+
+#[test]
+fn ai_index_names_the_preexisting_downgrade_of_inline_findings() {
+    let render = |inline: serde_json::Value| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path();
+        std::fs::create_dir_all(out.join("00_summary")).expect("summary dir");
+        std::fs::write(
+            out.join("00_summary/MERGE_GATE.json"),
+            serde_json::json!({
+                "decision": {"verdict": "CONDITIONAL", "decision_reason": "r", "allow_merge": false},
+                "inline_findings": inline,
+            })
+            .to_string(),
+        )
+        .expect("gate");
+        let config = create_test_config(PolicyConfig::default());
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        generate_ai_index(out, &config, &[], &[], &coverage).expect("ai index");
+        std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md")
+    };
+
+    let downgraded = render(serde_json::json!({
+        "status": "failed", "effective_class": "PASS", "findings_count": 33,
+        "introduced_count": 0, "preexisting_count": 33,
+    }));
+    assert!(
+        downgraded.contains(
+            "- Inline findings: 33 (0 introduced, 33 pre-existing) — raw status `failed`, effective `PASS` after the pre-existing downgrade"
+        ),
+        "{downgraded}"
+    );
+    assert!(!downgraded.contains("`failed` (`PASS`)"));
+
+    // No pre-existing finding: the row must not credit a downgrade.
+    let notes_only = render(serde_json::json!({
+        "status": "failed", "effective_class": "PASS", "findings_count": 2,
+        "introduced_count": 0, "preexisting_count": 0,
+    }));
+    assert!(
+        notes_only.contains("raw status `failed`, effective `PASS`\n"),
+        "{notes_only}"
+    );
+    assert!(
+        !notes_only.contains("pre-existing downgrade"),
+        "{notes_only}"
+    );
+
+    // A class that agrees with the raw status keeps the compact row.
+    let failing = render(serde_json::json!({
+        "status": "failed", "effective_class": "FAIL", "findings_count": 3,
+        "introduced_count": 3, "preexisting_count": 0,
+    }));
+    assert!(
+        failing.contains("- Inline findings: `failed` (`FAIL`)"),
+        "{failing}"
+    );
 }
 
 #[test]
@@ -14801,8 +15143,7 @@ fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_ts_
         "{report}"
     );
     assert_eq!(
-        report["regression"]["tests"]["metric_fingerprint"],
-        "source_test_change_match/ts-import-v9",
+        report["regression"]["tests"]["metric_fingerprint"], "source_test_change_match/js-hop-v15",
         "{report}"
     );
     assert_eq!(

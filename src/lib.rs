@@ -107,7 +107,19 @@ pub struct App {
     /// Selection intent belongs to this run, outside the exhaustive Config API.
     explicit_bases: bool,
     execution_repo: Option<std::sync::Arc<review_workspace::IndependentReview>>,
+    /// What the checks stage had finished when a cancellation stopped the run
+    /// before artifact generation. Shared with the review-workspace `App` a
+    /// remote run executes in, and taken by `main` once the interrupt
+    /// supervisor has stopped — after the run's process groups are gone.
+    interrupted_checks: InterruptedChecksSlot,
+    /// The per-command caps this run's check and test commands run under.
+    /// Resolved from the command line by the caller (`with_command_caps`):
+    /// only it knows whether a budget was asked for or is the default.
+    command_caps: config::CommandCaps,
 }
+
+type InterruptedChecksSlot =
+    std::sync::Arc<std::sync::Mutex<Option<artifacts::interrupted::PendingChecksEvidence>>>;
 
 impl App {
     fn should_emit_human_stdout(&self) -> bool {
@@ -122,7 +134,8 @@ impl App {
     pub fn new(cli: &Cli) -> Result<Self> {
         let config = Config::from_cli(cli)?;
         Ok(Self::from_config(config)?
-            .with_explicit_bases(!cli.bases.is_empty() || cli.pr.is_some()))
+            .with_explicit_bases(!cli.bases.is_empty() || cli.pr.is_some())
+            .with_command_caps(config::resolve_command_caps(cli)))
     }
 
     /// Create new App instance from Config
@@ -138,6 +151,8 @@ impl App {
             start_time: Instant::now(),
             governor,
             execution_repo: None,
+            interrupted_checks: InterruptedChecksSlot::default(),
+            command_caps: config::CommandCaps::Default,
         })
     }
 
@@ -152,10 +167,80 @@ impl App {
         self
     }
 
+    /// Run the check and test commands under `caps` instead of the default
+    /// per-command caps (see [`config::CommandCaps`]).
+    #[must_use]
+    pub fn with_command_caps(mut self, caps: config::CommandCaps) -> Self {
+        self.command_caps = caps;
+        self
+    }
+
     /// This run's resource governor, for a supervisor that has to cancel it.
     #[must_use]
     pub fn governor(&self) -> std::sync::Arc<governor::ResourceGovernor> {
         std::sync::Arc::clone(&self.governor)
+    }
+
+    /// The checks evidence a cancelled run left behind, if the cancellation
+    /// landed after the checks stage began and before artifact generation.
+    /// Taken once.
+    pub fn take_interrupted_checks(&self) -> Option<artifacts::interrupted::PendingChecksEvidence> {
+        self.interrupted_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Park `checks` for `main` when `error` is the run being cancelled, and
+    /// return the error the run ends in.
+    fn park_interrupted_checks(
+        &self,
+        error: anyhow::Error,
+        known: Option<checks::ChecksInterrupted>,
+        ledger: &ledger::TaskLedger,
+        run_config: &Config,
+        target: &git::ResolvedRef,
+    ) -> anyhow::Error {
+        if !governor::is_cancellation(&error) || !self.governor.is_cancelled() {
+            return error;
+        }
+        let (mut evidence, error) = match known {
+            Some(evidence) => (evidence, error),
+            None => match error.downcast::<checks::ChecksInterrupted>() {
+                Ok(evidence) => (evidence, self.governor.cancellation_error()),
+                Err(error) => return error,
+            },
+        };
+        // A caller that drifted voids the finished results, whether the drift
+        // surfaced while the checks settled or only the guard knows it now.
+        if evidence.caller_drift.is_none()
+            && let Err(drift) = ledger.ensure_caller_valid()
+        {
+            evidence.caller_drift = Some(format!("{drift:#}"));
+        }
+        // A finished check whose command hit its own limit has its captured
+        // output on the ledger, for its log.
+        for check in &evidence.finished {
+            if checks::timed_out_limit_secs(check).is_some()
+                && let Some(partial) = ledger.partial_output(&check.name)
+            {
+                evidence
+                    .partial_outputs
+                    .entry(check.name.clone())
+                    .or_insert(partial);
+            }
+        }
+        *self
+            .interrupted_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(artifacts::interrupted::PendingChecksEvidence::new(
+                run_config.clone(),
+                target.commit_id.clone(),
+                self.governor.stage().label(),
+                evidence,
+            ));
+        error
     }
 
     /// End the run here if a cancel has been asked for.
@@ -228,6 +313,8 @@ impl App {
             governor: std::sync::Arc::clone(&self.governor),
             explicit_bases: self.explicit_bases,
             execution_repo: Some(workspace),
+            interrupted_checks: std::sync::Arc::clone(&self.interrupted_checks),
+            command_caps: self.command_caps,
         })
     }
 
@@ -365,11 +452,17 @@ impl App {
                 .map(|paths| checks::scope::ChangeSet::new(paths, diff_bases.len() == 1)))
         })?;
         self.ensure_not_cancelled()?;
+        // An explicit --output-dir the pack writer will refuse must fail the run
+        // now, before the checks spend an hour, not when the pack is written.
+        if let Some(out_dir) = self.config.explicit_output_dir()? {
+            artifacts::validate_explicit_output_dir(&out_dir)?;
+        }
         // Where the run is, for an interrupt that has to say where it landed.
-        // A deadline in the checks leaves no pack at all; one in artifact
-        // generation leaves a pack marked incomplete.
+        // A deadline in the checks or the heuristics leaves incomplete evidence
+        // of the checks that finished; one in artifact generation leaves a
+        // pack marked incomplete.
         self.governor.enter_stage(governor::RunStage::Checks);
-        let (check_results, skipped_checks) = if self.config.update_mode {
+        let checks_outcome = if self.config.update_mode {
             // In update mode, skip heavy checks UNLESS user explicitly forced them
             // via --with-tests or --with-security (respect user intent over preset)
             let mut update_config = check_config.clone();
@@ -385,15 +478,33 @@ impl App {
             if emit_human_stdout && any_skipped {
                 println!("{}", "  Skipping heavy checks (--update mode)".yellow());
             }
-            checks::run_all(&update_config, &ledger, &self.governor).await?
+            checks::with_command_caps(
+                self.command_caps,
+                checks::run_all(&update_config, &ledger, &self.governor),
+            )
+            .await
         } else {
-            checks::run_all(&check_config, &ledger, &self.governor).await?
+            checks::with_command_caps(
+                self.command_caps,
+                checks::run_all(&check_config, &ledger, &self.governor),
+            )
+            .await
         };
-        // A cancel that arrived while nothing was running — a run whose gates all
-        // replayed from the cache never builds the dispatcher's `select!` loop at
-        // all — reaches the run here and nowhere earlier.
-        self.ensure_not_cancelled()?;
-
+        // A deadline that stops the checks keeps what they finished: the
+        // stage's cancellation carries it, and `main` writes it once the
+        // supervisor has killed what was still running.
+        let (check_results, skipped_checks) = match checks_outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(self.park_interrupted_checks(
+                    error,
+                    None,
+                    &ledger,
+                    &run_config,
+                    &target,
+                ));
+            }
+        };
         // The test scope as the CHECKS saw it. Decided inside `run_all`, at the
         // first point where the tree they read is known, and parked on the
         // ledger because the config it was installed on died with that frame.
@@ -409,14 +520,45 @@ impl App {
         // snapshotting the tip would compute the regression delta against base-only
         // files the patch excludes, fabricating regressions/caveats. All signals
         // must share one range.
-        self.ensure_not_cancelled()?;
-        let heuristics_result = if self.config.remote_mode || self.config.remote_only {
-            self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases)
-                .await?
-        } else {
-            run_local_heuristics(&run_config, &target.commit_id).await?
+        //
+        // Every check has finished by now. A cancel from here to artifact
+        // generation — including one that arrived while nothing was running: a
+        // run whose gates all replayed from the cache never builds the
+        // dispatcher's `select!` loop at all — must not lose them either.
+        let heuristics_outcome = async {
+            self.ensure_not_cancelled()?;
+            self.governor.enter_stage(governor::RunStage::Heuristics);
+            let heuristics_result = if self.config.remote_mode || self.config.remote_only {
+                self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases)
+                    .await?
+            } else {
+                run_local_heuristics(&run_config, &target.commit_id).await?
+            };
+            self.ensure_not_cancelled()?;
+            Ok::<_, anyhow::Error>(heuristics_result)
+        }
+        .await;
+        let heuristics_result = match heuristics_outcome {
+            Ok(result) => result,
+            Err(error) => {
+                let finished = checks::ChecksInterrupted {
+                    finished: check_results,
+                    interrupted: Vec::new(),
+                    not_started: Vec::new(),
+                    skipped: skipped_checks,
+                    partial_outputs: std::collections::BTreeMap::new(),
+                    settle_error: None,
+                    caller_drift: None,
+                };
+                return Err(self.park_interrupted_checks(
+                    error,
+                    Some(finished),
+                    &ledger,
+                    &run_config,
+                    &target,
+                ));
+            }
         };
-        self.ensure_not_cancelled()?;
 
         // 7. Generate artifacts. The ledger is still alive here, and with it the
         // run's shared target snapshot — that is what lets the context
@@ -2397,6 +2539,87 @@ mod tests {
         assert!(
             crate::governor::is_cancellation(&err),
             "the run must end as cancelled, not as some other failure: {err:?}",
+        );
+    }
+
+    /// Rerunning a deadline-stopped command with the same `--output-dir` used
+    /// to run every check and only then fail to claim the directory its
+    /// evidence now occupies. It must fail before the checks start.
+    #[tokio::test]
+    async fn a_taken_output_dir_fails_the_run_before_the_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let config = reviewable_repo(tmp.path(), out.path());
+        let taken = config.output_dir.clone().unwrap();
+        std::fs::create_dir_all(taken.join("00_summary")).unwrap();
+        std::fs::write(taken.join("00_summary/INCOMPLETE.json"), "{}").unwrap();
+
+        let app = crate::App::from_config(config).unwrap();
+        let error = app
+            .run()
+            .await
+            .expect_err("the directory can never be claimed");
+        assert!(
+            error
+                .to_string()
+                .contains("--output-dir must name a new directory for one immutable pack"),
+            "{error:#}"
+        );
+        assert_eq!(
+            app.governor().stage(),
+            crate::governor::RunStage::Preparing,
+            "refused before the checks stage began"
+        );
+    }
+
+    /// `--update` reuses the newest run directory when HEAD has not moved. A
+    /// deadline-stopped run's evidence is the newest directory after such a
+    /// run, at the very same HEAD — and it must never be reused as a review.
+    #[tokio::test]
+    async fn update_never_reuses_incomplete_checks_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let config = reviewable_repo(tmp.path(), out.path());
+        let head = rev_parse(tmp.path(), "HEAD");
+
+        let evidence_root = tempfile::tempdir().unwrap();
+        let evidence = evidence_root.path().join("run");
+        let mut evidence_config = config.clone();
+        evidence_config.output_dir = Some(evidence.clone());
+        crate::artifacts::interrupted::write_now(
+            crate::artifacts::interrupted::PendingChecksEvidence::new(
+                evidence_config,
+                head.clone(),
+                "checks",
+                crate::checks::ChecksInterrupted {
+                    finished: vec![crate::checks::CheckResult {
+                        name: "Cargo check".to_string(),
+                        status: crate::checks::CheckStatus::Passed,
+                        duration: std::time::Duration::from_secs(1),
+                        output: String::new(),
+                        cached: false,
+                        provenance: None,
+                    }],
+                    interrupted: vec!["Cargo test".to_string()],
+                    not_started: Vec::new(),
+                    skipped: Vec::new(),
+                    partial_outputs: std::collections::BTreeMap::new(),
+                    settle_error: None,
+                    caller_drift: None,
+                },
+            ),
+            evidence_root.path().join("home"),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("evidence is written");
+
+        let app = crate::App::from_config(config).unwrap();
+        let reused = app
+            .reuse_unchanged_run(&resolved(&head), &[], &[], evidence, false)
+            .expect("an incomplete directory is not an error, just not a review");
+        assert!(
+            reused.is_none(),
+            "incomplete evidence must never be reused as a previous review"
         );
     }
 

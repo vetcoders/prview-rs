@@ -2790,11 +2790,17 @@ pub(crate) fn build_quality_failure_summary(
         let check_id = check_id_from_name(&check.name);
         // The clean-comparison gate is per-check: only checks that scanned the
         // analysed target may have out-of-diff findings downgraded (R3-16).
-        let classification = classify_quality_failure(
-            &check_id,
-            dashboard_findings,
-            clean_comparison.applies_to(&check_id),
-        );
+        // A check stopped at its time limit has no result, so no finding can
+        // prove its failure predates the change.
+        let classification = if crate::checks::timed_out_limit_secs(check).is_some() {
+            QualityFailureClass::Unclassified
+        } else {
+            classify_quality_failure(
+                &check_id,
+                dashboard_findings,
+                clean_comparison.applies_to(&check_id),
+            )
+        };
         // The origin is recorded alongside the classification: warning-level
         // entries take part in the pre-existing downgrade (that is why they are
         // admitted at all) but never fail the gate — see `has_new_failures`.
@@ -3388,6 +3394,23 @@ mod tests {
         );
         assert!(summary.preexisting_quality_failures.is_empty());
         assert_eq!(summary.unclassified_quality_failures, vec!["cargo test"]);
+        assert!(summary.has_new_failures());
+    }
+
+    #[test]
+    fn a_timed_out_check_is_never_preexisting() {
+        // A timeout has no result, so nothing can prove it predates the
+        // change: even beside out-of-diff findings it stays a new failure.
+        let mut timed_out = failed_check("Semgrep scan");
+        timed_out.status = crate::checks::CheckStatus::Error;
+        timed_out.output = "timed out after 300s, no result: `semgrep scan`".to_string();
+        let findings = [out_of_diff_finding("semgrep_scan")];
+        let summary = build_quality_failure_summary(
+            &[timed_out],
+            &findings,
+            &CleanComparison::for_test(true, true),
+        );
+        assert!(summary.preexisting_quality_failures.is_empty());
         assert!(summary.has_new_failures());
     }
 

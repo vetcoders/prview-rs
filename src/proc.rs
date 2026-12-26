@@ -22,6 +22,90 @@ use tokio::process::Command as TokioCommand;
 
 const OWNED_DIRECT_ROOT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long output may keep arriving after a command's direct root exited and
+/// its owned process tree was torn down.
+///
+/// Everything the command and its owned tree wrote is in the pipe by then, so
+/// draining it takes milliseconds. A pipe still open after this grace is held
+/// by a process that escaped the tree (it left the process group and its
+/// parent already exited, e.g. a detached `git maintenance run --auto`), which
+/// prview neither owns nor can wait for. The grace is the same for the
+/// synchronous and asynchronous runners and never exceeds the command's own
+/// remaining limit; the run's cancel (Ctrl-C or its deadline) ends it at once.
+///
+/// It is generous on purpose: a tool whose leaked helper closes the pipe a few
+/// seconds after the tool exits still delivers a complete, valid result. The
+/// goal is only that the wait is never unbounded; a false error on a healthy
+/// check costs more than a short wait.
+pub(crate) const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OUTPUT_DRAIN_GRACE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only replacement for [`OUTPUT_DRAIN_GRACE`] on the current thread, so
+/// tests exercise the grace without waiting the real 30 s.
+#[cfg(test)]
+pub(crate) struct OutputDrainGraceOverride(Option<Duration>);
+
+#[cfg(test)]
+impl Drop for OutputDrainGraceOverride {
+    fn drop(&mut self) {
+        TEST_OUTPUT_DRAIN_GRACE.with(|grace| grace.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_output_drain_grace(grace: Duration) -> OutputDrainGraceOverride {
+    OutputDrainGraceOverride(TEST_OUTPUT_DRAIN_GRACE.with(|slot| slot.replace(Some(grace))))
+}
+
+fn output_drain_grace() -> Duration {
+    #[cfg(test)]
+    if let Some(grace) = TEST_OUTPUT_DRAIN_GRACE.with(std::cell::Cell::get) {
+        return grace;
+    }
+    OUTPUT_DRAIN_GRACE
+}
+
+/// A command that exited, but whose output pipes stayed open past
+/// [`OUTPUT_DRAIN_GRACE`] because a process outside its owned tree still held
+/// them.
+///
+/// The exit status is real, but the output cannot be proven complete: the
+/// holder may still be writing, and a consumer parsing a diff, a patch, an
+/// archive or a test summary must not take a possibly truncated stream as the
+/// whole result. So this is an error, never an `Output`; what was captured is
+/// kept only to be shown, labelled as partial, like [`CapturedBeforeStop`]
+/// after a timeout.
+#[derive(Debug)]
+pub struct OutputNotDrained {
+    pub label: String,
+    pub status: std::process::ExitStatus,
+    /// How long the drain waited after the tree was torn down.
+    pub waited: Duration,
+    pub captured: CapturedBeforeStop,
+}
+
+impl std::fmt::Display for OutputNotDrained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} exited ({}) but its output was still held open by a process outside its owned \
+             process tree {} ms later; the {} bytes captured may be incomplete and are not used \
+             as a result",
+            self.label,
+            self.status,
+            self.waited.as_millis(),
+            self.captured.stdout.len() + self.captured.stderr.len()
+        )
+    }
+}
+
+impl std::error::Error for OutputNotDrained {}
+
 #[cfg(unix)]
 const EXTERNAL_CHILD_GROUP_TOKEN_ENV: &str = "PRVIEW_INTERNAL_CHILD_GROUP_TOKEN";
 #[cfg(unix)]
@@ -2053,14 +2137,253 @@ pub fn output_governed_with_input_timeout(
     output_governed_inner(cmd, label, Some(input.to_vec()), Some(timeout))
 }
 
+/// One pipe of a synchronous governed command, read on its own thread into a
+/// shared buffer so that what arrived survives a reader that is told to stop.
+struct GovernedPipeReader {
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `Ok(true)` at end of file, `Ok(false)` when stopped before it.
+    handle: std::thread::JoinHandle<std::io::Result<bool>>,
+}
+
+/// How often a stoppable pipe thread looks at its stop flag while idle.
+const PIPE_STOP_POLL: Duration = Duration::from_millis(25);
+
+#[cfg(unix)]
+fn wait_for_pipe_ready(fd: std::os::fd::RawFd, events: libc::c_short) -> std::io::Result<bool> {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for a descriptor owned by the calling thread.
+    let ready = unsafe { libc::poll(&mut pollfd, 1, PIPE_STOP_POLL.as_millis() as libc::c_int) };
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(ready > 0)
+}
+
+impl GovernedPipeReader {
+    #[cfg(unix)]
+    fn spawn<R>(mut pipe: R) -> Self
+    where
+        R: std::io::Read + std::os::fd::AsRawFd + Send + 'static,
+    {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (thread_buffer, thread_stop) = (buffer.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            let fd = pipe.as_raw_fd();
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                // Read only when poll says a read cannot block, so a pipe held
+                // open by an escaped process never pins this thread.
+                if !wait_for_pipe_ready(fd, libc::POLLIN)? {
+                    continue;
+                }
+                match pipe.read(&mut chunk) {
+                    Ok(0) => return Ok(true),
+                    Ok(read) => thread_buffer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(&chunk[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+        Self {
+            buffer,
+            stop,
+            handle,
+        }
+    }
+
+    /// Windows: the Job Object owns every descendant, so a held pipe is not
+    /// expected; a reader still blocked after the grace is detached.
+    #[cfg(not(unix))]
+    fn spawn<R>(mut pipe: R) -> Self
+    where
+        R: std::io::Read + Send + 'static,
+    {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (thread_buffer, thread_stop) = (buffer.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                match pipe.read(&mut chunk) {
+                    Ok(0) => return Ok(true),
+                    Ok(read) => thread_buffer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(&chunk[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+        Self {
+            buffer,
+            stop,
+            handle,
+        }
+    }
+}
+
+/// The stdin payload of a governed command, written on its own thread through
+/// a non-blocking descriptor so a reader that never consumes it cannot pin the
+/// thread past its stop.
+struct GovernedStdinWriter {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<std::io::Result<bool>>,
+}
+
+impl GovernedStdinWriter {
+    #[cfg(unix)]
+    fn spawn(mut stdin: std::process::ChildStdin, input: Vec<u8>) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        let fd = stdin.as_raw_fd();
+        // SAFETY: F_GETFL/F_SETFL on the parent's own end of the stdin pipe.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut rest = input.as_slice();
+            while !rest.is_empty() {
+                if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if !wait_for_pipe_ready(fd, libc::POLLOUT)? {
+                    continue;
+                }
+                match stdin.write(rest) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(written) => rest = &rest[written..],
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(true)
+        });
+        Ok(Self { stop, handle })
+    }
+
+    #[cfg(not(unix))]
+    fn spawn(mut stdin: std::process::ChildStdin, input: Vec<u8>) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = std::thread::spawn(move || stdin.write_all(&input).map(|()| true));
+        Ok(Self { stop, handle })
+    }
+}
+
+/// What the pipes of a governed command delivered.
+struct SettledPipes {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// Both readers reached end of file and the writer wrote all its input.
+    complete: bool,
+    /// The run was cancelled while the pipes were still open, which ended the
+    /// wait before `until`.
+    cancelled: bool,
+}
+
+/// Wait at most until `until` for every pipe thread to finish on its own, then
+/// stop the rest and collect what was read. An I/O error of a thread that
+/// finished by itself is returned as the error of the command.
+fn settle_governed_pipes(
+    stdout: GovernedPipeReader,
+    stderr: GovernedPipeReader,
+    writer: Option<GovernedStdinWriter>,
+    until: std::time::Instant,
+    governor: Option<&crate::governor::ResourceGovernor>,
+    label: &str,
+) -> anyhow::Result<SettledPipes> {
+    let all_finished = |stdout: &GovernedPipeReader,
+                        stderr: &GovernedPipeReader,
+                        writer: &Option<GovernedStdinWriter>| {
+        stdout.handle.is_finished()
+            && stderr.handle.is_finished()
+            && writer
+                .as_ref()
+                .is_none_or(|writer| writer.handle.is_finished())
+    };
+    let mut cancelled = false;
+    while !all_finished(&stdout, &stderr, &writer) && std::time::Instant::now() < until {
+        if governor.is_some_and(crate::governor::ResourceGovernor::is_cancelled) {
+            cancelled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for stop in [&stdout.stop, &stderr.stop]
+        .into_iter()
+        .chain(writer.as_ref().map(|writer| &writer.stop))
+    {
+        stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+    // Unix threads notice the stop within one poll interval. Elsewhere a thread
+    // still blocked in a read is detached rather than joined.
+    let join_until = std::time::Instant::now() + PIPE_STOP_POLL * 8;
+    while !all_finished(&stdout, &stderr, &writer) && std::time::Instant::now() < join_until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut complete = true;
+    let mut join = |handle: std::thread::JoinHandle<std::io::Result<bool>>,
+                    what: &str|
+     -> anyhow::Result<()> {
+        if !handle.is_finished() {
+            complete = false;
+            return Ok(());
+        }
+        let finished = handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("{label} {what} panicked"))??;
+        complete &= finished;
+        Ok(())
+    };
+    let (stdout_buffer, stderr_buffer) = (stdout.buffer, stderr.buffer);
+    join(stdout.handle, "stdout reader")?;
+    join(stderr.handle, "stderr reader")?;
+    if let Some(writer) = writer {
+        join(writer.handle, "stdin writer")?;
+    }
+    Ok(SettledPipes {
+        stdout: take_captured(&stdout_buffer),
+        stderr: take_captured(&stderr_buffer),
+        cancelled: cancelled && !complete,
+        complete,
+    })
+}
+
 fn output_governed_inner(
     mut cmd: std::process::Command,
     label: &str,
     input: Option<Vec<u8>>,
     timeout: Option<Duration>,
 ) -> anyhow::Result<std::process::Output> {
-    use std::io::{Read, Write};
-
     harden_std(&mut cmd);
     if input.is_some() {
         cmd.stdin(std::process::Stdio::piped());
@@ -2090,24 +2413,31 @@ fn output_governed_inner(
             "failed to capture both stdout and stderr for {label}"
         ));
     };
-    let stdout_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut pipe = stdout;
-        pipe.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut pipe = stderr;
-        pipe.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let mut stdin_writer = match input {
+    let stdout_reader = GovernedPipeReader::spawn(stdout);
+    let stderr_reader = GovernedPipeReader::spawn(stderr);
+    let stdin_writer = match input {
         Some(input) => {
-            let Some(mut stdin) = child.stdin().take() else {
-                terminate_and_reap_owned_std_child(child.as_mut());
-                drop(registration.take());
-                return Err(anyhow::anyhow!("failed to pipe stdin for {label}"));
-            };
-            Some(std::thread::spawn(move || stdin.write_all(&input)))
+            let started = child
+                .stdin()
+                .take()
+                .ok_or_else(|| std::io::Error::other("no stdin pipe"))
+                .and_then(|stdin| GovernedStdinWriter::spawn(stdin, input));
+            match started {
+                Ok(writer) => Some(writer),
+                Err(error) => {
+                    terminate_and_reap_owned_std_child(child.as_mut());
+                    drop(registration.take());
+                    let _ = settle_governed_pipes(
+                        stdout_reader,
+                        stderr_reader,
+                        None,
+                        std::time::Instant::now(),
+                        None,
+                        label,
+                    );
+                    return Err(anyhow::anyhow!("failed to pipe stdin for {label}: {error}"));
+                }
+            }
         }
         None => None,
     };
@@ -2118,6 +2448,19 @@ fn output_governed_inner(
         Cancelled,
         TimedOut,
     }
+    // Every early return below abandons the pipe threads to their stop flag:
+    // the threads are told to stop and never joined, so no path can block on
+    // a pipe an escaped process still holds.
+    let abandon = |stdout: GovernedPipeReader,
+                   stderr: GovernedPipeReader,
+                   writer: Option<GovernedStdinWriter>| {
+        for stop in [&stdout.stop, &stderr.stop]
+            .into_iter()
+            .chain(writer.as_ref().map(|writer| &writer.stop))
+        {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
     let reason = loop {
         if governor
             .as_ref()
@@ -2125,16 +2468,12 @@ fn output_governed_inner(
         {
             if terminate_and_reap_owned_std_child(child.as_mut()) {
                 drop(registration.take());
-                // Successful tree termination closes the inherited pipes, so
-                // the reader threads below can be joined deterministically.
                 break StopReason::Cancelled;
             }
             // Both Windows termination mechanisms failed. Do not turn that
-            // exceptional cleanup failure into an unbounded join/wait; dropping
-            // JoinHandle detaches the readers and preserves prompt exit 130.
-            drop(stdout_reader);
-            drop(stderr_reader);
-            drop(stdin_writer.take());
+            // exceptional cleanup failure into an unbounded join/wait; the
+            // pipe threads are stopped, not joined, preserving prompt exit 130.
+            abandon(stdout_reader, stderr_reader, stdin_writer);
             drop(registration.take());
             return Err(crate::governor::Cancelled.into());
         }
@@ -2143,9 +2482,7 @@ fn output_governed_inner(
                 drop(registration.take());
                 break StopReason::TimedOut;
             }
-            drop(stdout_reader);
-            drop(stderr_reader);
-            drop(stdin_writer.take());
+            abandon(stdout_reader, stderr_reader, stdin_writer);
             drop(registration.take());
             return Err(anyhow::anyhow!(
                 "{label} timed out and its process tree could not be terminated"
@@ -2154,20 +2491,16 @@ fn output_governed_inner(
         match try_wait_direct_std_child(child.as_mut()) {
             Ok(Some(status)) => {
                 // The direct wrapper can exit before a descendant. Tear down
-                // the still-owned group/job before joining pipe readers.
+                // the still-owned group/job before collecting the pipes.
                 if !terminate_owned_std_child(child.as_mut()) {
-                    drop(stdout_reader);
-                    drop(stderr_reader);
-                    drop(stdin_writer.take());
+                    abandon(stdout_reader, stderr_reader, stdin_writer);
                     drop(registration.take());
                     return Err(anyhow::anyhow!(
                         "failed to terminate descendants of completed {label}"
                     ));
                 }
                 if !reap_direct_std_child_within(child.as_mut(), OWNED_DIRECT_ROOT_REAP_TIMEOUT) {
-                    drop(stdout_reader);
-                    drop(stderr_reader);
-                    drop(stdin_writer.take());
+                    abandon(stdout_reader, stderr_reader, stdin_writer);
                     drop(registration.take());
                     return Err(anyhow::anyhow!(
                         "failed to reap direct root of completed {label}"
@@ -2180,32 +2513,70 @@ fn output_governed_inner(
             Err(error) => {
                 terminate_and_reap_owned_std_child(child.as_mut());
                 drop(registration.take());
+                abandon(stdout_reader, stderr_reader, stdin_writer);
                 return Err(anyhow::anyhow!("failed to wait for {label}: {error}"));
             }
         }
     };
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("{label} stdout reader panicked"))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("{label} stderr reader panicked"))??;
-    if let Some(stdin_writer) = stdin_writer {
-        stdin_writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("{label} stdin writer panicked"))??;
-    }
+    // The owned tree is gone, so the pipes close as soon as what it wrote is
+    // read — unless a process that escaped the tree still holds them. The wait
+    // for that is bounded by one short grace, never by the command's limit.
+    let drained_at = std::time::Instant::now();
+    let grace =
+        drain_grace(deadline.map(|deadline| deadline.saturating_duration_since(drained_at)));
+    let settled = settle_governed_pipes(
+        stdout_reader,
+        stderr_reader,
+        stdin_writer,
+        drained_at + grace,
+        governor.as_deref(),
+        label,
+    );
     let status = match reason {
         StopReason::Completed(status) => status,
         StopReason::Cancelled => return Err(crate::governor::Cancelled.into()),
         StopReason::TimedOut => return Err(anyhow::anyhow!("{label} timed out")),
     };
+    let settled = settled?;
+    if settled.cancelled
+        && let Some(governor) = governor.as_ref()
+    {
+        // The run's cancel (Ctrl-C or its deadline) ends the wait for an
+        // escaped holder; the run is over, so this is its cancellation.
+        return Err(governor.cancellation_error());
+    }
+    if !settled.complete {
+        return Err(OutputNotDrained {
+            label: label.to_string(),
+            status,
+            waited: drained_at.elapsed(),
+            captured: CapturedBeforeStop {
+                stdout: settled.stdout,
+                stderr: settled.stderr,
+            },
+        }
+        .into());
+    }
     Ok(std::process::Output {
         status,
-        stdout,
-        stderr,
+        stdout: settled.stdout,
+        stderr: settled.stderr,
     })
+}
+
+/// The least time given to read what an exited tree already wrote, even when
+/// its limit is spent: that output is in the pipe and takes milliseconds.
+const OUTPUT_DRAIN_FLOOR: Duration = Duration::from_millis(250);
+
+/// The drain grace after a command's root exited: [`OUTPUT_DRAIN_GRACE`], or
+/// what is left of the command's own limit when that is shorter, but never
+/// less than [`OUTPUT_DRAIN_FLOOR`].
+fn drain_grace(remaining: Option<Duration>) -> Duration {
+    let grace = output_drain_grace();
+    remaining
+        .map_or(grace, |remaining| remaining.min(grace))
+        .max(OUTPUT_DRAIN_FLOOR)
 }
 
 /// Spawn a synchronous child, register it with the current run governor if any,
@@ -2490,14 +2861,69 @@ pub async fn run_capture_with_timeout(
     label: &str,
     on_timeout: impl FnOnce() -> anyhow::Error,
 ) -> anyhow::Result<Output> {
+    run_capture_with_timeout_after_spawn(cmd, timeout, label, |_| on_timeout(), |_| {}).await
+}
+
+/// What a command had printed when its time limit stopped it.
+///
+/// Raw bytes, exactly as read from each pipe up to the stop. A command that
+/// was stopped has no result, so this is never a result either: it exists to
+/// be shown, labelled as partial, and must never be parsed into findings,
+/// counts, a pass or a failure, or cached.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapturedBeforeStop {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// [`run_capture_with_timeout`], handing `on_timeout` the output the command
+/// had printed before it was stopped. Everything else — the process-tree
+/// termination, the governor registration order, the single deadline over
+/// wait and drain, and the successful output — is the same function.
+pub async fn run_capture_with_timeout_keeping_partial(
+    cmd: TokioCommand,
+    timeout: Duration,
+    label: &str,
+    on_timeout: impl FnOnce(CapturedBeforeStop) -> anyhow::Error,
+) -> anyhow::Result<Output> {
     run_capture_with_timeout_after_spawn(cmd, timeout, label, on_timeout, |_| {}).await
+}
+
+/// Read `pipe` to its end into `buffer`, chunk by chunk, so that whatever has
+/// arrived is still there if the reader is aborted. Stops at end of file or at
+/// the first read error, like `read_to_end`, keeping what was read.
+async fn drain_pipe_into(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+fn take_captured(buffer: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(
+        &mut *buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
 }
 
 async fn run_capture_with_timeout_after_spawn(
     mut cmd: TokioCommand,
     timeout: Duration,
     label: &str,
-    on_timeout: impl FnOnce() -> anyhow::Error,
+    on_timeout: impl FnOnce(CapturedBeforeStop) -> anyhow::Error,
     after_spawn: impl FnOnce(Option<u32>),
 ) -> anyhow::Result<Output> {
     harden(&mut cmd);
@@ -2530,20 +2956,23 @@ async fn run_capture_with_timeout_after_spawn(
 
     let stdout_pipe = child.stdout().take();
     let stderr_pipe = child.stderr().take();
-    let mut stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
-        }
-        buf
-    });
-    let mut stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
-        }
-        buf
-    });
+    // Shared, so that what a command printed survives aborting its reader:
+    // a command stopped at its limit has no result, but what it said before
+    // the stop is often the only clue to why it ran that long.
+    let stdout_buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut stdout_task = tokio::spawn(drain_pipe_into(
+        stdout_pipe,
+        std::sync::Arc::clone(&stdout_buffer),
+    ));
+    let mut stderr_task = tokio::spawn(drain_pipe_into(
+        stderr_pipe,
+        std::sync::Arc::clone(&stderr_buffer),
+    ));
+    let captured_before_stop = || CapturedBeforeStop {
+        stdout: take_captured(&stdout_buffer),
+        stderr: take_captured(&stderr_buffer),
+    };
 
     if scoped_governor.is_some() && registration.is_none() {
         let _ = terminate_owned_tokio_child(child.as_mut(), pid).await;
@@ -2573,24 +3002,60 @@ async fn run_capture_with_timeout_after_spawn(
             // draining buffered output risks signalling a later pid reuse.
             drop(registration);
 
-            let drained = tokio::time::timeout_at(deadline, async {
-                let stdout = (&mut stdout_task).await.unwrap_or_else(|_| Vec::new());
-                let stderr = (&mut stderr_task).await.unwrap_or_else(|_| Vec::new());
-                (stdout, stderr)
-            })
-            .await;
+            // The owned tree is gone; only an escaped process can keep the
+            // pipes open now. Wait for that one short grace, not the rest of
+            // the command's limit (which `--no-deadline` makes unbounded): a
+            // tool that really finished must not wait out its cap or be
+            // reported as stopped by it.
+            let drain_started = tokio::time::Instant::now();
+            let grace = drain_grace(Some(deadline.saturating_duration_since(drain_started)));
+            // The run's cancel (Ctrl-C or its deadline) ends the wait at once;
+            // output that is already complete still wins.
+            let run_cancelled = async {
+                match scoped_governor.as_ref() {
+                    Some(governor) => governor.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let drained = tokio::select! {
+                biased;
+                drained = tokio::time::timeout_at(drain_started + grace, async {
+                    let _ = (&mut stdout_task).await;
+                    let _ = (&mut stderr_task).await;
+                }) => Some(drained),
+                () = run_cancelled => None,
+            };
+            let Some(drained) = drained else {
+                // The cancel cut this command's result short: never a
+                // finished check.
+                crate::governor::mark_current_child_scope_stopped();
+                stdout_task.abort();
+                stderr_task.abort();
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                return Err(scoped_governor.as_ref().map_or_else(
+                    || crate::governor::Cancelled.into(),
+                    |governor| governor.cancellation_error(),
+                ));
+            };
             match drained {
-                Ok((stdout, stderr)) => Ok(std::process::Output {
+                Ok(()) => Ok(std::process::Output {
                     status,
-                    stdout,
-                    stderr,
+                    stdout: take_captured(&stdout_buffer),
+                    stderr: take_captured(&stderr_buffer),
                 }),
                 Err(_) => {
                     stdout_task.abort();
                     stderr_task.abort();
                     let _ = stdout_task.await;
                     let _ = stderr_task.await;
-                    Err(on_timeout())
+                    Err(OutputNotDrained {
+                        label: label.to_string(),
+                        status,
+                        waited: drain_started.elapsed(),
+                        captured: captured_before_stop(),
+                    }
+                    .into())
                 }
             }
         }
@@ -2615,7 +3080,7 @@ async fn run_capture_with_timeout_after_spawn(
             stderr_task.abort();
             let _ = stdout_task.await;
             let _ = stderr_task.await;
-            let timeout_error = on_timeout();
+            let timeout_error = on_timeout(captured_before_stop());
             if tree_reaped {
                 Err(timeout_error)
             } else {
@@ -3502,6 +3967,319 @@ mod tests {
         assert!(err.to_string().contains("slept too long"));
     }
 
+    /// A command stopped at its limit keeps what it printed on both streams;
+    /// the error still comes from `on_timeout`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_hands_back_what_it_printed() {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args(["-c", "printf out-before; printf err-before >&2; sleep 30"]);
+        let mut captured = None;
+        let err = run_capture_with_timeout_keeping_partial(
+            cmd,
+            Duration::from_secs(1),
+            "sh",
+            |partial| {
+                captured = Some(partial);
+                anyhow::anyhow!("stopped")
+            },
+        )
+        .await
+        .expect_err("sleep 30 with a 1s budget must time out");
+        assert_eq!(err.to_string(), "stopped");
+        let captured = captured.expect("on_timeout received the partial output");
+        assert_eq!(captured.stdout, b"out-before");
+        assert_eq!(captured.stderr, b"err-before");
+    }
+
+    /// A root that forks a holder which leaves the process group (new session),
+    /// stops itself the way a frozen `git maintenance run --auto --detach`
+    /// was seen stopped, and keeps the inherited stdout/stderr open. The root
+    /// prints and exits 0. Returns the shell script and the holder's pidfile.
+    #[cfg(unix)]
+    fn escaped_pipe_holder_script(pidfile: &std::path::Path) -> String {
+        escaped_pipe_holder_script_doing(pidfile, "kill(\"STOP\", $$); sleep 60")
+    }
+
+    /// [`escaped_pipe_holder_script`] whose holder runs `holder` (Perl) after
+    /// publishing its pid, instead of stopping itself.
+    #[cfg(unix)]
+    fn escaped_pipe_holder_script_doing(pidfile: &std::path::Path, holder: &str) -> String {
+        format!(
+            "printf root-said; printf root-err >&2; \
+             perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
+             open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; close $f; \
+             {holder}' '{}'; \
+             while [ ! -s '{}' ]; do sleep 0.01; done; exit 0",
+            pidfile.display(),
+            pidfile.display()
+        )
+    }
+
+    /// Kill the escaped holder a test created (it is stopped and outside any
+    /// group prview owns, so nothing else will).
+    #[cfg(unix)]
+    fn kill_escaped_holder(pidfile: &std::path::Path) {
+        if let Some(pid) = read_published_unix_pid(pidfile) {
+            // SAFETY: the pid was published by the holder this test spawned.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// A descendant that left the group still holds the pipe after the root
+    /// exits, under an effectively unbounded cap (`--no-deadline`). The drain
+    /// ends after the short grace, not the cap, and the result is neither a
+    /// timeout nor a complete output: the exit status and what was captured
+    /// come back as [`OutputNotDrained`].
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_escaped_pipe_holder_cannot_hold_an_unbounded_drain() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script(&pidfile));
+        let _grace = override_output_drain_grace(Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        let mut timed_out = false;
+        let result = run_capture_with_timeout_keeping_partial(
+            cmd,
+            Duration::from_secs(crate::config::UNBOUNDED_COMMAND_CAP_SECS),
+            "sh",
+            |_| {
+                timed_out = true;
+                anyhow::anyhow!("timed out")
+            },
+        )
+        .await;
+        kill_escaped_holder(&pidfile);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the drain waited {:?}",
+            started.elapsed()
+        );
+        assert!(!timed_out, "an exited command is not a timeout");
+        let error = result.expect_err("possibly truncated output is not a result");
+        let not_drained = error
+            .downcast_ref::<OutputNotDrained>()
+            .expect("typed OutputNotDrained");
+        assert!(not_drained.status.success());
+        assert_eq!(not_drained.captured.stdout, b"root-said");
+        assert_eq!(not_drained.captured.stderr, b"root-err");
+    }
+
+    /// The synchronous governed runner had no bound at all: its pipe readers
+    /// were joined after the root exited, so an escaped holder hung prview
+    /// for as long as the holder lived. It now ends after the grace with the
+    /// same typed result.
+    #[cfg(unix)]
+    #[test]
+    fn output_governed_does_not_wait_for_an_escaped_pipe_holder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script(&pidfile));
+        let _grace = override_output_drain_grace(Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        let result = output_governed(cmd, "sh");
+        kill_escaped_holder(&pidfile);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "output_governed waited {:?}",
+            started.elapsed()
+        );
+        let error = result.expect_err("possibly truncated output is not a result");
+        let not_drained = error
+            .downcast_ref::<OutputNotDrained>()
+            .expect("typed OutputNotDrained");
+        assert!(not_drained.status.success());
+        assert_eq!(not_drained.captured.stdout, b"root-said");
+        assert_eq!(not_drained.captured.stderr, b"root-err");
+    }
+
+    /// The same holder on the stdin-fed runner: a payload larger than the pipe
+    /// buffer that nobody reads cannot pin the writer either.
+    #[cfg(unix)]
+    #[test]
+    fn output_governed_with_input_does_not_wait_for_an_unread_stdin() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script(&pidfile));
+        let _grace = override_output_drain_grace(Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        let result = output_governed_with_input(cmd, "sh", &vec![b'x'; 4 * 1024 * 1024]);
+        kill_escaped_holder(&pidfile);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "output_governed_with_input waited {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_err(), "an unwritten payload is not a result");
+    }
+
+    /// A holder that closes the pipe within the grace (a leaked helper that
+    /// ends a moment after the tool) leaves a normal, complete result,
+    /// including what it wrote after the root exited.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_holder_closing_within_the_grace_gives_a_complete_result() {
+        let _grace = override_output_drain_grace(Duration::from_secs(20));
+        let holder = "select(undef, undef, undef, 1.0); print STDOUT \"-late\"; exit 0";
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("async.pid");
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c")
+            .arg(escaped_pipe_holder_script_doing(&pidfile, holder));
+        let output = run_capture_with_timeout(cmd, Duration::from_secs(60), "sh", || {
+            anyhow::anyhow!("timed out")
+        })
+        .await
+        .expect("a pipe closed within the grace is a complete result");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"root-said-late");
+        assert_eq!(output.stderr, b"root-err");
+
+        let pidfile = tmp.path().join("sync.pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(escaped_pipe_holder_script_doing(&pidfile, holder));
+        let output = output_governed(cmd, "sh").expect("complete result");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"root-said-late");
+    }
+
+    /// The run's deadline (a cancel with its reason) ends the wait for an
+    /// escaped holder at once, long before a 60 s grace, as the run's own
+    /// typed deadline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_run_deadline_cuts_the_drain_wait_short() {
+        use std::sync::Arc;
+
+        let _grace = override_output_drain_grace(Duration::from_secs(60));
+        let budget = Duration::from_secs(7200);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script(&pidfile));
+        let governor = Arc::new(crate::governor::ResourceGovernor::new());
+        let canceller = Arc::clone(&governor);
+        let marker = pidfile.clone();
+        let cancel = tokio::spawn(async move {
+            while read_published_unix_pid(&marker).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            canceller.cancel_with(crate::governor::CancelReason::Deadline { budget });
+        });
+        let started = std::time::Instant::now();
+        let (result, stopped) = crate::governor::with_child_scope_observed(
+            Arc::clone(&governor),
+            "held-pipe",
+            run_capture_with_timeout(
+                cmd,
+                Duration::from_secs(crate::config::UNBOUNDED_COMMAND_CAP_SECS),
+                "sh",
+                || anyhow::anyhow!("timed out"),
+            ),
+        )
+        .await;
+        cancel.await.expect("canceller");
+        kill_escaped_holder(&pidfile);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        let error = result.expect_err("a cancelled drain is no result");
+        assert_eq!(
+            crate::governor::deadline_exceeded(&error),
+            Some(budget),
+            "{error:#}"
+        );
+        assert!(
+            stopped,
+            "the cancel cut the check short: never a finished one"
+        );
+    }
+
+    /// The synchronous runner: Ctrl-C ends the wait for an escaped holder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_cuts_the_sync_drain_wait_short() {
+        use std::sync::Arc;
+
+        let _grace = override_output_drain_grace(Duration::from_secs(60));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let governor = Arc::new(crate::governor::ResourceGovernor::new());
+        let canceller = Arc::clone(&governor);
+        let marker = pidfile.clone();
+        std::thread::spawn(move || {
+            while read_published_unix_pid(&marker).is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let script = escaped_pipe_holder_script(&pidfile);
+        let result = crate::governor::with_run_scope(Arc::clone(&governor), async {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c").arg(&script);
+            output_governed(cmd, "sh")
+        })
+        .await;
+        kill_escaped_holder(&pidfile);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        let error = result.expect_err("a cancelled drain is no result");
+        assert!(crate::governor::is_cancellation(&error), "{error:#}");
+    }
+
+    /// A command that closes its pipes normally keeps the byte-exact output,
+    /// stdin included, through the bounded drain.
+    #[cfg(unix)]
+    #[test]
+    fn output_governed_keeps_complete_output_unchanged() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("cat; printf '\\377\\000abc' >&2; head -c 300000 /dev/zero >&2");
+        let output = output_governed_with_input(cmd, "sh", &vec![b'y'; 1024 * 1024])
+            .expect("complete output");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, vec![b'y'; 1024 * 1024]);
+        assert_eq!(&output.stderr[..5], b"\xff\x00abc");
+        assert_eq!(output.stderr.len(), 300_005);
+    }
+
+    /// The success path returns exactly the bytes the command wrote — invalid
+    /// UTF-8 and output far larger than any partial-log limit included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_success_path_is_byte_for_byte_unchanged() {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args([
+            "-c",
+            "printf '\\377\\000abc'; head -c 3000000 /dev/zero | tr '\\0' x >&2",
+        ]);
+        let output =
+            run_capture_with_timeout_keeping_partial(cmd, Duration::from_secs(30), "sh", |_| {
+                anyhow::anyhow!("unexpected timeout")
+            })
+            .await
+            .expect("finishes");
+        assert_eq!(output.stdout, b"\xff\x00abc");
+        assert_eq!(output.stderr.len(), 3_000_000);
+        assert!(output.stderr.iter().all(|byte| *byte == b'x'));
+    }
+
     #[tokio::test]
     async fn run_capture_with_timeout_detaches_stdin() {
         // `cat` with an inherited terminal stdin would block forever; with stdin
@@ -3539,7 +4317,7 @@ mod tests {
             cmd,
             Duration::from_secs(3),
             "sh-tree",
-            || anyhow::anyhow!("sh-tree timed out"),
+            |_| anyhow::anyhow!("sh-tree timed out"),
             move |_| {
                 for _ in 0..200 {
                     if let Some(pid) = read_published_unix_pid(&captured_pidfile) {
@@ -3632,7 +4410,7 @@ mod tests {
             cmd,
             Duration::from_secs(3),
             "detached-group-tree",
-            || anyhow::anyhow!("detached group tree timed out"),
+            |_| anyhow::anyhow!("detached group tree timed out"),
             move |_| {
                 for _ in 0..200 {
                     if let Some(pid) = read_published_unix_pid(&captured_pidfile) {
@@ -3814,7 +4592,7 @@ mod tests {
             cmd,
             Duration::from_secs(2),
             "late-async-tree",
-            || anyhow::anyhow!("late async tree timed out"),
+            |_| anyhow::anyhow!("late async tree timed out"),
             move |_| {
                 for _ in 0..100 {
                     if super::read_published_unix_pid(&marker).is_some() {

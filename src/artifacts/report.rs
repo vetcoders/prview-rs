@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::git::{Diff, FileStatus, ResolvedRef};
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use super::signal::{
@@ -820,6 +820,10 @@ fn build_report_for_range(
     let summary = decision.reason.clone();
 
     let mut reasons: Vec<GateReason> = Vec::new();
+    // A check's own advisory signal (`<name> returned <status>…`) is the same
+    // fact as its CHECK_* row. It becomes that row's message instead of a
+    // second, unlinked REVIEW_SIGNAL entry.
+    let mut merged_caveats: HashSet<usize> = HashSet::new();
     for entry in &ctx.check_gates {
         if entry.class == "FAIL" || entry.class == "INFO" {
             let kind = if entry.class == "FAIL" {
@@ -827,15 +831,33 @@ fn build_report_for_range(
             } else {
                 "CHECK_WARN"
             };
+            let own_signal = format!("{} returned ", entry.name);
+            let caveat = decision
+                .review_caveats
+                .iter()
+                .enumerate()
+                .find(|(idx, caveat)| {
+                    !merged_caveats.contains(idx) && caveat.starts_with(&own_signal)
+                });
+            let message = match caveat {
+                Some((idx, caveat)) => {
+                    merged_caveats.insert(idx);
+                    format!("{caveat} ({})", entry.class)
+                }
+                None => format!("{} ({})", entry.name, entry.class),
+            };
             reasons.push(GateReason {
                 kind,
                 check_id: Some(entry.id.clone()),
                 blocking: entry.blocking,
-                message: format!("{} ({})", entry.name, entry.class),
+                message,
             });
         }
     }
-    for caveat in &decision.review_caveats {
+    for (idx, caveat) in decision.review_caveats.iter().enumerate() {
+        if merged_caveats.contains(&idx) {
+            continue;
+        }
         reasons.push(GateReason {
             kind: "REVIEW_SIGNAL",
             check_id: None,
@@ -1569,6 +1591,170 @@ cwd: /Users/dev/Git/myapp\n\
 log file: /tmp/eslint.log\n";
 
         assert_eq!(finding_stats_from_output(output), None);
+    }
+
+    #[test]
+    fn a_checks_own_signal_is_its_gate_reason_not_a_second_entry() {
+        use crate::artifacts::signal::CoverageDelta;
+        use crate::artifacts::{CheckGateEntry, DashboardContext};
+        use crate::checks::CheckResult;
+        use crate::cli::ExecutionMode;
+        use crate::config::test_config;
+        use crate::git::ResolvedRef;
+        use std::time::Duration;
+
+        let mut config = test_config();
+        config.execution_mode = ExecutionMode::Standard;
+
+        let checks = vec![CheckResult {
+            name: "Cargo test".to_string(),
+            status: CheckStatus::Failed,
+            duration: Duration::from_secs(1),
+            output: "\
+thread 'tests::bad' panicked at src/lib.rs:42:5:
+assertion failed
+test tests::bad ... FAILED
+
+failures:
+
+---- tests::bad stdout ----
+
+failures:
+    tests::bad
+
+test result: FAILED. 0 passed; 1 failed
+"
+            .to_string(),
+            cached: false,
+            provenance: None,
+        }];
+
+        let ctx = DashboardContext {
+            has_api_comparison: true,
+            verdict: "BLOCK",
+            analysis_status: crate::policy::engine::AnalysisStatus::Complete,
+            merge_recommendation: crate::policy::engine::MergeRecommendation::Block,
+            allow_merge: false,
+            quality_status: crate::artifacts::QualityEvaluationStatus::Failed,
+            quality_pass: false,
+            policy_allow_merge: true,
+            recommended_merge: false,
+            review_caveats: vec![
+                "Cargo test returned failed".to_string(),
+                "heuristics_loctree returned warnings (whole-repository structural signal)"
+                    .to_string(),
+                "3 inline findings".to_string(),
+            ],
+            quality_failures: vec!["Cargo test".to_string()],
+            introduced_quality_failures: vec![],
+            preexisting_quality_failures: vec![],
+            mixed_quality_failures: vec![],
+            unclassified_quality_failures: vec![],
+            quality_failure_details: vec![],
+            policy_mode: "warn",
+            blocking_issues: vec![],
+            check_gates: vec![
+                CheckGateEntry {
+                    name: "Cargo test".to_string(),
+                    id: "cargo_test".to_string(),
+                    blocking: false,
+                    class: "FAIL",
+                    severity: "warn",
+                },
+                CheckGateEntry {
+                    name: "heuristics_loctree".to_string(),
+                    id: "heuristics_loctree".to_string(),
+                    blocking: false,
+                    class: "INFO",
+                    severity: "warn",
+                },
+            ],
+            breaking: vec![],
+            rust_api_delta: None,
+            coverage: CoverageDelta {
+                total_source: 0,
+                covered_count: 0,
+                pct: None,
+                uncovered: vec![],
+                covered: vec![],
+                non_code_count: 0,
+                ghost_tests: vec![],
+            },
+            findings: vec![],
+            per_file_diff_files: vec![],
+            skipped_checks: vec![],
+            previous_run: None,
+            run_history: vec![],
+            flaky_scores: vec![],
+            lint_metrics: vec![],
+            ownership_map: vec![],
+            risk_scores: vec![],
+            i18n_delta: None,
+        };
+        let target = ResolvedRef {
+            name: "feature/report".to_string(),
+            commit_id: "deadbeef".to_string(),
+            is_remote: false,
+        };
+        let base = ResolvedRef {
+            name: "main".to_string(),
+            commit_id: "cafebabe".to_string(),
+            is_remote: false,
+        };
+        let bases = vec![base];
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let input = ReportInput {
+            dir: tmp.path(),
+            config: &config,
+            diffs: &[],
+            checks: &checks,
+            resolved_target: &target,
+            resolved_bases: &bases,
+            ctx: &ctx,
+            inline_status: "passed",
+            inline_effective_class: "PASS",
+            run_started_at: "2026-03-09T00:00:00Z",
+            heuristics: None,
+            regression: None,
+            coverage_history: None,
+            scope: None,
+            provenance: &ProvenanceConsistency::default(),
+        };
+
+        let report = build_report(&input);
+        let json = serde_json::to_value(&report).expect("serialize report");
+        let reasons: Vec<(String, String)> = json["gate"]["reasons"]
+            .as_array()
+            .expect("reasons")
+            .iter()
+            .map(|reason| {
+                (
+                    reason["kind"].as_str().unwrap().to_string(),
+                    reason["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                (
+                    "CHECK_FAIL".to_string(),
+                    "Cargo test returned failed (FAIL)".to_string()
+                ),
+                (
+                    "CHECK_WARN".to_string(),
+                    "heuristics_loctree returned warnings (whole-repository structural signal) (INFO)"
+                        .to_string()
+                ),
+                ("REVIEW_SIGNAL".to_string(), "3 inline findings".to_string()),
+            ]
+        );
+        // The decision keeps every caveat; only the reason list is deduplicated.
+        assert_eq!(
+            json["gate"]["review_caveats"].as_array().map(Vec::len),
+            Some(3)
+        );
     }
 
     #[test]

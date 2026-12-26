@@ -107,7 +107,7 @@ Every element of `checks` is one policy evaluation record:
 | `blocking` | boolean | True iff `merge_impact == block` |
 | `duration_secs` | number | Non-negative; `0.0` for a check with no executed result |
 | `cached` | boolean \| null | `null` for a check with no executed result |
-| `reason` | string \| null | Policy reason, when present |
+| `reason` | string \| null | Policy reason, when present. A check whose command was stopped at its time limit reads `timed out after <N>s, no result` (`status: error`, `outcome: system_error`, `class: FAIL`): it has no result, so it is neither a pass nor pre-existing |
 | `evidence` | string | `20_quality/<artifact_id>.result.json` for an executed check; otherwise the reason text or `"skipped — no artifact generated"` |
 | `log` | string \| null | `20_quality/<artifact_id>.log` for an executed check, else `null` |
 | `scope` | object \| null | Additive (3.1). How much of this check's test suite the run decided had to execute, and why. Valid ONLY on the checks that own an ecosystem's test scope (`Cargo test`, `Vitest`); the validator rejects it on any other row, because test-scope evidence pinned to a check that runs no tests would read as a narrowed lint (see below) |
@@ -1500,7 +1500,7 @@ base commit.
 
 `regression.tests` additionally carries `metric_fingerprint` (the current
 definition of the test-file classifier and matching,
-`source_test_change_match/ts-import-v9`), `comparison_status` (`comparable`,
+`source_test_change_match/js-hop-v15`), `comparison_status` (`comparable`,
 `not_comparable`, `unavailable`), `comparison_reason` (present only when the
 status is not `comparable`) and `low_test_match_detected`. A comparison is
 `comparable` only when both runs record the same repository

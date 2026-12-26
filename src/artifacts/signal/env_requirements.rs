@@ -108,6 +108,118 @@ pub fn deduplicate_env_requirements(findings: &mut Vec<BreakingFinding>) {
     *findings = deduped;
 }
 
+/// Environment variables the base revision already required, from whole base
+/// files, kept apart by what the evidence was.
+///
+/// The requirement analyzer reads diff hunks, so a hunk that only moves or
+/// re-indents an existing read — or rewrites a log line that names the
+/// variable beside a `.env` marker — looks like a new requirement. Read over
+/// the complete base contents of the changed files, the same analyzer says
+/// what the program already required before the change.
+///
+/// The two kinds of evidence are not interchangeable. A marker is text — a
+/// comment, a log message beside `.env` — and it says nothing about whether
+/// the old code read the variable at all, let alone required it. So only a
+/// base read in code may suppress a requirement the target reads in code;
+/// a marker at the base may suppress only a target finding that is itself
+/// nothing but a marker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaseEnvRequirements {
+    /// Required by code at the base (markers excluded).
+    pub code: HashSet<String>,
+    /// Required by code or named by a marker at the base.
+    pub code_or_marker: HashSet<String>,
+}
+
+impl BaseEnvRequirements {
+    /// What every one of several bases required: a requirement is old only if
+    /// no base lacked it.
+    pub fn intersect(&self, other: &Self) -> Self {
+        Self {
+            code: self.code.intersection(&other.code).cloned().collect(),
+            code_or_marker: self
+                .code_or_marker
+                .intersection(&other.code_or_marker)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+fn env_variables(findings: Vec<BreakingFinding>) -> HashSet<String> {
+    findings
+        .into_iter()
+        .filter_map(|finding| match finding.kind {
+            BreakingKind::NewEnvRequirement { variable } => Some(variable),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn env_requirements_required_at_base<'a>(
+    base_files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BaseEnvRequirements {
+    let mut base = BaseEnvRequirements::default();
+    for (path, content) in base_files {
+        if env_dialect_for_path(path).is_none() {
+            continue;
+        }
+        let mut patch = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            content.lines().count()
+        );
+        for line in content.lines() {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        base.code
+            .extend(env_variables(analyze_env_requirements_in_patch_with(
+                &patch,
+                EnvScanScope::AllCodeAndScripts,
+                MarkerReads::Exclude,
+            )));
+        base.code_or_marker
+            .extend(env_variables(analyze_env_requirements_in_patch_with(
+                &patch,
+                EnvScanScope::AllCodeAndScripts,
+                MarkerReads::Include,
+            )));
+    }
+    base
+}
+
+/// Drop `NewEnvRequirement` findings the base already required, comparing
+/// like with like (see [`BaseEnvRequirements`]). `patch_texts` are the review's
+/// patches: a finding the target reads in code is kept unless the base read it
+/// in code too. Other findings are untouched.
+pub fn drop_env_requirements_required_at_base(
+    findings: &mut Vec<BreakingFinding>,
+    patch_texts: &[String],
+    base: &BaseEnvRequirements,
+) {
+    let target_code: HashSet<String> = patch_texts
+        .iter()
+        .flat_map(|patch| {
+            env_variables(analyze_env_requirements_in_patch_with(
+                patch,
+                EnvScanScope::AllCodeAndScripts,
+                MarkerReads::Exclude,
+            ))
+        })
+        .collect();
+    findings.retain(|finding| match &finding.kind {
+        BreakingKind::NewEnvRequirement { variable } => {
+            if target_code.contains(variable) {
+                !base.code.contains(variable)
+            } else {
+                !base.code_or_marker.contains(variable)
+            }
+        }
+        _ => true,
+    });
+}
+
 fn risk_rank(risk: &BreakingRisk) -> u8 {
     match risk {
         BreakingRisk::Low => 0,
@@ -132,6 +244,26 @@ pub(crate) fn analyze_env_requirements_in_patch(
     patch: &str,
     scope: EnvScanScope,
 ) -> Vec<BreakingFinding> {
+    analyze_env_requirements_in_patch_with(patch, scope, MarkerReads::Include)
+}
+
+/// Whether explicit `REQUIRED_ENV` / standalone `.env` markers count.
+///
+/// A marker is a textual hint — a log line, a comment, a message naming a
+/// variable beside `.env` — not a read the program performs. Code-derived and
+/// marker-derived requirements are told apart wherever one is used to
+/// suppress the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerReads {
+    Include,
+    Exclude,
+}
+
+fn analyze_env_requirements_in_patch_with(
+    patch: &str,
+    scope: EnvScanScope,
+    markers: MarkerReads,
+) -> Vec<BreakingFinding> {
     let mut findings = Vec::new();
     let mut sides = LegacyPatchSides::default();
     let mut active_file = String::new();
@@ -143,7 +275,7 @@ pub(crate) fn analyze_env_requirements_in_patch(
         if let Some(header) = sides.read(line) {
             if header == LegacyPatchHeader::Section && !current_hunk.is_empty() {
                 if let Some(dialect) = active_dialect {
-                    analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
+                    analyze_hunk(&active_file, dialect, &current_hunk, markers, &mut findings);
                 }
                 current_hunk.clear();
             }
@@ -164,7 +296,7 @@ pub(crate) fn analyze_env_requirements_in_patch(
             if !current_hunk.is_empty()
                 && let Some(dialect) = active_dialect
             {
-                analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
+                analyze_hunk(&active_file, dialect, &current_hunk, markers, &mut findings);
                 current_hunk.clear();
             }
             in_hunk = true;
@@ -198,7 +330,7 @@ pub(crate) fn analyze_env_requirements_in_patch(
     if !current_hunk.is_empty()
         && let Some(dialect) = active_dialect
     {
-        analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
+        analyze_hunk(&active_file, dialect, &current_hunk, markers, &mut findings);
     }
 
     deduplicate_env_requirements(&mut findings);
@@ -249,6 +381,7 @@ fn analyze_hunk(
     file: &str,
     dialect: EnvDialect,
     lines: &[HunkLine<'_>],
+    markers: MarkerReads,
     findings: &mut Vec<BreakingFinding>,
 ) {
     let clean_lines: Vec<&str> = lines
@@ -314,7 +447,7 @@ fn analyze_hunk(
             };
 
         // Explicit `REQUIRED_ENV` / standalone `.env` marker on added lines.
-        if lines[idx].is_added {
+        if lines[idx].is_added && markers == MarkerReads::Include {
             emit_explicit_markers(file, raw_trimmed, findings);
         }
 
@@ -3262,6 +3395,102 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn a_variable_the_base_already_required_is_not_new() {
+        // The base logs the variable beside a `.env` marker; the change only
+        // rewrites that log line. The hunk analyzer alone flags it.
+        let base = "pub fn load() -> bool {\n    if let Err(e) = apply(\"APP_DEV_KEY\") {\n        warn!(error = %e, \"Failed to load APP_DEV_KEY (.env b64)\");\n        return false;\n    }\n    true\n}\n";
+        let target = patch(
+            "src/env.rs",
+            &["        warn!(error = ?e, \"Failed to load APP_DEV_KEY (.env b64)\");"],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+        assert_eq!(
+            env_vars(&findings),
+            vec!["APP_DEV_KEY"],
+            "the hunk alone reads as new"
+        );
+
+        let at_base = env_requirements_required_at_base([("src/env.rs", base)]);
+        assert!(
+            at_base.code_or_marker.contains("APP_DEV_KEY"),
+            "{at_base:?}"
+        );
+        assert!(
+            !at_base.code.contains("APP_DEV_KEY"),
+            "a marker is not a code read"
+        );
+        drop_env_requirements_required_at_base(&mut findings, &[target], &at_base);
+        assert!(env_vars(&findings).is_empty());
+    }
+
+    #[test]
+    fn a_variable_new_to_the_base_or_newly_required_stays_reported() {
+        let target = patch(
+            "src/env.rs",
+            &[
+                "    let token = std::env::var(\"NEW_TOKEN\").expect(\"NEW_TOKEN must be set\");",
+                "    let other = std::env::var(\"OPT_TO_REQ\").expect(\"now required\");",
+            ],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+        // The base read OPT_TO_REQ only optionally, and never NEW_TOKEN.
+        let base = "pub fn f() {\n    let other = std::env::var(\"OPT_TO_REQ\").ok();\n}\n";
+        let at_base = env_requirements_required_at_base([("src/env.rs", base)]);
+        assert!(
+            at_base.code_or_marker.is_empty(),
+            "an optional read is not a requirement: {at_base:?}"
+        );
+        drop_env_requirements_required_at_base(&mut findings, &[target], &at_base);
+        let mut vars = env_vars(&findings);
+        vars.sort();
+        assert_eq!(vars, vec!["NEW_TOKEN", "OPT_TO_REQ"]);
+    }
+
+    #[test]
+    fn a_base_marker_never_hides_a_new_requirement_in_code() {
+        let target = patch(
+            "src/db.rs",
+            &[
+                "    let url = std::env::var(\"DATABASE_URL\").expect(\"DATABASE_URL must be set\");",
+            ],
+        );
+        // An optional read whose fallback logs beside `.env`, and a comment.
+        for base in [
+            "pub fn url() -> String {\n    std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| {\n        warn!(\"DATABASE_URL not set in .env, falling back\");\n        String::from(\"sqlite::memory:\")\n    })\n}\n",
+            "// put DATABASE_URL in .env\npub fn url() -> String {\n    String::new()\n}\n",
+        ] {
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            assert_eq!(env_vars(&findings), vec!["DATABASE_URL"]);
+            let at_base = env_requirements_required_at_base([("src/db.rs", base)]);
+            assert!(at_base.code_or_marker.contains("DATABASE_URL"), "{base}");
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(
+                env_vars(&findings),
+                vec!["DATABASE_URL"],
+                "a marker at the base is not a code read: {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requirement_read_in_code_at_the_base_is_not_new() {
+        let target = patch(
+            "src/db.rs",
+            &["    let url = std::env::var(\"DATABASE_URL\").expect(\"must be set\"); // moved"],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+        let base = "pub fn url() -> String {\n    std::env::var(\"DATABASE_URL\").expect(\"must be set\")\n}\n";
+        let at_base = env_requirements_required_at_base([("src/db.rs", base)]);
+        assert!(at_base.code.contains("DATABASE_URL"));
+        drop_env_requirements_required_at_base(&mut findings, &[target], &at_base);
+        assert!(env_vars(&findings).is_empty());
     }
 
     fn env_vars(findings: &[BreakingFinding]) -> Vec<String> {

@@ -1,8 +1,9 @@
 //! TypeScript and JavaScript checks (tsc, eslint, vitest)
 
 use super::{
-    Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS, find_hard_fail_signatures,
-    js_tool_unavailable_reason, plan_check_run, run_js_command, run_js_command_with_timeout,
+    CHECK_TIMEOUT_SECS, Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS,
+    command_cap_secs, find_hard_fail_signatures, js_tool_unavailable_reason, plan_check_run,
+    run_js_command_with_timeout,
 };
 use crate::Config;
 use anyhow::Result;
@@ -454,6 +455,42 @@ pub(crate) fn is_generated_artifact_path(path: &str, config: &Config) -> bool {
     })
 }
 
+/// Whether a path a linter printed names generated output INSIDE the scanned
+/// tree.
+///
+/// Linters print absolute paths, and the scanned tree is usually a snapshot in
+/// a temporary directory: judged whole, `/tmp/<snapshot>/src/app.ts` matches
+/// the `tmp` rule and every finding of the run would be dropped. Only the part
+/// below the scan root is judged. An absolute path outside that root cannot be
+/// placed, so its findings are kept.
+fn is_generated_lint_path(path: &str, scan_dir: &Path, config: &Config) -> bool {
+    let normalized = path.replace('\\', "/");
+    let is_absolute = normalized.starts_with('/') || normalized.contains(":/");
+    if !is_absolute {
+        return is_generated_artifact_path(&normalized, config);
+    }
+    // Tools resolve symlinks before printing (macOS: `/tmp` → `/private/tmp`).
+    let roots = [Some(scan_dir.to_path_buf()), scan_dir.canonicalize().ok()];
+    roots
+        .into_iter()
+        .flatten()
+        .find_map(|root| {
+            let root = root.to_string_lossy().replace('\\', "/");
+            let root = root.trim_start_matches("//?/").trim_end_matches('/');
+            normalized
+                .strip_prefix(root)?
+                .strip_prefix('/')
+                .map(str::to_string)
+        })
+        .is_some_and(|relative| is_generated_artifact_path(&relative, config))
+}
+
+/// Whether a linter that exited non-zero reported nothing but generated files.
+/// A run that printed nothing at all proves no such thing.
+fn only_generated_findings(raw: &str, filtered: &str) -> bool {
+    filtered.trim().is_empty() && !raw.trim().is_empty()
+}
+
 fn sanitize_grouped_lint_output<F>(
     output: &str,
     is_file_header: F,
@@ -535,11 +572,11 @@ where
     kept_lines.join("\n")
 }
 
-fn sanitize_eslint_output(output: &str, config: &Config) -> String {
+fn sanitize_eslint_output(output: &str, scan_dir: &Path, config: &Config) -> String {
     sanitize_grouped_lint_output(
         output,
         |line| line.starts_with('/') || line.contains(":\\"),
-        |line| is_generated_artifact_path(line, config),
+        |line| is_generated_lint_path(line, scan_dir, config),
         |line| {
             if line.contains(" error ") {
                 Some("error")
@@ -552,11 +589,11 @@ fn sanitize_eslint_output(output: &str, config: &Config) -> String {
     )
 }
 
-fn sanitize_stylelint_output(output: &str, config: &Config) -> String {
+fn sanitize_stylelint_output(output: &str, scan_dir: &Path, config: &Config) -> String {
     sanitize_grouped_lint_output(
         output,
         |line| !line.is_empty() && !line.starts_with(' ') && !line.starts_with('\t'),
-        |line| is_generated_artifact_path(line, config),
+        |line| is_generated_lint_path(line, scan_dir, config),
         |line| {
             if line.contains("✖") || line.contains("×") {
                 Some("error")
@@ -614,7 +651,13 @@ impl Check for TypeScriptCheck {
         let run_dir = &plan.scan_dir;
 
         let args = ["--noEmit"];
-        let run = run_js_command("tsc", &args, run_dir).await?;
+        let run = run_js_command_with_timeout(
+            "tsc",
+            &args,
+            run_dir,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 
@@ -703,16 +746,25 @@ impl Check for ESLintCheck {
 
         let args = eslint_args(config);
         let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let run = run_js_command("eslint", &args_ref, run_dir).await?;
+        let run = run_js_command_with_timeout(
+            "eslint",
+            &args_ref,
+            run_dir,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{}\n{}", stdout, stderr);
-        let filtered_output = sanitize_eslint_output(&combined, config);
+        let filtered_output = sanitize_eslint_output(&combined, run_dir, config);
 
-        let status = classify_eslint_status(output.status.success(), &filtered_output);
+        let status = classify_eslint_status(
+            output.status.success() || only_generated_findings(&combined, &filtered_output),
+            &filtered_output,
+        );
 
         Ok(CheckResult {
             name: self.name().to_string(),
@@ -741,7 +793,7 @@ impl Check for ESLintCheck {
 }
 
 fn classify_eslint_status(command_succeeded: bool, output: &str) -> CheckStatus {
-    if command_succeeded || output.trim().is_empty() {
+    if command_succeeded {
         return CheckStatus::Passed;
     }
 
@@ -870,8 +922,13 @@ impl Check for VitestCheck {
         let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
 
         // Use longer timeout for tests
-        let run =
-            run_js_command_with_timeout("vitest", &args_ref, run_dir, TEST_TIMEOUT_SECS).await?;
+        let run = run_js_command_with_timeout(
+            "vitest",
+            &args_ref,
+            run_dir,
+            command_cap_secs(TEST_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 
@@ -969,26 +1026,33 @@ impl Check for StylelintCheck {
 
         let args = stylelint_args(config);
         let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let run = run_js_command("stylelint", &args_ref, run_dir).await?;
+        let run = run_js_command_with_timeout(
+            "stylelint",
+            &args_ref,
+            run_dir,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
+        )
+        .await?;
         let output = &run.output;
         let finished_at = Local::now().to_rfc3339();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{}\n{}", stdout, stderr);
-        let filtered_output = sanitize_stylelint_output(&combined, config);
+        let filtered_output = sanitize_stylelint_output(&combined, run_dir, config);
 
-        let status = if output.status.success() || filtered_output.trim().is_empty() {
-            CheckStatus::Passed
-        } else if filtered_output.contains("No configuration provided")
-            || filtered_output.contains("No files matching")
-        {
-            CheckStatus::Skipped
-        } else if filtered_output.contains("warning") && !filtered_output.contains("error") {
-            CheckStatus::Warnings
-        } else {
-            CheckStatus::Failed
-        };
+        let status =
+            if output.status.success() || only_generated_findings(&combined, &filtered_output) {
+                CheckStatus::Passed
+            } else if filtered_output.contains("No configuration provided")
+                || filtered_output.contains("No files matching")
+            {
+                CheckStatus::Skipped
+            } else if filtered_output.contains("warning") && !filtered_output.contains("error") {
+                CheckStatus::Warnings
+            } else {
+                CheckStatus::Failed
+            };
 
         Ok(CheckResult {
             name: self.name().to_string(),
@@ -1131,8 +1195,71 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_eslint_status_empty_filtered_output_passes() {
-        assert_eq!(classify_eslint_status(false, ""), CheckStatus::Passed);
+    fn only_generated_findings_needs_findings_that_were_dropped() {
+        assert!(only_generated_findings(
+            "/r/dist/a.js\n  1:1  error  x  y",
+            ""
+        ));
+        assert!(!only_generated_findings("\n", ""));
+        assert_eq!(classify_eslint_status(false, ""), CheckStatus::Failed);
+    }
+
+    #[test]
+    fn lint_findings_survive_a_scan_root_inside_a_generated_looking_directory() {
+        let config = create_test_config(false);
+        for root in ["/tmp/run/snapshot", "/work/dist/target/release/snapshot"] {
+            let output = format!(
+                "{root}/src/app.ts\n  4:2  warning  Unexpected console statement  no-console\n\n\
+                 {root}/dist/bundle.js\n  1:1  error  Parsing error  x\n\n\
+                 ✖ 2 problems (1 error, 1 warning)\n"
+            );
+            let filtered = sanitize_eslint_output(&output, Path::new(root), &config);
+            assert!(filtered.contains("src/app.ts"), "{filtered}");
+            assert!(!filtered.contains("bundle.js"), "{filtered}");
+            assert_eq!(
+                classify_eslint_status(false, &filtered),
+                CheckStatus::Warnings
+            );
+        }
+    }
+
+    #[test]
+    fn a_lint_path_outside_the_scan_root_is_never_called_generated() {
+        let config = create_test_config(false);
+        assert!(!is_generated_lint_path(
+            "/tmp/other/src/app.ts",
+            Path::new("/tmp/run"),
+            &config
+        ));
+        // A sibling that merely shares the root's name as a prefix.
+        assert!(!is_generated_lint_path(
+            "/tmp/run2/dist/app.js",
+            Path::new("/tmp/run"),
+            &config
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolved_symlink_to_the_scan_root_is_still_the_scan_root() {
+        let config = create_test_config(false);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let real = real.canonicalize().expect("canonical");
+        let printed = |file: &str| real.join(file).display().to_string();
+        assert!(is_generated_lint_path(
+            &printed("dist/a.js"),
+            &link,
+            &config
+        ));
+        assert!(!is_generated_lint_path(
+            &printed("src/a.ts"),
+            &link,
+            &config
+        ));
     }
 
     #[test]
@@ -1231,7 +1358,7 @@ mod tests {
 ✖ 2 problems (2 errors, 0 warnings)
 ";
         let config = create_test_config(false);
-        let filtered = sanitize_eslint_output(output, &config);
+        let filtered = sanitize_eslint_output(output, Path::new("/Users/test/repo"), &config);
 
         assert!(filtered.contains("/Users/test/repo/src/main.ts"));
         assert!(!filtered.contains("tauri-codegen-assets/foo.js"));
@@ -1250,7 +1377,7 @@ src/styles/app.css
 ✖ 2 problems (2 errors, 0 warnings)
 ";
         let config = create_test_config(false);
-        let filtered = sanitize_stylelint_output(output, &config);
+        let filtered = sanitize_stylelint_output(output, Path::new("/Users/test/repo"), &config);
 
         assert!(!filtered.contains("coverage/base.css"));
         assert!(filtered.contains("src/styles/app.css"));

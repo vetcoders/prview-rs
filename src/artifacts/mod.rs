@@ -35,6 +35,7 @@ mod audit;
 mod brand;
 mod context;
 mod history;
+pub mod interrupted;
 mod lint;
 mod ownership;
 mod pr_review;
@@ -450,7 +451,7 @@ pub(super) fn build_heuristics_check(
                 provenance: heuristics_provenance(heuristics, config),
             }
         }
-        _ => CheckResult {
+        other => CheckResult {
             name: "heuristics_loctree".to_string(),
             status: crate::checks::CheckStatus::Skipped,
             duration: std::time::Duration::ZERO,
@@ -458,6 +459,12 @@ pub(super) fn build_heuristics_check(
                 "fast remote-only preset".to_string()
             } else if !config.run_heuristics {
                 "heuristics disabled".to_string()
+            } else if let Some(cause) =
+                other.and_then(|heuristics| heuristics.loctree_error.as_deref())
+            {
+                // The cause, already one bounded line, so the check row, its
+                // log and the gate caveat all say why.
+                format!("heuristics unavailable: {cause}")
             } else {
                 "heuristics unavailable".to_string()
             },
@@ -542,6 +549,7 @@ const CANCELLED_GENERATION_SUCCESS_SURFACES: [&str; 12] = [
 fn ensure_generation_active(
     governor: &crate::governor::ResourceGovernor,
     out_dir: &Path,
+    managed_root: bool,
     seam: ArtifactGenerationSeam,
 ) -> Result<()> {
     #[cfg(test)]
@@ -551,12 +559,16 @@ fn ensure_generation_active(
         return Ok(());
     }
 
-    mark_generation_cancelled(out_dir, seam, governor.cancel_reason())?;
+    mark_generation_cancelled(out_dir, managed_root, seam, governor.cancel_reason())?;
     Err(governor.cancellation_error())
 }
 
+/// `managed_root`: the directory is prview's own under its runs root (see
+/// [`ClaimedOutputDir`]); only then does the marker record `artifacts_root`,
+/// the identity retention requires before it moves an incomplete pack.
 fn mark_generation_cancelled(
     out_dir: &Path,
+    managed_root: bool,
     seam: ArtifactGenerationSeam,
     reason: Option<crate::governor::CancelReason>,
 ) -> Result<()> {
@@ -577,6 +589,9 @@ fn mark_generation_cancelled(
     if let Some(crate::governor::CancelReason::Deadline { budget }) = reason {
         marker["reason"] = serde_json::json!("deadline exceeded");
         marker["deadline_secs"] = serde_json::json!(budget.as_secs());
+    }
+    if managed_root {
+        marker["artifacts_root"] = serde_json::json!(out_dir.display().to_string());
     }
 
     let summary_dir = out_dir.join("00_summary");
@@ -606,6 +621,7 @@ fn publication_failure_after_rollback(
     rollback: Result<()>,
     governor: &crate::governor::ResourceGovernor,
     out_dir: &Path,
+    managed_root: bool,
 ) -> anyhow::Error {
     if cancellation_before_rollback || governor.is_cancelled() {
         let cancellation = if crate::governor::is_cancellation(&publication_error) {
@@ -618,6 +634,7 @@ fn publication_failure_after_rollback(
         let cancellation = preserve_primary_error_after_latest_rollback(cancellation, rollback);
         return match mark_generation_cancelled(
             out_dir,
+            managed_root,
             ArtifactGenerationSeam::IndexCommit,
             governor.cancel_reason(),
         ) {
@@ -721,6 +738,10 @@ fn finish_committed_publication(
     Ok(())
 }
 
+/// The caller-drift marker records no `artifacts_root`: the pack is kept as
+/// diagnostics of a caller that changed under the run, written through the
+/// abort path where ownership of the output namespace is no longer proven, so
+/// retention never selects it and it stays until removed by hand.
 fn mark_generation_caller_drift(out_dir: &Path) -> Result<()> {
     let mut failures = Vec::new();
     for relative in CANCELLED_GENERATION_SUCCESS_SURFACES {
@@ -875,16 +896,20 @@ fn generate_guarded(
 
     let emit_human_stdout = !config.json && !config.quiet;
     let out_dir = config.allocate_artifacts_dir_for_commit(&resolved_target.commit_id)?;
-    if config.output_dir.is_some() {
+    // Whether prview owns this directory under its runs root (it allocated it,
+    // or MCP reserved it), so an incomplete pack may name itself for
+    // retention. An operator's explicit `--output-dir` never is.
+    let managed_root = if config.output_dir.is_some() {
         if let Some(parent) = out_dir.parent() {
             fs::create_dir_all(parent)?;
         }
-        claim_explicit_output_dir(&out_dir)?;
+        claim_explicit_output_dir(&out_dir)? == ClaimedOutputDir::McpReservation
     } else {
         // The default allocator already claimed a unique directory; this is
         // idempotent only for that internally owned path.
         fs::create_dir_all(&out_dir)?;
-    }
+        true
+    };
 
     *owned_out_dir = Some(out_dir.clone());
     let _pack_scope = ledger.output_scope(Some(out_dir.clone()));
@@ -910,6 +935,7 @@ fn generate_guarded(
     ensure_generation_active(
         governor,
         &out_dir,
+        managed_root,
         ArtifactGenerationSeam::ArtifactDirectorySetup,
     )?;
 
@@ -925,7 +951,12 @@ fn generate_guarded(
     let t = Instant::now();
     let patch_texts = generate_full_patch(&diff_dir, &repo, diffs)?;
     stage_timings.push(finish_timing(emit_human_stdout, "full.patch", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::DiffGeneration)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::DiffGeneration,
+    )?;
 
     // Rust API truth is either an explicit fast-preset unknown or the output of
     // one bounded private child covering all exact revision pairs. The parent
@@ -991,6 +1022,7 @@ fn generate_guarded(
     ensure_generation_active(
         governor,
         &out_dir,
+        managed_root,
         ArtifactGenerationSeam::StructuralSignalGeneration,
     )?;
 
@@ -1013,16 +1045,28 @@ fn generate_guarded(
     }
     generate_git_meta(&summary_dir, config, resolved_target, resolved_bases)?;
     stage_timings.push(finish_timing(emit_human_stdout, "00_summary", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::SummaryMetadata)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::SummaryMetadata,
+    )?;
 
     let t = Instant::now();
     generate_per_commit_diffs(&repo, &per_commit_dir, diffs, emit_human_stdout)?;
     stage_timings.push(finish_timing(emit_human_stdout, "per-commit-diffs", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::PerCommitDiffs)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::PerCommitDiffs,
+    )?;
 
     // 20_quality/ — per-gate result.json + .log, then aggregate logs
     let t = Instant::now();
-    generate_gate_results(&quality_dir, &all_checks)?;
+    generate_gate_results_with_partial(&quality_dir, &all_checks, &|name| {
+        ledger.partial_output(name)
+    })?;
     generate_heuristics_gate_result(&quality_dir, heuristics)?;
     generate_checks_log(&quality_dir, &all_checks)?;
     signal::generate_checks_errors_log(&quality_dir, &all_checks)?;
@@ -1033,6 +1077,43 @@ fn generate_guarded(
         &patch_texts,
     ));
     signal::deduplicate_env_requirements(&mut breaking_findings);
+    // A variable is a new requirement only if no base of the review already
+    // required it: read each changed file whole at every base, and keep a
+    // variable unless all of them did.
+    if breaking_findings
+        .iter()
+        .any(|finding| matches!(finding.kind, signal::BreakingKind::NewEnvRequirement { .. }))
+    {
+        let mut required_at_every_base: Option<signal::BaseEnvRequirements> = None;
+        for diff in diffs {
+            let base_files: Vec<(String, String)> = diff
+                .files
+                .iter()
+                .filter(|file| file.status != crate::git::FileStatus::Added)
+                .filter_map(|file| {
+                    repo.file_at_commit(&diff.base_commit_id, &file.path)
+                        .ok()
+                        .map(|content| (file.path.clone(), content))
+                })
+                .collect();
+            let required = signal::env_requirements_required_at_base(
+                base_files
+                    .iter()
+                    .map(|(path, content)| (path.as_str(), content.as_str())),
+            );
+            required_at_every_base = Some(match required_at_every_base {
+                None => required,
+                Some(previous) => previous.intersect(&required),
+            });
+        }
+        if let Some(required) = required_at_every_base {
+            signal::drop_env_requirements_required_at_base(
+                &mut breaking_findings,
+                &patch_texts,
+                &required,
+            );
+        }
+    }
     signal::write_breaking_changes_with_api(
         &quality_dir,
         rust_breaking_view.as_ref(),
@@ -1050,13 +1131,23 @@ fn generate_guarded(
     let coverage_delta = signal::CoverageDelta::from_signal(&coverage_signal);
     signal::generate_coverage_delta(&quality_dir, &coverage_signal)?;
     stage_timings.push(finish_timing(emit_human_stdout, "20_quality", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::QualityArtifacts)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::QualityArtifacts,
+    )?;
 
     // 10_diff/ — per-file diffs for hotspots
     let t = Instant::now();
     signal::generate_per_file_diffs(&diff_dir, &repo, diffs)?;
     stage_timings.push(finish_timing(emit_human_stdout, "per-file-diffs", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::PerFileDiffs)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::PerFileDiffs,
+    )?;
 
     // Log signal generator status for human output
     if emit_human_stdout {
@@ -1124,6 +1215,7 @@ fn generate_guarded(
     ensure_generation_active(
         governor,
         &out_dir,
+        managed_root,
         ArtifactGenerationSeam::StaticContextArtifacts,
     )?;
 
@@ -1141,7 +1233,12 @@ fn generate_guarded(
     )?;
     reconcile_context_artifacts(&mut context_artifacts, &context_command_timings, &out_dir);
     stage_timings.push(finish_timing(emit_human_stdout, "context-tools", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::ContextTools)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::ContextTools,
+    )?;
 
     // 00_summary/ — merge gate + failures summary
     let t = Instant::now();
@@ -1206,7 +1303,12 @@ fn generate_guarded(
         "MERGE_GATE + FAILURES_SUMMARY",
         t,
     ));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::MergeGate)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::MergeGate,
+    )?;
 
     let review_range = ReviewRange::assess(
         config,
@@ -1237,7 +1339,12 @@ fn generate_guarded(
         ),
     )?;
     stage_timings.push(finish_timing(emit_human_stdout, "PR_REVIEW", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::PrReview)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::PrReview,
+    )?;
 
     // Build regression context and compute regression report
     let regression_report = {
@@ -1423,7 +1530,12 @@ fn generate_guarded(
     )?;
     generate_consistency_check(&summary_dir, &out_dir, diffs, &provenance_consistency)?;
     stage_timings.push(finish_timing(emit_human_stdout, "report.json", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::ReportJson)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::ReportJson,
+    )?;
 
     // One browser entry: dashboard by default, static review only when the
     // dashboard is explicitly disabled. Both consume the same review evidence.
@@ -1436,6 +1548,7 @@ fn generate_guarded(
     ensure_generation_active(
         governor,
         &out_dir,
+        managed_root,
         ArtifactGenerationSeam::ReviewHandoffSurfaces,
     )?;
 
@@ -1456,7 +1569,12 @@ fn generate_guarded(
         contradictions: &provenance_consistency,
     })?;
     stage_timings.push(finish_timing(emit_human_stdout, "PROVENANCE.json", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::Provenance)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::Provenance,
+    )?;
 
     // 00_summary/RUN.json — completed evidence stages; dashboard/publication follow
     let t = Instant::now();
@@ -1481,7 +1599,12 @@ fn generate_guarded(
         coverage_history: Some(&prev_coverage),
     })?;
     stage_timings.push(finish_timing(emit_human_stdout, "RUN.json", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::RunJson)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::RunJson,
+    )?;
 
     // Render only after the evidence it embeds is finalized, including the
     // provenance and execution record. Manifest/sanity remain downloadable
@@ -1497,19 +1620,34 @@ fn generate_guarded(
             Some(&regression_report),
         )?;
     }
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::Dashboard)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::Dashboard,
+    )?;
 
     // 00_summary/MANIFEST.json — runs LAST (hashes all files)
     let t = Instant::now();
     generate_manifest(&out_dir)?;
     stage_timings.push(finish_timing(emit_human_stdout, "MANIFEST.json", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::ManifestJson)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::ManifestJson,
+    )?;
 
     // Sanity checks — verify pack integrity after manifest
     let t = Instant::now();
     let sanity = run_sanity_checks(&out_dir)?;
     stage_timings.push(finish_timing(emit_human_stdout, "SANITY checks", t));
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::SanityChecks)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::SanityChecks,
+    )?;
     if emit_human_stdout {
         use colored::Colorize;
         if sanity.valid {
@@ -1556,6 +1694,7 @@ fn generate_guarded(
             ensure_generation_active(
                 governor,
                 &out_dir,
+                managed_root,
                 ArtifactGenerationSeam::SharedSnapshotCleanup,
             )?;
             unreachable!("a cancelled governor fails the snapshot cleanup seam");
@@ -1565,9 +1704,15 @@ fn generate_guarded(
     ensure_generation_active(
         governor,
         &out_dir,
+        managed_root,
         ArtifactGenerationSeam::SharedSnapshotCleanup,
     )?;
-    ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::PackPublication)?;
+    ensure_generation_active(
+        governor,
+        &out_dir,
+        managed_root,
+        ArtifactGenerationSeam::PackPublication,
+    )?;
     ledger.verify_caller_sync("before-pack-publication", None)?;
 
     // Latest + run-index are one publication transaction. Check cancellation
@@ -1579,6 +1724,7 @@ fn generate_guarded(
     ensure_generation_active(
         governor,
         &out_dir,
+        managed_root,
         ArtifactGenerationSeam::RunIndexPublication,
     )?;
 
@@ -1640,6 +1786,7 @@ fn generate_guarded(
                 ensure_generation_active(
                     governor,
                     &out_dir,
+                    managed_root,
                     ArtifactGenerationSeam::RunIndexPublication,
                 )?;
                 unreachable!("a cancelled governor fails the publication seam");
@@ -1652,6 +1799,7 @@ fn generate_guarded(
         if let Err(error) = ensure_generation_active(
             governor,
             &out_dir,
+            managed_root,
             ArtifactGenerationSeam::LatestAdvertisement,
         ) {
             return Err(preserve_primary_error_after_latest_rollback(
@@ -1660,9 +1808,12 @@ fn generate_guarded(
             ));
         }
 
-        if let Err(error) =
-            ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::IndexCommit)
-        {
+        if let Err(error) = ensure_generation_active(
+            governor,
+            &out_dir,
+            managed_root,
+            ArtifactGenerationSeam::IndexCommit,
+        ) {
             return Err(preserve_primary_error_after_latest_rollback(
                 error,
                 rollback_latest_publication(&latest_transaction),
@@ -1702,6 +1853,7 @@ fn generate_guarded(
                 rollback,
                 governor,
                 &out_dir,
+                managed_root,
             ));
         } else {
             finish_committed_publication(&publication, &latest_transaction, ledger, &out_dir)?;
@@ -1844,17 +1996,57 @@ fn validate_mcp_reservation(out_dir: &Path, nonce: &str) -> Result<Vec<PathBuf>>
 /// directory contains only the launcher's known control files. Removing the
 /// create-new sentinel is the single-use claim: a second consumer cannot adopt
 /// the same directory even if it inherited the nonce.
-fn claim_explicit_output_dir(out_dir: &Path) -> Result<()> {
+/// How an explicit `--output-dir` was claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimedOutputDir {
+    /// A new directory the operator named: never prview's to manage.
+    Created,
+    /// The directory MCP allocated under the runs root and reserved for this
+    /// process; prview owns it like one it allocated itself.
+    McpReservation,
+}
+
+fn claim_explicit_output_dir(out_dir: &Path) -> Result<ClaimedOutputDir> {
     let reservation = std::env::var(MCP_OUTPUT_RESERVATION_ENV).ok();
     claim_explicit_output_dir_with_reservation(out_dir, reservation.as_deref())
+}
+
+/// Refuse an explicit `--output-dir` that [`claim_explicit_output_dir`] would
+/// refuse, without creating or consuming anything.
+///
+/// Run before any check starts. The claim itself happens only when the run
+/// writes its pack — after the checks, which on a large repository is an hour
+/// later — so a directory that can never be claimed (most often the one an
+/// earlier run already filled, including with incomplete evidence) must fail
+/// the run at once, not after all that work. The claim keeps its own check:
+/// this is an early answer, not a reservation.
+pub(crate) fn validate_explicit_output_dir(out_dir: &Path) -> Result<()> {
+    let reservation = std::env::var(MCP_OUTPUT_RESERVATION_ENV).ok();
+    validate_explicit_output_dir_with_reservation(out_dir, reservation.as_deref())
+}
+
+fn validate_explicit_output_dir_with_reservation(
+    out_dir: &Path,
+    expected_nonce: Option<&str>,
+) -> Result<()> {
+    match fs::symlink_metadata(out_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "failed to inspect immutable --output-dir {}",
+                out_dir.display()
+            )
+        }),
+        Ok(_) => reserved_output_dir(out_dir, expected_nonce).map(|_| ()),
+    }
 }
 
 fn claim_explicit_output_dir_with_reservation(
     out_dir: &Path,
     expected_nonce: Option<&str>,
-) -> Result<()> {
+) -> Result<ClaimedOutputDir> {
     match fs::create_dir(out_dir) {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(ClaimedOutputDir::Created),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => {
             return Err(error).with_context(|| {
@@ -1866,6 +2058,20 @@ fn claim_explicit_output_dir_with_reservation(
         }
     }
 
+    let reservation = reserved_output_dir(out_dir, expected_nonce)?;
+    fs::remove_file(&reservation).with_context(|| {
+        format!(
+            "failed to consume MCP output reservation for {}",
+            out_dir.display()
+        )
+    })?;
+    Ok(ClaimedOutputDir::McpReservation)
+}
+
+/// The one way an existing `--output-dir` is acceptable: an MCP reservation
+/// for this process, holding nothing but its control files. Returns the
+/// reservation file the claim consumes.
+fn reserved_output_dir(out_dir: &Path, expected_nonce: Option<&str>) -> Result<PathBuf> {
     let fail = || {
         anyhow::anyhow!(
             "--output-dir must name a new directory for one immutable pack: {}",
@@ -1898,14 +2104,7 @@ fn claim_explicit_output_dir_with_reservation(
             return Err(fail());
         }
     }
-
-    fs::remove_file(&reservation).with_context(|| {
-        format!(
-            "failed to consume MCP output reservation for {}",
-            out_dir.display()
-        )
-    })?;
-    Ok(())
+    Ok(reservation)
 }
 
 fn generate_consistency_check(
@@ -2142,7 +2341,20 @@ fn generate_checks_log(dir: &Path, checks: &[CheckResult]) -> Result<()> {
 }
 
 /// Per-gate result.json + .log files (Artifact Pack v1)
+#[cfg(test)]
 fn generate_gate_results(dir: &Path, checks: &[CheckResult]) -> Result<()> {
+    generate_gate_results_with_partial(dir, checks, &|_| None)
+}
+
+/// [`generate_gate_results`], appending to a timed-out check's log what its
+/// command printed before the stop (`partial`, already rendered and labelled).
+/// The output, status and reason are untouched: the partial text only follows
+/// the timeout statement in the log, where nothing parses it.
+fn generate_gate_results_with_partial(
+    dir: &Path,
+    checks: &[CheckResult],
+    partial: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
     use serde_json::json;
 
     for check in checks {
@@ -2185,14 +2397,28 @@ fn generate_gate_results(dir: &Path, checks: &[CheckResult]) -> Result<()> {
                 result["cache_key"] = json!(key);
             }
         }
+        // Additive: present only on a check whose command was stopped at its
+        // time limit. `exit_code` stays null — there was no exit — and this
+        // field says why.
+        if let Some(secs) = crate::checks::timed_out_limit_secs(check) {
+            result["timed_out_after_secs"] = json!(secs);
+        }
 
         if gate_id == "cargo_test"
             && matches!(check.status, CheckStatus::Failed | CheckStatus::Error)
         {
-            let failed_tests = parsers::cargo_test::extract_failed_test_names(&check.output);
-            if !failed_tests.is_empty() {
-                result["failed_tests"] = json!(failed_tests);
-                result["failed_test_count"] = json!(failed_tests.len());
+            // Counted per test binary: the same name failing in two binaries
+            // is two failures, and a binary's own `N failed` summary counts a
+            // failure whose name the log does not carry.
+            let failures = parsers::cargo_test::parse_cargo_test_failures(&check.output);
+            if failures.count > 0 {
+                let names: Vec<&str> = failures
+                    .tests
+                    .iter()
+                    .map(|test| test.name.as_str())
+                    .collect();
+                result["failed_tests"] = json!(names);
+                result["failed_test_count"] = json!(failures.count);
             }
         }
 
@@ -2201,7 +2427,15 @@ fn generate_gate_results(dir: &Path, checks: &[CheckResult]) -> Result<()> {
             serde_json::to_string_pretty(&result)?,
         )?;
 
-        fs::write(dir.join(format!("{}.log", gate_id)), &check.output)?;
+        let mut log = check.output.clone();
+        if (crate::checks::timed_out_limit_secs(check).is_some()
+            || crate::checks::output_not_drained(check))
+            && let Some(partial) = partial(&check.name)
+        {
+            log.push_str("\n\n");
+            log.push_str(&partial);
+        }
+        fs::write(dir.join(format!("{}.log", gate_id)), log)?;
     }
 
     Ok(())
@@ -3099,18 +3333,19 @@ fn generate_failures_summary_with_skips(
         } else {
             Vec::new()
         };
-        let failed_tests = if check.name.eq_ignore_ascii_case("cargo test") {
-            parsers::cargo_test::extract_failed_tests_with_locations(&check.output)
+        let cargo_test_failures = if check.name.eq_ignore_ascii_case("cargo test") {
+            parsers::cargo_test::parse_cargo_test_failures(&check.output)
         } else {
-            Vec::new()
+            parsers::cargo_test::CargoTestFailures::default()
         };
+        let failed_tests = &cargo_test_failures.tests;
 
         if !cargo_audit_findings.is_empty() {
             md.push_str("\n### Advisories\n\n");
             append_cargo_audit_findings(&mut md, &cargo_audit_findings, None, cargo_tree.as_ref());
         } else if !failed_tests.is_empty() {
             md.push_str("\n### Failed Tests\n\n");
-            for failed_test in &failed_tests {
+            for failed_test in failed_tests {
                 if let Some(file) = &failed_test.file {
                     let line = failed_test.line.unwrap_or_default();
                     match failed_test.column {
@@ -3125,6 +3360,13 @@ fn generate_failures_summary_with_skips(
                 } else {
                     md.push_str(&format!("- `{}`\n", failed_test.name));
                 }
+            }
+            let unnamed = cargo_test_failures.count.saturating_sub(failed_tests.len());
+            if unnamed > 0 {
+                md.push_str(&format!(
+                    "- … and {unnamed} more failed test{} not named in the log\n",
+                    if unnamed == 1 { "" } else { "s" }
+                ));
             }
             md.push('\n');
         } else if !check.name.to_ascii_lowercase().contains("pytest") {

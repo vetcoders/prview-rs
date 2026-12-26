@@ -65,7 +65,57 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// matches preferred over earlier cross-module ones in every language. Earlier `pwsh-test-v8`,
 /// `rust-hunk-v7`, `selftest-v6`, `rust-hunk-v6`, `xctest-v5`, and `xctest-v4` runs are no
 /// longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/ts-import-v9";
+///
+/// `script-path-v10`: extends `ts-import-v9` by pairing a changed Python or
+/// shell script with a changed Python or shell test that spells out its path in
+/// code (a `/`- or `os.path.join`-joined literal, an f-string tail, or a shell
+/// word after `$VAR/`) resolving from the test's directory, an ancestor, or the
+/// repository root; `Medium` with a directory component or a by-path module
+/// load, `Low` for a bare file name on an unresolved base. `ts-import-v9` runs
+/// are no longer comparable.
+///
+/// `rust-mod-v11`: extends `script-path-v10` by pairing a changed Rust source
+/// with a changed test file it declares as one of its own out-of-line modules
+/// (`mod name;` or `#[path = "file.rs"] mod name;` at the file's top level,
+/// resolved as rustc resolves them) at `High`, ahead of any filename or import
+/// guess. `script-path-v10` runs are no longer comparable.
+///
+/// `run-evidence-v12`: tightens `rust-mod-v11`. A declared Rust module pairs
+/// only when the declaration is `#[cfg(test)]` or the declared file holds a
+/// test; a script path is `Medium` only with evidence the test runs or loads
+/// it (a process or loader call in the statement, through a variable, or
+/// through a helper defined in the test; a shell command word or interpreter
+/// argument), otherwise `Low`. `rust-mod-v11` runs are no longer comparable.
+///
+/// `script-argv-v13`: narrows `run-evidence-v12`. A script path runs only in
+/// command position (first argv item, the script after an interpreter, the
+/// first argument of a runner call or a test helper); a variable carrying it
+/// counts only in its own function, or anywhere for a module or class
+/// constant. Runners imported from `subprocess`/`os`/`runpy`, annotated
+/// assignments and shell `run`/`env`/`timeout`/`uv run` prefixes are read.
+/// `run-evidence-v12` runs are no longer comparable.
+///
+/// `subprocess-call-v14`: extends `script-argv-v13`. A path passed directly as
+/// the first argument of `subprocess.run`/`call`/`check_call`/`check_output`/
+/// `Popen`/`getoutput`/`getstatusoutput` (`subprocess.run(HOOK)`,
+/// `subprocess.run(str(HOOK), shell=True)`) is in command position, so such a
+/// pair is `Medium`, not `Low`. `script-argv-v13` runs are no longer
+/// comparable.
+///
+/// `js-hop-v15`: `subprocess-call-v14` combined with the final JS/TS pairing
+/// that shipped under `ts-import-v9` on the main line (every route hop judged
+/// by one shared check, mocks compared by resolved file, registry ranges
+/// linked inside a shared npm/Yarn workspace, partly unreadable workspace
+/// globs as unknown membership, `importActual` specifiers classified as
+/// external before alias fallback). It also reads the command text before a
+/// script path inside one runner argument: `"bash " + str(HOOK)` or
+/// `f"bash {ROOT}/x.sh"` (nothing, or only a known interpreter with flags)
+/// still runs the script, `"shellcheck " + str(HOOK)` or
+/// `f"shellcheck {ROOT}/x.sh"` hands it to another program as data (`Low`),
+/// and a keyword argument other than `args=` (`cwd=`, …) is never the
+/// command. Neither side's value describes the combination, so
+/// `subprocess-call-v14` and `ts-import-v9` runs are no longer comparable.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/js-hop-v15";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -960,12 +1010,18 @@ mod tests_unit {
     }
 
     #[test]
-    fn ts_import_v9_rejects_v8_and_older_history() {
+    fn js_hop_v15_rejects_v14_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/ts-import-v9"
+            "source_test_change_match/js-hop-v15"
         );
         for prior in [
+            "source_test_change_match/subprocess-call-v14",
+            "source_test_change_match/script-argv-v13",
+            "source_test_change_match/run-evidence-v12",
+            "source_test_change_match/rust-mod-v11",
+            "source_test_change_match/script-path-v10",
+            "source_test_change_match/ts-import-v9",
             "source_test_change_match/pwsh-test-v8",
             "source_test_change_match/rust-hunk-v7",
             "source_test_change_match/rust-hunk-v6",

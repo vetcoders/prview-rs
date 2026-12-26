@@ -41,6 +41,51 @@ pub struct HeuristicsResult {
     pub finished_at: Option<String>,
     /// Regression delta (base vs target heuristics). None if no base available.
     pub regression: Option<HeuristicsRegression>,
+    /// Why Loctree produced no signal this run, as one bounded line carrying
+    /// the whole cause chain (see [`heuristics_failure_line`]). Absent when it
+    /// ran, and in results deserialized from older packs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loctree_error: Option<String>,
+}
+
+/// Longest failure line kept: enough for a cause chain and a stderr tail.
+const FAILURE_LINE_MAX_CHARS: usize = 600;
+
+/// One line for a heuristics failure that can go into a terminal, a log and a
+/// gate caveat.
+///
+/// The whole anyhow chain is kept (`{:#}`): the outermost context alone —
+/// "snapshot load/create failed" — hid whether the worker timed out, failed
+/// with an error on stderr, or wrote a snapshot that could not be read. Line
+/// breaks are joined, the analysis root and the temporary directory are
+/// replaced by placeholders, and an overlong line keeps its head and its tail
+/// (where a worker's last stderr line is).
+pub(crate) fn heuristics_failure_line(error: &anyhow::Error, root: &Path) -> String {
+    let mut text = format!("{error:#}");
+    let root = root.display().to_string();
+    if !root.is_empty() {
+        text = text.replace(&root, "<analysis root>");
+    }
+    let temp = std::env::temp_dir().display().to_string();
+    let temp = temp.trim_end_matches('/');
+    if !temp.is_empty() {
+        text = text.replace(temp, "$TMPDIR");
+    }
+    let line = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= FAILURE_LINE_MAX_CHARS {
+        return line;
+    }
+    let head: String = chars[..200].iter().collect();
+    let tail: String = chars[chars.len() - (FAILURE_LINE_MAX_CHARS - 203)..]
+        .iter()
+        .collect();
+    format!("{head} … {tail}")
 }
 
 /// Delta between base and target heuristics runs
@@ -156,9 +201,11 @@ pub async fn run_all(config: &Config, analysis_root: Option<&Path>) -> Result<He
             // say so instead of leaving `result.loctree = None` behind a green
             // line. Downstream (compute_delta_checked, findings) treats the
             // absent signal as "skipped", never as a healthy zero.
+            let line = heuristics_failure_line(&e, root);
             if emit_human_stdout {
-                println!("  {} Loctree: not available ({})", "○".dimmed(), e);
+                println!("  {} Loctree: not available ({line})", "○".dimmed());
             }
+            result.loctree_error = Some(line);
         }
     }
 
@@ -241,6 +288,32 @@ pub fn compute_delta_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heuristics_failure_keeps_its_cause_chain_on_one_bounded_line() {
+        let root = Path::new("/work/snapshots/target-1");
+        let error = anyhow::anyhow!(
+            "loctree worker failed: thread 'main' panicked at /work/snapshots/target-1/src/a.rs:1:1:\nindex out of bounds\n"
+        )
+        .context("loctree analysis unavailable (snapshot load/create failed)");
+        let line = heuristics_failure_line(&error, root);
+        assert_eq!(
+            line,
+            "loctree analysis unavailable (snapshot load/create failed): loctree worker failed: thread 'main' panicked at <analysis root>/src/a.rs:1:1:; index out of bounds"
+        );
+
+        let timeout = anyhow::anyhow!("loctree worker timed out after 120s")
+            .context("loctree analysis unavailable (snapshot load/create failed)");
+        assert!(heuristics_failure_line(&timeout, root).ends_with("timed out after 120s"));
+
+        // A long stderr keeps its head and its tail, bounded.
+        let long = anyhow::anyhow!("worker said: {}END", "x".repeat(5_000));
+        let bounded = heuristics_failure_line(&long, root);
+        assert!(bounded.chars().count() <= FAILURE_LINE_MAX_CHARS);
+        assert!(bounded.starts_with("worker said: "));
+        assert!(bounded.ends_with("END"));
+        assert!(!bounded.contains('\n'));
+    }
 
     #[test]
     fn test_heuristics_result_default() {

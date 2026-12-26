@@ -211,7 +211,13 @@ class DeadlineEvaluationTests(unittest.TestCase):
             "process": {"exit_code": exit_code, "timed_out": False},
         }
 
-    def evaluate(self, receipt: dict, log_text: str, pack_files: list[str]) -> list[str]:
+    def evaluate(
+        self,
+        receipt: dict,
+        log_text: str,
+        pack_files: list[str],
+        documents: dict | None = None,
+    ) -> list[str]:
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             pack = root / "pack"
@@ -219,6 +225,10 @@ class DeadlineEvaluationTests(unittest.TestCase):
                 path = pack / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("{}", encoding="utf-8")
+            for name, document in (documents or {}).items():
+                path = pack / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(document), encoding="utf-8")
             log = root / "prview.log"
             log.write_text(log_text, encoding="utf-8")
             MODULE.evaluate_deadline(
@@ -226,11 +236,63 @@ class DeadlineEvaluationTests(unittest.TestCase):
             )
         return receipt["violations"]
 
+    CHECKS_STOP_LOG = (
+        "prview: deadline of 2s exceeded during checks\n"
+        "prview: incomplete evidence kept in /tmp/pack (no verdict)\n"
+    )
+
+    @staticmethod
+    def evidence(interrupted_gate: str = "vitest") -> dict:
+        return {
+            "00_summary/INCOMPLETE.json": {
+                "schema_version": "1.0",
+                "status": "incomplete",
+                "reason": "deadline exceeded",
+                "deadline_secs": 2,
+                "stage": "checks",
+                "checks_finished": [
+                    {
+                        "gate": "eslint",
+                        "name": "ESLint",
+                        "status": "failed",
+                        "result": "20_quality/eslint.result.json",
+                    }
+                ],
+                "checks_interrupted": [
+                    {"gate": interrupted_gate, "name": "Vitest"}
+                ],
+                "checks_not_started": [],
+            },
+            "20_quality/eslint.result.json": {"gate": "eslint", "status": "failed"},
+        }
+
     def test_accepts_a_run_its_deadline_stopped(self) -> None:
         violations = self.evaluate(
-            self.receipt(3), "prview: deadline of 2s exceeded during checks\n", []
+            self.receipt(3), self.CHECKS_STOP_LOG, [], self.evidence()
         )
         self.assertEqual(violations, [])
+
+    def test_accepts_a_stop_before_the_checks_without_evidence(self) -> None:
+        violations = self.evaluate(
+            self.receipt(3), "prview: deadline of 2s exceeded during preparation\n", []
+        )
+        self.assertEqual(violations, [])
+
+    def test_rejects_a_checks_stage_stop_that_kept_nothing(self) -> None:
+        violations = self.evaluate(self.receipt(3), self.CHECKS_STOP_LOG, [])
+        self.assertTrue(
+            any("left no INCOMPLETE.json" in violation for violation in violations)
+        )
+
+    def test_rejects_an_interrupted_check_with_a_result(self) -> None:
+        documents = self.evidence()
+        documents["20_quality/vitest.result.json"] = {"status": "failed"}
+        violations = self.evaluate(
+            self.receipt(3), self.CHECKS_STOP_LOG, [], documents
+        )
+        self.assertTrue(
+            any("interrupted check Vitest" in violation for violation in violations)
+        )
 
     def test_rejects_a_verdict_shaped_exit(self) -> None:
         violations = self.evaluate(

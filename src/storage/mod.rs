@@ -1267,6 +1267,13 @@ fn branch_lookup_keys(branch: &str) -> Vec<String> {
 
 /// Build RunEntry from an existing run directory by reading report.json.
 fn entry_from_disk(run_dir: &Path, id: &str, repo: &str, branch: &str) -> Option<RunEntry> {
+    // The index lists published runs. A directory marked incomplete — a run
+    // stopped by its deadline or by Ctrl-C before it reached a verdict — was
+    // never published, and a row for it would surface it as a completed run
+    // (the MCP `state` tool reports every index row as `completed`).
+    if run_dir.join("00_summary").join("INCOMPLETE.json").exists() {
+        return None;
+    }
     let report_path = run_dir.join("report.json");
     let size = dir_size(run_dir);
     let has_dashboard = run_dir.join("dashboard.html").exists();
@@ -1362,24 +1369,12 @@ fn entry_from_disk(run_dir: &Path, id: &str, repo: &str, branch: &str) -> Option
         });
     }
 
-    // Fallback: no report.json, use minimal data from filesystem
-    let created_at = id_to_iso(id).unwrap_or_default();
-    Some(RunEntry {
-        id: id.to_string(),
-        repo: repo.to_string(),
-        branch: branch.to_string(),
-        commit: String::new(),
-        path: run_dir.to_path_buf(),
-        created_at,
-        quality_pass: false,
-        merge_status: "N/A".to_string(),
-        policy_mode: "shadow".to_string(),
-        checks_passed: 0,
-        checks_failed: 0,
-        files_changed: 0,
-        size_bytes: size,
-        has_dashboard,
-    })
+    // No readable report.json: not a published run. A directory that died
+    // before it wrote one — a crash, an evidence writer stopped by Ctrl-C or
+    // its time limit before its marker, an empty allocation — must not come
+    // back from a rebuild as a run, because every index row reads as a
+    // completed one (the MCP `state` tool says so outright).
+    None
 }
 
 /// Calculate total directory size in bytes.
@@ -1760,7 +1755,17 @@ fn register_and_prune_with_policy_locked(
     let previous = index.clone();
     let current_entry = entry.clone();
     index.append(entry);
-    let pruned = index.prune(policy, out_dir);
+    let mut pruned = index.prune(policy, out_dir);
+    // Incomplete runs (a deadline's checks evidence, an interrupted pack) are
+    // never indexed, so the index rules above cannot see them. They get the
+    // same count and size rules among themselves and go through the same
+    // reversible staging below; nothing about them ever enters the index.
+    pruned.extend(
+        RunIndex {
+            entries: incomplete_runs_in_managed_root(&index, out_dir),
+        }
+        .prune(policy, out_dir),
+    );
     let pruned_count = pruned.len();
 
     // A deletion cannot be rolled back. Move each predecessor atomically into
@@ -2506,6 +2511,11 @@ fn read_prune_payload_original(payload: &Path) -> Result<PathBuf> {
         );
     }
     let run_path = summary_path.join("RUN.json");
+    if fs::symlink_metadata(&run_path).is_err()
+        && let Some(root) = incomplete_marker_root(&summary_path)?
+    {
+        return Ok(root);
+    }
     let run_metadata = fs::symlink_metadata(&run_path).with_context(|| {
         format!(
             "Prune transaction payload has no identity {}",
@@ -2525,6 +2535,99 @@ fn read_prune_payload_original(payload: &Path) -> Result<PathBuf> {
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow!("Prune payload identity has no artifacts_root"))?;
     Ok(PathBuf::from(recorded_root))
+}
+
+/// The identity an incomplete run records for itself: `artifacts_root` in its
+/// own `00_summary/INCOMPLETE.json`, which only prview writes. `None` when the
+/// directory carries no such marker; an error when it carries a marker that is
+/// not an owned regular file or names no root.
+fn incomplete_marker_root(summary_path: &Path) -> Result<Option<PathBuf>> {
+    let marker_path = summary_path.join("INCOMPLETE.json");
+    let Ok(metadata) = fs::symlink_metadata(&marker_path) else {
+        return Ok(None);
+    };
+    if !is_owned_regular_file(&metadata) {
+        bail!(
+            "Incomplete-run marker is not an owned regular file: {}",
+            marker_path.display()
+        );
+    }
+    let marker: serde_json::Value = serde_json::from_slice(&fs::read(&marker_path)?)
+        .with_context(|| format!("Invalid incomplete-run marker {}", marker_path.display()))?;
+    if marker.get("status").and_then(serde_json::Value::as_str) != Some("incomplete") {
+        bail!(
+            "Incomplete-run marker does not say incomplete: {}",
+            marker_path.display()
+        );
+    }
+    let root = marker
+        .get("artifacts_root")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("Incomplete-run marker has no artifacts_root"))?;
+    Ok(Some(PathBuf::from(root)))
+}
+
+/// Incomplete runs inside the managed runs root that retention may manage.
+///
+/// Only directories `runs/<repo>/<branch>/<id>` that are real directories,
+/// are not in the index, are not `skip`, and carry prview's own
+/// `INCOMPLETE.json` naming exactly that directory as its `artifacts_root`.
+/// An explicit `--output-dir` outside the runs root is never seen; a marker
+/// copied into another directory names the wrong root and is ignored.
+fn incomplete_runs_in_managed_root(index: &RunIndex, skip: &Path) -> Vec<RunEntry> {
+    let runs_dir = prview_home().join("runs");
+    let owned_dir = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| is_owned_regular_dir(&metadata))
+    };
+    let mut found = Vec::new();
+    for repo_dir in read_subdirs(&runs_dir).into_iter().filter(|p| owned_dir(p)) {
+        for branch_dir in read_subdirs(&repo_dir).into_iter().filter(|p| owned_dir(p)) {
+            for run_dir in read_subdirs(&branch_dir)
+                .into_iter()
+                .filter(|p| owned_dir(p))
+            {
+                let id = dir_name(&run_dir);
+                if id == "latest"
+                    || run_dir == skip
+                    || index.entries().iter().any(|entry| entry.path == run_dir)
+                {
+                    continue;
+                }
+                // A `00_summary` that is not prview's own directory (a link,
+                // a file) is skipped here: the staging below refuses such a
+                // payload, and one odd directory must not stop retention for
+                // every other run.
+                if !owned_dir(&run_dir.join("00_summary")) {
+                    continue;
+                }
+                let names_itself = matches!(
+                    incomplete_marker_root(&run_dir.join("00_summary")),
+                    Ok(Some(root)) if root.as_os_str() == std::ffi::OsStr::new(&run_dir.display().to_string())
+                );
+                if !names_itself {
+                    continue;
+                }
+                found.push(RunEntry {
+                    created_at: id_to_iso(&id).unwrap_or_default(),
+                    id,
+                    repo: dir_name(&repo_dir),
+                    branch: dir_name(&branch_dir),
+                    commit: String::new(),
+                    size_bytes: dir_size(&run_dir),
+                    path: run_dir,
+                    quality_pass: false,
+                    merge_status: "INCOMPLETE".to_string(),
+                    policy_mode: String::new(),
+                    checks_passed: 0,
+                    checks_failed: 0,
+                    files_changed: 0,
+                    has_dashboard: false,
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    found
 }
 
 fn remove_dir_all_cancellable(path: &Path, abort: &impl Fn() -> bool) -> Result<()> {
@@ -2950,6 +3053,46 @@ mod tests {
         assert_eq!(entry.checks_failed, 1);
     }
 
+    /// Incomplete evidence — the checks a deadline-stopped run had finished —
+    /// has no report.json, which used to land it in the minimal fallback row:
+    /// a rebuilt index then advertised it as a run, and MCP `state` reports
+    /// every row as `completed`.
+    #[test]
+    fn a_rebuilt_index_never_registers_an_incomplete_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("20260305-022829-abc1234");
+        fs::create_dir_all(run_dir.join("00_summary")).unwrap();
+        fs::create_dir_all(run_dir.join("20_quality")).unwrap();
+        fs::write(
+            run_dir.join("00_summary/INCOMPLETE.json"),
+            r#"{"schema_version":"1.0","status":"incomplete","reason":"deadline exceeded","stage":"checks"}"#,
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("20_quality/cargo_check.result.json"),
+            r#"{"gate":"cargo_check","status":"passed"}"#,
+        )
+        .unwrap();
+
+        assert!(entry_from_disk(&run_dir, "20260305-022829-abc1234", "repo", "main").is_none());
+    }
+
+    /// A directory with no completion marker at all — an evidence writer that
+    /// died between allocating its directory and writing INCOMPLETE.json — used
+    /// to come back from a rebuild as a run with merge status N/A.
+    #[test]
+    fn a_rebuilt_index_never_registers_an_unmarked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("20260305-022829-abc1234");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(entry_from_disk(&empty, "20260305-022829-abc1234", "repo", "main").is_none());
+
+        let partial = tmp.path().join("20260305-022830-abc1234");
+        fs::create_dir_all(partial.join("20_quality")).unwrap();
+        fs::write(partial.join("20_quality/cargo.log"), "partial").unwrap();
+        assert!(entry_from_disk(&partial, "20260305-022830-abc1234", "repo", "main").is_none());
+    }
+
     #[test]
     fn test_entry_from_disk_counts_only_failed_and_errored_as_failed() {
         // A rebuild must classify checks the same way registration does: only
@@ -3364,6 +3507,125 @@ mod tests {
                 PathBuf::from("first"),
                 "recovery must skip the missing last row and advertise the last live owned pack"
             );
+        });
+    }
+
+    /// Incomplete runs used to pile up forever: retention only saw the index,
+    /// and they are never indexed. They now get the same rules among
+    /// themselves — here one per branch — through the same reversible staging,
+    /// and only when they are prview's own: inside the managed runs root, with
+    /// a marker naming that very directory. An explicit --output-dir (no
+    /// `artifacts_root`) and a marker copied elsewhere are never touched.
+    #[test]
+    fn retention_prunes_old_incomplete_runs_and_nothing_else() {
+        with_prview_home(|home| {
+            let branch = home.join("runs/myrepo/main");
+            let incomplete = |id: &str, root: Option<&Path>| {
+                let dir = branch.join(id);
+                fs::create_dir_all(dir.join("00_summary")).unwrap();
+                let mut marker = serde_json::json!({
+                    "schema_version": "1.0",
+                    "status": "incomplete",
+                    "reason": "deadline exceeded",
+                });
+                if let Some(root) = root {
+                    marker["artifacts_root"] = serde_json::json!(root.display().to_string());
+                }
+                fs::write(dir.join("00_summary/INCOMPLETE.json"), marker.to_string()).unwrap();
+                dir
+            };
+            let oldest = branch.join("20261201-100000-aaaaaaa");
+            let oldest = incomplete("20261201-100000-aaaaaaa", Some(&oldest));
+            let newest = branch.join("20261203-100000-ccccccc");
+            let newest = incomplete("20261203-100000-ccccccc", Some(&newest));
+            let explicit = incomplete("20261202-100000-bbbbbbb", None);
+            let copied = incomplete(
+                "20261201-090000-ddddddd",
+                Some(&home.join("elsewhere/pack")),
+            );
+
+            let run = live_entry(home, "20261204-100000-eeeeeee");
+            let run_dir = run.path.clone();
+            let pruned = super::register_and_prune_with_policy(
+                &run_dir,
+                run,
+                false,
+                &tight_branch_policy(),
+                || false,
+            )
+            .expect("published");
+
+            assert_eq!(pruned, 1, "one incomplete run over the per-branch cap");
+            assert!(
+                !oldest.exists(),
+                "the older managed incomplete run is staged out"
+            );
+            assert!(newest.exists(), "the newest one stays within the cap");
+            assert!(explicit.exists(), "no artifacts_root: never managed");
+            assert!(copied.exists(), "a marker naming another root is ignored");
+            assert!(run_dir.exists());
+            assert!(
+                RunIndex::load().entries().iter().all(|e| e.path != oldest),
+                "incomplete runs never enter the index"
+            );
+        });
+    }
+
+    /// An incomplete run whose `00_summary` is a link is skipped by the
+    /// selection instead of failing the staging, so it cannot switch off
+    /// retention for every other run.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_summary_is_skipped_and_retention_still_runs() {
+        with_prview_home(|home| {
+            let branch = home.join("runs/myrepo/main");
+            let incomplete = |id: &str| {
+                let dir = branch.join(id);
+                fs::create_dir_all(dir.join("00_summary")).unwrap();
+                let marker = serde_json::json!({
+                    "schema_version": "1.0",
+                    "status": "incomplete",
+                    "reason": "deadline exceeded",
+                    "artifacts_root": dir.display().to_string(),
+                });
+                fs::write(dir.join("00_summary/INCOMPLETE.json"), marker.to_string()).unwrap();
+                dir
+            };
+            let oldest = incomplete("20261201-100000-aaaaaaa");
+            let newest = incomplete("20261203-100000-ccccccc");
+            // An odd run: its summary is a link to a real marker naming it.
+            let linked = branch.join("20261200-100000-bbbbbbb");
+            fs::create_dir_all(&linked).unwrap();
+            let outside = home.join("outside-summary");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(
+                outside.join("INCOMPLETE.json"),
+                serde_json::json!({
+                    "schema_version": "1.0",
+                    "status": "incomplete",
+                    "artifacts_root": linked.display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, linked.join("00_summary")).unwrap();
+
+            let run = live_entry(home, "20261204-100000-eeeeeee");
+            let run_dir = run.path.clone();
+            let pruned = super::register_and_prune_with_policy(
+                &run_dir,
+                run,
+                false,
+                &tight_branch_policy(),
+                || false,
+            )
+            .expect("published");
+
+            assert_eq!(pruned, 1, "retention still ran for the other runs");
+            assert!(!oldest.exists());
+            assert!(newest.exists());
+            assert!(linked.exists(), "the linked run is skipped, not moved");
+            assert!(outside.join("INCOMPLETE.json").exists());
         });
     }
 

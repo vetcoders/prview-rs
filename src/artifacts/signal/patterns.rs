@@ -123,6 +123,13 @@ fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
 /// CONTAINS `println!(`, so raw substring matching reported it while also
 /// reporting `myprintln!(`. Bounding the needle ends both, and the family it
 /// was catching for real is named here instead.
+///
+/// One hit is kept per line, first match wins. `expect` is the same panic site
+/// as `unwrap` with a message attached, but it was added after the other
+/// patterns, so it is LAST and has no priority over a `panic!` on the line:
+/// a line that already reported something keeps reporting it. It is matched in
+/// Rust files only: `.expect(` is how chai, supertest and pexpect spell
+/// assertions in JS/TS and Python.
 const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unwrap", &[".unwrap()"]),
     (
@@ -144,6 +151,7 @@ const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unsafe", &["unsafe {", "unsafe fn"]),
     ("allow-lint", &["#[allow(", "#![allow("]),
     ("type-cast", &["as unknown as", "as any"]),
+    ("expect", &[".expect("]),
 ];
 
 /// Find the 1-indexed line of the macro name, even if `!` or the delimiter
@@ -606,6 +614,7 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
                     let matched = match (name, &bare_catch_lines, &rust_type_cast_lines) {
+                        ("expect", _, _) if !is_rs => false,
                         ("bare-catch", Some(bare_lines), _) => bare_lines.contains(&line_no),
                         ("type-cast", _, Some(cast_lines)) => cast_lines.contains(&line_no),
                         _ => needles
@@ -785,6 +794,83 @@ mod tests {
             "println! outside entry point must still count as prod"
         );
         assert_eq!(parsed["cli_intended_hits"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn pattern_scan_reports_rust_expect_like_unwrap_but_not_js_assertions() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/lib.rs",
+                "pub fn f() {}\n",
+                "pub fn f(x: Option<u8>) -> u8 {\n    x.expect(\"x is set\")\n}\n",
+            ),
+            (
+                "web/api.ts",
+                "export {};\n",
+                "export const check = () => request(app).get('/').expect(200);\n",
+            ),
+        ]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("src/lib.rs", FileStatus::Modified, 3, 1),
+                mock_file_change("web/api.ts", FileStatus::Modified, 1, 1),
+            ],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let expect = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pattern"] == "expect")
+            .expect("Rust .expect( is reported");
+        assert_eq!(expect["count"], 1, "{parsed}");
+        assert!(
+            !scan.contains("web/api.ts"),
+            "a JS assertion is not a panic site: {parsed}"
+        );
+    }
+
+    #[test]
+    fn expect_never_masks_a_pattern_the_line_already_reported() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[(
+            "src/lib.rs",
+            "pub fn f() {}\n",
+            "pub fn f(p: *const u8) -> u8 {\n    let v = unsafe { p.as_ref() }.expect(\"non-null\");\n    dbg!(v).checked_add(1).expect(\"fits\");\n    None::<u8>.expect(\"x\"); panic!(\"stop\");\n    v.checked_mul(2).expect(\"fits\")\n}\n",
+        )]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 6, 1)],
+        );
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap(),
+        )
+        .unwrap();
+        let count = |name: &str| {
+            parsed["by_pattern"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["pattern"] == name)
+                .map_or(0, |p| p["count"].as_u64().unwrap())
+        };
+        assert_eq!(count("unsafe"), 1, "{parsed}");
+        assert_eq!(count("dbg"), 1, "{parsed}");
+        assert_eq!(count("panic"), 1, "{parsed}");
+        assert_eq!(
+            count("expect"),
+            1,
+            "only the line with nothing else: {parsed}"
+        );
     }
 
     #[test]

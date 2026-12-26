@@ -45,6 +45,16 @@ impl std::fmt::Display for CallerDriftError {
 }
 impl std::error::Error for CallerDriftError {}
 
+#[cfg(test)]
+impl CallerDriftError {
+    pub(crate) fn for_test(detail: &str) -> Self {
+        Self {
+            detail: detail.to_string(),
+            receipt: None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct DriftReceipt<'a> {
     schema_version: u8,

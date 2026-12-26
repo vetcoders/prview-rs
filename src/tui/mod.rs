@@ -925,14 +925,26 @@ async fn run_analysis_with_workspace(
         diffs: diffs.clone(),
     });
 
+    // The same early refusal as headless: an --output-dir the pack writer
+    // would refuse fails before the checks run, not after.
+    if let Some(out_dir) = config.explicit_output_dir()? {
+        crate::artifacts::validate_explicit_output_dir(&out_dir)?;
+    }
+
     // Run all checks with event callbacks for real-time updates
     let tx_checks = tx.clone();
-    let (check_results, skipped_checks) =
+    // The TUI honours `--deadline`/`--no-deadline`, so it honours the
+    // per-command caps an explicit budget implies, exactly as headless does.
+    // It does not keep incomplete evidence when its deadline fires: the
+    // checks it finished are on screen until the operator leaves.
+    let (check_results, skipped_checks) = crate::checks::with_command_caps(
+        crate::config::command_caps_for_config(&config),
         crate::checks::run_all_with_events(&config, &ledger, &governor, move |event| {
             let tx = tx_checks.clone();
             let _ = tx.send(map_check_event(event));
-        })
-        .await?;
+        }),
+    )
+    .await?;
     ensure_analysis_active(&governor)?;
 
     // The test scope as the CHECKS saw it, read back from the ledger. Mirrors
