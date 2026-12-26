@@ -1420,16 +1420,34 @@ fn bounded_unix_process_table(timeout: Duration) -> std::io::Result<Vec<UnixProc
     parse_unix_process_table(&stdout)
 }
 
+/// Time to reach two stable censuses. One slow `/bin/ps` run plus its cleanup
+/// takes about 350 ms, so this leaves room for retries on a busy machine.
+#[cfg(unix)]
+const HARDENED_DESCENDANT_FREEZE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Freeze every live descendant group of a stopped hardened tool until two
 /// consecutive censuses reach a stable fixed point.
 ///
 /// The original tool group is already stopped by the caller. Each newly found
 /// group is bound to its native birth identity before and after SIGSTOP, so a
 /// later kill never relies on a recyclable PID/PGID alone.
+///
+/// On a busy machine one `/bin/ps` run can outlast its own budget. Such a
+/// census proves nothing, so it resets the stable count and the loop tries
+/// again until `timeout`. The retry may use all the time that is left.
 #[cfg(unix)]
 fn freeze_hardened_descendant_groups(
     root_pid: u32,
     timeout: Duration,
+) -> Result<Vec<UnixOwnedDescendantGroup>, HardenedDescendantFreezeError> {
+    freeze_hardened_descendant_groups_with(root_pid, timeout, bounded_unix_process_table)
+}
+
+#[cfg(unix)]
+fn freeze_hardened_descendant_groups_with(
+    root_pid: u32,
+    timeout: Duration,
+    mut census: impl FnMut(Duration) -> std::io::Result<Vec<UnixProcessRow>>,
 ) -> Result<Vec<UnixOwnedDescendantGroup>, HardenedDescendantFreezeError> {
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
@@ -1440,6 +1458,7 @@ fn freeze_hardened_descendant_groups(
         })?;
     let mut owned = std::collections::BTreeMap::<u32, UnixOwnedDescendantGroup>::new();
     let mut consecutive_stable_censuses = 0_u8;
+    let mut census_budget = Duration::from_millis(250);
 
     loop {
         let now = std::time::Instant::now();
@@ -1454,12 +1473,16 @@ fn freeze_hardened_descendant_groups(
                 ),
             ));
         }
-        let rows = match bounded_unix_process_table(
-            deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(250)),
-        ) {
+        let rows = match census(deadline.saturating_duration_since(now).min(census_budget)) {
             Ok(rows) => rows,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    && std::time::Instant::now() < deadline =>
+            {
+                stable_census_step(&mut consecutive_stable_censuses, false);
+                census_budget = timeout;
+                continue;
+            }
             Err(error) => {
                 return Err(HardenedDescendantFreezeError::Other(
                     cleanup_frozen_descendant_groups(&owned, error),
@@ -1620,7 +1643,7 @@ pub fn terminate_hardened_process_tree(pid: u32) -> bool {
 
     let root_suspended = suspend_process_group(pid);
     let descendants = if root_suspended {
-        freeze_hardened_descendant_groups(pid, Duration::from_secs(1))
+        freeze_hardened_descendant_groups(pid, HARDENED_DESCENDANT_FREEZE_TIMEOUT)
     } else {
         Err(HardenedDescendantFreezeError::Other(std::io::Error::other(
             format!("could not suspend hardened root process group {pid}"),
@@ -3239,6 +3262,179 @@ mod tests {
             tracker.terminate_active_groups(true),
             "a late child unwind after parent cleanup is coherent, not an unknown finish"
         );
+    }
+
+    #[cfg(unix)]
+    mod freeze_census {
+        use super::*;
+        use std::io::ErrorKind;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::time::Instant;
+
+        struct Group(std::process::Child);
+
+        impl Drop for Group {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        impl Group {
+            fn spawn() -> Self {
+                Self(
+                    std::process::Command::new("/bin/sleep")
+                        .arg("30")
+                        .process_group(0)
+                        .spawn()
+                        .unwrap(),
+                )
+            }
+
+            fn assert_stopped(&self) {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let pid = self.0.id() as i32;
+                loop {
+                    let mut status = 0;
+                    // SAFETY: this is our own child and status is writable.
+                    let result =
+                        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+                    if result == pid {
+                        assert!(libc::WIFSTOPPED(status));
+                        assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+                        return;
+                    }
+                    assert_eq!(result, 0);
+                    assert!(Instant::now() < deadline, "group never stopped");
+                    std::thread::yield_now();
+                }
+            }
+
+            fn root() -> Self {
+                let root = Self::spawn();
+                assert!(suspend_process_group(root.0.id()));
+                root.assert_stopped();
+                root
+            }
+
+            fn row(&self, ppid: u32, state: &str) -> UnixProcessRow {
+                let pid = self.0.id();
+                UnixProcessRow {
+                    pid,
+                    ppid,
+                    pgid: pid,
+                    state: state.into(),
+                }
+            }
+        }
+
+        fn succeeds_after_timeout(timeout_on: usize) {
+            let root = Group::root();
+            let mut calls = 0;
+            let groups =
+                freeze_hardened_descendant_groups_with(root.0.id(), Duration::from_secs(2), |_| {
+                    calls += 1;
+                    if calls == timeout_on {
+                        Err(ErrorKind::TimedOut.into())
+                    } else {
+                        Ok(vec![root.row(std::process::id(), "T")])
+                    }
+                })
+                .unwrap();
+            assert!(groups.is_empty());
+            assert_eq!(calls, timeout_on + 2);
+        }
+
+        #[test]
+        fn retries_first_timeout() {
+            succeeds_after_timeout(1);
+        }
+
+        #[test]
+        fn intervening_timeout_resets_stability() {
+            succeeds_after_timeout(2);
+        }
+
+        #[test]
+        fn persistent_timeouts_share_one_deadline() {
+            let root = Group::root();
+            let timeout = Duration::from_millis(200);
+            // Wide enough for a loaded CI runner, still far from an endless retry.
+            let scheduling_slack = Duration::from_secs(2);
+            let start = Instant::now();
+            let mut calls = 0;
+            let result = freeze_hardened_descendant_groups_with(root.0.id(), timeout, |budget| {
+                calls += 1;
+                assert!(budget <= timeout);
+                assert!(start.elapsed() < timeout + scheduling_slack);
+                std::thread::yield_now();
+                Err(ErrorKind::TimedOut.into())
+            });
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(result, Err(HardenedDescendantFreezeError::Other(e)) if e.kind() == ErrorKind::TimedOut)
+            );
+            assert!(calls > 1);
+            assert!(
+                elapsed >= timeout && elapsed < timeout + scheduling_slack,
+                "{elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn other_errors_are_final() {
+            let root = Group::root();
+            let mut calls = 0;
+            let result =
+                freeze_hardened_descendant_groups_with(root.0.id(), Duration::from_secs(2), |_| {
+                    calls += 1;
+                    Err(ErrorKind::InvalidData.into())
+                });
+            assert!(
+                matches!(result, Err(HardenedDescendantFreezeError::Other(e)) if e.kind() == ErrorKind::InvalidData)
+            );
+            assert_eq!(calls, 1);
+        }
+
+        #[test]
+        fn deadline_kills_an_already_frozen_group() {
+            let mut root = Group::root();
+            // Script the parent edge so we can wait on both real group leaders.
+            let mut child = Group::spawn();
+            let mut calls = 0;
+            let result = freeze_hardened_descendant_groups_with(
+                root.0.id(),
+                Duration::from_secs(1),
+                |budget| {
+                    calls += 1;
+                    if calls == 1 {
+                        return Ok(vec![
+                            root.row(std::process::id(), "T"),
+                            child.row(root.0.id(), "S"),
+                        ]);
+                    }
+                    if calls == 2 {
+                        child.assert_stopped();
+                    }
+                    std::thread::sleep(budget);
+                    Err(ErrorKind::TimedOut.into())
+                },
+            );
+            assert!(calls >= 2);
+            assert!(
+                matches!(result, Err(HardenedDescendantFreezeError::Other(e)) if e.kind() == ErrorKind::TimedOut)
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert_eq!(status.signal(), Some(libc::SIGKILL));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "frozen group survived cleanup");
+                std::thread::yield_now();
+            }
+            assert!(root.0.try_wait().unwrap().is_none());
+        }
     }
 
     #[cfg(unix)]

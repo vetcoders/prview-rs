@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Canceling a tool no longer gives up after one slow `/bin/ps` run.** On a busy
+  Mac or Linux machine, prview could report that it had not confirmed the
+  shutdown of a tool's child processes. It now retries for up to two seconds.
+
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links
   are indexed. A medium-confidence match now needs a sound link that is not
