@@ -327,7 +327,14 @@ fn review80_round2_inert_review_refuses_unmaterialized_source() {
     commit(dir.path());
     let repo = git2::Repository::open(dir.path()).unwrap();
     let base = repo.head().unwrap().peel_to_commit().unwrap();
-    repo.branch("main", &base, false).unwrap();
+    // Git may already have created `main` as the default branch. Review from a
+    // separate branch in that case, so that `main` stays at the base commit.
+    if repo.head().unwrap().shorthand() == Some("main") {
+        repo.branch("work", &base, false).unwrap();
+        repo.set_head("refs/heads/work").unwrap();
+    } else {
+        repo.branch("main", &base, false).unwrap();
+    }
     std::fs::remove_file(dir.path().join("deleted.js")).unwrap();
     let mut index = repo.index().unwrap();
     index.remove_path(Path::new("deleted.js")).unwrap();

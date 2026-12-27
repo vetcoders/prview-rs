@@ -3966,7 +3966,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_ruff_runs_on_fetched_target_in_remote_mode() {
-        if which::which("ruff").is_err() && which::which("uv").is_err() {
+        // `uv` alone is not enough: it must also be able to start Ruff.
+        let uv_has_ruff = std::process::Command::new("uv")
+            .args(["run", "--no-project", "ruff", "--version"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if which::which("ruff").is_err() && !uv_has_ruff {
+            eprintln!("skipped: Ruff is not available");
             return;
         }
 

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use loctree::analyzer::twins::detect_exact_twins;
 use loctree::analyzer::{cycles, dead_parrots, twins};
 use loctree::args::ParsedArgs;
-use loctree::snapshot::{Snapshot, project_cache_dir};
+use loctree::snapshot::Snapshot;
 
 pub const LOCTREE_WORKER_ROOT_ENV: &str = "PRVIEW_INTERNAL_LOCTREE_WORKER_ROOT";
 #[doc(hidden)]
@@ -326,14 +326,10 @@ async fn load_or_create_snapshot(
     create_snapshot(root, governor.clone()).await?;
     ensure_not_cancelled(governor.as_deref())?;
 
-    // Load from the exact cache path where run_init() saves (not Snapshot::load()
-    // which may still pick up a legacy .loctree/ snapshot before the new cache entry).
-    let snapshot_path = Snapshot::snapshot_path(root);
-    let cache_root = project_cache_dir(root);
-    let content = crate::paths::read_to_string_within(&cache_root, &snapshot_path)
-        .with_context(|| format!("Failed to read snapshot from {}", snapshot_path.display()))?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&content).context("Failed to parse freshly created snapshot")?;
+    // Loctree owns the storage format. `load` reads the SQLite store that the
+    // scan has just written before it considers any legacy JSON snapshot.
+    let snapshot = Snapshot::load(root)
+        .with_context(|| format!("Failed to load fresh snapshot for {}", root.display()))?;
     ensure_not_cancelled(governor.as_deref())?;
     Ok(snapshot)
 }

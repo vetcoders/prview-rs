@@ -99,7 +99,7 @@ hex = "0.4"
 anyhow = "1"
 
 # Code analysis (loctree-suite)
-loctree = "0.15.1"
+loctree = "0.17.7"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }

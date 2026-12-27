@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Loctree library updated to 0.17.7.** Snapshots are now read through
+  Loctree's own loader, because new Loctree versions store them in SQLite
+  instead of a JSON file.
+
 ### Fixed
 
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
