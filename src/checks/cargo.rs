@@ -937,12 +937,13 @@ async fn snapshot_workspace_metadata(
     crate::checks::scope::read_cargo_workspace(cwd)
         .await
         .map_err(|error| {
-            anyhow::anyhow!(
+            let error = error.into_check_error();
+            let message = format!(
                 "the workspace members cargo would build in the reviewed snapshot ({}) could \
-             not be established ({}), so what they compile cannot be held to it",
+             not be established ({error}), so what they compile cannot be held to it",
                 scan_dir.display(),
-                error.detail(),
-            )
+            );
+            error.context(message)
         })
 }
 

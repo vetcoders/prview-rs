@@ -256,33 +256,29 @@ pub enum CancelReason {
     },
 }
 
-/// Which stage of the run is currently in flight.
-///
-/// Recorded so an interrupt can say WHERE the run was stopped. A deadline that
-/// lands in the checks or the heuristics leaves an incomplete-evidence
-/// directory with the checks that finished; one that lands in artifact
-/// generation leaves a pack marked incomplete. The operator reading stderr
-/// needs to know which they have.
+/// The three public stages of a run. Diagnostic messages can identify the
+/// structural analysis within the checks stage more precisely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStage {
     /// Everything before the checks: refs, diffs, worktree snapshots.
     Preparing,
-    /// The checks stage.
+    /// Quality checks and structural heuristics.
     Checks,
-    /// Structural heuristics, after every check has finished.
-    Heuristics,
     /// Artifact generation and publication.
     Artifacts,
 }
 
 impl RunStage {
-    /// The stable label used in operator-facing messages.
+    // Keep finer-grained diagnostics in the same atomic stage slot while
+    // preserving exhaustive matches on the public enum.
+    const HEURISTICS_CODE: u8 = 3;
+
+    /// The stable label of this public stage.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Preparing => "preparation",
             Self::Checks => "checks",
-            Self::Heuristics => "heuristics",
             Self::Artifacts => "artifact generation",
         }
     }
@@ -292,15 +288,13 @@ impl RunStage {
             Self::Preparing => 0,
             Self::Checks => 1,
             Self::Artifacts => 2,
-            Self::Heuristics => 3,
         }
     }
 
     const fn from_code(code: u8) -> Self {
         match code {
-            1 => Self::Checks,
+            1 | Self::HEURISTICS_CODE => Self::Checks,
             2 => Self::Artifacts,
-            3 => Self::Heuristics,
             _ => Self::Preparing,
         }
     }
@@ -481,7 +475,7 @@ pub struct ResourceGovernor {
     /// the true one: an operator's second Ctrl-C after a deadline must not
     /// rewrite history into "the operator stopped it".
     cancel_reason: OnceLock<CancelReason>,
-    /// The stage the run believes it is in, as [`RunStage::code`].
+    /// A public stage code or its private structural-analysis substage.
     stage: AtomicU8,
 }
 
@@ -779,6 +773,20 @@ impl ResourceGovernor {
     /// where it landed.
     pub fn enter_stage(&self, stage: RunStage) {
         self.stage.store(stage.code(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn enter_heuristics(&self) {
+        self.stage
+            .store(RunStage::HEURISTICS_CODE, Ordering::SeqCst);
+    }
+
+    /// The interrupt message and incomplete marker use the same detailed
+    /// mapping. Each lookup reads the stage only once.
+    pub(crate) fn stage_label(&self) -> &'static str {
+        match self.stage.load(Ordering::SeqCst) {
+            RunStage::HEURISTICS_CODE => "heuristics",
+            code => RunStage::from_code(code).label(),
+        }
     }
 
     /// The stage the run last reported entering.
@@ -1832,9 +1840,15 @@ mod tests {
         governor.enter_stage(RunStage::Checks);
         assert_eq!(governor.stage(), RunStage::Checks);
         assert_eq!(governor.stage().label(), "checks");
+        assert_eq!(governor.stage_label(), "checks");
+
+        governor.enter_heuristics();
+        assert_eq!(governor.stage(), RunStage::Checks);
+        assert_eq!(governor.stage_label(), "heuristics");
 
         governor.enter_stage(RunStage::Artifacts);
         assert_eq!(governor.stage().label(), "artifact generation");
+        assert_eq!(governor.stage_label(), "artifact generation");
     }
 
     #[test]

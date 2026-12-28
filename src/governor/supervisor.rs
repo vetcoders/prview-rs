@@ -237,7 +237,7 @@ async fn supervise(
         interrupt = interrupts.next() => interrupt,
         _ = &mut stop => return,
     };
-    announce_interrupt(interrupt, governor.stage());
+    announce_interrupt(interrupt, governor.stage_label());
     let mut termination = governor.begin_background_cancel_with(interrupt.reason());
 
     // Windows' native taskkill fallback is a synchronous process wait. It runs
@@ -268,7 +268,7 @@ async fn supervise(
 
 /// Say who stopped the run, where it was, and — for a deadline — how to change
 /// the budget it just spent.
-fn announce_interrupt(interrupt: Interrupt, stage: super::RunStage) {
+fn announce_interrupt(interrupt: Interrupt, stage: &str) {
     match interrupt {
         Interrupt::Operator => eprintln!(
             "\n{} stopping running tools and cleaning up (Ctrl-C again to exit now)",
@@ -279,7 +279,7 @@ fn announce_interrupt(interrupt: Interrupt, stage: super::RunStage) {
              the run reports no verdict (use --deadline <time> or --no-deadline)",
             "⏱".yellow().bold(),
             format_budget(budget),
-            stage.label(),
+            stage,
         ),
     }
 }

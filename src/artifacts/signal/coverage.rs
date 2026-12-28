@@ -4,7 +4,7 @@ use super::common::{
     contains_token_match, is_non_code_file, parse_diff_git_target_path, parse_plus_header_path,
 };
 use super::coverage_js_ts::{JsTsTestIndex, is_js_ts_file};
-use super::coverage_script_paths::find_script_path_test;
+use super::coverage_script_paths::ScriptPathTestCache;
 use crate::git::{Diff, FileChange, Repository};
 use crate::owned_output::fs;
 use crate::paths::normalize_path_display;
@@ -322,6 +322,7 @@ pub fn compute_coverage_signal_with_patches(
         }
 
         let mut cargo_crate_names: HashMap<String, Option<String>> = HashMap::new();
+        let mut script_path_cache = ScriptPathTestCache::new(&test_files, &test_contents);
         let mut import_recovered: Vec<(&FileChange, &FileChange, CoverageMatchTier)> = Vec::new();
         for src in &uncovered {
             if is_js_ts_file(&src.path) {
@@ -367,7 +368,7 @@ pub fn compute_coverage_signal_with_patches(
             // A changed test that names the script by path drives it even
             // without importing it (a hook run by a Python test, a hyphenated
             // module loaded with `spec_from_file_location`).
-            if let Some((test, tier)) = find_script_path_test(src, &test_files, &test_contents) {
+            if let Some((test, tier)) = script_path_cache.find(src) {
                 used_script_path_recovery = true;
                 import_recovered.push((*src, test, tier));
                 continue;
@@ -3853,6 +3854,118 @@ mod tests {
                 .limitations
                 .iter()
                 .any(|limitation| limitation.starts_with("Script path matching"))
+        );
+    }
+
+    #[test]
+    fn each_changed_script_test_is_parsed_once_per_coverage_computation() {
+        use super::super::coverage_script_paths::with_script_parse_counts;
+        use CoverageMatchTier::{Low, Medium};
+
+        let tmp = TempDir::new().unwrap();
+        let east_test = "zones/east/tests/test_contract.py";
+        let west_test = "zones/west/tests/runner.bats";
+        let tests = [
+            (
+                east_test,
+                "import subprocess\nsubprocess.run(['bash', '../alpha.sh'])\nsubprocess.run(['bash', '../beta.sh'])\nexpected = '../gamma.sh'\n",
+            ),
+            (
+                "zones/east/tests/test_duplicate.py",
+                "import subprocess\nsubprocess.run(['bash', '../alpha.sh'])\n",
+            ),
+            ("zones/west/tests/test_empty.py", "assert True\n"),
+            (
+                west_test,
+                "run python3 ../delta.py\nrun bash ../epsilon.sh\n",
+            ),
+            ("zones/east/tests/notes.sh", "printf 'hello'\n"),
+            ("zones/east/tests/ignored.rs", "// another language\n"),
+        ];
+        let mut files = Vec::new();
+        for (path, content) in tests {
+            let full = tmp.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+            files.push(mock_file_change(path, FileStatus::Modified, 1, 0));
+        }
+        files.push(mock_file_change(
+            "zones/west/tests/test_missing.py",
+            FileStatus::Modified,
+            1,
+            0,
+        ));
+        let sources = [
+            ("zones/east/alpha.sh", Some((east_test, Medium))),
+            ("zones/east/beta.sh", Some((east_test, Medium))),
+            ("zones/east/gamma.sh", Some((east_test, Low))),
+            ("zones/west/delta.py", Some((west_test, Medium))),
+            ("zones/west/epsilon.sh", Some((west_test, Medium))),
+            // The identical relative filename in another directory is not a match.
+            ("zones/west/alpha.sh", None),
+            ("zones/west/absent.sh", None),
+        ];
+        for &(path, _) in &sources {
+            files.push(mock_file_change(path, FileStatus::Modified, 1, 1));
+        }
+        let diff = mock_diff(files);
+        let (signal, counts) =
+            with_script_parse_counts(|| compute_coverage_signal(&[diff], Some(tmp.path()), None));
+        assert_eq!(counts, [3, 2], "Python and shell analyses");
+        let expected = sources
+            .iter()
+            .filter_map(|&(source, pair)| {
+                pair.map(|(test, tier)| (source.to_string(), test.to_string(), tier))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(signal.covered_files, expected);
+        assert_eq!(
+            signal.uncovered_files,
+            vec!["zones/west/absent.sh", "zones/west/alpha.sh"]
+        );
+    }
+
+    #[test]
+    fn script_test_parse_cache_is_lazy_and_scoped_to_one_computation() {
+        use super::super::coverage_script_paths::with_script_parse_counts;
+        use CoverageMatchTier::{Low, Medium};
+
+        let tmp = TempDir::new().unwrap();
+        let test = "tests/test_contract.py";
+        let test_full = tmp.path().join(test);
+        std::fs::create_dir_all(test_full.parent().unwrap()).unwrap();
+        std::fs::write(
+            &test_full,
+            "import subprocess\nsubprocess.run(['bash', 'scripts/action.sh'])\n",
+        )
+        .unwrap();
+        let compute = |source| {
+            with_script_parse_counts(|| {
+                compute_coverage_signal(
+                    &[mock_diff(vec![
+                        mock_file_change(source, FileStatus::Modified, 1, 1),
+                        mock_file_change(test, FileStatus::Modified, 1, 1),
+                    ])],
+                    Some(tmp.path()),
+                    None,
+                )
+            })
+        };
+        // A non-script source never triggers the script parsers.
+        assert_eq!(compute("src/unrelated.rs").1, [0, 0]);
+        let (first, counts) = compute("scripts/action.sh");
+        assert_eq!(counts, [1, 0]);
+        assert_eq!(
+            first.covered_files,
+            vec![("scripts/action.sh".to_string(), test.to_string(), Medium)]
+        );
+        // New content must be parsed afresh by the next computation.
+        std::fs::write(&test_full, "expected = 'scripts/action.sh'\n").unwrap();
+        let (second, counts) = compute("scripts/action.sh");
+        assert_eq!(counts, [1, 0]);
+        assert_eq!(
+            second.covered_files,
+            vec![("scripts/action.sh".to_string(), test.to_string(), Low)]
         );
     }
 

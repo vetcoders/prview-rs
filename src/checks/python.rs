@@ -1557,6 +1557,9 @@ enum MypyConfiguration {
     /// Poetry or Hatch group, a requirements file, an optional extra…) that
     /// the check's own command does not install.
     Declared(String),
+    /// A selected dependency has a marker whose truth cannot be established
+    /// from the environment evidence available to prview.
+    Conditional(String),
     /// A dependency `uv run` installs into the project environment:
     /// `[project].dependencies` or a selected default dependency group in
     /// `pyproject.toml` (including legacy uv development dependencies).
@@ -1798,34 +1801,25 @@ fn mypy_pyproject_configuration(text: &str, source: &str) -> Result<MypyConfigur
         .map_err(|error| anyhow::anyhow!("{source}: {error}"))?;
 
     let mut best = pyproject_mypy_declarations(&document, source, "");
-    let candidate = |value: &toml::Value, dependency_source: String, installed: bool| {
-        if !mypy_dependency_array(value) {
-            MypyConfiguration::NotFound
-        } else if installed {
-            MypyConfiguration::Installed(dependency_source)
-        } else {
-            MypyConfiguration::Declared(dependency_source)
-        }
-    };
     if let Some(dependencies) = document
         .get("project")
         .and_then(|project| project.get("dependencies"))
     {
-        best = best.max(candidate(
+        best = best.max(mypy_dependency_configuration(
             dependencies,
             format!("{source} [project] dependencies"),
             true,
         ));
     }
     for (name, value) in groups.into_iter().flatten() {
-        best = best.max(candidate(
+        best = best.max(mypy_dependency_configuration(
             value,
             format!("{source} [dependency-groups] {name}"),
             selected.contains(&normalized_uv_group(name)),
         ));
     }
     if let Some(value) = legacy {
-        best = best.max(candidate(
+        best = best.max(mypy_dependency_configuration(
             value,
             format!("{source} [tool.uv] dev-dependencies"),
             selected.contains("dev"),
@@ -1947,14 +1941,252 @@ fn pyproject_mypy_declarations(table: &toml::Table, source: &str, path: &str) ->
 
 fn mypy_dependency_array(value: &toml::Value) -> bool {
     value.as_array().is_some_and(|values| {
-        values.iter().filter_map(toml::Value::as_str).any(|value| {
-            let value = value.trim();
-            value
-                .get(..4)
-                .is_some_and(|name| name.eq_ignore_ascii_case("mypy"))
-                && ends_mypy_name(&value[4..])
-        })
+        values
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .any(|value| mypy_requirement_suffix(value).is_some())
     })
+}
+
+fn mypy_requirement_suffix(requirement: &str) -> Option<&str> {
+    let requirement = requirement.trim();
+    let name = requirement.get(..4)?;
+    let suffix = &requirement[4..];
+    (name.eq_ignore_ascii_case("mypy")
+        && (ends_mypy_name(suffix) || suffix.starts_with(['@', '(', '\t'])))
+    .then_some(suffix)
+}
+
+fn mypy_dependency_configuration(
+    value: &toml::Value,
+    source: String,
+    selected: bool,
+) -> MypyConfiguration {
+    let mut declared = false;
+    let mut conditional = false;
+    for requirement in value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+    {
+        let Some(suffix) = mypy_requirement_suffix(requirement) else {
+            continue;
+        };
+        declared = true;
+        if selected {
+            match mypy_requirement_applies(suffix) {
+                Some(true) => return MypyConfiguration::Installed(source),
+                Some(false) => {}
+                None => conditional = true,
+            }
+        }
+    }
+    if conditional {
+        MypyConfiguration::Conditional(source)
+    } else if declared {
+        MypyConfiguration::Declared(source)
+    } else {
+        MypyConfiguration::NotFound
+    }
+}
+
+/// A PEP 508 marker follows a semicolon. For a direct reference the URI
+/// must end in whitespace before the marker: semicolons can be URI data.
+fn mypy_requirement_applies(suffix: &str) -> Option<bool> {
+    let suffix = suffix.trim_start();
+    let suffix = if let Some(extras) = suffix.strip_prefix('[') {
+        extras.split_once(']')?.1.trim_start()
+    } else {
+        suffix
+    };
+    let marker = if let Some(url) = suffix.strip_prefix('@') {
+        let url = url.trim_start();
+        let Some(end) = url.find([' ', '\t']) else {
+            return Some(true);
+        };
+        let tail = url[end..].trim_start();
+        if tail.is_empty() {
+            return Some(true);
+        }
+        tail.strip_prefix(';')?
+    } else {
+        let Some((_, marker)) = suffix.split_once(';') else {
+            return Some(true);
+        };
+        marker
+    };
+    mypy_environment_marker(marker)
+}
+
+/// Evaluate only marker facts known without invoking an interpreter. The
+/// nesting and length limits bound work on repository-controlled text. None
+/// means either unknown environment evidence or an unsupported expression;
+/// it must never become proof that uv installs the dependency.
+fn mypy_environment_marker(marker: &str) -> Option<bool> {
+    if marker.len() > 4096
+        || !marker.is_ascii()
+        || marker
+            .bytes()
+            .any(|byte| byte.is_ascii_control() && byte != b'\t')
+    {
+        return None;
+    }
+    let mut remaining = marker;
+    let value = mypy_marker_or(&mut remaining, 0)?;
+    if remaining.trim().is_empty() {
+        value
+    } else {
+        None
+    }
+}
+
+// The outer Option is syntax success, and the inner Option is truth:
+// unknown interpreter facts can still combine with a decisive platform fact.
+fn mypy_marker_or(input: &mut &str, depth: u8) -> Option<Option<bool>> {
+    let mut value = mypy_marker_and(input, depth)?;
+    while take_marker_word(input, "or") {
+        value = combine_marker_truth(value, mypy_marker_and(input, depth)?, true);
+    }
+    Some(value)
+}
+
+fn mypy_marker_and(input: &mut &str, depth: u8) -> Option<Option<bool>> {
+    let mut value = mypy_marker_term(input, depth)?;
+    while take_marker_word(input, "and") {
+        value = combine_marker_truth(value, mypy_marker_term(input, depth)?, false);
+    }
+    Some(value)
+}
+
+fn combine_marker_truth(left: Option<bool>, right: Option<bool>, decisive: bool) -> Option<bool> {
+    if left == Some(decisive) || right == Some(decisive) {
+        Some(decisive)
+    } else if left.is_some() && right.is_some() {
+        Some(!decisive)
+    } else {
+        None
+    }
+}
+
+fn mypy_marker_term(input: &mut &str, depth: u8) -> Option<Option<bool>> {
+    *input = (*input).trim_start();
+    if let Some(rest) = (*input).strip_prefix('(') {
+        if depth >= 16 {
+            return None;
+        }
+        *input = rest;
+        let value = mypy_marker_or(input, depth + 1)?;
+        *input = (*input).trim_start().strip_prefix(')')?;
+        return Some(value);
+    }
+    let left = take_marker_operand(input)?;
+    let operator = take_marker_operator(input)?;
+    let right = take_marker_operand(input)?;
+    let (left, right) = match (left, right) {
+        (MarkerOperand::Field(field), MarkerOperand::Literal(literal)) => {
+            (marker_platform_value(field), Some(literal))
+        }
+        (MarkerOperand::Literal(literal), MarkerOperand::Field(field)) => {
+            (Some(literal), marker_platform_value(field))
+        }
+        _ => return Some(None),
+    };
+    Some(match (left, right, operator) {
+        (Some(left), Some(right), "==") => Some(left == right),
+        (Some(left), Some(right), "!=") => Some(left != right),
+        (Some(left), Some(right), "in") => Some(right.contains(left)),
+        (Some(left), Some(right), "not in") => Some(!right.contains(left)),
+        _ => None,
+    })
+}
+
+enum MarkerOperand<'a> {
+    Field(&'a str),
+    Literal(&'a str),
+}
+
+fn take_marker_operand<'a>(input: &mut &'a str) -> Option<MarkerOperand<'a>> {
+    let remaining = (*input).trim_start();
+    if let Some(quote @ ('\'' | '"')) = remaining.chars().next() {
+        let (literal, rest) = remaining[1..].split_once(quote)?;
+        if !literal.is_ascii() || literal.contains(['\\', '\n', '\r']) {
+            return None;
+        }
+        *input = rest;
+        return Some(MarkerOperand::Literal(literal));
+    }
+    let end = remaining
+        .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .unwrap_or(remaining.len());
+    let field = &remaining[..end];
+    // Unknown variable names are invalid marker syntax, not unknown values of
+    // an otherwise valid field.
+    if !matches!(
+        field,
+        "sys_platform"
+            | "os_name"
+            | "platform_system"
+            | "platform_machine"
+            | "platform_release"
+            | "platform_version"
+            | "platform_python_implementation"
+            | "python_version"
+            | "python_full_version"
+            | "implementation_name"
+            | "implementation_version"
+            | "extra"
+    ) {
+        return None;
+    }
+    *input = &remaining[end..];
+    Some(MarkerOperand::Field(field))
+}
+
+fn take_marker_operator(input: &mut &str) -> Option<&'static str> {
+    let remaining = (*input).trim_start();
+    for operator in ["===", "==", "!=", "<=", ">=", "~=", "<", ">"] {
+        if let Some(rest) = remaining.strip_prefix(operator) {
+            *input = rest;
+            return Some(operator);
+        }
+    }
+    if take_marker_word(input, "in") {
+        Some("in")
+    } else if take_marker_word(input, "not") && take_marker_word(input, "in") {
+        Some("not in")
+    } else {
+        None
+    }
+}
+
+fn take_marker_word(input: &mut &str, word: &str) -> bool {
+    let Some(rest) = (*input).trim_start().strip_prefix(word) else {
+        return false;
+    };
+    if rest.starts_with(|character: char| character.is_ascii_alphanumeric() || character == '_') {
+        return false;
+    }
+    *input = rest;
+    true
+}
+
+/// uv runs an interpreter native to the host OS. Python minor versions,
+/// interpreter implementations and machine strings are not derived from
+/// Rust's build target: uv may select a different interpreter or architecture.
+fn marker_platform_value(field: &str) -> Option<&'static str> {
+    let (platform, os_name, system) = match std::env::consts::OS {
+        "linux" => ("linux", "posix", "Linux"),
+        "macos" => ("darwin", "posix", "Darwin"),
+        "windows" => ("win32", "nt", "Windows"),
+        _ => return None,
+    };
+    match field {
+        "sys_platform" => Some(platform),
+        "os_name" => Some(os_name),
+        "platform_system" => Some(system),
+        _ => None,
+    }
 }
 
 /// What may follow a distribution name: a version specifier, extras, a marker,
@@ -2001,6 +2233,9 @@ fn mypy_skip_reason(configuration: &MypyConfiguration, found_root: bool) -> Stri
     match configuration {
         MypyConfiguration::Unchecked(why) => format!(
             "mypy is not installed in the project environment; whether the project configures it was not checked ({why})"
+        ),
+        MypyConfiguration::Conditional(source) => format!(
+            "mypy is declared in {source}, but its environment marker applicability was not established; mypy is not installed in the project environment"
         ),
         MypyConfiguration::Declared(source) | MypyConfiguration::Installed(source) => format!(
             "mypy is declared in {source}, but not for the environment this check runs it in, where it is not installed"
@@ -4645,6 +4880,148 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn mypy_selected_requirements_respect_environment_markers() {
+        use MypyConfiguration::{Declared, Installed};
+        let (platform, other, os_name, system) = match std::env::consts::OS {
+            "linux" => ("linux", "win32", "posix", "Linux"),
+            "macos" => ("darwin", "win32", "posix", "Darwin"),
+            "windows" => ("win32", "linux", "nt", "Windows"),
+            _ => return,
+        };
+        let spawn_failure = "error: Failed to spawn: `mypy`";
+        for (prefix, source) in [
+            (
+                "[project]\ndependencies = ",
+                "pyproject.toml [project] dependencies",
+            ),
+            (
+                "[dependency-groups]\ndev = ",
+                "pyproject.toml [dependency-groups] dev",
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = ",
+                "pyproject.toml [tool.uv] dev-dependencies",
+            ),
+        ] {
+            for (requirement, active) in [
+                ("mypy".to_string(), true),
+                (format!("mypy>=1; sys_platform == '{platform}'"), true),
+                (format!("mypy; sys_platform == '{other}'"), false),
+                (format!("mypy; '{platform}' != sys_platform"), false),
+                (format!("mypy; sys_platform in '{platform}'"), true),
+                (format!("mypy; '{platform}' not in sys_platform"), false),
+                (
+                    format!("mypy; os_name == '{os_name}' and platform_system == '{system}'"),
+                    true,
+                ),
+                (
+                    format!("mypy; sys_platform == '{other}' and python_version < '3.12'"),
+                    false,
+                ),
+                (
+                    format!("mypy; (sys_platform == '{other}' or sys_platform == '{platform}')"),
+                    true,
+                ),
+                (
+                    format!(
+                        "mypy; sys_platform == '{other}' or (sys_platform == '{platform}' and os_name == '{os_name}')"
+                    ),
+                    true,
+                ),
+                (
+                    format!("mypy; sys_platform == '{other}' or sys_platform == 'not;a;platform'"),
+                    false,
+                ),
+                (
+                    format!("mypy@https://example.invalid/a.whl ; sys_platform == '{other}'"),
+                    false,
+                ),
+                ("mypy @ https://example.invalid/a;tag.whl".to_string(), true),
+            ] {
+                let text = format!("{prefix}[\"{requirement}\"]\n");
+                let config = mypy_config_of(&[("pyproject.toml", &text)]);
+                let expected = if active {
+                    Installed(source.into())
+                } else {
+                    Declared(source.into())
+                };
+                assert_eq!(config, expected, "{text}");
+                assert_eq!(
+                    mypy_status(false, spawn_failure, config.expects_mypy_to_start(true)),
+                    if active {
+                        CheckStatus::Error
+                    } else {
+                        CheckStatus::Skipped
+                    },
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mypy_marker_of_unknown_applicability_does_not_assert_installation() {
+        let nested = format!(
+            "{}python_version < '3.12'{}",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        for marker in [
+            "python_version < '3.12'",
+            "platform_machine == 'x86_64'",
+            "sys_platform ==",
+            "sys_platform == 'linux' and",
+            "sys_platform == 'linux' trailing",
+            "unknown_variable == 'value'",
+            &nested,
+        ] {
+            let text = format!("[project]\ndependencies = [\"mypy; {marker}\"]\n");
+            let config = mypy_config_of(&[("pyproject.toml", &text)]);
+            assert!(!config.expects_mypy_to_start(true), "{text}: {config:?}");
+            assert_eq!(
+                mypy_status(
+                    false,
+                    "error: Failed to spawn: `mypy`",
+                    config.expects_mypy_to_start(true)
+                ),
+                CheckStatus::Skipped,
+            );
+            let reason = mypy_skip_reason(&config, true);
+            assert!(
+                reason.contains("marker") && reason.contains("not established"),
+                "{reason}"
+            );
+        }
+        let config = mypy_config_of(&[(
+            "pyproject.toml",
+            "[dependency-groups]\ntyping = [\"mypy; python_version < '3.12'\"]\n",
+        )]);
+        assert_eq!(
+            config,
+            MypyConfiguration::Declared("pyproject.toml [dependency-groups] typing".into())
+        );
+    }
+
+    #[test]
+    fn mypy_marker_uncertainty_does_not_hide_unconditional_or_own_configuration() {
+        use MypyConfiguration::{Installed, Own};
+        for text in [
+            "[project]\ndependencies = [\"mypy; python_version < '3.12'\", \"mypy>=1\"]\n",
+            "[project]\ndependencies = [\"mypy>=1\", \"mypy; python_version < '3.12'\"]\n",
+        ] {
+            assert_eq!(
+                mypy_config_of(&[("pyproject.toml", text)]),
+                Installed("pyproject.toml [project] dependencies".into()),
+            );
+        }
+        let text = "[project]\ndependencies = [\"mypy; python_version < '3.12'\"]\n[tool.mypy]\nstrict = true\n";
+        assert_eq!(
+            mypy_config_of(&[("pyproject.toml", text)]),
+            Own("pyproject.toml [tool.mypy]".into()),
+        );
     }
 
     #[test]

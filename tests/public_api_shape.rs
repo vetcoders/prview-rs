@@ -1,5 +1,21 @@
 //! Existing exhaustive struct literals and patterns must keep compiling.
 
+#[test]
+fn public_run_stage_still_matches_exhaustively() {
+    use prview::governor::{ResourceGovernor, RunStage};
+
+    let governor = ResourceGovernor::new();
+    for stage in [RunStage::Preparing, RunStage::Checks, RunStage::Artifacts] {
+        governor.enter_stage(stage);
+        let label = match governor.stage() {
+            RunStage::Preparing => "preparation",
+            RunStage::Checks => "checks",
+            RunStage::Artifacts => "artifact generation",
+        };
+        assert_eq!(label, stage.label());
+    }
+}
+
 pub fn roundtrip_config(value: prview::Config) -> prview::Config {
     let prview::Config {
         repo_root,

@@ -141,40 +141,76 @@ impl PathLiteral {
     }
 }
 
-/// Find a changed test whose explicit path literals resolve to `source`.
-/// The strongest link wins; among equals, the first test in diff order.
-pub(super) fn find_script_path_test<'a>(
-    source: &FileChange,
-    test_files: &[&'a FileChange],
-    test_contents: &HashMap<String, String>,
-) -> Option<(&'a FileChange, CoverageMatchTier)> {
-    if !is_script_source(&source.path) {
-        return None;
-    }
-    let mut best: Option<(&'a FileChange, CoverageMatchTier)> = None;
-    for test in test_files {
-        let Some(content) = test_contents.get(&test.path) else {
-            continue;
-        };
-        let literals = if has_extension(&test.path, PYTHON_TEST_EXTENSIONS) {
-            python_path_literals(content)
-        } else if has_extension(&test.path, SHELL_TEST_EXTENSIONS) {
-            shell_path_literals(content)
-        } else {
-            continue;
-        };
-        let tier = literals
-            .iter()
-            .filter(|literal| resolves_to(&test.path, &literal.path, &source.path))
-            .filter_map(PathLiteral::tier)
-            .min();
-        if let Some(tier) = tier
-            && best.is_none_or(|(_, current)| tier < current)
-        {
-            best = Some((test, tier));
+/// Parsed script-test paths for one coverage computation. The full test set
+/// is analyzed on the first script lookup only, and parsed literals are
+/// reused while resolving each source independently.
+pub(super) struct ScriptPathTestCache<'file, 'input> {
+    test_files: &'input [&'file FileChange],
+    test_contents: &'input HashMap<String, String>,
+    parsed: Option<Vec<(&'file FileChange, Vec<PathLiteral>)>>,
+}
+
+impl<'file, 'input> ScriptPathTestCache<'file, 'input> {
+    pub(super) fn new(
+        test_files: &'input [&'file FileChange],
+        test_contents: &'input HashMap<String, String>,
+    ) -> Self {
+        Self {
+            test_files,
+            test_contents,
+            parsed: None,
         }
     }
-    best
+
+    /// Find a changed test whose explicit path literals resolve to `source`.
+    /// The strongest link wins; among equals, the first test in diff order.
+    pub(super) fn find(
+        &mut self,
+        source: &FileChange,
+    ) -> Option<(&'file FileChange, CoverageMatchTier)> {
+        if !is_script_source(&source.path) {
+            return None;
+        }
+        let test_files = self.test_files;
+        let test_contents = self.test_contents;
+        let parsed = self.parsed.get_or_insert_with(|| {
+            let mut seen = HashSet::new();
+            test_files
+                .iter()
+                .copied()
+                .filter_map(|test| {
+                    if !seen.insert(test.path.as_str()) {
+                        return None;
+                    }
+                    let content = test_contents.get(&test.path)?;
+                    let literals = if has_extension(&test.path, PYTHON_TEST_EXTENSIONS) {
+                        python_path_literals(content)
+                    } else if has_extension(&test.path, SHELL_TEST_EXTENSIONS) {
+                        shell_path_literals(content)
+                    } else {
+                        return None;
+                    };
+                    // Empty results are resolved too, but have no candidates
+                    // to retain or revisit for later sources.
+                    (!literals.is_empty()).then_some((test, literals))
+                })
+                .collect()
+        });
+        let mut best: Option<(&'file FileChange, CoverageMatchTier)> = None;
+        for (test, literals) in parsed.iter() {
+            let tier = literals
+                .iter()
+                .filter(|literal| resolves_to(&test.path, &literal.path, &source.path))
+                .filter_map(PathLiteral::tier)
+                .min();
+            if let Some(tier) = tier
+                && best.is_none_or(|(_, current)| tier < current)
+            {
+                best = Some((*test, tier));
+            }
+        }
+        best
+    }
 }
 
 /// Whether `literal`, read from `test_path`, names `source_path`: joined onto
@@ -1194,6 +1230,25 @@ fn python_bindings(
 #[cfg(test)]
 thread_local! {
     static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARSE_COUNTS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Count actual Python and shell analyses for one coverage computation.
+#[cfg(test)]
+pub(super) fn with_script_parse_counts<T>(run: impl FnOnce() -> T) -> (T, [usize; 2]) {
+    let previous = PARSE_COUNTS.with(|counts| counts.replace([0; 2]));
+    let result = run();
+    let counts = PARSE_COUNTS.with(|counts| counts.replace(previous));
+    (result, counts)
+}
+
+#[cfg(test)]
+fn count_script_parse(language: usize) {
+    PARSE_COUNTS.with(|counts| {
+        let mut current = counts.get();
+        current[language] += 1;
+        counts.set(current);
+    });
 }
 
 #[inline]
@@ -1358,6 +1413,8 @@ fn propagate_parameter_execution(
 }
 
 fn python_path_literals(source: &str) -> Vec<PathLiteral> {
+    #[cfg(test)]
+    count_script_parse(0);
     let (tokens, token_lines) = python_tokens_with_lines(source);
     let scopes = PythonScopes::read(source, &tokens, &token_lines);
     let enclosing = enclosing_brackets(&tokens);
@@ -2148,6 +2205,8 @@ fn stops_execution(program: &str, flag: &str) -> bool {
 const SHELL_RESERVED: &[&str] = &["if", "then", "else", "elif", "do", "while", "until", "!"];
 
 fn shell_path_literals(source: &str) -> Vec<PathLiteral> {
+    #[cfg(test)]
+    count_script_parse(1);
     // Each literal, with the assignment that bound it to a variable.
     let mut found: Vec<(PathLiteral, Option<usize>)> = Vec::new();
     // Every assignment in order, by variable; the latest one is what a later
@@ -2425,7 +2484,9 @@ mod tests {
         let test = change(test);
         let tests = [&test];
         let contents = HashMap::from([(test.path.clone(), content.to_string())]);
-        find_script_path_test(&source, &tests, &contents).map(|(_, tier)| tier)
+        ScriptPathTestCache::new(&tests, &contents)
+            .find(&source)
+            .map(|(_, tier)| tier)
     }
 
     #[test]
