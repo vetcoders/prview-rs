@@ -674,14 +674,15 @@ fn index_commit_failure_is_fatal_and_does_not_publish_a_completed_run() {
     );
 }
 
-/// A reservation nonce made at run time, the way MCP makes its own: unique to
-/// this process and moment, never a constant in the source.
-fn runtime_nonce(label: &str) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    format!("{label}:{}:{now}", std::process::id())
+/// Use the name of a live, exclusively allocated test directory as the
+/// reservation identity. No fixture label contributes to its value.
+fn reservation_fixture_id(owner: &tempfile::TempDir) -> String {
+    owner
+        .path()
+        .file_name()
+        .expect("temporary directory name")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The early refusal applies the claim's rule without claiming anything: a new
@@ -708,7 +709,7 @@ fn an_explicit_output_dir_is_validated_without_being_claimed() {
 
     let reserved = tmp.path().join("reserved");
     fs::create_dir(&reserved).unwrap();
-    let nonce = runtime_nonce("reserved");
+    let nonce = reservation_fixture_id(&tmp);
     reserve_mcp_output_dir(&reserved, &nonce).unwrap();
     fs::write(reserved.join("run.log"), "launcher output").unwrap();
     validate_explicit_output_dir_with_reservation(&reserved, Some(&nonce))
@@ -726,7 +727,7 @@ fn mcp_output_reservation_is_strict_and_single_use() {
     let tmp = tempfile::tempdir().expect("output root");
     let pack = tmp.path().join("pack");
     fs::create_dir(&pack).expect("exclusive MCP allocation");
-    let nonce = runtime_nonce("pack");
+    let nonce = reservation_fixture_id(&tmp);
     reserve_mcp_output_dir(&pack, &nonce).expect("reservation");
     fs::write(pack.join("run.log"), "launcher output").expect("allowed log");
     fs::write(pack.join("run.stderr.log"), "").expect("allowed stderr");
@@ -752,13 +753,18 @@ fn mcp_output_reservation_is_strict_and_single_use() {
 
     let wrong_nonce = tmp.path().join("wrong-nonce");
     fs::create_dir(&wrong_nonce).unwrap();
-    reserve_mcp_output_dir(&wrong_nonce, &runtime_nonce("real")).unwrap();
-    claim_explicit_output_dir_with_reservation(&wrong_nonce, Some(&runtime_nonce("forged")))
+    let owner = tempfile::tempdir().expect("second reservation owner");
+    let other = reservation_fixture_id(&owner);
+    assert_ne!(nonce, other);
+    reserve_mcp_output_dir(&wrong_nonce, &other).unwrap();
+    claim_explicit_output_dir_with_reservation(&wrong_nonce, Some(&nonce))
         .expect_err("a wrong nonce cannot adopt the directory");
     assert!(
         wrong_nonce.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
         "a failed claim does not consume the real reservation"
     );
+    claim_explicit_output_dir_with_reservation(&wrong_nonce, Some(&other))
+        .expect("the original owner can claim after the mismatch");
 
     let contaminated = tmp.path().join("contaminated");
     fs::create_dir(&contaminated).unwrap();
