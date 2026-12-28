@@ -319,18 +319,31 @@ fn project_execution_state_preserves_staged_rename_accounting() {
 #[cfg(unix)]
 #[test]
 fn review80_round2_inert_review_refuses_unmaterialized_source() {
+    for initial_branch in ["main", "trunk"] {
+        assert_inert_review_range(initial_branch);
+    }
+}
+
+#[cfg(unix)]
+fn assert_inert_review_range(initial_branch: &str) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let owned = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init_opts(
+        dir.path(),
+        git2::RepositoryInitOptions::new().initial_head(initial_branch),
+    )
+    .unwrap();
     std::fs::write(dir.path().join("deleted.js"), "export const gone = 1;\n").unwrap();
     std::fs::write(dir.path().join("consumer.js"), "import './deleted.js';\n").unwrap();
     commit(dir.path());
-    let repo = git2::Repository::open(dir.path()).unwrap();
+    assert_eq!(repo.head().unwrap().shorthand(), Some(initial_branch));
     let base = repo.head().unwrap().peel_to_commit().unwrap();
-    // The first branch is already "main" where init.defaultBranch says so.
-    if repo.find_branch("main", git2::BranchType::Local).is_err() {
+    if initial_branch != "main" {
         repo.branch("main", &base, false).unwrap();
     }
+    // Keep the base fixed even when the initial branch is main.
+    repo.set_head_detached(base.id()).unwrap();
     std::fs::remove_file(dir.path().join("deleted.js")).unwrap();
     let mut index = repo.index().unwrap();
     index.remove_path(Path::new("deleted.js")).unwrap();
@@ -346,6 +359,8 @@ fn review80_round2_inert_review_refuses_unmaterialized_source() {
     )
     .unwrap();
     commit(dir.path());
+    assert_eq!(repo.refname_to_id("refs/heads/main").unwrap(), base.id());
+    assert_ne!(repo.head().unwrap().target(), Some(base.id()));
     let marker = owned.path().join("driver-ran");
     let driver = owned.path().join("owned-smudge");
     std::fs::write(
