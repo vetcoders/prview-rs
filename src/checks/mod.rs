@@ -7698,6 +7698,7 @@ fi
         /// The tool reports progress and exits, but a process that escaped
         /// its tree keeps its output open, so the deadline ends the wait for
         /// that output.
+        #[cfg(unix)]
         PrintsThenOutputHeld,
     }
 
@@ -7735,19 +7736,23 @@ fi
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     output
                 }
-                CancelScript::KilledWhileRunning
-                | CancelScript::PrintsThenKilled
-                | CancelScript::PrintsThenOutputHeld => {
+                CancelScript::NextCommandRefused => {
+                    run_command_with_timeout("true", &[], &self.1, 30).await?;
+                    deadline();
+                    run_command_with_timeout("true", &[], &self.1, 30).await?
+                }
+                running_script => {
                     // The tool says when it is running (after printing, if it
                     // prints), and only then does the deadline fire: a cancel
                     // on a timer could land before the spawn on a loaded
                     // machine and test a refused command instead.
-                    let script = match self.0 {
+                    let script = match running_script {
                         CancelScript::PrintsThenKilled => {
                             "echo 'stdout before the kill'; \
                              echo 'test api::slow has been running for over 60 seconds' >&2; \
                              : > \"$1\"; sleep 30"
                         }
+                        #[cfg(unix)]
                         CancelScript::PrintsThenOutputHeld => {
                             "echo 'test api::slow has been running for over 60 seconds' >&2; \
                              perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
@@ -7792,11 +7797,6 @@ fi
                     }
                     killer.await.expect("killer task");
                     output?
-                }
-                CancelScript::NextCommandRefused => {
-                    run_command_with_timeout("true", &[], &self.1, 30).await?;
-                    deadline();
-                    run_command_with_timeout("true", &[], &self.1, 30).await?
                 }
             };
             Ok(CheckResult {
