@@ -671,6 +671,19 @@ fn repo_root() -> String {
 }
 
 #[test]
+fn embedded_server_and_tool_results_use_the_same_sdk() {
+    use prview::mcp::{PrviewMcp, types};
+    use rmcp::{ServerHandler, model::CallToolResult};
+    use serde_json::Value;
+
+    fn assert_handler<T: ServerHandler>() {}
+    assert_handler::<PrviewMcp>();
+    let _: fn(types::ToolError) -> CallToolResult = types::ToolError::into_result;
+    let _: fn(Value) -> CallToolResult = types::tool_success;
+    let _: fn(&str, &str, Value) -> CallToolResult = types::tool_error;
+}
+
+#[test]
 fn mcp_initialize_and_lists_six_tools() {
     for version in ["2024-11-05", "2025-11-25"] {
         assert_mcp_handshake(version);

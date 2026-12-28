@@ -538,6 +538,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Rust library compatibility for embedded MCP servers.** Code using
+  `prview::mcp::PrviewMcp` as an `rmcp::ServerHandler` or passing
+  `CallToolResult` across the library boundary must use the same rmcp 3.x
+  instance as prview. Consumers using rmcp 2.x need to update that dependency.
+  The six stdio tools keep their `prview.mcp.v1` response schema.
+
 - **Loctree and the MCP server now share rmcp 3.17.1.** Loctree 0.15.2
   keeps JSON snapshots. Structural scans work without the optional `aicx`
   and `aicx-parser` crates. The lockfile also replaces the yanked

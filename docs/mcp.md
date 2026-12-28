@@ -25,6 +25,18 @@ Canonical client entry (for example in an `mcp.json`):
 }
 ```
 
+## Embedding the server in Rust
+
+The update from rmcp 2.x to 3.x affects Rust programs that share SDK types
+with prview. The `prview mcp` command, stdio configuration and tool response
+schema stay the same.
+
+If you implement an adapter around `prview::mcp::PrviewMcp` or use the
+`CallToolResult` returned by `prview::mcp::types`, update your direct
+`rmcp` dependency to a compatible 3.x version. The current lockfile uses
+3.17.1. Use `cargo tree -i rmcp` to check that both crates resolve to the
+same SDK. Rust treats the 2.x and 3.x traits and result types as distinct.
+
 ## Model
 
 A few invariants hold across every tool:
