@@ -799,6 +799,7 @@ impl ResourceGovernor {
         // Claim the children and install the completion signal before any of
         // them can wake it. Registration takes this same lock.
         let mut inflight = self.lock_inflight();
+        let lifetime = self.start_termination_handoff();
         let children = std::mem::take(&mut *inflight);
         // A task released by cancellation must already know its child
         // belongs to the termination batch, even if it exits immediately.
@@ -807,8 +808,6 @@ impl ResourceGovernor {
                 stopped.store(true, Ordering::SeqCst);
             }
         }
-        let (lifetime, finished) = watch::channel(());
-        let _ = self.termination.set(finished);
         // Before the atomic: a reader that has already seen `is_cancelled` must
         // not find the reason missing and fall back to "operator".
         let _ = self.cancel_reason.set(reason);
@@ -835,6 +834,18 @@ impl ResourceGovernor {
         if let Some(mut finished) = self.termination.get().cloned() {
             let _ = finished.changed().await;
         }
+    }
+
+    // Install the completion signal before claiming even the first child.
+    // An error in another task can arrive before cancellation wakes waiters.
+    pub(crate) fn start_termination_handoff(&self) -> watch::Sender<()> {
+        let (worker, finished) = watch::channel(());
+        let _ = self.termination.set(finished);
+        worker
+    }
+
+    pub(crate) fn cancellation_started(&self) -> bool {
+        self.termination.get().is_some()
     }
 
     /// Start cancellation without parking the async interrupt owner in a

@@ -1328,7 +1328,7 @@ async fn run_all_checks_inner(
                         // as the run's cancel: the stage ends as the cancel
                         // would, with this error as the one that decides
                         // whether the finished results can be trusted.
-                        Err(error) if governor.is_cancelled() => {
+                        Err(error) if governor.cancellation_started() => {
                             let mut partials = std::collections::BTreeMap::new();
                             let _ = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials, Some(error)));
@@ -1855,7 +1855,7 @@ where
                         }
                         // As in the headless loop: an error in the same poll
                         // as the cancel decides the evidence's trust.
-                        Err(error) if governor.is_cancelled() => {
+                        Err(error) if governor.cancellation_started() => {
                             let mut partials = std::collections::BTreeMap::new();
                             let _ = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, Some(error)));
@@ -2108,7 +2108,7 @@ fn record_completed_check(
 }
 
 #[cfg(test)]
-async fn execute_live_check(
+pub(crate) async fn execute_live_check(
     check: Box<dyn Check>,
     config: &Config,
     cache: &Cache,
@@ -2167,18 +2167,30 @@ async fn execute_live_check_inner(
             provenance: None,
         };
     }
-    let outcome = CHECK_PARTIAL_LOG
+    let (outcome, private_log) = CHECK_PARTIAL_LOG
         .scope(std::cell::Cell::new(None), async {
             let outcome = check.run(config).await;
-            if let Some(ledger) = ledger
-                && let Some(partial) = CHECK_PARTIAL_LOG.with(std::cell::Cell::take)
-            {
-                ledger.record_partial_output(&name, partial);
-            }
-            outcome
+            (outcome, CHECK_PARTIAL_LOG.with(std::cell::Cell::take))
         })
         .await;
+    // The following observations may outlast the remaining settling time.
+    // Save captured bytes before yielding. For a tool that already returned
+    // a result, keep its bounded tail only until verification succeeds.
+    let mut stopped = outcome
+        .as_ref()
+        .err()
+        .and_then(|e| stopped_command(&name, e));
+    let captured = private_log.or_else(|| stopped.as_mut()?.partial.take());
+    let mut provisional = false;
     if let Some(ledger) = ledger {
+        if let Some(partial) = captured {
+            ledger.record_partial_output(&name, partial);
+        } else if let Ok(result) = &outcome
+            && let Some(tail) = render_partial_text(&result.output, "the run was stopped")
+        {
+            ledger.record_partial_output(&name, tail);
+            provisional = true;
+        }
         ledger
             .observe_snapshot_async("after-check", Some(&name))
             .await;
@@ -2195,6 +2207,12 @@ async fn execute_live_check_inner(
         true
     };
     *caller_verified = caller_stable;
+    if provisional
+        && caller_stable
+        && let Some(ledger) = ledger
+    {
+        ledger.clear_partial_output(&name);
+    }
     let source_stable =
         caller_stable && initial_epoch == ledger.map(TaskLedger::snapshot_integrity_epoch);
     match outcome {
@@ -2251,11 +2269,8 @@ async fn execute_live_check_inner(
 
             result
         }
-        Err(e) => {
-            if let Some(stop) = stopped_command(&name, &e) {
-                if let (Some(ledger), Some(partial)) = (ledger, stop.partial) {
-                    ledger.record_partial_output(&name, partial);
-                }
+        Err(ref e) => {
+            if let Some(stop) = stopped {
                 let mut provenance = errored_check_provenance(
                     &name,
                     config,

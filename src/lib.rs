@@ -566,7 +566,11 @@ impl App {
             } else {
                 run_local_heuristics(&run_config, &target.commit_id, &ledger).await?
             };
+            // This is the last cancellation check before artifact generation
+            // takes responsibility for marking an incomplete run. Keep it
+            // inside the path that preserves the completed checks.
             self.ensure_not_cancelled()?;
+            self.governor.enter_stage(governor::RunStage::Artifacts);
             Ok::<_, anyhow::Error>(heuristics_result)
         }
         .await;
@@ -595,8 +599,6 @@ impl App {
         // `blocking_stage`: everything below is synchronous and does not yield
         // for as long as it runs, so the runtime is told to keep a thread free
         // for the interrupt supervisor.
-        self.ensure_not_cancelled()?;
-        self.governor.enter_stage(governor::RunStage::Artifacts);
         let artifacts_dir = governor::blocking_stage(|| {
             artifacts::generate(artifacts::GenerateInput {
                 config: &run_config,

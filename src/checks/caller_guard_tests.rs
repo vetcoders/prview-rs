@@ -280,13 +280,27 @@ async fn issue69_caller_guard_fatal_dispatch_drops_active_mock_future() {
     let ledger = TaskLedger::new();
     let governor = Arc::new(ResourceGovernor::with_budget(2, 1));
     let cache = Cache::with_dir(home.path().join("cache"), false);
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_all_checks(checks, cache, &config, &ledger, &governor),
-    )
-    .await
-    .unwrap();
-    assert!(outcome.is_err());
+    // The fatal path starts when the guard detects the change. Initial Git
+    // reads and the two pre-admission checks run on the blocking pool and can
+    // still be queued when a busy test machine reaches two seconds.
+    let dispatch = run_all_checks(checks, cache, &config, &ledger, &governor);
+    tokio::pin!(dispatch);
+    let detected = async {
+        while ledger.ensure_caller_valid().is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let outcome = tokio::select! {
+        result = &mut dispatch => result,
+        ready = tokio::time::timeout(Duration::from_secs(20), detected) => {
+            ready.expect("the guard never detected the tracked change");
+            tokio::time::timeout(Duration::from_secs(2), &mut dispatch)
+                .await
+                .expect("dispatcher retained the active mock after fatal drift")
+        }
+    };
+    let error = outcome.expect_err("the other check modified a tracked file");
+    assert!(is_caller_drift(&error), "{error:#}");
     assert!(
         !governor.is_cancelled(),
         "source drift is not operator cancellation"
@@ -345,8 +359,6 @@ impl Check for DriftAtTheDeadline {
         }
         std::fs::write(config.repo_root.join("source.txt"), "modified\n")?;
         assert!(self.ledger.verify_caller("drifter", None).await.is_err());
-        self.ledger
-            .record_partial_output(self.name(), "captured before the deadline".into());
         crate::governor::current_child_governor()
             .expect("checks run inside the governor's child scope")
             .cancel_with(crate::governor::CancelReason::Deadline {
@@ -356,7 +368,7 @@ impl Check for DriftAtTheDeadline {
             name: "Drifter".into(),
             status: CheckStatus::Passed,
             duration: Duration::ZERO,
-            output: "mock".into(),
+            output: "real output before the deadline".into(),
             cached: false,
             provenance: None,
         })
@@ -412,11 +424,65 @@ async fn a_drift_coinciding_with_the_deadline_keeps_the_evidence() {
             .map(|check| check.name.as_str())
             .collect();
         assert_eq!(finished, ["Done"], "events={events}");
-        assert_eq!(
-            evidence.partial_outputs.get("Drifter").map(String::as_str),
-            Some("captured before the deadline"),
+        assert!(
+            evidence
+                .partial_outputs
+                .get("Drifter")
+                .is_some_and(|s| s.contains("real output before the deadline")),
             "drift must not erase the interrupted tool's partial log, events={events}"
         );
+    }
+}
+
+/// The worker has claimed the children, but has yet to publish the flag
+/// that releases waiters. Even a simultaneous fatal error must retain them.
+#[tokio::test]
+async fn drift_cannot_release_commands_during_cancellation_handoff() {
+    for events in [false, true] {
+        let (_root, home, config) = fixture();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let ledger = TaskLedger::new();
+        let governor = Arc::new(ResourceGovernor::with_budget(1, 1));
+        let checks: Vec<Box<dyn Check>> = vec![Box::new(Mock {
+            name: "Writer",
+            mutation: Some("tracked"),
+            ran: Arc::new(AtomicUsize::new(0)),
+        })];
+        let cache = Cache::with_dir(home.path().join("cache"), false);
+        let handoff = governor.start_termination_handoff();
+        let run = async {
+            if events {
+                run_all_checks_with_events(checks, cache, &config, &ledger, &governor, |_| {}).await
+            } else {
+                run_all_checks(checks, cache, &config, &ledger, &governor).await
+            }
+        };
+        tokio::pin!(run);
+        let drifted = async {
+            while ledger.ensure_caller_valid().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("released before the handoff: {result:?}"),
+            done = tokio::time::timeout(Duration::from_secs(5), drifted) => done.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut run)
+                .await
+                .is_err()
+        );
+        governor.cancel();
+        drop(handoff);
+        let error = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(crate::governor::is_cancellation(&error));
+        let evidence = error.downcast_ref::<ChecksInterrupted>().unwrap();
+        assert!(evidence.caller_drift.is_some());
+        assert!(evidence.finished.is_empty());
     }
 }
 
