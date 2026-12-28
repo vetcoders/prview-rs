@@ -60,7 +60,10 @@ pub struct ReportInput<'a> {
     pub inline_effective_class: &'static str,
     pub run_started_at: &'a str,
     pub heuristics: Option<&'a crate::heuristics::HeuristicsResult>,
-    pub regression: Option<&'a crate::regression::RegressionReport>,
+    pub regression: Option<(
+        &'a crate::regression::RegressionReport,
+        &'a crate::regression::perf::LoopEvidence,
+    )>,
     pub coverage_history: Option<&'a super::PreviousCoverage>,
     /// The run's substrate cross-check, resolved ONCE for the whole pack and
     /// handed to every surface that publishes it (see
@@ -149,6 +152,8 @@ struct Meta {
     repo: Option<RepoMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pr: Option<PrMeta>,
+    pr_display: String,
+    pr_status: &'static str,
     range: RangeMeta,
 }
 
@@ -635,8 +640,73 @@ struct CoverageSection {
 }
 
 #[derive(Serialize)]
-struct RiskHeatmapSection {
+pub(super) struct RiskAssessment {
     risk_level: &'static str,
+    fully_assessed: bool,
+    pub(super) summary: &'static str,
+}
+
+pub(super) fn assess_risk(input: &ReportInput<'_>, score_level: &'static str) -> RiskAssessment {
+    use super::QualityEvaluationStatus;
+    use crate::policy::engine::{AnalysisStatus, proved_empty_test_scope};
+    let ctx = input.ctx;
+    // Local reviews scan the selected tree only. Remote TUI reviews also
+    // compare a base in standard mode, unlike headless snapshot reviews.
+    let baseline_requested = (input.config.remote_mode || input.config.remote_only)
+        && (input.config.tui_mode || crate::should_compute_snapshot_regression(input.config))
+        && !input.resolved_bases.is_empty();
+    let measured = input.config.run_heuristics
+        && input.heuristics.is_some_and(|h| {
+            h.summary.total_files > 0
+                && h.loctree.as_ref().is_some_and(|l| l.available)
+                && (!baseline_requested
+                    || h.regression
+                        .as_ref()
+                        .is_some_and(super::has_measured_baseline))
+        });
+    // A profile mismatch and a proven empty selection leave no requested
+    // work undone. A preflight skip cannot prove an empty test selection.
+    let covered = input.checks.iter().all(|check| {
+        if check.status != CheckStatus::Skipped {
+            // Only Cargo test and Vitest apply the manual test filter.
+            return input.config.tests_pattern.is_none()
+                || !crate::checks::scope::owns_test_scope(&check.name);
+        }
+        let reason = check.output.to_lowercase();
+        reason.starts_with("profile") || proved_empty_test_scope(check, &reason)
+    }) && ctx
+        .skipped_checks
+        .iter()
+        .all(|skip| skip.reason.to_lowercase().starts_with("profile"));
+    let fully_assessed = measured
+        && ctx.risk_inputs_complete
+        && ctx.analysis_status != AnalysisStatus::Incomplete
+        && input.provenance.is_empty()
+        && ctx.has_api_comparison
+        && !matches!(
+            ctx.effective_quality_status(),
+            QualityEvaluationStatus::Incomplete | QualityEvaluationStatus::NotEvaluated
+        )
+        && covered
+        && input.inline_status != "not_run"
+        && input.inline_effective_class != "SKIP";
+    let (risk_level, summary) = match (fully_assessed, score_level) {
+        (true, level) => (level, level),
+        (false, "high") => ("high", "high, not fully assessed"),
+        (false, "medium") => ("medium", "medium, not fully assessed"),
+        (false, _) => ("not_fully_assessed", "not fully assessed"),
+    };
+    RiskAssessment {
+        risk_level,
+        fully_assessed,
+        summary,
+    }
+}
+
+#[derive(Serialize)]
+struct RiskHeatmapSection {
+    #[serde(flatten)]
+    assessment: RiskAssessment,
     total_risk_score: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hot_zones: Vec<RiskZoneEntry>,
@@ -779,9 +849,11 @@ fn build_report_for_range(
         repo: config.gh_repo.as_ref().map(|r| RepoMeta {
             full_name: r.clone(),
         }),
+        pr_display: super::pr_display(config.pr_number, config.pr_url.as_deref()),
+        pr_status: super::pr_identity_status(config),
         pr: config.pr_number.map(|n| PrMeta {
             number: n,
-            url: config.pr_url.clone(),
+            url: super::sanitize_pr_url(config.pr_url.as_deref()).map(str::to_owned),
         }),
         range: RangeMeta {
             base: resolved_bases.first().map(|b| b.name.clone()),
@@ -1186,7 +1258,7 @@ fn build_report_for_range(
         risk_heatmap: {
             let heatmap = compute_risk_heatmap(diffs, &ctx.risk_scores);
             RiskHeatmapSection {
-                risk_level: heatmap.risk_level,
+                assessment: assess_risk(input, heatmap.risk_level),
                 total_risk_score: heatmap.total_risk_score,
                 hot_zones: heatmap
                     .zones
@@ -1304,7 +1376,7 @@ fn build_report_for_range(
                     })),
                     ratio_or_measured_malformed: false,
                     pct: ctx.coverage.pct,
-                    untested_code_count: input.regression.map(|r| r.tests.untested_code_count),
+                    untested_code_count: input.regression.map(|(r, _)| r.tests.untested_code_count),
                 };
             consistency.merge_coverage_consistency(
                 disk.coverage_delta_disk.as_ref(),
@@ -1409,7 +1481,7 @@ fn build_report_for_range(
         ownership,
         regression: input
             .regression
-            .map(|r| super::regression_with_coverage_history(r, input.coverage_history)),
+            .map(|(r, loops)| super::regression_artifact(r, input.coverage_history, loops)),
         security_scope: crate::checks::security_scope::recorded(
             config,
             checks,
@@ -1584,6 +1656,9 @@ log file: /tmp/eslint.log\n";
         let mut config = test_config();
         config.execution_mode = ExecutionMode::Standard;
 
+        config.pr_number = Some(42);
+        config.pr_url = None;
+
         let checks = vec![CheckResult {
             name: "Cargo test".to_string(),
             status: CheckStatus::Failed,
@@ -1609,6 +1684,7 @@ test result: FAILED. 0 passed; 1 failed
 
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "BLOCK",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Block,
@@ -1688,6 +1764,13 @@ test result: FAILED. 0 passed; 1 failed
 
         let report = build_report(&input);
         let json = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json["meta"]["pr_status"], "provided_number");
+        assert_eq!(json["meta"]["pr_display"], "42");
+        assert_eq!(json["meta"]["pr"]["number"], 42);
+        assert_eq!(
+            assess_risk(&input, "high").summary,
+            "high, not fully assessed"
+        );
         let entry = json["checks"]
             .as_array()
             .and_then(|checks| checks.first())
@@ -1775,6 +1858,7 @@ test result: FAILED. 0 passed; 1 failed
         });
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "PASS",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
@@ -1906,6 +1990,7 @@ test result: FAILED. 0 passed; 1 failed
         // Pre-existing-only failures: quality_pass=true because no new issues
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "PASS",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
@@ -2032,6 +2117,7 @@ test result: FAILED. 0 passed; 1 failed
 
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "CONDITIONAL",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::ReviewRequired,
@@ -2143,6 +2229,7 @@ test result: FAILED. 0 passed; 1 failed
 
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "BLOCK",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Block,
@@ -2277,6 +2364,7 @@ test result: FAILED. 0 passed; 1 failed
 
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "PASS",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
@@ -2411,6 +2499,7 @@ test result: FAILED. 0 passed; 1 failed
     ) -> crate::artifacts::DashboardContext {
         crate::artifacts::DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "PASS",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
@@ -2792,6 +2881,73 @@ test result: FAILED. 0 passed; 1 failed
     }
 
     #[test]
+    fn report_risk_requires_complete_analysis_for_low() {
+        use crate::heuristics::{HeuristicsResult, HeuristicsSummary, LoctreeAnalysis};
+        let measured = HeuristicsResult {
+            loctree: Some(LoctreeAnalysis {
+                available: true,
+                ..Default::default()
+            }),
+            summary: HeuristicsSummary {
+                total_files: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ctx = skip_as_zero_ctx(coverage_delta(1, 1, None));
+        let full = skip_as_zero_report(&ctx, Some(&measured), true);
+        assert_eq!(full["quality"]["risk_heatmap"]["risk_level"], "low");
+        let disabled = skip_as_zero_report(&ctx, Some(&measured), false);
+        ctx.analysis_status = crate::policy::engine::AnalysisStatus::Incomplete;
+        let partial = skip_as_zero_report(&ctx, Some(&measured), true);
+        ctx.analysis_status = crate::policy::engine::AnalysisStatus::Complete;
+        ctx.skipped_checks.push(crate::checks::SkippedCheck {
+            id: "cargo_test".into(),
+            name: "Cargo test".into(),
+            reason: "tests disabled".into(),
+        });
+        let skipped = skip_as_zero_report(&ctx, Some(&measured), true);
+        for report in [disabled, partial, skipped] {
+            let risk = &report["quality"]["risk_heatmap"];
+            assert_eq!(risk["risk_level"], "not_fully_assessed");
+            assert_eq!(risk["summary"], "not fully assessed");
+            assert_eq!(risk["fully_assessed"], false);
+            assert_eq!(risk["total_risk_score"], 0);
+        }
+    }
+
+    #[test]
+    fn report_risk_distinguishes_evidence_gaps_from_adverse_results() {
+        use crate::heuristics::{HeuristicsResult, HeuristicsSummary, LoctreeAnalysis};
+        use crate::policy::engine::AnalysisStatus;
+        let measured = HeuristicsResult {
+            loctree: Some(LoctreeAnalysis {
+                available: true,
+                ..Default::default()
+            }),
+            summary: HeuristicsSummary {
+                total_files: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ctx = skip_as_zero_ctx(coverage_delta(1, 1, None));
+        ctx.skipped_checks.push(crate::checks::SkippedCheck {
+            id: "pytest".into(),
+            name: "Pytest".into(),
+            reason: "profile rust".into(),
+        });
+        let profile = skip_as_zero_report(&ctx, Some(&measured), true);
+        assert_eq!(profile["quality"]["risk_heatmap"]["fully_assessed"], true);
+        ctx.skipped_checks.clear();
+        ctx.analysis_status = AnalysisStatus::Degraded;
+        ctx.quality_pass = false;
+        ctx.quality_status = crate::artifacts::QualityEvaluationStatus::Failed;
+        let failed = skip_as_zero_report(&ctx, Some(&measured), true);
+        assert_eq!(failed["quality"]["risk_heatmap"]["fully_assessed"], true);
+    }
+
+    #[test]
     fn report_heuristics_disabled_is_not_reported_as_an_unavailable_scanner() {
         use crate::heuristics::HeuristicsResult;
 
@@ -2856,6 +3012,7 @@ test result: FAILED. 0 passed; 1 failed
 
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "PASS",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
@@ -2997,7 +3154,20 @@ test result: FAILED. 0 passed; 1 failed
             "fixture must produce exactly one contradiction"
         );
 
-        let config = test_config();
+        let mut config = test_config();
+        config.execution_mode = crate::cli::ExecutionMode::Standard;
+        config.run_heuristics = true;
+        let measured = crate::heuristics::HeuristicsResult {
+            loctree: Some(crate::heuristics::LoctreeAnalysis {
+                available: true,
+                ..Default::default()
+            }),
+            summary: crate::heuristics::HeuristicsSummary {
+                total_files: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let ctx = skip_as_zero_ctx(coverage_delta(0, 0, None));
         let target = ResolvedRef {
             name: "feature/provenance".to_string(),
@@ -3021,12 +3191,65 @@ test result: FAILED. 0 passed; 1 failed
             inline_status: "passed",
             inline_effective_class: "PASS",
             run_started_at: "2026-09-11T00:00:00Z",
-            heuristics: None,
+            heuristics: Some(&measured),
             regression: None,
             coverage_history: None,
             scope: None,
             provenance: &provenance,
         };
+
+        assert!(!assess_risk(&input, "low").fully_assessed);
+        let trusted = ReportInput {
+            provenance: &ProvenanceConsistency::default(),
+            ..input
+        };
+        assert!(assess_risk(&trusted, "high").fully_assessed);
+        assert_eq!(assess_risk(&trusted, "high").summary, "high");
+        let mut filtered = config.clone();
+        filtered.tests_pattern = Some("selected".into());
+        let filtered_input = ReportInput {
+            config: &filtered,
+            ..trusted
+        };
+        assert!(assess_risk(&filtered_input, "low").fully_assessed);
+        for (name, expected) in [("Cargo test", false), ("Vitest", false), ("Pytest", true)] {
+            let mut rows = checks.clone();
+            rows[0].name = name.to_string();
+            let scoped = ReportInput {
+                checks: &rows,
+                ..filtered_input
+            };
+            assert_eq!(
+                assess_risk(&scoped, "low").fully_assessed,
+                expected,
+                "{name}"
+            );
+        }
+        use crate::cli::ExecutionMode::{Ci, Deep, Standard};
+        for (mode, remote, remote_only, tui, expected) in [
+            (Deep, false, false, false, true),
+            (Ci, false, false, false, true),
+            (Deep, true, false, false, false),
+            (Ci, false, true, false, false),
+            (Standard, true, false, false, true),
+            (Standard, true, false, true, false),
+            (Standard, false, false, true, true),
+        ] {
+            let mut cfg = config.clone();
+            cfg.execution_mode = mode;
+            cfg.remote_mode = remote;
+            cfg.remote_only = remote_only;
+            cfg.tui_mode = tui;
+            let without_baseline = ReportInput {
+                config: &cfg,
+                ..trusted
+            };
+            assert_eq!(
+                assess_risk(&without_baseline, "low").fully_assessed,
+                expected,
+                "{mode:?} remote={remote} remote_only={remote_only} tui={tui}"
+            );
+        }
 
         let json = serde_json::to_value(build_report(&input)).expect("serialize report");
         let consistency = &json["quality"]["consistency"];

@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reports say when no pull request was queried. Skipped or incomplete analysis
+  no longer gives a low risk rating. Consumers of the `report.json` risk
+  level should accept `not_fully_assessed`. Updating an unchanged revision
+  also checks the PR identity and assessment fields before reuse.
+
+- The performance report shows the file, new line number and source excerpt
+  for detected clone or collect calls near a loop marker. Both must be on
+  added lines. Calls inside unchanged loops can go unreported. It counts
+  test and production files separately.
+
 - **Canceling a tool no longer gives up after one slow `/bin/ps` run.** On a busy
   Mac or Linux machine, prview could report that it had not confirmed the
   shutdown of a tool's child processes. The initial listing and retries share

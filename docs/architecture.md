@@ -5429,8 +5429,10 @@ as display paths, including on Unix paths containing non-UTF-8 bytes. It
 explicitly reports `host_write_confinement: false`.
 The live pack preserves those local operational locators. The ZIP is a portable
 projection: it replaces them with non-resolvable roles (`path_encoding:
-portable_roles`) and rewrites its own manifest for the projected bytes; source
-and diff evidence are not rewritten.
+portable_roles`) and rewrites its own manifest for the projected bytes. Raw
+patches are unchanged. Display excerpts in the portable report can contain
+path substitutions. The JSON marks affected loop snippets with
+`snippet_redacted: true`.
 This is separation of Git ownership and ordinary execution paths, not OS access
 control: arbitrary tests/plugins may still address absolute host paths. Default
 host home/tool caches and target-owned external links are not made into a sandbox

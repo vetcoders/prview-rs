@@ -394,7 +394,7 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
 ///
 /// Supports standard `a/`/`b/` prefixes, `diff.mnemonicPrefix` (`c/`/`i/`/`w/`/`o/`),
 /// `diff.noprefix`, C-quoted paths, and repo paths that literally begin with `b/`.
-pub(super) fn parse_diff_git_target_path(line: &str) -> Option<String> {
+pub(crate) fn parse_diff_git_target_path(line: &str) -> Option<String> {
     let mut rest = line.strip_prefix("diff --git ")?.trim_end();
     if !rest.contains('"') {
         for (old_pref, sep, new_pref) in [
@@ -473,7 +473,7 @@ pub(super) fn parse_diff_git_target_path(line: &str) -> Option<String> {
 /// Uses `diff_git_target` (when established by a preceding `diff --git` line)
 /// to disambiguate `diff.noprefix = true` and paths literally starting with `b/`.
 /// Returns `None` for `/dev/null` or headers that contradict `diff_git_target`.
-pub(super) fn parse_plus_header_path(line: &str, diff_git_target: Option<&str>) -> Option<String> {
+pub(crate) fn parse_plus_header_path(line: &str, diff_git_target: Option<&str>) -> Option<String> {
     let raw = line.strip_prefix("+++ ")?.trim_end_matches('\r');
     if raw.split('\t').next().unwrap_or(raw) == "/dev/null" {
         return None;
@@ -1970,7 +1970,7 @@ pub(crate) fn is_non_code_file(path: &str) -> bool {
     )
 }
 
-pub(super) fn parse_patch_new_start(line: &str) -> Option<usize> {
+pub(crate) fn parse_patch_new_start(line: &str) -> Option<usize> {
     if !line.starts_with("@@") {
         return None;
     }

@@ -91,6 +91,8 @@ pub(crate) struct LintMetrics {
 pub(crate) struct DashboardContext {
     pub verdict: &'static str,
     pub analysis_status: crate::policy::engine::AnalysisStatus,
+    /// Evidence completeness before an adverse result lowers the gate's confidence.
+    pub risk_inputs_complete: bool,
     pub merge_recommendation: crate::policy::engine::MergeRecommendation,
     pub allow_merge: bool,
     pub quality_status: QualityEvaluationStatus,
@@ -286,11 +288,6 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
     if !quality_pass && worst_merge == MergeRecommendation::Approve {
         worst_merge = MergeRecommendation::ReviewRequired;
     }
-    if quality_status == QualityEvaluationStatus::Failed
-        && worst_confidence == AnalysisStatus::Complete
-    {
-        worst_confidence = AnalysisStatus::Degraded;
-    }
     if quality_status == QualityEvaluationStatus::NotEvaluated
         && worst_confidence == AnalysisStatus::Complete
     {
@@ -418,7 +415,8 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
         Some(&config.repo_root),
     );
     let risk_heatmap = signal::compute_risk_heatmap(diffs, &risk_scores);
-    if risk_heatmap.risk_level == "high" && !risk_heatmap.zones.is_empty() {
+    let high_risk = risk_heatmap.risk_level == "high" && !risk_heatmap.zones.is_empty();
+    if high_risk {
         let top_zones = risk_heatmap
             .zones
             .iter()
@@ -434,9 +432,6 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
         review_caveats.push(format!("High-risk PR surface: {top_zones}"));
         if worst_merge == MergeRecommendation::Approve {
             worst_merge = MergeRecommendation::ReviewRequired;
-        }
-        if worst_confidence == AnalysisStatus::Complete {
-            worst_confidence = AnalysisStatus::Degraded;
         }
     }
 
@@ -480,6 +475,13 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
 
     review_caveats.extend(review_range.apply_review(&mut worst_confidence, &mut worst_merge));
 
+    // A real failure or a high score calls for review, even when the run
+    // measured everything. Keep this distinction out of the merge policy.
+    let risk_inputs_complete = worst_confidence == AnalysisStatus::Complete;
+    if risk_inputs_complete && (high_risk || quality_status == QualityEvaluationStatus::Failed) {
+        worst_confidence = AnalysisStatus::Degraded;
+    }
+
     // B2: Compute i18n parity delta
     let i18n_delta = signal::compute_i18n_delta(diffs, &config.repo_root);
     // Derive the scalar decision fields from the FINAL axes (after every
@@ -491,6 +493,7 @@ pub(crate) fn build_dashboard_context(input: DashboardContextInput<'_>) -> Dashb
     DashboardContext {
         verdict: decision.verdict,
         analysis_status: worst_confidence,
+        risk_inputs_complete,
         merge_recommendation: worst_merge,
         allow_merge: decision.allow_merge,
         quality_status,

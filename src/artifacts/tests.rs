@@ -1695,6 +1695,56 @@ fn rewrite_portable_manifest_normalizes_windows_backslash_paths() {
 }
 
 #[test]
+fn portable_loop_excerpts_disclose_local_path_replacements() {
+    let root = "/tmp/local-review-fixture";
+    let source = format!("for item in items {{ use_at(item.clone(), \"{root}\"); }}");
+    let patch = format!("+{source}\n");
+    let report = serde_json::json!({
+        "regression": {"perf": {"clone_collect_hits": [
+            {"file": "src/lib.rs", "new_line": 1, "snippet": source},
+            {"file": "src/lib.rs", "new_line": 2, "snippet": "item.clone()"}
+        ]}}
+    });
+    let mut run = report.clone();
+    run["repo"] = serde_json::json!({"root": root});
+    let embedded = dashboard::escape_embedded_json(&report.to_string());
+    let html = format!(r#"<script id="report-data" type="application/json">{embedded}</script>"#);
+    let mut entries = std::collections::BTreeMap::from([
+        (
+            "report.json".to_string(),
+            serde_json::to_vec(&report).unwrap(),
+        ),
+        (
+            "00_summary/RUN.json".to_string(),
+            serde_json::to_vec(&run).unwrap(),
+        ),
+        ("10_diff/full.patch".to_string(), patch.as_bytes().to_vec()),
+        ("dashboard.html".to_string(), html.into_bytes()),
+    ]);
+    redact_portable_zip_entries(&mut entries).unwrap();
+    assert_eq!(entries["10_diff/full.patch"], patch.as_bytes());
+    for name in ["report.json", "00_summary/RUN.json", "dashboard.html"] {
+        let text = std::str::from_utf8(&entries[name]).unwrap();
+        assert!(!text.contains(root), "{name}");
+        let json = if name.ends_with(".html") {
+            text.split_once('>')
+                .unwrap()
+                .1
+                .split_once("</script>")
+                .unwrap()
+                .0
+        } else {
+            text
+        };
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let hits = &value["regression"]["perf"]["clone_collect_hits"];
+        assert_eq!(hits[0]["snippet_redacted"], true, "{name}");
+        assert!(hits[1].get("snippet_redacted").is_none());
+        assert_eq!(hits[1]["snippet"], "item.clone()");
+    }
+}
+
+#[test]
 fn portable_zip_redacts_html_and_json_escaped_host_paths() {
     use std::collections::BTreeMap;
 
@@ -1725,9 +1775,8 @@ fn portable_zip_redacts_html_and_json_escaped_host_paths() {
     let raw_run_text = String::from_utf8(run_json.clone()).unwrap();
     let template_encoded_run =
         escape_html_with_apos(&serde_json::to_string(&raw_run_text).unwrap(), "&#x27;");
-    let embedded_report_script = String::from_utf8(report_json.clone())
-        .unwrap()
-        .replace("</", "<\\/");
+    let embedded_report_script =
+        dashboard::escape_embedded_json(std::str::from_utf8(&report_json).unwrap());
     let dashboard_html = format!(
         concat!(
             "<p>{hex_unix}</p>",
@@ -1769,6 +1818,7 @@ fn portable_zip_redacts_html_and_json_escaped_host_paths() {
 
     let forbidden_tokens = [
         "O'Connor",
+        r"O\u0027Connor",
         "O&#39;Connor",
         "O&#x27;Connor",
         "&amp; Sons",
@@ -6741,8 +6791,8 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
         (None, Some(url), format!("- PR: {url}")),
         (Some(86), None, "- PR: 86".to_string()),
         (Some(86), Some(url), format!("- PR: 86 ({url})")),
-        (None, None, "- PR: n/a".to_string()),
-        (None, Some("   "), "- PR: n/a".to_string()),
+        (None, None, "- PR: not queried".to_string()),
+        (None, Some("   "), "- PR: not queried".to_string()),
         (Some(86), Some(""), "- PR: 86".to_string()),
     ];
 
@@ -6760,7 +6810,7 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
             .expect("AI_INDEX.md must include a - PR: line");
         assert_eq!(pr_line, expected_pr_line);
         if pr_url.is_some_and(|raw| !raw.trim().is_empty()) {
-            assert_ne!(pr_line, "- PR: n/a");
+            assert_ne!(pr_line, "- PR: not queried");
         }
         assert!(index.contains("- Base: `main` (`111122223333`)"));
         assert!(index.contains("- Head: `deadbeef1234567890abcdef`"));
@@ -6811,8 +6861,8 @@ fn ai_index_sanitize_pr_url_handles_valid_whitespace_and_control_chars() {
         );
         assert_eq!(
             pr_display(None, Some(raw)),
-            "n/a",
-            "expected pr_display without number to fall back to n/a for {raw:?}"
+            "not queried",
+            "expected pr_display without number to report no query for {raw:?}"
         );
         assert_eq!(
             pr_display(Some(94), Some(raw)),
@@ -6918,8 +6968,8 @@ fn ai_index_and_pr_metadata_sanitize_pr_url_consistently() {
                 );
             }
             None => {
-                assert_eq!(pr_line, "- PR: n/a");
-                assert_eq!(metadata_pr_line, "PR_URL: n/a");
+                assert_eq!(pr_line, "- PR: not queried");
+                assert_eq!(metadata_pr_line, "PR_URL: not queried");
                 assert!(!git_meta.lines().any(|line| line.starts_with("pr_url:")));
             }
         }

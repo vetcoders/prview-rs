@@ -210,7 +210,10 @@ struct RunJsonInput<'a> {
     /// The run's task ledger, serialized as the additive `ledger` view.
     ledger: &'a TaskLedger,
     scope: Option<&'a crate::checks::scope::ScopeDecisions>,
-    regression: Option<&'a regression::RegressionReport>,
+    regression: Option<(
+        &'a regression::RegressionReport,
+        &'a regression::perf::LoopEvidence,
+    )>,
     coverage_history: Option<&'a PreviousCoverage>,
 }
 
@@ -1240,6 +1243,7 @@ fn generate_guarded(
     ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::PrReview)?;
 
     // Build regression context and compute regression report
+    let mut loop_evidence = regression::perf::LoopEvidence::default();
     let regression_report = {
         let all_files: Vec<_> = diffs.iter().flat_map(|d| &d.files).collect();
         let file_stats: Vec<(String, char, usize, usize)> = all_files
@@ -1347,21 +1351,8 @@ fn generate_guarded(
             patch_text,
         };
 
-        regression::compute_regression(&reg_ctx)
+        regression::compute_regression_with_evidence(&reg_ctx, Some(&mut loop_evidence))
     };
-
-    // The previous-run notice needs the computed comparison status, so the
-    // review-range caveats and that notice are written once the regression
-    // report exists. The header replacement does not depend on what the
-    // narrative generators appended before it.
-    let mut range_notices = review_range.review_caveats();
-    range_notices.push(prev_coverage.description(&regression_report.tests));
-    if !range_notices.is_empty() {
-        let path = out_dir.join("PR_REVIEW.md");
-        let narrative = fs::read_to_string(&path)?;
-        let notice = format!("# PR Review\n\n{}\n", range_notices.join("\n\n"));
-        fs::write(path, narrative.replacen("# PR Review\n", &notice, 1))?;
-    }
 
     let file_paths: Vec<String> = diffs
         .iter()
@@ -1395,32 +1386,51 @@ fn generate_guarded(
         scope,
     });
 
+    let report_input = report::ReportInput {
+        dir: &out_dir,
+        config,
+        diffs,
+        checks: &all_checks,
+        resolved_target,
+        resolved_bases,
+        ctx: &dash_ctx,
+        inline_status: &inline_summary.status,
+        inline_effective_class,
+        run_started_at: &run_started_at,
+        heuristics,
+        regression: Some((&regression_report, &loop_evidence)),
+        coverage_history: Some(&prev_coverage),
+        provenance: &provenance_consistency,
+        scope,
+    };
+    // The previous-run notice needs the computed comparison status, so the
+    // review-range caveats and that notice are written once the regression
+    // report exists. The header replacement does not depend on what the
+    // narrative generators appended before it.
+    let mut range_notices = review_range.review_caveats();
+    range_notices.push(prev_coverage.description(&regression_report.tests));
+    let heatmap = signal::compute_risk_heatmap(diffs, &dash_ctx.risk_scores);
+    let assessment = report::assess_risk(&report_input, heatmap.risk_level);
+    range_notices.push(format!(
+        "PR: {}\n\nRisk: {}",
+        pr_display(config.pr_number, config.pr_url.as_deref()),
+        assessment.summary
+    ));
+    {
+        let path = out_dir.join("PR_REVIEW.md");
+        let mut narrative = fs::read_to_string(&path)?;
+        pr_review::append_loop_hits(&mut narrative, &loop_evidence)?;
+        let notice = format!("# PR Review\n\n{}\n", range_notices.join("\n\n"));
+        fs::write(path, narrative.replacen("# PR Review\n", &notice, 1))?;
+    }
+
     // Render REVIEW_SUMMARY.md before report.json and CONSISTENCY_CHECK.json so
     // both consistency surfaces can independently audit narrative coverage claims
     // in both PR_REVIEW.md and REVIEW_SUMMARY.md during the live pack run.
     let t = Instant::now();
     generate_review_summary(&out_dir, &context_command_timings)?;
     // Root-level report.json (generated first so dashboard can embed it)
-    report::generate_for_range(
-        &report::ReportInput {
-            dir: &out_dir,
-            config,
-            diffs,
-            checks: &all_checks,
-            resolved_target,
-            resolved_bases,
-            ctx: &dash_ctx,
-            inline_status: &inline_summary.status,
-            inline_effective_class,
-            run_started_at: &run_started_at,
-            heuristics,
-            regression: Some(&regression_report),
-            coverage_history: Some(&prev_coverage),
-            provenance: &provenance_consistency,
-            scope,
-        },
-        &review_range,
-    )?;
+    report::generate_for_range(&report_input, &review_range)?;
     generate_consistency_check(&summary_dir, &out_dir, diffs, &provenance_consistency)?;
     stage_timings.push(finish_timing(emit_human_stdout, "report.json", t));
     ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::ReportJson)?;
@@ -1477,7 +1487,7 @@ fn generate_guarded(
         context_command_timings: &context_command_timings,
         ledger,
         scope,
-        regression: Some(&regression_report),
+        regression: Some((&regression_report, &loop_evidence)),
         coverage_history: Some(&prev_coverage),
     })?;
     stage_timings.push(finish_timing(emit_human_stdout, "RUN.json", t));
@@ -2043,7 +2053,12 @@ fn generate_metadata(
 
     content.push_str(&format!(
         "PR_URL: {}\n\n",
-        sanitize_pr_url(config.pr_url.as_deref()).unwrap_or("n/a")
+        sanitize_pr_url(config.pr_url.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| config.pr_number.map_or_else(
+                || "not queried".to_string(),
+                |n| format!("unavailable for PR #{n}")
+            ))
     ));
 
     // Identity exists even when generate_diffs omitted every comparison.
@@ -2757,7 +2772,7 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
             "checks_skipped": check_counts.skipped,
             "checks_total": check_counts.total,
         },
-        "regression": regression.map(|r| regression_with_coverage_history(r, coverage_history)),
+        "regression": regression.map(|(r, loops)| regression_artifact(r, coverage_history, loops)),
         "security_scope": crate::checks::security_scope::recorded(config, checks, skipped_checks),
         "loctree_evidence": loctree_evidence(heuristics),
         "timings": stage_timings.iter().map(|stage| json!({
@@ -3343,8 +3358,8 @@ fn portable_zip_projection(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 
 /// Redact only metadata representations which describe this host. The live pack
 /// remains the operational record used by history and storage; this projection
-/// exists solely for a copied ZIP and deliberately never touches source/diff
-/// evidence.
+/// exists solely for a copied ZIP. Raw patches remain byte-identical.
+/// Excerpts in the report are display copies and can contain host locators.
 fn redact_portable_zip_entries(entries: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
     let mut replacements = BTreeMap::new();
 
@@ -3410,19 +3425,29 @@ fn redact_portable_zip_entries(entries: &mut BTreeMap<String, Vec<u8>>) -> Resul
     }
 
     // These are projections of the metadata above. Restrict exact substitutions
-    // to renderer-owned handoff surfaces; patches and user-provided evidence are
-    // intentionally outside this boundary.
+    // to renderer-owned handoff surfaces. Keep the original patch unchanged.
     let mut ordered_replacements: Vec<_> = replacements.iter().collect();
     ordered_replacements.sort_by_key(|(absolute, _)| std::cmp::Reverse(absolute.len()));
 
     let json_variants = build_json_redaction_variants(&ordered_replacements);
+    let mut projected_report = None;
     if !json_variants.is_empty() {
         for (name, bytes) in entries.iter_mut() {
             if name != "00_summary/MANIFEST.json"
                 && name.ends_with(".json")
                 && let Ok(text) = std::str::from_utf8(bytes)
             {
-                let portable = apply_redaction_variants(text, &json_variants);
+                let mut portable = apply_redaction_variants(text, &json_variants);
+                if matches!(name.as_str(), "report.json" | "00_summary/RUN.json")
+                    && portable != text
+                    && text.contains("\"clone_collect_hits\"")
+                    && let Some(marked) = mark_projected_loop_excerpts(text, &portable)?
+                {
+                    if name == "report.json" {
+                        projected_report = Some(dashboard::escape_embedded_json(&marked));
+                    }
+                    portable = marked;
+                }
                 *bytes = portable.into_bytes();
             }
         }
@@ -3446,12 +3471,47 @@ fn redact_portable_zip_entries(entries: &mut BTreeMap<String, Vec<u8>>) -> Resul
             let mut portable = apply_redaction_variants(text, &html_variants);
             if name == "dashboard.html" {
                 portable = redact_dashboard_coverage_summary(&portable);
+                // Keep the embedded copy in sync with the standalone report.
+                if let Some(report) = &projected_report
+                    && let Some((before, body)) = portable.split_once(dashboard::REPORT_DATA_OPEN)
+                    && let Some((_, rest)) = body.split_once("</script>")
+                {
+                    portable = format!(
+                        "{before}{}{report}</script>{rest}",
+                        dashboard::REPORT_DATA_OPEN
+                    );
+                }
             }
             *bytes = portable.into_bytes();
         }
     }
 
     rewrite_portable_manifest(entries)
+}
+
+/// Mark only excerpts actually changed by the portable path substitutions.
+fn mark_projected_loop_excerpts(original: &str, portable: &str) -> Result<Option<String>> {
+    let hits = "/regression/perf/clone_collect_hits";
+    let before: serde_json::Value = serde_json::from_str(original)?;
+    let mut after: serde_json::Value = serde_json::from_str(portable)?;
+    let mut changed = false;
+    if let Some(old) = before.pointer(hits).and_then(serde_json::Value::as_array)
+        && let Some(new) = after
+            .pointer_mut(hits)
+            .and_then(serde_json::Value::as_array_mut)
+    {
+        for (src, dst) in old.iter().zip(new) {
+            if src.get("snippet") != dst.get("snippet") && dst.is_object() {
+                dst["snippet_redacted"] = serde_json::Value::Bool(true);
+                changed = true;
+            }
+        }
+    }
+    Ok(if changed {
+        Some(serde_json::to_string_pretty(&after)?)
+    } else {
+        None
+    })
 }
 
 const COVERAGE_SUMMARY_MARKERS: [&str; 2] = [
@@ -3604,6 +3664,8 @@ fn build_html_redaction_variants(
         let role_once = json_escape_str(role);
         let json_script = json_once.replace("</", "<\\/");
         let role_script = role_once.replace("</", "<\\/");
+        let embedded = dashboard::escape_embedded_json(&json_once);
+        let embedded_role = dashboard::escape_embedded_json(&role_once);
         let json_twice = json_escape_str(&json_once);
         let role_twice = json_escape_str(&role_once);
 
@@ -3611,6 +3673,7 @@ fn build_html_redaction_variants(
             ((*absolute).clone(), (*role).clone()),
             (json_once, role_once),
             (json_script, role_script),
+            (embedded, embedded_role),
             (json_twice, role_twice),
         ] {
             for apos in ["'", "&#39;", "&#x27;"] {

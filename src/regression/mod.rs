@@ -87,10 +87,17 @@ pub struct RegressionReport {
 
 /// Compute full regression report from context.
 pub fn compute_regression(ctx: &RegressionContext) -> RegressionReport {
+    compute_regression_with_evidence(ctx, None)
+}
+
+pub(crate) fn compute_regression_with_evidence(
+    ctx: &RegressionContext,
+    evidence: Option<&mut perf::LoopEvidence>,
+) -> RegressionReport {
     let diff_reg = diff::analyze(ctx);
     let test_reg = tests::analyze(ctx);
     let deps_reg = deps::analyze(ctx);
-    let perf_reg = perf::analyze(ctx);
+    let perf_reg = perf::analyze_with_evidence(ctx, evidence);
     let score_reg = score::compute(&diff_reg, &test_reg, &deps_reg, &perf_reg);
 
     RegressionReport {
