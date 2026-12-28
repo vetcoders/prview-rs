@@ -381,6 +381,91 @@ fn update_reuses_matching_explicit_self_and_mixed_assessments() {
 }
 
 #[test]
+fn update_reuses_only_the_matching_pr_url_on_the_same_sha() {
+    let repo = fixture();
+    let env = support::ContractEnvironment::new();
+    let review = |url: &str| {
+        run(
+            &env,
+            repo.path(),
+            &[
+                "HEAD",
+                "main",
+                "--update",
+                "--quick",
+                "--skip-security",
+                "--json",
+                "--no-fetch",
+                "--no-zip",
+                "--pr-url",
+                url,
+            ],
+            0,
+        )
+    };
+    let first_url = "https://example.test/team/repo/pull/42";
+    let (first, first_gate, _) = review(first_url);
+    let (same, _, _) = review(&format!(" {first_url} "));
+    assert_eq!(first["output_dir"], same["output_dir"]);
+
+    let other_url = "https://example.test/team/repo/pull/43";
+    let (changed, changed_gate, _) = review(other_url);
+    assert_ne!(first["output_dir"], changed["output_dir"]);
+    assert_eq!(first_gate["review_range"], changed_gate["review_range"]);
+    let pack = Path::new(changed["output_dir"].as_str().unwrap());
+    let report: Value =
+        serde_json::from_slice(&fs::read(pack.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["meta"]["pr_display"], other_url);
+    assert_eq!(report["meta"]["pr_status"], "provided_url");
+    assert!(report["meta"]["pr"].is_null());
+    let metadata = fs::read_to_string(pack.join("00_summary/pr-metadata.txt")).unwrap();
+    assert!(metadata.contains(&format!("PR_URL: {other_url}")));
+    let index = fs::read_to_string(pack.join("AI_INDEX.md")).unwrap();
+    assert!(index.contains(&format!("PR: {other_url}")));
+}
+
+#[test]
+fn update_regenerates_a_legacy_pr_and_risk_report_on_the_same_sha() {
+    let repo = fixture();
+    let env = support::ContractEnvironment::new();
+    let args = [
+        "HEAD",
+        "main",
+        "--update",
+        "--quick",
+        "--skip-security",
+        "--json",
+        "--no-fetch",
+        "--no-zip",
+    ];
+    let (first, first_gate, _) = run(&env, repo.path(), &args, 0);
+    let pack = Path::new(first["output_dir"].as_str().unwrap());
+    let report_path = pack.join("report.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    let meta = legacy["meta"].as_object_mut().unwrap();
+    meta.remove("pr_display");
+    meta.remove("pr_status");
+    let risk = legacy["quality"]["risk_heatmap"].as_object_mut().unwrap();
+    risk.remove("summary");
+    risk.remove("fully_assessed");
+    risk.insert("risk_level".into(), Value::from("low"));
+    fs::write(report_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let (regenerated, new_gate, _) = run(&env, repo.path(), &args, 0);
+    assert_ne!(first["output_dir"], regenerated["output_dir"]);
+    assert_eq!(first_gate["review_range"], new_gate["review_range"]);
+    let new_pack = Path::new(regenerated["output_dir"].as_str().unwrap());
+    let report: Value =
+        serde_json::from_slice(&fs::read(new_pack.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["meta"]["pr_display"], "not queried");
+    assert_eq!(report["meta"]["pr_status"], "not_queried");
+    let risk = &report["quality"]["risk_heatmap"];
+    assert_eq!(risk["risk_level"], "not_fully_assessed");
+    assert_eq!(risk["fully_assessed"], false);
+    assert!(risk["summary"].as_str().is_some());
+}
+
+#[test]
 fn update_rejects_a_self_pack_with_a_conflicting_canonical_pass() {
     let repo = fixture();
     git(repo.path(), &["checkout", "main"]);
