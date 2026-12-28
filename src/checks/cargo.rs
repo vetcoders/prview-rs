@@ -333,44 +333,18 @@ fn cargo_jobs_directive_in(directory: &Path, logical_cores: u32) -> CargoJobsDir
 /// symlink. Unsupported input is intentionally `Uncertain`; the resource plan
 /// then lowers Cargo to one worker while Cargo itself reports its config error.
 fn read_bounded_regular_cargo_config(path: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
+    read_cargo_text(path, MAX_CARGO_CONFIG_BYTES)
+}
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(not(unix))]
-    {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Cargo config is not a direct regular file",
-            ));
-        }
-    }
+fn read_cargo_manifest(path: &Path) -> std::io::Result<String> {
+    // The dependency guard needs the full manifest even when the file is
+    // too large to justify a cache entry. The reader stops at the size of
+    // the opened regular file and rejects changes during the read.
+    read_cargo_text(path, u64::MAX)
+}
 
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_CARGO_CONFIG_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Cargo config is not a bounded regular file",
-        ));
-    }
-
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_CARGO_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CARGO_CONFIG_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Cargo config exceeds the bounded read limit",
-        ));
-    }
+fn read_cargo_text(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = cache::read_regular_file(path, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
@@ -482,7 +456,7 @@ enum CargoSelection {
 /// Bump whenever [`CargoSelection`] changes what a cached `check`/`clippy`
 /// result covered, so a green earned by a narrower command is never replayed
 /// as the verdict of a wider one.
-const CARGO_SELECTION_KEY: &str = "sel-workspace-v1";
+const CARGO_SELECTION_KEY: &str = "sel-workspace-v2";
 
 impl CargoSelection {
     /// The flag inserted right after the cargo subcommand, if any.
@@ -501,7 +475,7 @@ impl CargoSelection {
 /// Only a manifest that parses AND has no `workspace` table keeps the default
 /// selection; anything unproven runs the whole workspace.
 fn cargo_selection(cwd: &Path) -> CargoSelection {
-    let Ok(contents) = read_bounded_regular_cargo_config(&cwd.join("Cargo.toml")) else {
+    let Ok(contents) = read_cargo_manifest(&cwd.join("Cargo.toml")) else {
         return CargoSelection::Workspace;
     };
     match toml::from_str::<toml::Value>(&contents) {
@@ -839,89 +813,193 @@ fn contained_in_snapshot(cwd: PathBuf, scan_dir: &Path) -> Result<PathBuf> {
 /// `--no-deps` returns the members' own manifests without resolving the
 /// dependency graph, cannot reach the network and cannot write a lockfile, so
 /// a project with no `Cargo.lock` or an offline machine reads exactly as
-/// before. Only a cargo root whose manifest declares a workspace asks for it; a
-/// lone package is followed from its own manifest.
+/// before. A workspace root or configured member asks for it; a lone package
+/// is followed from its own manifest.
 ///
 /// What it still does not cover is a `[patch]` in `.cargo/config.toml` and
 /// anything a build script does: it refuses what it can prove escapes rather
 /// than pretending to be complete.
 async fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Result<()> {
-    let Ok(root) = scan_dir.canonicalize() else {
-        return Ok(());
-    };
-
-    let mut pending: Vec<PathBuf> = vec![cwd.to_path_buf()];
-    // A manifest that is missing, unreadable or malformed builds nothing:
-    // cargo fails on it before compiling a line, so it asks for no members.
-    let declares_workspace = read_bounded_regular_cargo_config(&cwd.join("Cargo.toml"))
-        .ok()
-        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok())
-        .is_some_and(|document| document.get("workspace").is_some_and(toml::Value::is_table));
-    if declares_workspace {
-        let workspace = crate::checks::scope::read_cargo_workspace(cwd)
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "the workspace members cargo would build in the reviewed snapshot ({}) could \
-                     not be established ({}), so what they compile cannot be held to it",
-                    scan_dir.display(),
-                    error.detail(),
-                )
-            })?;
-        pending.extend(workspace.member_dirs().map(Path::to_path_buf));
+    let root = scan_dir.canonicalize()?;
+    let mut pending = vec![cwd.to_path_buf()];
+    let mut metadata_paths = Vec::new();
+    let cwd_manifest = cwd.join("Cargo.toml");
+    // Process the root manifest before asking Cargo for workspace membership.
+    // In particular, do not hand a FIFO or an escaping workspace path to an
+    // unbounded local reader, or treat a failed inspection as a plain package.
+    match read_snapshot_manifest(&cwd_manifest, &root)? {
+        Some(manifest) => {
+            let workspace_dir = enclosing_workspace(cwd, &manifest, &root)?;
+            if let Some(workspace_dir) = workspace_dir {
+                let workspace = crate::checks::scope::read_cargo_workspace(cwd)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "the workspace members cargo would build in the reviewed snapshot ({}) could \
+                             not be established ({}), so what they compile cannot be held to it",
+                            scan_dir.display(),
+                            error.detail(),
+                        )
+                    })?;
+                if let Some(actual) = workspace.workspace_root() {
+                    ensure_snapshot_path(actual, &root, "workspace root")?;
+                    pending.push(actual.to_path_buf());
+                }
+                pending.push(workspace_dir);
+                pending.extend(workspace.member_dirs().map(Path::to_path_buf));
+                metadata_paths.extend(workspace.local_dependency_dirs().map(Path::to_path_buf));
+            }
+        }
+        None => {
+            // Cargo searches parent directories for a manifest. A missing
+            // manifest may only be left to Cargo's error when it cannot read a
+            // different project inside or outside the reviewed snapshot.
+            if cwd != scan_dir {
+                anyhow::bail!(
+                    "Cargo manifest at {} could not be established in the reviewed snapshot",
+                    cwd_manifest.display()
+                );
+            }
+            for ancestor in root.ancestors().skip(1) {
+                let manifest = ancestor.join("Cargo.toml");
+                match std::fs::symlink_metadata(&manifest) {
+                    Ok(_) => anyhow::bail!(
+                        "Cargo may discover a manifest outside the reviewed snapshot at {}",
+                        manifest.display()
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
     }
 
     let mut seen = std::collections::HashSet::new();
     while let Some(manifest_dir) = pending.pop() {
-        if !seen.insert(
-            manifest_dir
-                .canonicalize()
-                .unwrap_or_else(|_| manifest_dir.clone()),
-        ) {
+        let canonical = ensure_snapshot_path(&manifest_dir, &root, "manifest directory")?;
+        if !seen.insert(canonical) {
             continue;
         }
         let manifest_path = manifest_dir.join("Cargo.toml");
-        // A member manifest that is itself a link out of the snapshot is the
-        // same escape as an escaping dependency, one file earlier.
-        if let Ok(resolved) = manifest_path.canonicalize()
-            && !resolved.starts_with(&root)
-        {
-            anyhow::bail!(
-                "the manifest at {} resolves outside the reviewed snapshot ({}), so cargo would \
-                 read a project the reviewed commit does not contain",
-                manifest_path.display(),
-                scan_dir.display(),
-            );
-        }
-        let Ok(manifest) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(manifest) = toml::from_str::<toml::Table>(&manifest) else {
-            continue;
-        };
-
-        for (name, declared) in manifest_dependency_paths(&manifest) {
-            // An absolute declared path replaces the root, which is the case at
-            // issue; a relative one is resolved against ITS own manifest.
-            let Ok(resolved) = manifest_dir.join(&declared).canonicalize() else {
+        let Some(manifest) = read_snapshot_manifest(&manifest_path, &root)? else {
+            if manifest_dir == cwd && cwd == scan_dir {
                 continue;
-            };
+            }
+            anyhow::bail!(
+                "Cargo manifest at {} could not be established in the reviewed snapshot",
+                manifest_path.display()
+            );
+        };
+        if let Some(workspace) = enclosing_workspace(&manifest_dir, &manifest, &root)? {
+            pending.push(workspace);
+        }
+        for (name, declared) in manifest_dependency_paths(&manifest) {
+            let path = manifest_dir.join(&declared);
+            let resolved = path.canonicalize().map_err(|error| anyhow::anyhow!(
+                "dependency `{name}` at {declared}, declared in {}, could not be established in the reviewed snapshot: {error}",
+                manifest_path.display()
+            ))?;
             if !resolved.starts_with(&root) {
                 anyhow::bail!(
                     "dependency `{name}` at {declared}, declared in {}, resolves outside the \
                      reviewed snapshot ({}), so cargo would compile source the reviewed commit \
                      does not contain",
                     manifest_path.display(),
-                    scan_dir.display(),
+                    scan_dir.display()
                 );
             }
-            // Compiled as well, so what it declares is held to the same rule.
-            if resolved.join("Cargo.toml").is_file() {
-                pending.push(resolved);
-            }
+            pending.push(resolved);
         }
     }
+    for dependency in metadata_paths {
+        ensure_snapshot_path(&dependency, &root, "workspace dependency")?;
+    }
     Ok(())
+}
+
+fn ensure_snapshot_path(path: &Path, root: &Path, description: &str) -> Result<PathBuf> {
+    let resolved = path.canonicalize().map_err(|error| {
+        anyhow::anyhow!(
+            "{description} at {} could not be established in the reviewed snapshot: {error}",
+            path.display()
+        )
+    })?;
+    if !resolved.starts_with(root) {
+        anyhow::bail!(
+            "{description} at {} resolves outside the reviewed snapshot ({}), so cargo would compile source the reviewed commit does not contain",
+            path.display(),
+            root.display()
+        );
+    }
+    Ok(resolved)
+}
+
+fn read_snapshot_manifest(path: &Path, root: &Path) -> Result<Option<toml::Table>> {
+    // Canonical containment must precede reading the file, including the case
+    // of a symlink with a regular file behind it.
+    let readable = match path.canonicalize() {
+        Ok(resolved) if !resolved.starts_with(root) => anyhow::bail!(
+            "the manifest at {} resolves outside the reviewed snapshot ({}), so cargo would read a project the reviewed commit does not contain",
+            path.display(),
+            root.display()
+        ),
+        Ok(resolved) => resolved,
+        Err(_) => path.to_path_buf(),
+    };
+    match read_cargo_manifest(&readable) {
+        Ok(contents) => Ok(Some(toml::from_str::<toml::Table>(&contents).map_err(|error| anyhow::anyhow!(
+            "Cargo manifest at {} could not be established in the reviewed snapshot: {error}", path.display()
+        ))?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => anyhow::bail!("Cargo manifest at {} could not be established in the reviewed snapshot: {error}", path.display()),
+    }
+}
+
+/// Cargo may inherit settings from an ancestor workspace or an explicit
+/// package.workspace path even when executing from a configured member.
+/// Metadata is still responsible for establishing the actual member list.
+fn enclosing_workspace(
+    directory: &Path,
+    manifest: &toml::Table,
+    boundary: &Path,
+) -> Result<Option<PathBuf>> {
+    let directory = directory.canonicalize()?;
+    if manifest.get("workspace").is_some_and(toml::Value::is_table) {
+        return Ok(Some(directory));
+    }
+    if let Some(declared) = manifest
+        .get("package")
+        .and_then(|package| package.get("workspace"))
+        .and_then(toml::Value::as_str)
+    {
+        let workspace = directory.join(declared);
+        return Ok(Some(ensure_snapshot_path(
+            &workspace,
+            boundary,
+            "declared workspace root",
+        )?));
+    }
+    for ancestor in directory.ancestors().skip(1) {
+        let path = ancestor.join("Cargo.toml");
+        if !ancestor.starts_with(boundary) {
+            // An enclosing Cargo project outside the known tree is not a
+            // substrate we can vouch for. Do not read its manifest.
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => anyhow::bail!(
+                    "Cargo may inherit from a workspace outside the reviewed snapshot at {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(manifest) = read_snapshot_manifest(&path, boundary)?
+            && manifest.get("workspace").is_some_and(toml::Value::is_table)
+        {
+            return Ok(Some(ancestor.to_path_buf()));
+        }
+    }
+    Ok(None)
 }
 
 /// Every local path a manifest points cargo at, dependencies and overrides alike,
@@ -1249,7 +1327,7 @@ fn moved_manifest_is_configured_project(
         .repo_root
         .join(cargo_cache_root(config))
         .join("Cargo.toml");
-    let configured = std::fs::read_to_string(&local_manifest)
+    let configured = read_cargo_manifest(&local_manifest)
         .ok()
         .as_deref()
         .and_then(manifest_identity)
@@ -1280,14 +1358,8 @@ fn missing_reviewed_cargo_manifest(config: &Config) -> Option<String> {
 }
 
 /// Content hash for dependency-sensitive cargo checks (check/clippy/geiger).
-///
-/// `rust_hash` keys on files under `cargo_cache_root`. When that root is a
-/// workspace member distinct from the repo root, Cargo still resolves the
-/// dependency set from the workspace-root `Cargo.lock` — and a member usually
-/// has no lockfile of its own. Hashing only member files therefore lets a
-/// root-lockfile-only dependency bump reuse a stale cached result. Fold the
-/// repo-root lockfile in whenever the cargo root differs from the repo root so
-/// such a bump invalidates the member key.
+/// A configured member's key includes the enclosing workspace, including its
+/// lockfile and siblings, because Cargo can compile sibling dependencies.
 fn cargo_content_hash(config: &Config) -> Option<String> {
     let base = cargo_substrate_hash(config)?;
     Some(match unlocked_substrate_stamp(config) {
@@ -1304,54 +1376,88 @@ fn cargo_substrate_hash(config: &Config) -> Option<String> {
             cargo_cache_root(config),
             &config.repo_root,
         ),
-        ReviewSubstrate::Ambient => {
-            let cargo_root = cargo_cache_root(config);
-            // The fingerprint covers every manifest under the cargo root. A
-            // member listed outside it is an input the fingerprint cannot see,
-            // so no key: such a result is never replayed.
-            if workspace_lists_members_outside(cargo_root) {
-                return None;
-            }
-            let base = cache::rust_hash(cargo_root);
-            Some(if cargo_root == config.repo_root.as_path() {
-                base
-            } else {
-                format!(
-                    "{}-root-{}",
-                    base,
-                    cache::cargo_lock_hash(&config.repo_root)
-                )
-            })
-        }
+        ReviewSubstrate::Ambient => ambient_cargo_hash(config),
     }
 }
 
-/// Whether the manifest at `cargo_root` lists a workspace member outside the
-/// directory: an absolute path or one that climbs out. Not a resolution of the
-/// members, only of whether they can all lie under the root; anything this
-/// cannot read answers no, because cargo then fails on the same manifest.
-fn workspace_lists_members_outside(cargo_root: &Path) -> bool {
-    let Ok(contents) = read_bounded_regular_cargo_config(&cargo_root.join("Cargo.toml")) else {
-        return false;
+/// The synchronous cache lookup cannot run Cargo's resolver. Its candidate
+/// set is conservatively the configured root or its enclosing workspace, and
+/// no key is returned when a manifest may point beyond that fingerprint.
+fn ambient_cargo_hash(config: &Config) -> Option<String> {
+    let repo_root = config.repo_root.canonicalize().ok()?;
+    let cargo_root = repo_root
+        .join(cargo_cache_root(config))
+        .canonicalize()
+        .ok()?;
+    let boundary = if cargo_root.starts_with(&repo_root) {
+        &repo_root
+    } else {
+        &cargo_root
     };
-    let Ok(document) = toml::from_str::<toml::Value>(&contents) else {
-        return false;
+    let manifest = read_cargo_manifest(&cargo_root.join("Cargo.toml")).ok()?;
+    let parsed = toml::from_str::<toml::Table>(&manifest).ok()?;
+    let workspace = enclosing_workspace(&cargo_root, &parsed, boundary).ok()?;
+    let fingerprint_root = match workspace {
+        Some(workspace) if cargo_root.starts_with(&workspace) => workspace,
+        Some(_) => boundary.clone(),
+        None => cargo_root.clone(),
     };
-    let Some(workspace) = document.get("workspace").and_then(toml::Value::as_table) else {
-        return false;
+    let digest = cache::checked_rust_hash(&fingerprint_root, |path, bytes| {
+        let contents = std::str::from_utf8(bytes).ok()?;
+        let manifest = toml::from_str::<toml::Table>(contents).ok()?;
+        manifest_paths_in_fingerprint(path.parent()?, &manifest, &fingerprint_root)
+    })?;
+    let discriminator = cargo_root.strip_prefix(&fingerprint_root).ok()?;
+    Some(format!("{digest}-root-{}", cargo_root_token(discriminator)))
+}
+
+/// These are containment checks, not a reconstruction of Cargo member globs.
+/// Any manifest whose declared workspace or dependencies escape the tree
+/// disables persistent replay; an ordinary local execution may still run.
+fn manifest_paths_in_fingerprint(
+    directory: &Path,
+    manifest: &toml::Table,
+    root: &Path,
+) -> Option<()> {
+    let contained = |path: &str| {
+        directory
+            .join(path)
+            .canonicalize()
+            .ok()
+            .is_some_and(|resolved| resolved.starts_with(root))
     };
-    ["members", "default-members"]
-        .into_iter()
-        .filter_map(|key| workspace.get(key).and_then(toml::Value::as_array))
-        .flatten()
-        .filter_map(toml::Value::as_str)
-        .any(|member| {
+    if manifest_dependency_paths(manifest)
+        .iter()
+        .any(|(_, path)| !contained(path))
+    {
+        return None;
+    }
+    if let Some(workspace) = manifest
+        .get("package")
+        .and_then(|package| package.get("workspace"))
+        .and_then(toml::Value::as_str)
+        && !contained(workspace)
+    {
+        return None;
+    }
+    if let Some(workspace) = manifest.get("workspace").and_then(toml::Value::as_table) {
+        for member in ["members", "default-members"]
+            .into_iter()
+            .filter_map(|key| workspace.get(key).and_then(toml::Value::as_array))
+            .flatten()
+            .filter_map(toml::Value::as_str)
+        {
             let member = Path::new(member);
-            member.is_absolute()
+            if member.is_absolute()
                 || member
                     .components()
                     .any(|part| matches!(part, std::path::Component::ParentDir))
-        })
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 /// Freshness stamp for a substrate whose dependencies are not pinned.
@@ -1466,11 +1572,11 @@ fn substrate_manifest_and_lock(
     // A relative cargo root is repo-root-relative by construction; `join` leaves
     // an absolute one alone, so this reads the same directory either way.
     let cargo_root = config.repo_root.join(cargo_cache_root(config));
-    let lock = std::fs::read_to_string(cargo_root.join("Cargo.lock"))
-        .or_else(|_| std::fs::read_to_string(config.repo_root.join("Cargo.lock")))
+    let lock = read_cargo_manifest(&cargo_root.join("Cargo.lock"))
+        .or_else(|_| read_cargo_manifest(&config.repo_root.join("Cargo.lock")))
         .ok();
     Ok((
-        std::fs::read_to_string(cargo_root.join("Cargo.toml")).ok(),
+        read_cargo_manifest(&cargo_root.join("Cargo.toml")).ok(),
         lock,
     ))
 }
@@ -1616,7 +1722,7 @@ fn reviewed_substrate_key(config: &Config) -> Option<String> {
 fn reviewed_substrate_key_for(commit: &str, local_root: &Path, repo_root: &Path) -> Option<String> {
     let relative = repo_relative_cargo_root(local_root, repo_root)?;
     Some(format!(
-        "commit-{commit}-root-{}",
+        "commit-{commit}-root-{}-guard-v2",
         cargo_root_token(&relative)
     ))
 }
@@ -1766,7 +1872,7 @@ fn cargo_source_hash(config: &Config) -> Option<String> {
             cargo_cache_root(config),
             &config.repo_root,
         ),
-        ReviewSubstrate::Ambient => Some(cache::rust_hash(cargo_cache_root(config))),
+        ReviewSubstrate::Ambient => ambient_cargo_hash(config),
     }
 }
 
@@ -2318,7 +2424,9 @@ impl Check for CargoAuditCheck {
                 cargo_cache_root(config),
                 &config.repo_root,
             )?,
-            ReviewSubstrate::Ambient => cache::cargo_lock_hash(cargo_cache_root(config)),
+            ReviewSubstrate::Ambient => {
+                cache::checked_cargo_lock_hash(&config.repo_root.join(cargo_cache_root(config)))?
+            }
         };
         let policy = cargo_audit_policy_key(config)?;
         Some(format!("audit-v2-{lock}-policy-{policy}-{day}"))
@@ -2526,7 +2634,7 @@ impl Check for CargoGeigerCheck {
         let run = plan_cargo_run(config).await?;
         let cwd = run.cwd.as_path();
 
-        if cargo_metadata_is_virtual_manifest(cwd, &run.env).await {
+        if cargo_metadata_is_virtual_manifest(cwd).await {
             let output = "Cargo geiger skipped: cargo metadata reports a virtual workspace manifest; cargo-geiger requires a concrete package. Configure package selection or run geiger per workspace member.".to_string();
             return Ok(CheckResult {
                 name: self.name().to_string(),
@@ -2536,7 +2644,7 @@ impl Check for CargoGeigerCheck {
                 // this skip HAS a substrate — see `skipped_after_reading`.
                 provenance: Some(self.skipped_after_reading(
                     config,
-                    &["metadata", "--no-deps", "--format-version", "1"],
+                    &["metadata", "--format-version", "1", "--no-deps", "--frozen"],
                     cwd,
                     &output,
                     &started_at,
@@ -2742,62 +2850,15 @@ fn is_virtual_manifest_error(output: &str) -> bool {
         && output.contains("requires running against an actual package")
 }
 
-async fn cargo_metadata_is_virtual_manifest(cwd: &Path, env: &[(String, String)]) -> bool {
-    // Async with a hard timeout: a synchronous `cargo metadata` here blocked
-    // the whole FuturesUnordered check pool whenever cargo sat on a file lock
-    // (e.g. a parallel build in the same repo) — the in-process cousin of the
-    // npx hang class.
-    let Ok(output) = crate::checks::run_command_with_timeout_and_env(
-        "cargo",
-        &["metadata", "--no-deps", "--format-version", "1"],
-        cwd,
-        60,
-        env,
-    )
-    .await
-    else {
+async fn cargo_metadata_is_virtual_manifest(cwd: &Path) -> bool {
+    let Ok(workspace) = crate::checks::scope::read_cargo_workspace(cwd).await else {
         return false;
     };
-
-    if !output.status.success() {
-        return false;
-    }
-
-    let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return false;
-    };
-
-    let workspace = metadata
-        .get("workspace_members")
-        .and_then(|v| v.as_array())
-        .is_some_and(|members| !members.is_empty());
-
-    workspace && !manifest_declares_a_package(&metadata, cwd)
-}
-
-/// Whether `cargo metadata` reports a package for the manifest in `cwd`.
-///
-/// `cargo metadata --format-version 1` emits no `root_package` key — the
-/// previous probe read one and so was always false, leaving every virtual
-/// workspace to pay a full geiger run before cargo refused it. With `--no-deps`
-/// the `packages` array is exactly the workspace members, so the manifest in
-/// `cwd` being absent from it is precisely "this directory is not a package".
-/// Asking about `cwd` rather than the workspace root keeps a member directory —
-/// a perfectly scannable package inside a virtual workspace — out of the skip.
-fn manifest_declares_a_package(metadata: &serde_json::Value, cwd: &Path) -> bool {
-    let manifest = resolve_symlinks(&cwd.join("Cargo.toml"));
-
-    metadata
-        .get("packages")
-        .and_then(|v| v.as_array())
-        .is_some_and(|packages| {
-            packages.iter().any(|package| {
-                package
-                    .get("manifest_path")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|path| resolve_symlinks(Path::new(path)) == manifest)
-            })
-        })
+    let directory = resolve_symlinks(cwd);
+    workspace.member_count() > 0
+        && !workspace
+            .member_dirs()
+            .any(|member| resolve_symlinks(member) == directory)
 }
 
 /// Canonicalise for comparison, keeping the original path when it cannot be
@@ -4275,18 +4336,18 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         write_virtual_workspace(workspace.path());
         assert!(
-            cargo_metadata_is_virtual_manifest(workspace.path(), &[]).await,
+            cargo_metadata_is_virtual_manifest(workspace.path()).await,
             "a [workspace] root with no [package] has nothing for geiger to scan",
         );
         assert!(
-            !cargo_metadata_is_virtual_manifest(&workspace.path().join("member"), &[]).await,
+            !cargo_metadata_is_virtual_manifest(&workspace.path().join("member")).await,
             "a member of a virtual workspace is a concrete package and must be scanned",
         );
 
         let package = tempfile::tempdir().expect("package tempdir");
         write_crate(package.path(), true);
         assert!(
-            !cargo_metadata_is_virtual_manifest(package.path(), &[]).await,
+            !cargo_metadata_is_virtual_manifest(package.path()).await,
             "a plain package must never be skipped as a virtual manifest",
         );
     }
@@ -5027,6 +5088,109 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         );
     }
 
+    #[tokio::test]
+    async fn a_large_manifest_is_reviewed_even_when_its_cache_key_is_skipped() {
+        let manifest = format!(
+            "[package]\nname=\"big\"\nversion=\"0.0.0\"\n#{}\n",
+            "x".repeat(cache::MAX_CARGO_INPUT_BYTES as usize),
+        );
+        let (scan_dir, _repo_root, config) = snapshot_workspace(&[], &manifest);
+        std::fs::create_dir_all(scan_dir.path().join("src")).unwrap();
+        std::fs::write(scan_dir.path().join("src/lib.rs"), "").unwrap();
+        assert!(cache::checked_rust_hash(scan_dir.path(), |_, _| Some(())).is_none());
+        plan_cargo_run(&config)
+            .await
+            .expect("regular manifest is valid");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_root_manifest_cannot_hide_a_foreign_member_dependency() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let foreign = format!("foreign = {{ path = \"{}\" }}\n", outside.path().display());
+        let root_manifest = format!(
+            "[package]\nname=\"root\"\nversion=\"0.0.0\"\n[workspace]\nmembers=[\"crates/member\"]\nresolver=\"2\"\n#{}\n",
+            "x".repeat(MAX_CARGO_CONFIG_BYTES as usize),
+        );
+        let (scan_dir, _repo_root, config) =
+            snapshot_workspace(&[("crates/member", &foreign)], &root_manifest);
+        std::fs::create_dir_all(scan_dir.path().join("src")).unwrap();
+        std::fs::write(scan_dir.path().join("src/lib.rs"), "").unwrap();
+        let Err(error) = plan_cargo_run(&config).await else {
+            panic!("a bounded manifest read cannot silently bypass member containment");
+        };
+        assert!(
+            error.to_string().contains("outside the reviewed snapshot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_member_cannot_inherit_a_foreign_workspace_dependency() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let root_manifest = format!(
+            "[workspace]\nmembers=[\"crates/member\"]\nresolver=\"2\"\n[workspace.dependencies]\nforeign={{package=\"substrate-fixture\",path=\"{}\"}}\n",
+            outside.path().display(),
+        );
+        let (scan_dir, repo_root, mut config) = snapshot_workspace(
+            &[("crates/member", "foreign.workspace = true\n")],
+            &root_manifest,
+        );
+        config.profile.cargo_root = Some(repo_root.path().join("crates/member"));
+        assert!(scan_dir.path().join("crates/member/Cargo.toml").is_file());
+        let Err(error) = plan_cargo_run(&config).await else {
+            panic!("a configured member must not bypass its enclosing workspace manifest");
+        };
+        assert!(
+            error.to_string().contains("outside the reviewed snapshot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_metadata_is_shared_only_for_the_same_root_and_run() {
+        use crate::checks::scope::{read_cargo_workspace, with_cargo_workspace_cache};
+        let (first, _, _) = snapshot_workspace(
+            &[("member", "")],
+            "[workspace]\nmembers=[\"member\"]\nresolver=\"2\"\n",
+        );
+        let (second, _, _) = snapshot_workspace(
+            &[("member", ""), ("other", "")],
+            "[workspace]\nmembers=[\"member\",\"other\"]\nresolver=\"2\"\n",
+        );
+        with_cargo_workspace_cache(async {
+            let original = read_cargo_workspace(first.path()).await.unwrap();
+            assert_eq!(original.member_count(), 1);
+            let other = read_cargo_workspace(second.path()).await.unwrap();
+            assert_eq!(other.member_count(), 2);
+            std::fs::write(
+                first.path().join("Cargo.toml"),
+                "[workspace]\nmembers=[\"missing\"]\n",
+            )
+            .unwrap();
+            assert_eq!(read_cargo_workspace(first.path()).await.unwrap(), original);
+        })
+        .await;
+        with_cargo_workspace_cache(async {
+            assert!(read_cargo_workspace(first.path()).await.is_err());
+            std::fs::write(
+                first.path().join("Cargo.toml"),
+                "[workspace]\nmembers=[\"member\"]\nresolver=\"2\"\n",
+            )
+            .unwrap();
+            assert!(read_cargo_workspace(first.path()).await.is_err());
+        })
+        .await;
+        assert_eq!(
+            read_cargo_workspace(first.path())
+                .await
+                .unwrap()
+                .member_count(),
+            1
+        );
+    }
+
     /// A path dependency is compiled too: what it declares is held to the same
     /// rule, however deep it sits in the snapshot.
     #[tokio::test]
@@ -5296,11 +5460,14 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         assert!(root_key.contains(commit) && member_key.contains(commit));
         assert_eq!(
             member_key,
-            format!("commit-{commit}-root-{}", cache::key_token("crates/core")),
+            format!(
+                "commit-{commit}-root-{}-guard-v2",
+                cache::key_token("crates/core")
+            ),
             "the member key must name exactly its own root",
         );
         assert!(
-            root_key.ends_with("-root-self"),
+            root_key.ends_with("-root-self-guard-v2"),
             "the repo root must be named, not hashed away: {root_key}",
         );
         // Two different roots must never collide onto one key.
@@ -5385,6 +5552,130 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         )
         .unwrap();
         assert_eq!(keys(&config), (None, None));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ambient_cache_refuses_nonregular_manifest_without_blocking() {
+        const CHILD_ROOT: &str = "PRVIEW_TEST_FIFO_CACHE_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root);
+            let config = config_with_cargo_root(&root, &root, true);
+            assert_eq!(CargoCheck.cache_key(&config), None);
+            assert_eq!(ClippyCheck.cache_key(&config), None);
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_crate(root.path(), true);
+        let fixtures = root.path().join("fixtures");
+        std::fs::create_dir(&fixtures).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(fixtures.join("Cargo.toml"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        // A subprocess lets this test detect the old synchronous FIFO read
+        // without hanging the rest of the test suite or leaking a thread.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checks::cargo::tests::ambient_cache_refuses_nonregular_manifest_without_blocking",
+            ])
+            .env(CHILD_ROOT, root.path())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "the cache must refuse a key for unknown inputs"
+                );
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("cache fingerprint blocked on a nonregular manifest");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_ambient_dependency_outside_the_fingerprint_disables_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_crate(root.path(), true);
+        write_crate(outside.path(), true);
+        let manifest = root.path().join("Cargo.toml");
+        let contents = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            format!(
+                "{contents}\n[dependencies]\nforeign={{path=\"{}\"}}\n",
+                outside.path().display()
+            ),
+        )
+        .unwrap();
+        let config = config_with_cargo_root(root.path(), root.path(), true);
+        assert_eq!(CargoCheck.cache_key(&config), None);
+        assert_eq!(ClippyCheck.cache_key(&config), None);
+    }
+
+    #[test]
+    fn a_configured_member_cache_key_tracks_its_sibling_dependency() {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("crates/consumer");
+        let sibling = root.path().join("crates/sibling");
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::create_dir_all(sibling.join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\nresolver=\"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname=\"consumer\"\nversion=\"0.0.0\"\n[dependencies]\nsibling={path=\"../sibling\"}\n").unwrap();
+        std::fs::write(
+            sibling.join("Cargo.toml"),
+            "[package]\nname=\"sibling\"\nversion=\"0.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(member.join("src/lib.rs"), "").unwrap();
+        std::fs::write(sibling.join("src/lib.rs"), "").unwrap();
+        let config = config_with_cargo_root(root.path(), &member, true);
+        let previous = CargoCheck.cache_key(&config).expect("initial key");
+        std::fs::write(sibling.join("src/lib.rs"), "compile_error!(\"changed\");\n").unwrap();
+        assert_ne!(
+            previous,
+            CargoCheck.cache_key(&config).expect("changed key")
+        );
+    }
+
+    #[test]
+    fn exact_cargo_cache_does_not_replay_the_old_containment_contract() {
+        let (repo, first) = repo_with_two_commits_containing(&["Cargo.toml"]);
+        let config = test_config_builder()
+            .repo_root(repo.path())
+            .profile(test_rust_profile(true))
+            .target(Some(&first))
+            .build();
+        let day = Local::now().format("%Y-%m-%d");
+        let old_key = format!("commit-{first}-root-self-unlocked-{day}-sel-workspace-v1");
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = cache::Cache::with_dir(cache_dir.path().to_path_buf(), true);
+        cache
+            .set(
+                CargoCheck.name(),
+                &old_key,
+                "passed",
+                Some("old verdict"),
+                None,
+            )
+            .unwrap();
+        assert!(super::super::load_cached_result(&CargoCheck, &config, &cache).is_none());
     }
 
     /// The local (non-reviewed) member key carried the same colon, which is an

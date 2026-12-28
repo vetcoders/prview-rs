@@ -1013,7 +1013,9 @@ async fn run_all_checks(
 ) -> Result<(Vec<CheckResult>, Vec<SkippedCheck>)> {
     crate::review_workspace::with_caller_scratch_protection(
         ledger.execution_roots().map(|(caller, _)| caller),
-        run_all_checks_inner(checks, cache, config, ledger, governor),
+        scope::with_cargo_workspace_cache(run_all_checks_inner(
+            checks, cache, config, ledger, governor,
+        )),
     )
     .await
 }
@@ -1660,7 +1662,9 @@ where
 {
     crate::review_workspace::with_caller_scratch_protection(
         ledger.execution_roots().map(|(caller, _)| caller),
-        run_all_checks_with_events_inner(checks, cache, config, ledger, governor, on_event),
+        scope::with_cargo_workspace_cache(run_all_checks_with_events_inner(
+            checks, cache, config, ledger, governor, on_event,
+        )),
     )
     .await
 }

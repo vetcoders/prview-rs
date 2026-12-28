@@ -341,52 +341,232 @@ pub fn stylelint_hash(repo_root: &Path) -> String {
     format!("{}-{}", style_hash, config_hash)
 }
 
-/// Generate a content-based cache key for Rust checks.
-///
-/// Every `Cargo.toml` under the root counts, not only the root's own: a
-/// `--workspace` build compiles each member under its own manifest, so a
-/// member's changed features or dependencies change what the checks see.
-///
-/// One walk of the tree finds both the manifests and the Rust sources: the
-/// walk (which also crosses `target/`) is the whole cost of this key, and the
-/// key is computed for every cargo check, so it is not paid twice.
+/// A finite regular-file read for a fingerprint or manifest inspection.
+/// The final path component must not be a symlink, and a replaced FIFO must
+/// never block the dispatcher before a governed child command exists.
+pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() || metadata.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a bounded regular file",
+        ));
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a bounded regular file",
+        ));
+    }
+    // Bind this read to the opened file's size as well as the caller's
+    // limit. A concurrent writer cannot turn it into a growing stream.
+    let expected = metadata.len();
+    let mut content = Vec::with_capacity(expected.min(64 * 1024) as usize);
+    file.take(expected.saturating_add(1))
+        .read_to_end(&mut content)?;
+    if content.len() as u64 != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file size changed during the read",
+        ));
+    }
+    Ok(content)
+}
+
+/// Skip caching an unusually large input. This optimization must not impose
+/// a manifest size limit on a review.
+pub(crate) const MAX_CARGO_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Generate a best-effort content fingerprint for public callers. An unreadable
+/// input contributes its path and error to the digest. Persistent check replay
+/// uses the checked variant, which declines to produce a key on uncertainty.
 pub fn rust_hash(repo_root: &Path) -> String {
-    let escaped_root = glob::Pattern::escape(&repo_root.display().to_string());
-    let mut manifests = Vec::new();
-    let mut sources = Vec::new();
-    if let Ok(entries) = glob::glob(&format!("{escaped_root}/**/*")) {
-        for path in entries.filter_map(|entry| entry.ok()) {
-            if path.file_name().is_some_and(|name| name == "Cargo.toml") {
-                manifests.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                sources.push(path);
+    rust_fingerprint(repo_root, false, |_, _| Some(()))
+        .expect("best-effort fingerprint cannot be declined")
+}
+
+/// Read every candidate exactly once. A caller can additionally validate each
+/// manifest's local paths against the fingerprinted tree before trusting it.
+pub(crate) fn checked_rust_hash(
+    repo_root: &Path,
+    validate_manifest: impl FnMut(&Path, &[u8]) -> Option<()>,
+) -> Option<String> {
+    rust_fingerprint(repo_root, true, validate_manifest)
+}
+
+fn rust_fingerprint(
+    repo_root: &Path,
+    strict: bool,
+    mut validate_manifest: impl FnMut(&Path, &[u8]) -> Option<()>,
+) -> Option<String> {
+    let mut manifests = Sha256::new();
+    let mut sources = Sha256::new();
+    manifests.update(b"cargo-files-v3");
+    sources.update(b"cargo-files-v3");
+    let root = match repo_root.canonicalize() {
+        Ok(root) => root,
+        Err(error) => {
+            hash_fingerprint_error(&mut manifests, Path::new(""), repo_root, &error, strict)?;
+            return Some(format!(
+                "{}-{}",
+                hex::encode(&manifests.finalize()[..16]),
+                hex::encode(&sources.finalize()[..16])
+            ));
+        }
+    };
+    let walk = walkdir::WalkDir::new(&root)
+        .follow_links(false)
+        .sort_by_file_name();
+    for result in walk {
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(error) => {
+                hash_fingerprint_error(
+                    &mut manifests,
+                    &root,
+                    error.path().unwrap_or(&root),
+                    &error,
+                    strict,
+                )?;
+                continue;
             }
+        };
+        let path = entry.path();
+        let manifest = entry.file_name() == "Cargo.toml";
+        let lockfile = entry.file_name() == "Cargo.lock";
+        let source = path.extension().is_some_and(|extension| extension == "rs");
+        let candidate = manifest || lockfile || source;
+        let hasher = if source { &mut sources } else { &mut manifests };
+        let readable = if entry.file_type().is_symlink() {
+            let resolved = match path.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    hash_fingerprint_error(hasher, &root, path, &error, strict)?;
+                    continue;
+                }
+            };
+            if !candidate && resolved.is_file() {
+                // Ordinary build-output links to a non-Rust file need no
+                // fingerprint and must not suppress a usable source key.
+                continue;
+            }
+            if !resolved.starts_with(&root) {
+                hash_fingerprint_error(
+                    hasher,
+                    &root,
+                    path,
+                    &"symlink escapes the fingerprinted tree",
+                    strict,
+                )?;
+                continue;
+            }
+            // Every in-tree target is walked at its own location. Record the
+            // link mapping as well, but never recurse through the alias; even
+            // a symlink to its own ancestor cannot create a traversal cycle.
+            hash_framed_content(
+                hasher,
+                &root,
+                path,
+                resolved
+                    .strip_prefix(&root)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                2,
+            );
+            if !candidate && resolved.is_dir() {
+                continue;
+            }
+            resolved
+        } else {
+            path.to_path_buf()
+        };
+        if !candidate {
+            continue;
+        }
+        let content = match read_regular_file(&readable, MAX_CARGO_INPUT_BYTES) {
+            Ok(content) => content,
+            Err(error) => {
+                hash_fingerprint_error(hasher, &root, path, &error, strict)?;
+                continue;
+            }
+        };
+        if manifest {
+            validate_manifest(path, &content)?;
+        }
+        hash_framed_content(hasher, &root, path, &content, 1);
+    }
+    Some(format!(
+        "{}-{}",
+        hex::encode(&manifests.finalize()[..16]),
+        hex::encode(&sources.finalize()[..16])
+    ))
+}
+
+/// Public best-effort fingerprint of the dependency manifest (Cargo.lock /
+/// Cargo.toml). The checked variant is required for persistent replay.
+pub fn cargo_lock_hash(repo_root: &Path) -> String {
+    cargo_lock_fingerprint(repo_root, false).expect("best-effort fingerprint cannot be declined")
+}
+
+pub(crate) fn checked_cargo_lock_hash(repo_root: &Path) -> Option<String> {
+    cargo_lock_fingerprint(repo_root, true)
+}
+
+fn cargo_lock_fingerprint(repo_root: &Path, strict: bool) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cargo-files-v3");
+    for name in ["Cargo.lock", "Cargo.toml"] {
+        let path = repo_root.join(name);
+        match read_regular_file(&path, MAX_CARGO_INPUT_BYTES) {
+            Ok(content) => hash_framed_content(&mut hasher, repo_root, &path, &content, 1),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => hash_fingerprint_error(&mut hasher, repo_root, &path, &error, strict)?,
         }
     }
-    manifests.sort();
-    sources.sort();
-    manifests.push(repo_root.join("Cargo.lock"));
-    let cargo_hash = framed_digest(repo_root, &manifests);
-    let src_hash = framed_digest(repo_root, &sources);
-    format!("{}-{}", cargo_hash, src_hash)
+    Some(hex::encode(&hasher.finalize()[..16]))
 }
 
-/// The framed Cargo fingerprint of `paths`, in the order given; a path that
-/// cannot be read is left out, as in [`hash_cargo_files`].
-fn framed_digest(repo_root: &Path, paths: &[std::path::PathBuf]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"cargo-files-v2");
-    for path in paths {
-        hash_one_file(&mut hasher, repo_root, path, true);
+fn hash_fingerprint_error(
+    hasher: &mut Sha256,
+    repo_root: &Path,
+    path: &Path,
+    error: &dyn std::fmt::Display,
+    strict: bool,
+) -> Option<()> {
+    if strict {
+        return None;
     }
-    hex::encode(&hasher.finalize()[..16])
+    hash_framed_content(hasher, repo_root, path, error.to_string().as_bytes(), 0);
+    Some(())
 }
 
-/// Hash only the dependency manifest (Cargo.lock / Cargo.toml). Used by the
-/// security audit, whose result depends on the resolved dependency set — not on
-/// unrelated source churn.
-pub fn cargo_lock_hash(repo_root: &Path) -> String {
-    hash_cargo_files(repo_root, &["Cargo.lock", "Cargo.toml"])
+fn hash_framed_content(
+    hasher: &mut Sha256,
+    repo_root: &Path,
+    path: &Path,
+    content: &[u8],
+    kind: u8,
+) {
+    let name = path
+        .strip_prefix(repo_root)
+        .unwrap_or(path)
+        .as_os_str()
+        .as_encoded_bytes();
+    hasher.update([kind]);
+    hasher.update((name.len() as u64).to_le_bytes());
+    hasher.update(name);
+    hasher.update((content.len() as u64).to_le_bytes());
+    hasher.update(content);
 }
 
 /// Legacy Python content fingerprint.
@@ -415,54 +595,22 @@ pub fn key_token(value: &str) -> String {
 }
 
 fn hash_files(repo_root: &Path, patterns: &[&str]) -> String {
-    hash_files_impl(repo_root, patterns, false)
-}
-
-/// Cargo fingerprints distinguish file names and byte boundaries. Concatenated
-/// bytes alone collide when content moves between manifests or modules rename.
-fn hash_cargo_files(repo_root: &Path, patterns: &[&str]) -> String {
-    hash_files_impl(repo_root, patterns, true)
-}
-
-fn hash_files_impl(repo_root: &Path, patterns: &[&str], frame_files: bool) -> String {
     let mut hasher = Sha256::new();
-    if frame_files {
-        hasher.update(b"cargo-files-v2");
-    }
     // Escape glob metacharacters in the repo root so a path like `repo[old]` is
-    // matched literally, not parsed as a glob pattern. `glob::Pattern::escape`
-    // brackets exactly the chars glob treats as special (`? * [ ]`); braces are
-    // literal to this crate (no brace expansion), so no extra handling is needed.
+    // matched literally, not parsed as a glob pattern.
     let escaped_root = glob::Pattern::escape(&repo_root.display().to_string());
-
     for pattern in patterns {
         if let Ok(entries) = glob::glob(&format!("{escaped_root}/{pattern}")) {
             let mut paths: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
             paths.sort();
-
             for path in paths {
-                hash_one_file(&mut hasher, repo_root, &path, frame_files);
+                if let Ok(content) = fs::read(&path) {
+                    hasher.update(&content);
+                }
             }
         }
     }
-
-    let result = hasher.finalize();
-    hex::encode(&result[..16])
-}
-
-fn hash_one_file(hasher: &mut Sha256, repo_root: &Path, path: &Path, frame_files: bool) {
-    if let Ok(content) = fs::read(path) {
-        if frame_files {
-            let name = path
-                .strip_prefix(repo_root)
-                .unwrap_or(path)
-                .to_string_lossy();
-            hasher.update((name.len() as u64).to_le_bytes());
-            hasher.update(name.as_bytes());
-            hasher.update((content.len() as u64).to_le_bytes());
-        }
-        hasher.update(&content);
-    }
+    hex::encode(&hasher.finalize()[..16])
 }
 
 #[cfg(test)]
@@ -471,6 +619,43 @@ mod tests {
     use crate::git::git_cmd;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn cargo_fingerprint_public_signatures_remain_string_returning() {
+        let _: fn(&Path) -> String = rust_hash;
+        let _: fn(&Path) -> String = cargo_lock_hash;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rust_fingerprint_accepts_in_tree_aliases_without_following_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("member/src")).unwrap();
+        fs::create_dir_all(root.join("target/debug/deps")).unwrap();
+        fs::write(
+            root.join("member/Cargo.toml"),
+            "[package]\nname=\"member\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("member/src/lib.rs"), "").unwrap();
+        fs::write(
+            root.join("target/debug/deps/libmember.rlib"),
+            "build output",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("member"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root, root.join("target/debug/ancestor")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("target/debug/deps/libmember.rlib"),
+            root.join("target/debug/libmember.rlib"),
+        )
+        .unwrap();
+        let before =
+            checked_rust_hash(root, |_, _| Some(())).expect("contained alias must still hash");
+        fs::write(root.join("member/src/lib.rs"), "pub fn changed() {}\n").unwrap();
+        assert_ne!(before, checked_rust_hash(root, |_, _| Some(())).unwrap());
+    }
 
     #[test]
     fn cargo_fingerprints_frame_file_boundaries_and_paths() {
