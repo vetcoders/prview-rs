@@ -438,12 +438,17 @@ Mypy that cannot be started is judged against what the check's own command
 would provide. It is an `error`, not a skip, only when mypy's own
 configuration exists (`mypy.ini`, `.mypy.ini`, `[mypy]` in `setup.cfg`,
 `[tool.mypy]` or `[[tool.mypy.overrides]]` in `pyproject.toml`), or when
-`uv run` would install it: `[project].dependencies`, the default
-`[dependency-groups].dev` group or `[tool.uv].dev-dependencies`. A `[tool.uv]
-default-groups` override is not read. A bare `mypy .` (no uv) installs
-nothing, so a dependency alone never makes it an error. mypy declared only for
+`uv run` selects it from `[project].dependencies` or a default dependency
+group. The default group is `dev`, including legacy
+`[tool.uv].dev-dependencies`. The project setting
+[`[tool.uv].default-groups`](https://docs.astral.sh/uv/concepts/projects/dependencies/#default-groups)
+can select a list, `"all"` or `[]`. Included groups are followed. Broken TOML
+or an invalid group selection leaves that configuration unchecked. This
+project-level inspection does not reproduce environment overrides for uv
+group selection. A bare `mypy .` installs nothing, so a dependency alone
+never makes it an error. mypy declared only for
 another tool or environment — pre-commit, tox, a Poetry or Hatch environment,
-another dependency group, an optional extra, `setup.py`, a `Pipfile` or a
+an unselected dependency group, an optional extra, `setup.py`, a `Pipfile` or a
 requirements file (`*requirements*.txt`/`.in`, `requirements/*.txt`) — keeps
 the check skipped as unavailable, with a one-line reason naming where it is
 declared. With nothing found the reason names the files read and how far: up

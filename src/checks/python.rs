@@ -10,7 +10,7 @@ use crate::cache;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Local;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1558,8 +1558,8 @@ enum MypyConfiguration {
     /// the check's own command does not install.
     Declared(String),
     /// A dependency `uv run` installs into the project environment:
-    /// `[project].dependencies`, the default `[dependency-groups].dev` group
-    /// or `[tool.uv].dev-dependencies` in `pyproject.toml`.
+    /// `[project].dependencies` or a selected default dependency group in
+    /// `pyproject.toml` (including legacy uv development dependencies).
     Installed(String),
     /// mypy's own configuration: `mypy.ini`, `.mypy.ini`, `[mypy]` in
     /// `setup.cfg`, `[tool.mypy]` in `pyproject.toml`.
@@ -1697,51 +1697,10 @@ fn mypy_configuration_in(dir: &Path, run_dir: &Path) -> MypyConfiguration {
         }
     }
     if let Some(text) = read("pyproject.toml") {
-        // Which table and which multi-line array a line belongs to: enough to
-        // tell a dependency `uv run` installs from one it does not.
-        let mut table = String::new();
-        // The key whose multi-line array is still open, if any.
-        let mut open_array: Option<String> = None;
-        for line in code_lines(&text) {
-            if line.starts_with("[tool.mypy") || line.starts_with("[[tool.mypy") {
-                return MypyConfiguration::Own(format!("{} [tool.mypy]", label("pyproject.toml")));
-            }
-            if open_array.is_none() && line.starts_with('[') {
-                table = line.trim_matches(['[', ']', ' ']).to_string();
-                continue;
-            }
-            let (key, value) = match &open_array {
-                Some(key) => (key.clone(), line.as_str()),
-                None => match line.split_once('=') {
-                    Some((name, rest)) => (name.trim().to_string(), rest.trim()),
-                    None => continue,
-                },
-            };
-            let source = format!("{} [{table}] {key}", label("pyproject.toml"));
-            if key == "mypy" {
-                // `mypy = "^1"`: a Poetry/Hatch-style table entry.
-                note(MypyConfiguration::Declared(source), &mut found);
-            } else if declares_quoted_mypy(value) {
-                let installed = matches!(
-                    (table.as_str(), key.as_str()),
-                    ("project", "dependencies")
-                        | ("dependency-groups", "dev")
-                        | ("tool.uv", "dev-dependencies")
-                );
-                note(
-                    if installed {
-                        MypyConfiguration::Installed(source)
-                    } else {
-                        MypyConfiguration::Declared(source)
-                    },
-                    &mut found,
-                );
-            }
-            open_array = if open_array.is_some() {
-                (!value.contains(']')).then_some(key)
-            } else {
-                (value.starts_with('[') && !value.contains(']')).then_some(key)
-            };
+        match mypy_pyproject_configuration(&text, &label("pyproject.toml")) {
+            Ok(configuration @ MypyConfiguration::Own(_)) => return configuration,
+            Ok(configuration) => note(configuration, &mut found),
+            Err(error) => note(MypyConfiguration::Unchecked(error.to_string()), &mut found),
         }
     }
     if let Some(text) = read("Pipfile")
@@ -1808,6 +1767,194 @@ fn mypy_configuration_in(dir: &Path, run_dir: &Path) -> MypyConfiguration {
         note(MypyConfiguration::Unchecked(why), &mut found);
     }
     found
+}
+
+/// Parse actual tables rather than recognizing table-shaped text in comments
+/// or strings. uv's default groups are project metadata from pyproject.toml.
+fn mypy_pyproject_configuration(text: &str, source: &str) -> Result<MypyConfiguration> {
+    let document: toml::Table =
+        toml::from_str(text).with_context(|| format!("{source} could not be parsed as TOML"))?;
+    let tool = document
+        .get("tool")
+        .map(|value| table_at(value, "tool", source))
+        .transpose()?;
+    if tool
+        .and_then(|table| table.get("mypy"))
+        .is_some_and(toml::Value::is_table)
+    {
+        return Ok(MypyConfiguration::Own(format!("{source} [tool.mypy]")));
+    }
+    let uv = tool
+        .and_then(|table| table.get("uv"))
+        .map(|value| table_at(value, "tool.uv", source))
+        .transpose()?;
+    let groups = document
+        .get("dependency-groups")
+        .map(|value| table_at(value, "dependency-groups", source))
+        .transpose()?;
+    let legacy = uv.and_then(|table| table.get("dev-dependencies"));
+    let default_groups = uv.and_then(|table| table.get("default-groups"));
+    let selected = mypy_selected_uv_groups(groups, default_groups, legacy.is_some())
+        .map_err(|error| anyhow::anyhow!("{source}: {error}"))?;
+
+    let mut best = pyproject_mypy_declarations(&document, source, "");
+    let candidate = |value: &toml::Value, dependency_source: String, installed: bool| {
+        if !mypy_dependency_array(value) {
+            MypyConfiguration::NotFound
+        } else if installed {
+            MypyConfiguration::Installed(dependency_source)
+        } else {
+            MypyConfiguration::Declared(dependency_source)
+        }
+    };
+    if let Some(dependencies) = document
+        .get("project")
+        .and_then(|project| project.get("dependencies"))
+    {
+        best = best.max(candidate(
+            dependencies,
+            format!("{source} [project] dependencies"),
+            true,
+        ));
+    }
+    for (name, value) in groups.into_iter().flatten() {
+        best = best.max(candidate(
+            value,
+            format!("{source} [dependency-groups] {name}"),
+            selected.contains(&normalized_uv_group(name)),
+        ));
+    }
+    if let Some(value) = legacy {
+        best = best.max(candidate(
+            value,
+            format!("{source} [tool.uv] dev-dependencies"),
+            selected.contains("dev"),
+        ));
+    }
+    Ok(best)
+}
+
+/// PEP 735 group names use the Python distribution-name normalization rules.
+fn normalized_uv_group(name: &str) -> String {
+    name.split(['-', '_', '.'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Resolve the default selection and nested group inclusions. In uv, an
+/// implicit `dev` is allowed to be absent but explicitly listed groups must
+/// exist in `[dependency-groups]`. Legacy dev dependencies are merged into dev.
+fn mypy_selected_uv_groups(
+    groups: Option<&toml::Table>,
+    defaults: Option<&toml::Value>,
+    legacy_dev: bool,
+) -> Result<BTreeSet<String>> {
+    let mut includes = BTreeMap::new();
+    for (name, value) in groups.into_iter().flatten() {
+        let entries = value
+            .as_array()
+            .with_context(|| format!("dependency group {name:?} is not an array"))?;
+        let nested = entries
+            .iter()
+            .filter(|entry| !entry.is_str())
+            .map(|entry| {
+                entry
+                    .get("include-group")
+                    .and_then(toml::Value::as_str)
+                    .map(normalized_uv_group)
+                    .with_context(|| format!("invalid include-group in dependency group {name:?}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if includes.insert(normalized_uv_group(name), nested).is_some() {
+            anyhow::bail!("duplicate normalized dependency group {name:?}");
+        }
+    }
+    let mut pending = match defaults {
+        None => vec!["dev".to_string()],
+        Some(toml::Value::String(value)) if value == "all" => {
+            let mut all: Vec<_> = includes.keys().cloned().collect();
+            if legacy_dev {
+                all.push("dev".to_string());
+            }
+            all
+        }
+        Some(toml::Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                let name = value
+                    .as_str()
+                    .context("default-groups must contain only group names")?;
+                let normalized = normalized_uv_group(name);
+                if !includes.contains_key(&normalized) {
+                    anyhow::bail!("default-groups names missing dependency group {name:?}");
+                }
+                Ok(normalized)
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => anyhow::bail!("default-groups must be an array of group names or \"all\""),
+    };
+    let mut selected = BTreeSet::new();
+    while let Some(group) = pending.pop() {
+        if selected.insert(group.clone())
+            && let Some(nested) = includes.get(&group)
+        {
+            for name in nested {
+                if !includes.contains_key(name) {
+                    anyhow::bail!("dependency group {group:?} includes missing group {name:?}");
+                }
+                pending.push(name.clone());
+            }
+        }
+    }
+    Ok(selected)
+}
+
+/// Other tools and optional extras supply weaker declaration evidence only.
+/// The three uv-installation sources are handled separately above.
+fn pyproject_mypy_declarations(table: &toml::Table, source: &str, path: &str) -> MypyConfiguration {
+    let mut best = MypyConfiguration::NotFound;
+    for (key, value) in table {
+        if matches!(
+            (path, key.as_str()),
+            ("", "dependency-groups")
+                | ("project", "dependencies")
+                | ("tool", "mypy")
+                | (
+                    "tool.uv",
+                    "default-groups" | "dev-dependencies" | "dependency-groups"
+                )
+        ) {
+            continue;
+        }
+        if (!path.is_empty() && key == "mypy") || mypy_dependency_array(value) {
+            best = best.max(MypyConfiguration::Declared(format!(
+                "{source} [{path}] {key}"
+            )));
+        }
+        if let Some(subtable) = value.as_table() {
+            let subpath = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            best = best.max(pyproject_mypy_declarations(subtable, source, &subpath));
+        }
+    }
+    best
+}
+
+fn mypy_dependency_array(value: &toml::Value) -> bool {
+    value.as_array().is_some_and(|values| {
+        values.iter().filter_map(toml::Value::as_str).any(|value| {
+            let value = value.trim();
+            value
+                .get(..4)
+                .is_some_and(|name| name.eq_ignore_ascii_case("mypy"))
+                && ends_mypy_name(&value[4..])
+        })
+    })
 }
 
 /// What may follow a distribution name: a version specifier, extras, a marker,
@@ -4402,6 +4549,136 @@ mod tests {
         ];
         for (files, expected) in cases {
             assert_eq!(mypy_config_of(&files), expected, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn mypy_pyproject_uses_the_exact_parsed_table() {
+        use MypyConfiguration::{NotFound, Own};
+        for text in [
+            "[tool.docs]\nexample = \"\"\"\n[tool.mypy]\nstrict = true\n\"\"\"\n",
+            "[tool.mypyc]\nstrict = true\n",
+            "[tool]\nmypy = true\n",
+            "[\"tool.mypy\"]\nstrict = true\n",
+        ] {
+            assert_eq!(
+                mypy_config_of(&[("pyproject.toml", text)]),
+                NotFound,
+                "{text}"
+            );
+        }
+        for text in [
+            "[tool.mypy]\nstrict = true\n",
+            "[tool.\"mypy\"]\nstrict = true\n",
+            "tool.mypy = { strict = true }\n",
+            "[[tool.mypy.overrides]]\nmodule = \"x\"\n",
+        ] {
+            assert_eq!(
+                mypy_config_of(&[("pyproject.toml", text)]),
+                Own("pyproject.toml [tool.mypy]".into()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mypy_pyproject_respects_uv_default_dependency_groups() {
+        use MypyConfiguration::{Declared, Installed, NotFound};
+        let spawn_failure = "error: Failed to spawn: `mypy`";
+        for (text, expected) in [
+            ("[project]\nname = \"demo\"\n", NotFound),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n",
+                Installed("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = []\n",
+                Declared("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"dev\"]\n",
+                Installed("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\nqa = [\"pytest\"]\n[tool.uv]\ndefault-groups = [\"qa\"]\n",
+                Declared("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ntyping = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"typing\"]\n",
+                Installed("pyproject.toml [dependency-groups] typing".into()),
+            ),
+            (
+                "[dependency-groups]\ntyping = [\"mypy\"]\n[tool.uv]\ndefault-groups = \"all\"\n",
+                Installed("pyproject.toml [dependency-groups] typing".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [{include-group = \"type_check\"}]\nType-Check = [\"Mypy>=1\"]\n",
+                Installed("pyproject.toml [dependency-groups] Type-Check".into()),
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\n",
+                Installed("pyproject.toml [tool.uv] dev-dependencies".into()),
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\ndefault-groups = []\n",
+                Declared("pyproject.toml [tool.uv] dev-dependencies".into()),
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\ndefault-groups = \"all\"\n",
+                Installed("pyproject.toml [tool.uv] dev-dependencies".into()),
+            ),
+            (
+                "[project]\ndependencies = [\"mypy\"]\n[tool.uv]\ndefault-groups = []\n",
+                Installed("pyproject.toml [project] dependencies".into()),
+            ),
+        ] {
+            let actual = mypy_config_of(&[("pyproject.toml", text)]);
+            assert_eq!(actual, expected, "{text}");
+            let expected_status = if matches!(expected, Installed(_)) {
+                CheckStatus::Error
+            } else {
+                CheckStatus::Skipped
+            };
+            assert_eq!(
+                mypy_status(false, spawn_failure, actual.expects_mypy_to_start(true)),
+                expected_status,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mypy_pyproject_does_not_infer_installation_from_invalid_configuration() {
+        for (text, reason) in [
+            ("[tool.mypy\nstrict = true\n", "parse"),
+            ("[project]\ndependencies = [\"mypy\"\n", "parse"),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = true\n",
+                "default-groups",
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"dev\", 3]\n",
+                "default-groups",
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = \"dev\"\n",
+                "default-groups",
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"dev\", \"missing\"]\n",
+                "missing",
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\ndefault-groups = [\"dev\"]\n",
+                "dev",
+            ),
+        ] {
+            let actual = mypy_config_of(&[("pyproject.toml", text)]);
+            assert!(
+                matches!(&actual, MypyConfiguration::Unchecked(why) if why.contains(reason)),
+                "{text}: {actual:?}"
+            );
+            assert!(!actual.expects_mypy_to_start(true));
         }
     }
 
