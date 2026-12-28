@@ -185,12 +185,23 @@ pub struct TaskLedger {
     /// rendered for its log. Kept beside the result rather than in it, so no
     /// parser of check output can ever read it as findings or a verdict.
     partial_outputs: Mutex<std::collections::BTreeMap<String, String>>,
+    /// One target scan per run. Keep diagnostics off the public result so
+    /// library users can continue constructing it with the original fields.
+    heuristics_failure: std::sync::OnceLock<String>,
 }
 
 impl TaskLedger {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn record_heuristics_failure(&self, cause: String) {
+        let _ = self.heuristics_failure.set(cause);
+    }
+
+    pub(crate) fn heuristics_failure(&self) -> Option<&str> {
+        self.heuristics_failure.get().map(String::as_str)
     }
 
     /// Record explicit versus automatic base selection before starting the run.

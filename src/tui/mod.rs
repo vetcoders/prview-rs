@@ -958,7 +958,12 @@ async fn run_analysis_with_workspace(
         let analysis_root = snap.path.clone();
         // `run_all` records analysis-root provenance itself; only this scope
         // knows which commit that root was extracted from.
-        let mut result = crate::heuristics::run_all(&config, Some(analysis_root.as_path())).await?;
+        let mut result = crate::heuristics::run_with_diagnostics(
+            &config,
+            Some(analysis_root.as_path()),
+            Some(&ledger),
+        )
+        .await?;
         result.analysis_sha = Some(snap.sha.clone());
 
         // Base snapshot regression
@@ -978,7 +983,7 @@ async fn run_analysis_with_workspace(
         }
         result
     } else {
-        run_tui_local_heuristics(&config, &target.commit_id).await?
+        run_tui_local_heuristics(&config, &target.commit_id, &ledger).await?
     };
     ensure_analysis_active(&governor)?;
     let _ = tx.send(TuiEvent::HeuristicsReady {
@@ -1034,8 +1039,9 @@ async fn run_analysis_with_workspace(
 async fn run_tui_local_heuristics(
     config: &Config,
     target_commit: &str,
+    ledger: &crate::ledger::TaskLedger,
 ) -> Result<crate::heuristics::HeuristicsResult> {
-    crate::run_local_heuristics(config, target_commit).await
+    crate::run_local_heuristics(config, target_commit, ledger).await
 }
 
 fn ensure_analysis_active(governor: &crate::governor::ResourceGovernor) -> Result<()> {
@@ -1122,7 +1128,7 @@ mod tests {
         config.scan_dir_override = Some(selected.path().to_path_buf());
         config.run_heuristics = false;
 
-        let result = run_tui_local_heuristics(&config, "target-commit")
+        let result = run_tui_local_heuristics(&config, "target-commit", &Default::default())
             .await
             .unwrap();
         assert_eq!(

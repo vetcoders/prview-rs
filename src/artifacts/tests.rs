@@ -6970,18 +6970,22 @@ fn an_unavailable_loctree_says_why_in_the_check_row() {
     use crate::heuristics::HeuristicsResult;
     let mut config = create_test_config(PolicyConfig::default());
     config.run_heuristics = true;
-    let heuristics = HeuristicsResult {
-        loctree_error: Some("loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s".to_string()),
-        ..Default::default()
-    };
-    let check = build_heuristics_check(Some(&heuristics), &config);
+    let heuristics = HeuristicsResult::default();
+    let ledger = crate::ledger::TaskLedger::new();
+    ledger.record_heuristics_failure(
+        "loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s".to_string(),
+    );
+    let check =
+        build_heuristics_check_with_reason(Some(&heuristics), &config, ledger.heuristics_failure());
     assert_eq!(check.status, CheckStatus::Skipped);
     assert_eq!(
         check.output,
         "heuristics unavailable: loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s"
     );
-    // Without a recorded cause the old wording stays.
-    let check = build_heuristics_check(Some(&HeuristicsResult::default()), &config);
+    // A different run must not inherit the first run's cause.
+    let fresh = crate::ledger::TaskLedger::new();
+    let check =
+        build_heuristics_check_with_reason(Some(&heuristics), &config, fresh.heuristics_failure());
     assert_eq!(check.output, "heuristics unavailable");
 }
 

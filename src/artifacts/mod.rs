@@ -394,6 +394,14 @@ pub(super) fn build_heuristics_check(
     heuristics: Option<&HeuristicsResult>,
     config: &Config,
 ) -> CheckResult {
+    build_heuristics_check_with_reason(heuristics, config, None)
+}
+
+fn build_heuristics_check_with_reason(
+    heuristics: Option<&HeuristicsResult>,
+    config: &Config,
+    failure: Option<&str>,
+) -> CheckResult {
     use crate::checks::CheckStatus;
     match heuristics {
         Some(heuristics)
@@ -455,7 +463,7 @@ pub(super) fn build_heuristics_check(
                 provenance: heuristics_provenance(heuristics, config),
             }
         }
-        other => CheckResult {
+        _ => CheckResult {
             name: "heuristics_loctree".to_string(),
             status: crate::checks::CheckStatus::Skipped,
             duration: std::time::Duration::ZERO,
@@ -463,9 +471,7 @@ pub(super) fn build_heuristics_check(
                 "fast remote-only preset".to_string()
             } else if !config.run_heuristics {
                 "heuristics disabled".to_string()
-            } else if let Some(cause) =
-                other.and_then(|heuristics| heuristics.loctree_error.as_deref())
-            {
+            } else if let Some(cause) = failure {
                 // The cause, already one bounded line, so the check row, its
                 // log and the gate caveat all say why.
                 format!("heuristics unavailable: {cause}")
@@ -798,7 +804,8 @@ fn generate_guarded(
     .to_rfc3339();
 
     // Build extended checks list including synthetic heuristics check
-    let heuristics_check = build_heuristics_check(heuristics, config);
+    let heuristics_check =
+        build_heuristics_check_with_reason(heuristics, config, ledger.heuristics_failure());
     let mut skipped_checks = skipped_checks;
     if !config.allow_project_execution {
         for check in crate::checks::get_checks_for_profile(config) {

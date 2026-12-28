@@ -233,6 +233,17 @@ pub fn roundtrip_cli(value: prview::cli::Cli) -> prview::cli::Cli {
 fn exhaustive_public_patterns_and_literals_keep_their_field_sets() {
     let _: fn(prview::Config) -> prview::Config = roundtrip_config;
     let _: fn(prview::Cli) -> prview::Cli = roundtrip_cli;
+    let _: fn(&std::path::Path) -> String = prview::cache::rust_hash;
+    let _: fn(&std::path::Path) -> String = prview::cache::cargo_lock_hash;
+    let _ = prview::heuristics::HeuristicsResult {
+        loctree: None,
+        summary: Default::default(),
+        analysis_root: None,
+        analysis_sha: None,
+        started_at: None,
+        finished_at: None,
+        regression: None,
+    };
     let _ = prview::regression::perf::PerfRegression {
         perf_regression_suspected: false,
         suspected_files: vec![],

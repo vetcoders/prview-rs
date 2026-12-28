@@ -41,11 +41,6 @@ pub struct HeuristicsResult {
     pub finished_at: Option<String>,
     /// Regression delta (base vs target heuristics). None if no base available.
     pub regression: Option<HeuristicsRegression>,
-    /// Why Loctree produced no signal this run, as one bounded line carrying
-    /// the whole cause chain (see [`heuristics_failure_line`]). Absent when it
-    /// ran, and in results deserialized from older packs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loctree_error: Option<String>,
 }
 
 /// Longest failure line kept: enough for a cause chain and a stderr tail.
@@ -143,6 +138,16 @@ pub struct HeuristicsSummary {
 /// `analysis_root` overrides `config.repo_root` as the directory to scan.
 /// Used in snapshot mode to point heuristics at an extracted git tree.
 pub async fn run_all(config: &Config, analysis_root: Option<&Path>) -> Result<HeuristicsResult> {
+    run_with_diagnostics(config, analysis_root, None).await
+}
+
+/// Only the target scan writes a diagnostic to the run ledger. A failed
+/// comparison scan must never replace it or appear as the target's failure.
+pub(crate) async fn run_with_diagnostics(
+    config: &Config,
+    analysis_root: Option<&Path>,
+    ledger: Option<&crate::ledger::TaskLedger>,
+) -> Result<HeuristicsResult> {
     use colored::Colorize;
 
     if !config.run_heuristics {
@@ -205,7 +210,9 @@ pub async fn run_all(config: &Config, analysis_root: Option<&Path>) -> Result<He
             if emit_human_stdout {
                 println!("  {} Loctree: not available ({line})", "○".dimmed());
             }
-            result.loctree_error = Some(line);
+            if let Some(ledger) = ledger {
+                ledger.record_heuristics_failure(line);
+            }
         }
     }
 

@@ -59,8 +59,11 @@ fn run_headless_sync_stage<T>(
 async fn run_local_heuristics(
     config: &Config,
     target_commit: &str,
+    ledger: &ledger::TaskLedger,
 ) -> Result<heuristics::HeuristicsResult> {
-    let mut result = heuristics::run_all(config, config.scan_dir_override.as_deref()).await?;
+    let mut result =
+        heuristics::run_with_diagnostics(config, config.scan_dir_override.as_deref(), Some(ledger))
+            .await?;
     if config.scan_dir_override.is_some() {
         result.analysis_sha = Some(target_commit.to_owned());
     }
@@ -558,10 +561,10 @@ impl App {
             self.ensure_not_cancelled()?;
             self.governor.enter_stage(governor::RunStage::Heuristics);
             let heuristics_result = if self.config.remote_mode || self.config.remote_only {
-                self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases)
+                self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases, &ledger)
                     .await?
             } else {
-                run_local_heuristics(&run_config, &target.commit_id).await?
+                run_local_heuristics(&run_config, &target.commit_id, &ledger).await?
             };
             self.ensure_not_cancelled()?;
             Ok::<_, anyhow::Error>(heuristics_result)
@@ -647,6 +650,7 @@ impl App {
         run_config: &Config,
         target: &git::ResolvedRef,
         bases: &[git::ResolvedRef],
+        ledger: &ledger::TaskLedger,
     ) -> Result<heuristics::HeuristicsResult> {
         if !run_config.run_heuristics {
             return Ok(heuristics::HeuristicsResult::default());
@@ -694,7 +698,8 @@ impl App {
         //    provenance itself (see heuristics::run_all); the commit that root
         //    materialises is read off the snapshot here, since only this scope
         //    holds it.
-        let mut result = heuristics::run_all(&config, analysis_root).await?;
+        let mut result =
+            heuristics::run_with_diagnostics(&config, analysis_root, Some(ledger)).await?;
         result.analysis_sha = target_snap.as_ref().map(|snap| snap.sha.clone());
 
         // 3. Try base snapshot for regression detection in heavier modes only.
@@ -1717,7 +1722,7 @@ mod tests {
         let selected = config.scan_dir_override.clone().expect("exact snapshot");
         assert_ne!(selected, config.repo_root);
 
-        let result = super::run_local_heuristics(&config, &target_sha)
+        let result = super::run_local_heuristics(&config, &target_sha, &ledger)
             .await
             .unwrap();
         assert_eq!(result.analysis_root, Some(selected.display().to_string()));
@@ -2325,7 +2330,7 @@ mod tests {
         let started = std::time::Instant::now();
 
         let error = crate::governor::with_cancellation(
-            app.run_heuristics_with_snapshots(&app.config, &target, &[]),
+            app.run_heuristics_with_snapshots(&app.config, &target, &[], &Default::default()),
             &governor,
             InterruptWhenFileExists::new(pidfile.clone()),
         )
@@ -3026,7 +3031,12 @@ mod tests {
 
         // Handed the merge-base: regression anchors to it (what `run()` now does).
         let via_merge_base = app
-            .run_heuristics_with_snapshots(&app.config, &target_ref, &[resolved(&merge_base)])
+            .run_heuristics_with_snapshots(
+                &app.config,
+                &target_ref,
+                &[resolved(&merge_base)],
+                &Default::default(),
+            )
             .await
             .unwrap();
         let reg_mb = via_merge_base
@@ -3039,7 +3049,12 @@ mod tests {
 
         // Handed the base tip: it would anchor there instead — the pre-fix bug.
         let via_tip = app
-            .run_heuristics_with_snapshots(&app.config, &target_ref, &[resolved(&base_tip)])
+            .run_heuristics_with_snapshots(
+                &app.config,
+                &target_ref,
+                &[resolved(&base_tip)],
+                &Default::default(),
+            )
             .await
             .unwrap();
         let reg_tip = via_tip
@@ -3146,6 +3161,7 @@ mod tests {
                     &app.config,
                     &resolved(&target.to_string()),
                     &[resolved(&base.to_string())],
+                    &Default::default(),
                 )
                 .await
                 .unwrap();
@@ -3190,6 +3206,7 @@ mod tests {
             &app.config,
             &resolved(&target.to_string()),
             &[resolved(&base.id().to_string())],
+            &Default::default(),
         )
         .await
         .unwrap();
