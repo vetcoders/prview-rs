@@ -375,7 +375,10 @@ impl<'a> PolicyEngine<'a> {
             conclusion,
             confidence_impact,
             merge_impact: final_merge_impact,
-            reason: None,
+            // A check stopped at its time limit has no result to describe; the
+            // reason says that plainly instead of leaving a bare `error`.
+            reason: crate::checks::timed_out_limit_secs(result)
+                .map(|secs| format!("timed out after {secs}s, no result")),
         }
     }
 
@@ -685,7 +688,10 @@ fn bump_summary_status(
 
 fn describe_advisory_check(eval: &CheckEvaluation) -> String {
     match eval.execution_state {
-        CheckExecutionState::Executed => format!("{} returned {}", eval.name, eval.raw_status),
+        CheckExecutionState::Executed => match &eval.reason {
+            Some(reason) => format!("{} returned {}: {reason}", eval.name, eval.raw_status),
+            None => format!("{} returned {}", eval.name, eval.raw_status),
+        },
         CheckExecutionState::Skipped => format!("{} was skipped", eval.name),
         CheckExecutionState::Unavailable => format!("{} was unavailable for this run", eval.name),
         CheckExecutionState::Unknown => format!("{} needs manual review", eval.name),
@@ -1094,5 +1100,61 @@ mod tests {
         assert_eq!(eval.conclusion, PolicyConclusion::Satisfied);
         assert_eq!(eval.merge_impact, MergeRecommendation::Approve);
         assert_eq!(eval.execution_state, CheckExecutionState::Skipped);
+    }
+
+    /// A check whose command was stopped at its limit, as the live check path
+    /// records it.
+    fn timed_out(name: &str, secs: u64, command: &str) -> CheckResult {
+        CheckResult {
+            name: name.to_string(),
+            status: CheckStatus::Error,
+            duration: std::time::Duration::from_secs(secs),
+            output: format!("timed out after {secs}s, no result: `{command}`"),
+            cached: false,
+            provenance: None,
+        }
+    }
+
+    #[test]
+    fn a_timeout_says_it_has_no_result_and_stays_a_failure() {
+        let config = crate::config::test_config();
+        let engine = PolicyEngine::new(&config);
+        let eval = engine.evaluate_run(&timed_out("Cargo check", 300, "cargo check"));
+        assert_eq!(eval.outcome, ToolOutcome::SystemError);
+        assert_eq!(eval.gate_class, GateClass::Fail);
+        assert_eq!(eval.execution_state, CheckExecutionState::Executed);
+        assert_eq!(eval.confidence_impact, AnalysisStatus::Incomplete);
+        assert_ne!(eval.merge_impact, MergeRecommendation::Approve);
+        assert_eq!(
+            eval.reason.as_deref(),
+            Some("timed out after 300s, no result")
+        );
+
+        let summary = engine.evaluate_all(&[timed_out("Cargo check", 300, "cargo check")], &[]);
+        assert!(
+            summary.review_caveats.contains(
+                &"Cargo check returned error: timed out after 300s, no result".to_string()
+            ),
+            "{:?}",
+            summary.review_caveats
+        );
+        assert_ne!(summary.merge_recommendation, MergeRecommendation::Approve);
+    }
+
+    #[test]
+    fn other_errors_and_results_are_not_read_as_timeouts() {
+        let config = crate::config::test_config();
+        let engine = PolicyEngine::new(&config);
+        let mut crashed = timed_out("Cargo check", 300, "cargo check");
+        crashed.output = "cargo exited unexpectedly".to_string();
+        let eval = engine.evaluate_run(&crashed);
+        assert_eq!(eval.reason, None);
+        assert_eq!(eval.outcome, ToolOutcome::SystemError);
+
+        // Text that merely reads like a timeout in a result is not one.
+        let mut passed = timed_out("Cargo test", 5, "cargo test");
+        passed.status = CheckStatus::Passed;
+        assert_eq!(crate::checks::timed_out_limit_secs(&passed), None);
+        assert_eq!(engine.evaluate_run(&passed).reason, None);
     }
 }

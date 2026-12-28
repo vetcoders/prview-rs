@@ -148,10 +148,17 @@ waiting on run resources. See
 
 Every run is also bounded in time. A local review gets 30 minutes, `--ci` and
 `prview gate` get 60, and `--deadline 45m` or `--no-deadline` overrides either.
-An expired run is stopped the same way Ctrl-C stops it — the same governor, the
-same child cleanup, the same `INCOMPLETE.json` instead of a partial verdict —
-but it exits 3, not 130, because nobody cancelled it. See
+Both a deadline and Ctrl-C stop running tools. An expired command-line review
+exits 3. If checks or heuristics were in progress, look in
+`00_summary/INCOMPLETE.json` for completed checks, interrupted checks and any
+partial logs. An edit to the reviewed checkout can invalidate earlier results.
+Ctrl-C during checks exits 130 without saving those results. Neither outcome
+publishes a verdict. See
 [`docs/usage.md`](docs/usage.md#run-deadline).
+
+At a Cargo workspace root, full check, Clippy and test commands select every
+member, including packages outside `default-members`. A narrowed test run
+uses the selected packages. See [test scope](docs/usage.md#change-scoped-test-runs).
 
 On Unix, cancellation and timeout cleanup also follows live PPID ancestry when
 a tool descendant leaves its inherited process group with `setsid` or

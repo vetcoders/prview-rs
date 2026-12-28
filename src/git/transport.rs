@@ -316,6 +316,13 @@ impl Transport {
                 .env(format!("GIT_CONFIG_KEY_{index}"), key)
                 .env(format!("GIT_CONFIG_VALUE_{index}"), value);
         }
+        // The isolation above replaced the entries `git_cmd` adds; a fetch is
+        // exactly the command that ends with auto maintenance.
+        for (key, value) in
+            super::cmd::no_auto_maintenance_env(Some(&self.entries.len().to_string()))
+        {
+            command.env(key, value);
+        }
     }
 
     pub(super) fn begin(&self) -> Result<TransportRun<'_>> {

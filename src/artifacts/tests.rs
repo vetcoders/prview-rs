@@ -486,7 +486,38 @@ fn cancellation_injection_stops_every_artifact_generation_seam() {
         assert_eq!(incomplete["status"], "incomplete");
         assert_eq!(incomplete["reason"], "cancelled");
         assert_eq!(incomplete["stage"], seam.label());
+        assert!(
+            incomplete.get("artifacts_root").is_none(),
+            "an operator's --output-dir is never named for retention"
+        );
     }
+}
+
+/// A pack prview owns under its runs root (allocated, or MCP-reserved) and
+/// cancelled during generation names itself, so retention can manage it;
+/// a caller-drift pack never does.
+#[test]
+fn a_cancelled_managed_pack_names_itself_for_retention() {
+    let root = tempfile::tempdir().expect("root");
+    let managed = root.path().join("managed");
+    fs::create_dir(&managed).unwrap();
+    mark_generation_cancelled(&managed, true, ArtifactGenerationSeam::MergeGate, None)
+        .expect("marker");
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(managed.join("00_summary/INCOMPLETE.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["artifacts_root"], managed.display().to_string());
+
+    let explicit = root.path().join("explicit");
+    fs::create_dir(&explicit).unwrap();
+    mark_generation_cancelled(&explicit, false, ArtifactGenerationSeam::MergeGate, None)
+        .expect("marker");
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(explicit.join("00_summary/INCOMPLETE.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(marker.get("artifacts_root").is_none());
 }
 
 /// A deadline reaching artifact generation produces the same typed
@@ -643,28 +674,86 @@ fn index_commit_failure_is_fatal_and_does_not_publish_a_completed_run() {
     );
 }
 
+/// A reservation nonce made at run time, the way MCP makes its own: unique to
+/// this process and moment, never a constant in the source.
+fn runtime_nonce(label: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("{label}:{}:{now}", std::process::id())
+}
+
+/// The early refusal applies the claim's rule without claiming anything: a new
+/// path passes and is not created, a filled directory fails with the claim's
+/// own message, and an MCP reservation passes without being consumed.
+#[test]
+fn an_explicit_output_dir_is_validated_without_being_claimed() {
+    let tmp = tempfile::tempdir().expect("output root");
+    let fresh = tmp.path().join("fresh");
+    validate_explicit_output_dir_with_reservation(&fresh, None).expect("a new path is fine");
+    assert!(!fresh.exists(), "validation creates nothing");
+
+    let filled = tmp.path().join("filled");
+    fs::create_dir_all(filled.join("00_summary")).unwrap();
+    fs::write(filled.join("00_summary/INCOMPLETE.json"), "{}").unwrap();
+    let error = validate_explicit_output_dir_with_reservation(&filled, None)
+        .expect_err("a directory an earlier run filled can never be claimed");
+    assert!(
+        error
+            .to_string()
+            .contains("--output-dir must name a new directory for one immutable pack"),
+        "{error:#}"
+    );
+
+    let reserved = tmp.path().join("reserved");
+    fs::create_dir(&reserved).unwrap();
+    let nonce = runtime_nonce("reserved");
+    reserve_mcp_output_dir(&reserved, &nonce).unwrap();
+    fs::write(reserved.join("run.log"), "launcher output").unwrap();
+    validate_explicit_output_dir_with_reservation(&reserved, Some(&nonce))
+        .expect("MCP's reserved directory stays usable");
+    assert!(
+        reserved.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
+        "validation does not consume the reservation"
+    );
+    claim_explicit_output_dir_with_reservation(&reserved, Some(&nonce))
+        .expect("the claim still succeeds afterwards");
+}
+
 #[test]
 fn mcp_output_reservation_is_strict_and_single_use() {
     let tmp = tempfile::tempdir().expect("output root");
     let pack = tmp.path().join("pack");
     fs::create_dir(&pack).expect("exclusive MCP allocation");
-    reserve_mcp_output_dir(&pack, "correct-nonce").expect("reservation");
+    let nonce = runtime_nonce("pack");
+    reserve_mcp_output_dir(&pack, &nonce).expect("reservation");
     fs::write(pack.join("run.log"), "launcher output").expect("allowed log");
     fs::write(pack.join("run.stderr.log"), "").expect("allowed stderr");
 
-    claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
-        .expect("matching reservation claims the fresh directory");
+    assert_eq!(
+        claim_explicit_output_dir_with_reservation(&pack, Some(&nonce))
+            .expect("matching reservation claims the fresh directory"),
+        ClaimedOutputDir::McpReservation,
+        "a consumed MCP reservation is prview's own directory"
+    );
+    assert_eq!(
+        claim_explicit_output_dir_with_reservation(&tmp.path().join("operator"), None)
+            .expect("a new operator directory"),
+        ClaimedOutputDir::Created,
+        "an operator's --output-dir is never prview's to manage"
+    );
     assert!(
         !pack.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
         "the one-shot reservation is consumed"
     );
-    claim_explicit_output_dir_with_reservation(&pack, Some("correct-nonce"))
+    claim_explicit_output_dir_with_reservation(&pack, Some(&nonce))
         .expect_err("the same reserved path cannot be claimed twice");
 
     let wrong_nonce = tmp.path().join("wrong-nonce");
     fs::create_dir(&wrong_nonce).unwrap();
-    reserve_mcp_output_dir(&wrong_nonce, "real").unwrap();
-    claim_explicit_output_dir_with_reservation(&wrong_nonce, Some("forged"))
+    reserve_mcp_output_dir(&wrong_nonce, &runtime_nonce("real")).unwrap();
+    claim_explicit_output_dir_with_reservation(&wrong_nonce, Some(&runtime_nonce("forged")))
         .expect_err("a wrong nonce cannot adopt the directory");
     assert!(
         wrong_nonce.join(MCP_OUTPUT_RESERVATION_FILE).exists(),
@@ -673,14 +762,14 @@ fn mcp_output_reservation_is_strict_and_single_use() {
 
     let contaminated = tmp.path().join("contaminated");
     fs::create_dir(&contaminated).unwrap();
-    reserve_mcp_output_dir(&contaminated, "nonce").unwrap();
+    reserve_mcp_output_dir(&contaminated, &nonce).unwrap();
     fs::write(contaminated.join("stale-artifact.json"), "{}").unwrap();
-    claim_explicit_output_dir_with_reservation(&contaminated, Some("nonce"))
+    claim_explicit_output_dir_with_reservation(&contaminated, Some(&nonce))
         .expect_err("unexpected content prevents stale-pack adoption");
 
     let missing = tmp.path().join("missing");
     fs::create_dir(&missing).unwrap();
-    claim_explicit_output_dir_with_reservation(&missing, Some("nonce"))
+    claim_explicit_output_dir_with_reservation(&missing, Some(&nonce))
         .expect_err("a nonce without its create-new sentinel proves nothing");
 }
 
@@ -826,6 +915,7 @@ fn cancellation_that_arrives_during_rollback_remains_typed() {
         Err(anyhow::anyhow!("rollback storage fault")),
         &governor,
         output.path(),
+        false,
     );
 
     assert!(
@@ -1695,6 +1785,56 @@ fn rewrite_portable_manifest_normalizes_windows_backslash_paths() {
 }
 
 #[test]
+fn portable_loop_excerpts_disclose_local_path_replacements() {
+    let root = "/tmp/local-review-fixture";
+    let source = format!("for item in items {{ use_at(item.clone(), \"{root}\"); }}");
+    let patch = format!("+{source}\n");
+    let report = serde_json::json!({
+        "regression": {"perf": {"clone_collect_hits": [
+            {"file": "src/lib.rs", "new_line": 1, "snippet": source},
+            {"file": "src/lib.rs", "new_line": 2, "snippet": "item.clone()"}
+        ]}}
+    });
+    let mut run = report.clone();
+    run["repo"] = serde_json::json!({"root": root});
+    let embedded = dashboard::escape_embedded_json(&report.to_string());
+    let html = format!(r#"<script id="report-data" type="application/json">{embedded}</script>"#);
+    let mut entries = std::collections::BTreeMap::from([
+        (
+            "report.json".to_string(),
+            serde_json::to_vec(&report).unwrap(),
+        ),
+        (
+            "00_summary/RUN.json".to_string(),
+            serde_json::to_vec(&run).unwrap(),
+        ),
+        ("10_diff/full.patch".to_string(), patch.as_bytes().to_vec()),
+        ("dashboard.html".to_string(), html.into_bytes()),
+    ]);
+    redact_portable_zip_entries(&mut entries).unwrap();
+    assert_eq!(entries["10_diff/full.patch"], patch.as_bytes());
+    for name in ["report.json", "00_summary/RUN.json", "dashboard.html"] {
+        let text = std::str::from_utf8(&entries[name]).unwrap();
+        assert!(!text.contains(root), "{name}");
+        let json = if name.ends_with(".html") {
+            text.split_once('>')
+                .unwrap()
+                .1
+                .split_once("</script>")
+                .unwrap()
+                .0
+        } else {
+            text
+        };
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let hits = &value["regression"]["perf"]["clone_collect_hits"];
+        assert_eq!(hits[0]["snippet_redacted"], true, "{name}");
+        assert!(hits[1].get("snippet_redacted").is_none());
+        assert_eq!(hits[1]["snippet"], "item.clone()");
+    }
+}
+
+#[test]
 fn portable_zip_redacts_html_and_json_escaped_host_paths() {
     use std::collections::BTreeMap;
 
@@ -1725,9 +1865,8 @@ fn portable_zip_redacts_html_and_json_escaped_host_paths() {
     let raw_run_text = String::from_utf8(run_json.clone()).unwrap();
     let template_encoded_run =
         escape_html_with_apos(&serde_json::to_string(&raw_run_text).unwrap(), "&#x27;");
-    let embedded_report_script = String::from_utf8(report_json.clone())
-        .unwrap()
-        .replace("</", "<\\/");
+    let embedded_report_script =
+        dashboard::escape_embedded_json(std::str::from_utf8(&report_json).unwrap());
     let dashboard_html = format!(
         concat!(
             "<p>{hex_unix}</p>",
@@ -1769,6 +1908,7 @@ fn portable_zip_redacts_html_and_json_escaped_host_paths() {
 
     let forbidden_tokens = [
         "O'Connor",
+        r"O\u0027Connor",
         "O&#39;Connor",
         "O&#x27;Connor",
         "&amp; Sons",
@@ -1858,7 +1998,8 @@ fn api_delta_no_diff_only_runtime() {
     }
     assert!(production.contains("analyze_js_ts_public_api_diff(&patch_texts)"));
     assert!(production.contains("analyze_js_ts_breaking_changes(&patch_texts)"));
-    assert!(production.contains("analyze_rust_env_requirements(&patch_texts)"));
+    assert!(production.contains("production_env_patches(&patch_texts,"));
+    assert!(production.contains("analyze_rust_env_requirements(&env_patches)"));
     assert!(
         !production.contains("generate_public_api_diff(&quality_dir, &patch_texts)"),
         "Rust production must never return to the diff-only PUBLIC_API backend"
@@ -5908,6 +6049,184 @@ test result: FAILED. 0 passed; 1 failed
     assert!(!content.contains("Hard failure detected: SIGABRT"));
 }
 
+/// Two failing test binaries, the same test name failing in both.
+fn two_binary_cargo_test_check() -> CheckResult {
+    CheckResult {
+        name: "Cargo test".to_string(),
+        status: CheckStatus::Failed,
+        duration: Duration::from_secs(1),
+        output: "\
+running 2 tests
+test shared::name ... FAILED
+test unit::bad ... FAILED
+
+failures:
+
+---- shared::name stdout ----
+thread 'shared::name' (11) panicked at src/lib.rs:1:1:
+x
+
+failures:
+    shared::name
+    unit::bad
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 1 test
+test shared::name ... FAILED
+
+failures:
+    shared::name
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+"
+        .to_string(),
+        cached: false,
+        provenance: None,
+    }
+}
+
+#[test]
+fn failures_summary_counts_failed_tests_across_test_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let summary_dir = tmp.path().join("00_summary");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+
+    generate_failures_summary(&summary_dir, &[two_binary_cargo_test_check()])
+        .expect("failures summary");
+    let content = std::fs::read_to_string(summary_dir.join("FAILURES_SUMMARY.md")).expect("read");
+
+    assert!(content.contains("3 tests failed"), "{content}");
+    assert!(
+        content.contains("2 test binaries reported failures"),
+        "the first binary's summary is not the run's total: {content}"
+    );
+    assert!(!content.contains("- **Hint:** test result: FAILED. 0 passed; 2 failed"));
+    assert_eq!(content.matches("- `shared::name`").count(), 2, "{content}");
+}
+
+#[test]
+fn gate_result_counts_failed_tests_across_test_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_gate_results(tmp.path(), &[two_binary_cargo_test_check()]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo_test.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert_eq!(result["failed_test_count"], 3);
+    assert_eq!(
+        result["failed_tests"],
+        serde_json::json!(["shared::name", "unit::bad", "shared::name"])
+    );
+}
+
+fn timed_out_cargo_check() -> CheckResult {
+    CheckResult {
+        name: "Cargo check".to_string(),
+        status: CheckStatus::Error,
+        duration: Duration::from_secs(300),
+        output: "timed out after 300s, no result: `cargo check --message-format=short`".to_string(),
+        cached: false,
+        provenance: Some(CheckProvenance {
+            command: "cargo check --message-format=short".to_string(),
+            tool_version: None,
+            cwd: "/tmp/repo".to_string(),
+            exit_code: None,
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            finished_at: "2026-01-01T00:05:00Z".to_string(),
+            hard_fail_signatures: Vec::new(),
+            cache_key: None,
+            target_sha: None,
+            tree_state: None,
+            executed_scope: None,
+        }),
+    }
+}
+
+#[test]
+fn failures_summary_says_a_timed_out_check_has_no_result() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let summary_dir = tmp.path().join("00_summary");
+    std::fs::create_dir_all(&summary_dir).expect("summary dir");
+    generate_failures_summary(&summary_dir, &[timed_out_cargo_check()]).expect("summary");
+    let content = std::fs::read_to_string(summary_dir.join("FAILURES_SUMMARY.md")).expect("read");
+
+    assert!(
+        content.contains("**Command:** `cargo check --message-format=short`"),
+        "{content}"
+    );
+    assert!(
+        content.contains("Timed out after 300s, no result"),
+        "{content}"
+    );
+    assert!(content.contains("Limit: 300s; command: cargo check --message-format=short"));
+    assert!(!content.contains("<no command recorded>"));
+    assert!(!content.contains("Exit code: None"));
+}
+
+/// A timed-out check's log holds the timeout statement first and then, clearly
+/// labelled, what the command printed before the stop. The result, its status
+/// and the failure parse are untouched by it.
+#[test]
+fn a_timed_out_check_log_appends_its_partial_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let check = timed_out_cargo_check();
+    let partial = "--- stdout captured before the time limit (partial output, not a result) ---\n\
+                   test result: FAILED. 0 passed; 3 failed\n";
+    generate_gate_results_with_partial(tmp.path(), std::slice::from_ref(&check), &|name| {
+        (name == check.name).then(|| partial.to_string())
+    })
+    .expect("gate results");
+    let log = std::fs::read_to_string(tmp.path().join("cargo.log")).unwrap();
+    assert!(log.starts_with(&check.output), "{log}");
+    assert!(log.ends_with(partial), "{log}");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["timed_out_after_secs"], 300);
+    assert!(result.get("failed_test_count").is_none());
+
+    // A check that did not time out never gets partial text appended.
+    let mut passed = timed_out_cargo_check();
+    passed.status = CheckStatus::Passed;
+    passed.output = "clean".to_string();
+    generate_gate_results_with_partial(tmp.path(), &[passed], &|_| Some("x".to_string()))
+        .expect("gate results");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("cargo.log")).unwrap(),
+        "clean"
+    );
+}
+
+#[test]
+fn gate_result_records_the_limit_of_a_timed_out_check() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_gate_results(tmp.path(), &[timed_out_cargo_check()]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert_eq!(result["timed_out_after_secs"], 300);
+    assert_eq!(result["command"], "cargo check --message-format=short");
+    assert!(result["exit_code"].is_null());
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["class"], "FAIL");
+
+    // Any other error has no limit to report.
+    let mut crashed = timed_out_cargo_check();
+    crashed.output = "cargo exited unexpectedly".to_string();
+    generate_gate_results(tmp.path(), &[crashed]).expect("gate results");
+    let result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("cargo.result.json")).expect("read"),
+    )
+    .expect("json");
+    assert!(result.get("timed_out_after_secs").is_none());
+}
+
 #[test]
 fn root_cause_for_unlaunchable_mypy_reports_missing_tool() {
     // PV-02: when mypy could not be launched (uv spawn-fail), the root cause
@@ -6648,6 +6967,96 @@ fn ai_index_coverage_signal_says_not_measured_for_zero_of_zero() {
 }
 
 #[test]
+fn an_unavailable_loctree_says_why_in_the_check_row() {
+    use crate::heuristics::HeuristicsResult;
+    let mut config = create_test_config(PolicyConfig::default());
+    config.run_heuristics = true;
+    let heuristics = HeuristicsResult::default();
+    let ledger = crate::ledger::TaskLedger::new();
+    ledger.record_heuristics_failure(
+        "loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s".to_string(),
+    );
+    let check =
+        build_heuristics_check_with_reason(Some(&heuristics), &config, ledger.heuristics_failure());
+    assert_eq!(check.status, CheckStatus::Skipped);
+    assert_eq!(
+        check.output,
+        "heuristics unavailable: loctree analysis unavailable (snapshot load/create failed): loctree worker timed out after 120s"
+    );
+    // A different run must not inherit the first run's cause.
+    let fresh = crate::ledger::TaskLedger::new();
+    let check =
+        build_heuristics_check_with_reason(Some(&heuristics), &config, fresh.heuristics_failure());
+    assert_eq!(check.output, "heuristics unavailable");
+}
+
+#[test]
+fn ai_index_names_the_preexisting_downgrade_of_inline_findings() {
+    let render = |inline: serde_json::Value| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path();
+        std::fs::create_dir_all(out.join("00_summary")).expect("summary dir");
+        std::fs::write(
+            out.join("00_summary/MERGE_GATE.json"),
+            serde_json::json!({
+                "decision": {"verdict": "CONDITIONAL", "decision_reason": "r", "allow_merge": false},
+                "inline_findings": inline,
+            })
+            .to_string(),
+        )
+        .expect("gate");
+        let config = create_test_config(PolicyConfig::default());
+        let coverage = CoverageDelta {
+            total_source: 0,
+            covered_count: 0,
+            pct: None,
+            uncovered: vec![],
+            covered: vec![],
+            non_code_count: 0,
+            ghost_tests: vec![],
+        };
+        generate_ai_index(out, &config, &[], &[], &coverage).expect("ai index");
+        std::fs::read_to_string(out.join("AI_INDEX.md")).expect("AI_INDEX.md")
+    };
+
+    let downgraded = render(serde_json::json!({
+        "status": "failed", "effective_class": "PASS", "findings_count": 33,
+        "introduced_count": 0, "preexisting_count": 33,
+    }));
+    assert!(
+        downgraded.contains(
+            "- Inline findings: 33 (0 introduced, 33 pre-existing) — raw status `failed`, effective `PASS` after the pre-existing downgrade"
+        ),
+        "{downgraded}"
+    );
+    assert!(!downgraded.contains("`failed` (`PASS`)"));
+
+    // No pre-existing finding: the row must not credit a downgrade.
+    let notes_only = render(serde_json::json!({
+        "status": "failed", "effective_class": "PASS", "findings_count": 2,
+        "introduced_count": 0, "preexisting_count": 0,
+    }));
+    assert!(
+        notes_only.contains("raw status `failed`, effective `PASS`\n"),
+        "{notes_only}"
+    );
+    assert!(
+        !notes_only.contains("pre-existing downgrade"),
+        "{notes_only}"
+    );
+
+    // A class that agrees with the raw status keeps the compact row.
+    let failing = render(serde_json::json!({
+        "status": "failed", "effective_class": "FAIL", "findings_count": 3,
+        "introduced_count": 3, "preexisting_count": 0,
+    }));
+    assert!(
+        failing.contains("- Inline findings: `failed` (`FAIL`)"),
+        "{failing}"
+    );
+}
+
+#[test]
 fn generate_ai_index_writes_reading_order_and_verdict() {
     use crate::git::DiffStats;
 
@@ -6741,8 +7150,8 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
         (None, Some(url), format!("- PR: {url}")),
         (Some(86), None, "- PR: 86".to_string()),
         (Some(86), Some(url), format!("- PR: 86 ({url})")),
-        (None, None, "- PR: n/a".to_string()),
-        (None, Some("   "), "- PR: n/a".to_string()),
+        (None, None, "- PR: not queried".to_string()),
+        (None, Some("   "), "- PR: not queried".to_string()),
         (Some(86), Some(""), "- PR: 86".to_string()),
     ];
 
@@ -6760,7 +7169,7 @@ fn ai_index_pr_line_renders_url_number_both_and_neither_without_changing_range()
             .expect("AI_INDEX.md must include a - PR: line");
         assert_eq!(pr_line, expected_pr_line);
         if pr_url.is_some_and(|raw| !raw.trim().is_empty()) {
-            assert_ne!(pr_line, "- PR: n/a");
+            assert_ne!(pr_line, "- PR: not queried");
         }
         assert!(index.contains("- Base: `main` (`111122223333`)"));
         assert!(index.contains("- Head: `deadbeef1234567890abcdef`"));
@@ -6811,8 +7220,8 @@ fn ai_index_sanitize_pr_url_handles_valid_whitespace_and_control_chars() {
         );
         assert_eq!(
             pr_display(None, Some(raw)),
-            "n/a",
-            "expected pr_display without number to fall back to n/a for {raw:?}"
+            "not queried",
+            "expected pr_display without number to report no query for {raw:?}"
         );
         assert_eq!(
             pr_display(Some(94), Some(raw)),
@@ -6918,8 +7327,8 @@ fn ai_index_and_pr_metadata_sanitize_pr_url_consistently() {
                 );
             }
             None => {
-                assert_eq!(pr_line, "- PR: n/a");
-                assert_eq!(metadata_pr_line, "PR_URL: n/a");
+                assert_eq!(pr_line, "- PR: not queried");
+                assert_eq!(metadata_pr_line, "PR_URL: not queried");
                 assert!(!git_meta.lines().any(|line| line.starts_with("pr_url:")));
             }
         }
@@ -7375,16 +7784,6 @@ fn pr_review_top_hotspots_follow_churn_ranking_in_markdown_and_json() {
         None,
     )
     .expect("pr review");
-    super::review_html::generate_review_summary(tmp.path(), &[]).expect("review summary");
-    for artifact in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
-        let content = std::fs::read_to_string(tmp.path().join(artifact)).expect("read markdown");
-        assert!(content.contains(expected_markdown), "{artifact}: {content}");
-        assert!(
-            !content.contains("`src/aa.rs` (81)"),
-            "{artifact}: {content}"
-        );
-    }
-
     let regression = crate::regression::diff::analyze(&RegressionContext {
         files_changed: 4,
         insertions: 368,
@@ -7395,6 +7794,20 @@ fn pr_review_top_hotspots_follow_churn_ranking_in_markdown_and_json() {
             .collect(),
         ..Default::default()
     });
+    super::review_html::generate_review_summary_with_data(
+        tmp.path(),
+        &[],
+        "PR: not queried",
+        0,
+        &regression,
+    )
+    .expect("review summary");
+    let review = fs::read_to_string(tmp.path().join("PR_REVIEW.md")).unwrap();
+    assert!(review.contains(expected_markdown));
+    assert!(!review.contains("`src/aa.rs` (81)"));
+    let summary = fs::read_to_string(tmp.path().join("REVIEW_SUMMARY.md")).unwrap();
+    assert!(summary.contains("- `src/storage.rs` (106 changed lines)\n- `src/logging.rs` (96 changed lines)\n- `src/note.rs` (85 changed lines)"));
+    assert!(!summary.contains("src/aa.rs"));
     let json = serde_json::to_value(regression).expect("serialize diff regression");
     let json_hotspots = json["top_hotspots"].as_array().expect("top hotspots");
     assert_eq!(
@@ -9774,11 +10187,9 @@ fn mixed_failures_include_both_preexisting_and_introduced_in_output() {
     );
 }
 
-/// Contract §7: the human artifacts owe the reader one sentence per test suite
-/// about how much of it ran. All three modes, in both files, from the same
-/// `ScopeReport` the merge gate publishes.
+/// The narrative explains each suite's scope. The summary links to it.
 #[test]
-fn the_human_artifacts_state_the_test_scope_in_every_mode() {
+fn the_narrative_states_the_test_scope_in_every_mode() {
     use crate::checks::scope::{ExecutedScope, ScopeDecision, ScopeDecisions};
 
     fn scoped_result(name: &str, status: CheckStatus, executed: ExecutedScope) -> CheckResult {
@@ -9866,16 +10277,15 @@ fn the_human_artifacts_state_the_test_scope_in_every_mode() {
             ),
         ],
     );
-    for artifact in [&review, &summary] {
-        assert!(
-            artifact.contains(&format!("Cargo test: full run ({escalation}).")),
-            "the full run must name what widened it:\n{artifact}"
-        );
-        assert!(
-            artifact.contains("Vitest: change-scoped — 1 test file related to the diff ran."),
-            "a narrowed run must say how much ran, in test files:\n{artifact}"
-        );
-    }
+    assert!(!summary.contains("## Test Scope"));
+    assert!(
+        review.contains(&format!("Cargo test: full run ({escalation}).")),
+        "the full run must name what widened it:\n{review}"
+    );
+    assert!(
+        review.contains("Vitest: change-scoped — 1 test file related to the diff ran."),
+        "a narrowed run must say how much ran, in test files:\n{review}"
+    );
 
     let (review, summary) = rendered(
         ScopeDecisions {
@@ -9897,16 +10307,15 @@ fn the_human_artifacts_state_the_test_scope_in_every_mode() {
             ExecutedScope::NothingSelected,
         )],
     );
-    for artifact in [&review, &summary] {
-        assert!(
-            artifact.contains("Cargo test: skipped — no tests related to the change."),
-            "an empty selection is a skip, and must never read as a pass:\n{artifact}"
-        );
-        assert!(
-            !artifact.contains("Vitest:"),
-            "a check with no executed result has no run to describe:\n{artifact}"
-        );
-    }
+    assert!(!summary.contains("## Test Scope"));
+    assert!(
+        review.contains("Cargo test: skipped — no tests related to the change."),
+        "an empty selection is a skip, and must never read as a pass:\n{review}"
+    );
+    assert!(
+        !review.contains("Vitest:"),
+        "a check with no executed result has no run to describe:\n{review}"
+    );
 }
 
 // ── generate_review_summary tests ─────────────────────────────────
@@ -9941,7 +10350,8 @@ fn review_summary_includes_gate_and_checks() {
     assert!(summary.contains("## Gate Decision"));
     assert!(summary.contains("PASS"));
     assert!(summary.contains("## Review"));
-    assert!(summary.contains("Looks good overall"));
+    assert!(!summary.contains("Looks good overall"));
+    assert!(summary.contains("PR_REVIEW.md"));
     assert!(summary.contains("## Available Artifacts"));
     assert!(!summary.contains("## Artifact Map"));
     assert!(summary.contains("PATTERN_SCAN.json"));
@@ -10533,6 +10943,7 @@ fn write_provenance_fixture_with_capture(
         resolved_target: &resolved_target,
         resolved_bases: &resolved_bases,
         worktree_clean: worktree.clean,
+        used_for_analysis: None,
         worktree_status_digest: worktree.status_digest.as_deref(),
         worktree_head_sha: worktree.head_sha.as_deref(),
         contradictions: &contradictions,
@@ -14053,7 +14464,14 @@ Caused by:\n  -> An IO error occurred when talking to the server\n  -> error sen
     let review_summary =
         fs::read_to_string(pack.join("REVIEW_SUMMARY.md")).expect("REVIEW_SUMMARY.md");
     assert!(review_summary.contains("`BLOCK`"));
-    assert!(review_summary.contains("scanner unavailable"));
+    assert!(review_summary.contains("PR_REVIEW.md"));
+    assert!(
+        !review_summary
+            .split_once("## Review\n")
+            .unwrap()
+            .1
+            .contains("scanner unavailable")
+    );
 
     let ai_index = fs::read_to_string(pack.join("AI_INDEX.md")).expect("AI_INDEX.md");
     assert!(ai_index.contains("`BLOCK`"));
@@ -14802,7 +15220,7 @@ fn integration_pr91_pr100_selftest_shell_deleted_and_rust_inline_hunks_under_ts_
     );
     assert_eq!(
         report["regression"]["tests"]["metric_fingerprint"],
-        "source_test_change_match/ts-import-v9",
+        "source_test_change_match/runner-binding-v16",
         "{report}"
     );
     assert_eq!(

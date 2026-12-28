@@ -14,6 +14,8 @@ use super::common::{
     LegacyPatchHeader, LegacyPatchSides, ReviewFileCategory, classify_review_file, is_js_ts_path,
 };
 use crate::regression::tests::{is_config_like, is_test_file};
+use crate::rust_source::SourceScanner;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +110,184 @@ pub fn deduplicate_env_requirements(findings: &mut Vec<BreakingFinding>) {
     *findings = deduped;
 }
 
+/// Environment variables the base revision already required, from whole base
+/// files, kept apart by what the evidence was.
+///
+/// The requirement analyzer reads diff hunks, so a hunk that only moves or
+/// re-indents an existing read — or rewrites a log line that names the
+/// variable beside a `.env` marker — looks like a new requirement. Read over
+/// the complete base contents of the changed files, the same analyzer says
+/// what the program already required before the change.
+///
+/// The two kinds of evidence are not interchangeable. A marker is text — a
+/// comment, a log message beside `.env` — and it says nothing about whether
+/// the old code read the variable at all, let alone required it. So only a
+/// base read in code may suppress a requirement the target reads in code;
+/// a marker at the base may suppress only a target finding that is itself
+/// nothing but a marker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaseEnvRequirements {
+    /// Required by code at the base (markers excluded).
+    pub code: HashSet<String>,
+    /// Required by code or named by a marker at the base.
+    pub code_or_marker: HashSet<String>,
+}
+
+impl BaseEnvRequirements {
+    /// What every one of several bases required: a requirement is old only if
+    /// no base lacked it.
+    pub fn intersect(&self, other: &Self) -> Self {
+        Self {
+            code: self.code.intersection(&other.code).cloned().collect(),
+            code_or_marker: self
+                .code_or_marker
+                .intersection(&other.code_or_marker)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+fn env_variables(findings: Vec<BreakingFinding>) -> HashSet<String> {
+    findings
+        .into_iter()
+        .filter_map(|finding| match finding.kind {
+            BreakingKind::NewEnvRequirement { variable } => Some(variable),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Give the environment scan a production-only view of the Rust hunks.
+/// A test module can start thousands of lines before the first change. Use
+/// the same whole-file line numbers as the pattern scan, keeping hunk
+/// boundaries and the original patch intact for all other analyses.
+pub(crate) fn production_env_patches<'a>(
+    patches: &'a [String],
+    mut target_source: impl FnMut(&str) -> Option<String>,
+) -> Cow<'a, [String]> {
+    let mut output = Cow::Borrowed(patches);
+    let mut test_lines = HashMap::new();
+    for (index, patch) in patches.iter().enumerate() {
+        if !patch.contains("env") && !patch.contains("REQUIRED_ENV") {
+            continue;
+        }
+        let mut sides = LegacyPatchSides::default();
+        let mut next = None;
+        let mut kept = String::new();
+        let (mut cursor, mut copied) = (0, 0);
+        for raw in patch.split_inclusive('\n') {
+            let start = cursor;
+            cursor += raw.len();
+            let line = raw.trim_end_matches('\n');
+            if sides.read(line).is_some() {
+                next = None;
+                continue;
+            }
+            if line.starts_with("@@") {
+                next = super::common::parse_patch_new_start(line);
+                continue;
+            }
+            let Some(number) = next else { continue };
+            if !line.starts_with(['+', ' ']) {
+                continue;
+            }
+            next = number.checked_add(1);
+            if !sides.new.ends_with(".rs")
+                || !(line.contains("env") || line.contains("REQUIRED_ENV"))
+            {
+                continue;
+            }
+            let tests = test_lines.entry(sides.new.clone()).or_insert_with(|| {
+                target_source(&sides.new)
+                    .map(|source| super::patterns::build_test_line_set(&source))
+                    .unwrap_or_default()
+            });
+            if tests.contains(&number) {
+                // Leave the diff sign and newline in place.
+                kept.push_str(&patch[copied..start + 1]);
+                copied = start + line.len();
+            }
+        }
+        if copied != 0 {
+            kept.push_str(&patch[copied..]);
+            output.to_mut()[index] = kept;
+        }
+    }
+    output
+}
+
+pub fn env_requirements_required_at_base<'a>(
+    base_files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BaseEnvRequirements {
+    let mut base = BaseEnvRequirements::default();
+    for (path, content) in base_files {
+        if env_dialect_for_path(path).is_none() {
+            continue;
+        }
+        let mut patch = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            content.lines().count()
+        );
+        let test_lines = if path.ends_with(".rs") && content.contains("test") {
+            super::patterns::build_test_line_set(content)
+        } else {
+            HashSet::new()
+        };
+        for (index, line) in content.lines().enumerate() {
+            patch.push('+');
+            if !test_lines.contains(&(index + 1)) {
+                patch.push_str(line);
+            }
+            patch.push('\n');
+        }
+        base.code
+            .extend(env_variables(analyze_env_requirements_in_patch_with(
+                &patch,
+                EnvScanScope::AllCodeAndScripts,
+                MarkerReads::Exclude,
+            )));
+        base.code_or_marker
+            .extend(env_variables(analyze_env_requirements_in_patch_with(
+                &patch,
+                EnvScanScope::AllCodeAndScripts,
+                MarkerReads::Include,
+            )));
+    }
+    base
+}
+
+/// Drop `NewEnvRequirement` findings the base already required, comparing
+/// like with like (see [`BaseEnvRequirements`]). `patch_texts` are the review's
+/// patches: a finding the target reads in code is kept unless the base read it
+/// in code too. Other findings are untouched.
+pub fn drop_env_requirements_required_at_base(
+    findings: &mut Vec<BreakingFinding>,
+    patch_texts: &[String],
+    base: &BaseEnvRequirements,
+) {
+    let target_code: HashSet<String> = patch_texts
+        .iter()
+        .flat_map(|patch| {
+            env_variables(analyze_env_requirements_in_patch_with(
+                patch,
+                EnvScanScope::AllCodeAndScripts,
+                MarkerReads::Exclude,
+            ))
+        })
+        .collect();
+    findings.retain(|finding| match &finding.kind {
+        BreakingKind::NewEnvRequirement { variable } => {
+            if target_code.contains(variable) {
+                !base.code.contains(variable)
+            } else {
+                !base.code_or_marker.contains(variable)
+            }
+        }
+        _ => true,
+    });
+}
+
 fn risk_rank(risk: &BreakingRisk) -> u8 {
     match risk {
         BreakingRisk::Low => 0,
@@ -132,6 +312,26 @@ pub(crate) fn analyze_env_requirements_in_patch(
     patch: &str,
     scope: EnvScanScope,
 ) -> Vec<BreakingFinding> {
+    analyze_env_requirements_in_patch_with(patch, scope, MarkerReads::Include)
+}
+
+/// Whether explicit `REQUIRED_ENV` / standalone `.env` markers count.
+///
+/// A marker is a textual hint — a log line, a comment, a message naming a
+/// variable beside `.env` — not a read the program performs. Code-derived and
+/// marker-derived requirements are told apart wherever one is used to
+/// suppress the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerReads {
+    Include,
+    Exclude,
+}
+
+fn analyze_env_requirements_in_patch_with(
+    patch: &str,
+    scope: EnvScanScope,
+    markers: MarkerReads,
+) -> Vec<BreakingFinding> {
     let mut findings = Vec::new();
     let mut sides = LegacyPatchSides::default();
     let mut active_file = String::new();
@@ -143,7 +343,7 @@ pub(crate) fn analyze_env_requirements_in_patch(
         if let Some(header) = sides.read(line) {
             if header == LegacyPatchHeader::Section && !current_hunk.is_empty() {
                 if let Some(dialect) = active_dialect {
-                    analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
+                    analyze_hunk(&active_file, dialect, &current_hunk, markers, &mut findings);
                 }
                 current_hunk.clear();
             }
@@ -164,7 +364,7 @@ pub(crate) fn analyze_env_requirements_in_patch(
             if !current_hunk.is_empty()
                 && let Some(dialect) = active_dialect
             {
-                analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
+                analyze_hunk(&active_file, dialect, &current_hunk, markers, &mut findings);
                 current_hunk.clear();
             }
             in_hunk = true;
@@ -198,7 +398,7 @@ pub(crate) fn analyze_env_requirements_in_patch(
     if !current_hunk.is_empty()
         && let Some(dialect) = active_dialect
     {
-        analyze_hunk(&active_file, dialect, &current_hunk, &mut findings);
+        analyze_hunk(&active_file, dialect, &current_hunk, markers, &mut findings);
     }
 
     deduplicate_env_requirements(&mut findings);
@@ -249,6 +449,7 @@ fn analyze_hunk(
     file: &str,
     dialect: EnvDialect,
     lines: &[HunkLine<'_>],
+    markers: MarkerReads,
     findings: &mut Vec<BreakingFinding>,
 ) {
     let clean_lines: Vec<&str> = lines
@@ -314,7 +515,7 @@ fn analyze_hunk(
             };
 
         // Explicit `REQUIRED_ENV` / standalone `.env` marker on added lines.
-        if lines[idx].is_added {
+        if lines[idx].is_added && markers == MarkerReads::Include {
             emit_explicit_markers(file, raw_trimmed, findings);
         }
 
@@ -1420,9 +1621,15 @@ fn classify_rust_env_call(
                 return RustEnvOutcome::Optional;
             }
             // If bound to a local Result (`let r = std::env::var("FOO");`), check
-            // later lines in the hunk for `.unwrap()` / `.expect(...)`.
+            // the rest of the statement window and later lines in the hunk.
             if let Some(ident) = extract_rust_let_ident(prefix)
-                && rust_local_var_unwrapped(&ident, clean_lines, idx + 1)
+                && rust_local_var_unwrapped(
+                    &ident,
+                    &stmt[call.span_end + tail.len()..],
+                    clean_lines,
+                    stmt_end_idx + 1,
+                    12usize.saturating_sub(stmt_end_idx.saturating_sub(idx)),
+                )
             {
                 return RustEnvOutcome::Required;
             }
@@ -1693,18 +1900,224 @@ fn extract_rust_let_ident(prefix: &str) -> Option<String> {
     }
 }
 
-fn rust_local_var_unwrapped(ident: &str, clean_lines: &[&str], start_idx: usize) -> bool {
-    let unwrap_pat = format!("{ident}.unwrap(");
-    let expect_pat = format!("{ident}.expect(");
-    for line in clean_lines.iter().skip(start_idx).take(12) {
-        if line.contains(&unwrap_pat) || line.contains(&expect_pat) {
-            return true;
+/// Whether the `Result` a `let` bound to `ident` is unwrapped (`.unwrap()`,
+/// `.expect(…)`) while that binding is still the one in scope.
+///
+/// Member and qualified paths do not refer to the local binding. A nested
+/// `let` or closure parameter can shadow it temporarily; a same-scope `let`,
+/// reassignment, fallback, or move ends the search. An initializer still sees
+/// the old binding until its own statement finishes. Leaving the original
+/// block also ends the search, even if the closing brace is on the declaration
+/// line. This walk is shared by the hunk and base scans.
+///
+/// The lines are read through the shared [`SourceScanner`]: braces and names
+/// inside string or char literals and comments are not code, a literal or
+/// block comment carries across lines, and the text is walked by char.
+fn rust_local_var_unwrapped(
+    ident: &str,
+    after_declaration: &str,
+    clean_lines: &[&str],
+    start_idx: usize,
+    remaining_lines: usize,
+) -> bool {
+    let mut scanner = SourceScanner::default();
+    let code = std::iter::once(after_declaration)
+        .chain(
+            clean_lines
+                .iter()
+                .skip(start_idx)
+                .take(remaining_lines)
+                .copied(),
+        )
+        .map(|line| scanner.code_for_tokens(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tokens = rust_result_tokens(&code);
+    let mut block_depth = 0usize;
+    let mut delimiter_depth = 0usize;
+    let mut pending = Vec::<(usize, ResultUse)>::new();
+    let mut shadowed_block = None;
+    let mut closure_parameters = None::<(usize, bool)>;
+    let mut shadowed_closure = None;
+    let mut statement_let = None;
+    let mut statement_macro = false;
+
+    for (index, &token) in tokens.iter().enumerate() {
+        let previous = index.checked_sub(1).map_or("", |i| tokens[i]);
+        let qualified = matches!(previous, "." | "::");
+        // A closure's expression body ends at an argument/statement boundary
+        // in the enclosing delimiter group, not at a delimiter inside it.
+        if shadowed_closure == Some(delimiter_depth) && matches!(token, "," | ";" | ")" | "]" | "}")
+        {
+            shadowed_closure = None;
         }
-        if line.contains("if let Ok(") && contains_token_word(line, ident) {
-            return false;
+
+        if let Some((depth, shadows)) = closure_parameters.as_mut() {
+            if token == "|" && *depth == delimiter_depth {
+                if *shadows {
+                    shadowed_closure = Some(delimiter_depth);
+                }
+                closure_parameters = None;
+            } else if token == ident && !qualified {
+                *shadows = true;
+            }
+        } else if shadowed_closure.is_none() && shadowed_block.is_none() {
+            if token == "|"
+                && matches!(
+                    previous,
+                    "" | "(" | "[" | "{" | "=" | "," | ";" | "=>" | "move" | "return" | "async"
+                )
+            {
+                closure_parameters = Some((delimiter_depth, false));
+            } else if token == ident && !qualified {
+                match rust_result_use(&tokens, index, statement_let, statement_macro) {
+                    ResultUse::Unwrapped => return true,
+                    ResultUse::Consumed => return false,
+                    rebind @ (ResultUse::Shadowed | ResultUse::Reassigned) => {
+                        pending.push((delimiter_depth, rebind));
+                    }
+                    ResultUse::Read => {}
+                }
+            }
+        }
+
+        match token {
+            "{" => {
+                block_depth += 1;
+                delimiter_depth += 1;
+                statement_let = None;
+                statement_macro = false;
+            }
+            "(" | "[" => delimiter_depth += 1,
+            ";" | "}" | ")" | "]" => {
+                if let Some(&(depth, rebind)) = pending.last()
+                    && depth == delimiter_depth
+                {
+                    pending.pop();
+                    if rebind == ResultUse::Reassigned || block_depth == 0 {
+                        return false;
+                    }
+                    if token == ";" {
+                        shadowed_block = Some(block_depth);
+                    }
+                }
+                if token == "}" {
+                    if block_depth == 0 {
+                        return false;
+                    }
+                    block_depth -= 1;
+                    if shadowed_block.is_some_and(|depth| depth > block_depth) {
+                        shadowed_block = None;
+                    }
+                }
+                if token != ";" {
+                    delimiter_depth = delimiter_depth.saturating_sub(1);
+                }
+                if matches!(token, ";" | "}") {
+                    statement_let = None;
+                    statement_macro = false;
+                }
+            }
+            "let" => statement_let = Some(index),
+            "!" => statement_macro = true,
+            _ => {}
         }
     }
     false
+}
+
+/// Split a literal-free window once. Delimiters, field selectors and adjacent
+/// operators stay distinguishable without rescanning a statement for each use.
+fn rust_result_tokens(code: &str) -> Vec<&str> {
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut tokens = Vec::new();
+    let mut chars = code.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if is_ident_char(ch) {
+            while chars.peek().is_some_and(|&(_, next)| is_ident_char(next)) {
+                chars.next();
+            }
+        } else if chars.peek().is_some_and(|&(_, next)| {
+            matches!(
+                (ch, next),
+                (':', ':') | ('=', '=') | ('=', '>') | ('|', '|')
+            )
+        }) {
+            chars.next();
+        }
+        let end = chars.peek().map_or(code.len(), |&(pos, _)| pos);
+        tokens.push(&code[start..end]);
+    }
+    tokens
+}
+
+/// What one use of a bound `Result` does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultUse {
+    /// `.unwrap()` / `.expect(…)`.
+    Unwrapped,
+    /// Moved or converted: a later use of the name is another binding.
+    Consumed,
+    /// A declaration can shadow the name in the current lexical block.
+    Shadowed,
+    /// An assignment changes the original binding even inside a nested block.
+    Reassigned,
+    /// Only looked at; the binding lives on.
+    Read,
+}
+
+fn rust_result_use(
+    tokens: &[&str],
+    index: usize,
+    statement_let: Option<usize>,
+    statement_macro: bool,
+) -> ResultUse {
+    let previous = index.checked_sub(1).map_or("", |i| tokens[i]);
+    let before_previous = index.checked_sub(2).map_or("", |i| tokens[i]);
+    let next = tokens.get(index + 1).copied().unwrap_or("");
+    if next == "." {
+        return match tokens.get(index + 2).copied().unwrap_or("") {
+            "unwrap" | "expect" => ResultUse::Unwrapped,
+            "is_ok" | "is_err" | "as_ref" | "as_deref" | "clone" | "iter" => ResultUse::Read,
+            _ => ResultUse::Consumed,
+        };
+    }
+    if previous == "&" || (previous == "mut" && before_previous == "&") {
+        return ResultUse::Read;
+    }
+    if previous == "let" || (previous == "mut" && before_previous == "let") {
+        return ResultUse::Shadowed;
+    }
+    if next == "=" {
+        return ResultUse::Reassigned;
+    }
+    // `if let Ok(v) = ident`, `let Ok(v) = ident else { … }`, `let x = ident`
+    // move it, unless the pattern binds nothing by value (`Err(ref e)`,
+    // `Err(_)`).
+    if previous == "="
+        && let Some(let_at) = statement_let
+    {
+        let pattern = &tokens[let_at + 1..index - 1];
+        let moves_nothing = pattern.contains(&"ref")
+            || pattern
+                .iter()
+                .all(|word| matches!(*word, "_" | "Ok" | "Err" | "Some" | "None" | "(" | ")"));
+        return if moves_nothing {
+            ResultUse::Read
+        } else {
+            ResultUse::Consumed
+        };
+    }
+    // Function arguments can move the result. A format macro's argument is
+    // only read unless the argument itself unwraps or consumes the result.
+    let moved = matches!(previous, "(" | ",") && !statement_macro;
+    if previous == "match" || moved || next == "?" {
+        return ResultUse::Consumed;
+    }
+    ResultUse::Read
 }
 
 // ---------------------------------------------------------------------------
@@ -3262,6 +3675,429 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn env_scan_uses_the_target_test_module_even_outside_the_hunk() {
+        let target = r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn example() {
+        // put FIXTURE_HOST in .env
+        let _ = std::env::var("TEST_KEY").unwrap();
+    }
+}
+#[cfg(not(test))]
+pub fn live() { let _ = std::env::var("LIVE_TOKEN").unwrap(); }
+"#;
+        let change = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
+@@ -4,3 +4,4 @@\n     fn example() {\n-        // old\n+        // put FIXTURE_HOST in .env\n+        let _ = std::env::var(\"TEST_KEY\").unwrap();\n     }\n\
+@@ -8,0 +10,1 @@\n+pub fn live() { let _ = std::env::var(\"LIVE_TOKEN\").unwrap(); }\n";
+        let patches = vec![
+            change.to_owned(),
+            patch("src/other.rs", &["// REQUIRED_ENV OTHER_HOST"]),
+        ];
+        let view = production_env_patches(&patches, |path| {
+            (path == "src/lib.rs").then(|| target.to_owned())
+        });
+        let mut vars = env_vars(&analyze_rust_env_requirements(&view));
+        vars.sort();
+        assert_eq!(vars, ["LIVE_TOKEN", "OTHER_HOST"]);
+        assert_eq!(patches[0], change);
+    }
+
+    #[test]
+    fn an_inline_test_at_the_base_cannot_hide_a_new_production_requirement() {
+        let base = r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn example() {
+        let _ = std::env::var("SERVICE_TOKEN").expect("test only");
+        // set FIXTURE_HOST in .env
+    }
+}
+#[cfg(not(test))]
+pub fn live() { let _ = std::env::var("LIVE_TOKEN").unwrap(); }
+"#;
+        let required = env_requirements_required_at_base([("src/lib.rs", base)]);
+        assert!(required.code.contains("LIVE_TOKEN"));
+        assert!(!required.code.contains("SERVICE_TOKEN"));
+        assert!(!required.code_or_marker.contains("FIXTURE_HOST"));
+        let change = patch(
+            "src/lib.rs",
+            &["let _ = std::env::var(\"SERVICE_TOKEN\").unwrap();"],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&change));
+        drop_env_requirements_required_at_base(&mut findings, &[change], &required);
+        assert_eq!(env_vars(&findings), ["SERVICE_TOKEN"]);
+    }
+
+    #[test]
+    fn a_variable_the_base_already_required_is_not_new() {
+        // The base logs the variable beside a `.env` marker; the change only
+        // rewrites that log line. The hunk analyzer alone flags it.
+        let base = "pub fn load() -> bool {\n    if let Err(e) = apply(\"APP_DEV_KEY\") {\n        warn!(error = %e, \"Failed to load APP_DEV_KEY (.env b64)\");\n        return false;\n    }\n    true\n}\n";
+        let target = patch(
+            "src/env.rs",
+            &["        warn!(error = ?e, \"Failed to load APP_DEV_KEY (.env b64)\");"],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+        assert_eq!(
+            env_vars(&findings),
+            vec!["APP_DEV_KEY"],
+            "the hunk alone reads as new"
+        );
+
+        let at_base = env_requirements_required_at_base([("src/env.rs", base)]);
+        assert!(
+            at_base.code_or_marker.contains("APP_DEV_KEY"),
+            "{at_base:?}"
+        );
+        assert!(
+            !at_base.code.contains("APP_DEV_KEY"),
+            "a marker is not a code read"
+        );
+        drop_env_requirements_required_at_base(&mut findings, &[target], &at_base);
+        assert!(env_vars(&findings).is_empty());
+    }
+
+    #[test]
+    fn a_variable_new_to_the_base_or_newly_required_stays_reported() {
+        let target = patch(
+            "src/env.rs",
+            &[
+                "    let token = std::env::var(\"NEW_TOKEN\").expect(\"NEW_TOKEN must be set\");",
+                "    let other = std::env::var(\"OPT_TO_REQ\").expect(\"now required\");",
+            ],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+        // The base read OPT_TO_REQ only optionally, and never NEW_TOKEN.
+        let base = "pub fn f() {\n    let other = std::env::var(\"OPT_TO_REQ\").ok();\n}\n";
+        let at_base = env_requirements_required_at_base([("src/env.rs", base)]);
+        assert!(
+            at_base.code_or_marker.is_empty(),
+            "an optional read is not a requirement: {at_base:?}"
+        );
+        drop_env_requirements_required_at_base(&mut findings, &[target], &at_base);
+        let mut vars = env_vars(&findings);
+        vars.sort();
+        assert_eq!(vars, vec!["NEW_TOKEN", "OPT_TO_REQ"]);
+    }
+
+    #[test]
+    fn a_base_marker_never_hides_a_new_requirement_in_code() {
+        let target = patch(
+            "src/db.rs",
+            &[
+                "    let url = std::env::var(\"DATABASE_URL\").expect(\"DATABASE_URL must be set\");",
+            ],
+        );
+        // An optional read whose fallback logs beside `.env`, and a comment.
+        for base in [
+            "pub fn url() -> String {\n    std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| {\n        warn!(\"DATABASE_URL not set in .env, falling back\");\n        String::from(\"sqlite::memory:\")\n    })\n}\n",
+            "// put DATABASE_URL in .env\npub fn url() -> String {\n    String::new()\n}\n",
+        ] {
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            assert_eq!(env_vars(&findings), vec!["DATABASE_URL"]);
+            let at_base = env_requirements_required_at_base([("src/db.rs", base)]);
+            assert!(at_base.code_or_marker.contains("DATABASE_URL"), "{base}");
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(
+                env_vars(&findings),
+                vec!["DATABASE_URL"],
+                "a marker at the base is not a code read: {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requirement_read_in_code_at_the_base_is_not_new() {
+        let target = patch(
+            "src/db.rs",
+            &["    let url = std::env::var(\"DATABASE_URL\").expect(\"must be set\"); // moved"],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+        let base = "pub fn url() -> String {\n    std::env::var(\"DATABASE_URL\").expect(\"must be set\")\n}\n";
+        let at_base = env_requirements_required_at_base([("src/db.rs", base)]);
+        assert!(at_base.code.contains("DATABASE_URL"));
+        drop_env_requirements_required_at_base(&mut findings, &[target], &at_base);
+        assert!(env_vars(&findings).is_empty());
+    }
+
+    /// A local `Result` counts as unwrapped only through its own binding: an
+    /// unwrap of a same-named variable in another function, after a rebind, or
+    /// after the result was consumed by a fallback is not the read's.
+    #[test]
+    fn a_base_unwrap_of_another_binding_does_not_hide_a_new_requirement() {
+        let target = patch(
+            "src/config.rs",
+            &["    let value = std::env::var(\"APP_TOKEN\").expect(\"APP_TOKEN must be set\");"],
+        );
+        for base in [
+            // The unwrap belongs to the next function's parameter.
+            "pub fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    value.unwrap_or_default()\n}\npub fn unrelated(value: Option<u8>) -> u8 {\n    value.unwrap()\n}\n",
+            // Rebound before the unwrap.
+            "pub fn optional() -> u8 {\n    let value = std::env::var(\"APP_TOKEN\");\n    let value = Some(value.is_ok() as u8);\n    value.unwrap()\n}\n",
+            // Consumed by a fallback; the later unwrap is of a new binding.
+            "pub fn optional() -> usize {\n    let mut value = std::env::var(\"APP_TOKEN\");\n    let text = value.unwrap_or_default();\n    value = Ok(text);\n    value.unwrap().len()\n}\n",
+            // Moved into a call that decides what to do with it.
+            "pub fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let text = fallback(value);\n    let value = Some(text);\n    value.unwrap()\n}\n",
+        ] {
+            let at_base = env_requirements_required_at_base([("src/config.rs", base)]);
+            assert!(
+                !at_base.code.contains("APP_TOKEN"),
+                "the base never required APP_TOKEN: {base}\n{at_base:?}"
+            );
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(env_vars(&findings), vec!["APP_TOKEN"], "{base}");
+        }
+
+        // The same reads in a changed hunk are no requirement either.
+        let optional_hunk = patch(
+            "src/config.rs",
+            &[
+                "pub fn optional() -> String {",
+                "    let value = std::env::var(\"APP_TOKEN\");",
+                "    value.unwrap_or_default()",
+                "}",
+                "pub fn unrelated(value: Option<u8>) -> u8 {",
+                "    value.unwrap()",
+                "}",
+            ],
+        );
+        assert!(
+            env_vars(&analyze_rust_env_requirements(&[optional_hunk])).is_empty(),
+            "an optional read stays optional"
+        );
+
+        // Its own binding unwrapped, after a check and a borrow: required.
+        let required = "pub fn token() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    if value.is_err() {\n        log(&value);\n    }\n    value.expect(\"APP_TOKEN must be set\")\n}\n";
+        let at_base = env_requirements_required_at_base([("src/config.rs", required)]);
+        assert!(at_base.code.contains("APP_TOKEN"), "{at_base:?}");
+    }
+
+    fn hunk_lines(body: &str) -> String {
+        patch("src/config.rs", &body.lines().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_member_or_shadowed_result_cannot_suppress_a_new_env_requirement() {
+        let target = hunk_lines(
+            "fn token() -> String {\n    std::env::var(\"APP_TOKEN\").expect(\"token needed\")\n}\n",
+        );
+        for (name, body) in [
+            (
+                "member access",
+                "fn optional(cfg: Config) -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = cfg.value.unwrap();\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "qualified associated constant",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = Config::value.unwrap();\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "closure parameter",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = Some(Some(1u8)).map(|value| value.unwrap());\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "typed closure parameter with a block body",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = |value: Option<u8>| {\n        value.unwrap()\n    };\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "shadowed block",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    { let value = Some(1u8); value.unwrap(); }\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "local reassignment in a nested block",
+                "fn optional() -> String {\n    let mut value = std::env::var(\"APP_TOKEN\");\n    { value = Ok(String::new()); }\n    value.unwrap()\n}\n",
+            ),
+            (
+                "scope closes on the declaration line",
+                "fn optional() {\n    let value = std::env::var(\"APP_TOKEN\"); }\nfn other(value: Option<u8>) {\n    value.unwrap();\n}\n",
+            ),
+        ] {
+            let at_base = env_requirements_required_at_base([("src/config.rs", body)]);
+            assert!(!at_base.code.contains("APP_TOKEN"), "{name}: {at_base:?}");
+            assert!(
+                env_vars(&analyze_rust_env_requirements(&[hunk_lines(body)])).is_empty(),
+                "{name}"
+            );
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(env_vars(&findings), vec!["APP_TOKEN"], "{name}");
+        }
+    }
+
+    #[test]
+    fn an_outer_env_result_can_still_be_unwrapped_after_an_inner_binding() {
+        let target = hunk_lines(
+            "fn token() -> String {\n    std::env::var(\"APP_TOKEN\").expect(\"token needed\")\n}\n",
+        );
+        for (name, body) in [
+            (
+                "member fallback",
+                "fn required(cfg: Config) -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = cfg.value.unwrap_or_default();\n    value.expect(\"token needed\")\n}\n",
+            ),
+            (
+                "closure fallback",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = Some(Some(1u8)).map(|value| value.unwrap_or_default());\n    value.expect(\"token needed\")\n}\n",
+            ),
+            (
+                "shadowed block",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    { let value = Some(1u8); value.unwrap(); }\n    value.expect(\"token needed\")\n}\n",
+            ),
+            (
+                "outer use in the shadow initializer",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let value = { log(); value.expect(\"token needed\") };\n    value\n}\n",
+            ),
+            (
+                "use on the declaration line",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\"); value.expect(\"token needed\")\n}\n",
+            ),
+        ] {
+            assert_eq!(
+                env_vars(&analyze_rust_env_requirements(&[hunk_lines(body)])),
+                vec!["APP_TOKEN"],
+                "{name}"
+            );
+            let at_base = env_requirements_required_at_base([("src/config.rs", body)]);
+            assert!(at_base.code.contains("APP_TOKEN"), "{name}: {at_base:?}");
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert!(findings.is_empty(), "{name}");
+        }
+    }
+
+    /// Ordinary ways to read a required variable through a local `Result`,
+    /// each with a construct a hand-made lexer gets wrong: shadowing, a
+    /// non-ASCII char or comment, a brace or quote in a char literal, a `ref`
+    /// pattern, a brace in a multi-line string.
+    #[test]
+    fn a_local_result_unwrapped_through_ordinary_code_is_required() {
+        for (name, body) in [
+            (
+                "shadowed by its own expect",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token = token.expect(\"API_TOKEN must be set\");\n    token\n}\n",
+            ),
+            (
+                "shadowed by its own unwrap, mutable",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let mut value = value.unwrap();\n    value.push('x');\n    value\n}\n",
+            ),
+            (
+                "plain unwrap",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let t = value.unwrap();\n    t\n}\n",
+            ),
+            (
+                "non-ASCII char literal",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let sep = '\u{2192}';\n    format!(\"{sep}{}\", value.unwrap())\n}\n",
+            ),
+            (
+                "non-ASCII block comment",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    /* za\u{17c}\u{f3}\u{142}\u{107} */\n    value.unwrap()\n}\n",
+            ),
+            (
+                "closing brace in a char literal",
+                "pub fn token(c: char) -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if c == '}' {\n        return String::new();\n    }\n    value.expect(\"API_TOKEN must be set\")\n}\n",
+            ),
+            (
+                "quote in a char literal",
+                "pub fn token(c: char) -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if c == '\"' {\n        log();\n    }\n    value.expect(\"API_TOKEN must be set\")\n}\n",
+            ),
+            (
+                "ref pattern before the unwrap",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if let Err(ref e) = value {\n        eprintln!(\"missing: {e}\");\n    }\n    value.unwrap()\n}\n",
+            ),
+            (
+                "rebinding split after the equals sign",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token =\n        token.expect(\"API_TOKEN must be set before the service can start\");\n    token\n}\n",
+            ),
+            (
+                "rebinding split before the method",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token = token\n        .expect(\"API_TOKEN must be set before the service can start\");\n    token\n}\n",
+            ),
+            (
+                "tail expression split before the method",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    value\n        .expect(\"API_TOKEN must be set before the service can start\")\n}\n",
+            ),
+            (
+                "brace in a multi-line string",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let body = \"{\n}\";\n    value.expect(\"API_TOKEN must be set\") + body\n}\n",
+            ),
+        ] {
+            let findings = analyze_rust_env_requirements(&[hunk_lines(body)]);
+            assert_eq!(env_vars(&findings), vec!["API_TOKEN"], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_base_that_required_the_variable_through_a_local_still_suppresses() {
+        let target = hunk_lines(
+            "pub fn token() -> String {\n    std::env::var(\"API_TOKEN\").expect(\"API_TOKEN must be set\")\n}\n",
+        );
+        for (name, base, expected) in [
+            (
+                "shadowed base",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token = token.expect(\"API_TOKEN must be set\");\n    token\n}\n",
+                Vec::<&str>::new(),
+            ),
+            (
+                "non-ASCII base",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    // ok\n    let arrow = '\u{2192}';\n    value.unwrap()\n}\n",
+                Vec::new(),
+            ),
+            (
+                "rebinding split after the equals sign",
+                "pub fn token() -> String {\n    let token = std::env::var(\"API_TOKEN\");\n    let token =\n        token.expect(\"API_TOKEN must be set before the service can start\");\n    token\n}\n",
+                Vec::new(),
+            ),
+            (
+                "checked by reference, then expected",
+                "pub fn token() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    if value.is_err() {\n        log(&value);\n    }\n    value.expect(\"x\")\n}\n",
+                Vec::new(),
+            ),
+            (
+                "optional, beside another function's unwrap",
+                "pub fn optional() -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    value.unwrap_or_default()\n}\npub fn unrelated(value: Option<u8>) -> u8 {\n    value.unwrap()\n}\n",
+                vec!["API_TOKEN"],
+            ),
+        ] {
+            let at_base = env_requirements_required_at_base([("src/config.rs", base)]);
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(env_vars(&findings), expected, "{name}");
+        }
+    }
+
+    /// Every char-boundary prefix of non-ASCII Rust, as a hunk and as a base
+    /// file: no scan may panic, whatever it cuts through.
+    #[test]
+    fn env_scans_survive_every_prefix_of_non_ascii_source() {
+        let sample = "pub fn token(c: char) -> String {\n    let value = std::env::var(\"API_TOKEN\");\n    let sep = '\u{2192}'; /* za\u{17c}\u{f3}\u{142}\u{107} \" { */\n    let s = r#\"\u{142}\u{f3}d\u{17a} }\"#;\n    if c == '}' { log(&value); }\n    value.expect(\"brak \u{17c}etonu\")\n}\n";
+        for (end, _) in sample.char_indices().chain([(sample.len(), ' ')]) {
+            let prefix = &sample[..end];
+            let _ = analyze_rust_env_requirements(&[hunk_lines(prefix)]);
+            let _ = env_requirements_required_at_base([("src/config.rs", prefix)]);
+        }
     }
 
     fn env_vars(findings: &[BreakingFinding]) -> Vec<String> {

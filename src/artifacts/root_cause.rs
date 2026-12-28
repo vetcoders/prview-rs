@@ -14,6 +14,21 @@ pub(crate) fn extract_root_cause(check: &CheckResult) -> Option<RootCause> {
     let output = &check.output;
     let name_lower = check.name.to_lowercase();
 
+    // A check stopped at its time limit produced no result at all. Say that,
+    // with the limit and the command, before any parser reads the (absent)
+    // output as a failure of its own kind.
+    if let Some(secs) = crate::checks::timed_out_limit_secs(check) {
+        return Some(RootCause {
+            cause: format!("Timed out after {secs}s, no result"),
+            evidence: check
+                .provenance
+                .as_ref()
+                .map(|prov| format!("Limit: {secs}s; command: {}", prov.command))
+                .unwrap_or_else(|| format!("Limit: {secs}s")),
+            hint: "The command was stopped at its time limit, so this check has no result: it is neither a pass nor a quality finding. Re-run with more time, or find what makes it slow".into(),
+        });
+    }
+
     if name_lower.contains("cargo test")
         && let Some(root_cause) = extract_cargo_test_root_cause(output)
     {
@@ -218,22 +233,29 @@ pub(crate) fn extract_rust_compiler_root_cause(output: &str) -> Option<RootCause
 }
 
 pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
-    let failed_tests = parsers::cargo_test::extract_failed_test_names(output);
+    let failures = parsers::cargo_test::parse_cargo_test_failures(output);
+    let failed_tests: Vec<&str> = failures
+        .tests
+        .iter()
+        .map(|test| test.name.as_str())
+        .collect();
 
-    // Find the summary line with FAILED (not the passing "test result: ok" lines)
-    let failed_summary = output
-        .lines()
-        .find(|l| l.starts_with("test result:") && l.contains("FAILED"));
-    // Fallback: last "test result:" line if none has FAILED
-    let last_summary = output.lines().fold(None, |acc, l| {
-        if l.starts_with("test result:") {
-            Some(l)
-        } else {
-            acc
-        }
-    });
+    // The summaries of this run's own binaries, as the parser read them: a
+    // `test result:` replayed in a test's captured output belongs to a nested
+    // run and must not stand for this one. The first failing summary wins,
+    // the last summary is the fallback.
+    let summaries = if failures.summary_lines.is_empty() {
+        &failures.unattributed_summary_lines
+    } else {
+        &failures.summary_lines
+    };
+    let failed_summary = summaries
+        .iter()
+        .find(|line| line.contains("FAILED"))
+        .map(String::as_str);
+    let last_summary = summaries.last().map(String::as_str);
 
-    if failed_tests.is_empty() {
+    if failures.count == 0 {
         let error_line = output.lines().find(|line| {
             let trimmed = line.trim();
             trimmed.starts_with("error:")
@@ -251,28 +273,75 @@ pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
         });
     }
 
-    let cause = if failed_tests.len() == 1 {
-        format!("1 test failed: {}", failed_tests[0])
+    let at_least = if failures.is_lower_bound() {
+        "at least "
     } else {
-        format!("{} tests failed", failed_tests.len().max(1))
+        ""
+    };
+    let cause = if failures.count == 1 && failed_tests.len() == 1 {
+        format!("{at_least}1 test failed: {}", failed_tests[0])
+    } else if failures.count == 1 {
+        format!("{at_least}1 test failed")
+    } else {
+        format!("{at_least}{} tests failed", failures.count)
     };
 
-    let hint = failed_summary
-        .or(last_summary)
-        .unwrap_or("Run cargo test to reproduce")
-        .to_string();
+    // Each test binary prints its own summary; quoting only the first one
+    // under a multi-binary failure read as the whole run's total.
+    let hint = if failures.failed_binaries > 1 {
+        format!(
+            "{} test binaries reported failures; each binary's `test result:` line is in cargo_test.log",
+            failures.failed_binaries
+        )
+    } else {
+        failed_summary
+            .or(last_summary)
+            .unwrap_or("Run cargo test to reproduce")
+            .to_string()
+    };
+    let plural = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
+    let mut hint = hint;
+    if failures.unfinished_binaries > 0 {
+        hint.push_str(&format!(
+            "; {} test binar{} stopped before printing {} result, so {} failures may be uncounted",
+            failures.unfinished_binaries,
+            plural(failures.unfinished_binaries, "y", "ies"),
+            plural(failures.unfinished_binaries, "its", "their"),
+            plural(failures.unfinished_binaries, "its", "their"),
+        ));
+    }
+    if failures.unaccounted_failed_targets > 0 {
+        hint.push_str(&format!(
+            "; cargo reported {} more failed test target{} that printed no test list (custom harness, or stopped before its tests ran), so {} failures are not counted",
+            failures.unaccounted_failed_targets,
+            plural(failures.unaccounted_failed_targets, "", "s"),
+            plural(failures.unaccounted_failed_targets, "its", "their"),
+        ));
+    }
+
+    let unnamed = failures.count.saturating_sub(failed_tests.len());
+    let mut evidence = if failed_tests.len() <= 3 {
+        failed_tests.join(", ")
+    } else {
+        format!(
+            "{}, ... and {} more",
+            failed_tests[..3].join(", "),
+            failed_tests.len() - 3
+        )
+    };
+    if unnamed > 0 {
+        if !evidence.is_empty() {
+            evidence.push_str("; ");
+        }
+        evidence.push_str(&format!(
+            "{unnamed} failed test{} not named in the log",
+            if unnamed == 1 { "" } else { "s" }
+        ));
+    }
 
     Some(RootCause {
         cause,
-        evidence: if failed_tests.len() <= 3 {
-            failed_tests.join(", ")
-        } else {
-            format!(
-                "{}, ... and {} more",
-                failed_tests[..3].join(", "),
-                failed_tests.len() - 3
-            )
-        },
+        evidence,
         hint,
     })
 }
@@ -662,6 +731,117 @@ mod tests {
         assert!(summary.contains("AssertionError: unexpected message"));
         assert!(!summary.contains("PASSED"));
         assert!(!summary.contains("test session starts"));
+    }
+
+    /// A test whose captured output replays a failing nested run: the hint
+    /// quotes the outer binary's summary, not the first `FAILED` line.
+    #[test]
+    fn cargo_test_hint_skips_a_summary_replayed_in_captured_output() {
+        let output = "\
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+running 2 tests
+test runs_fixture ... FAILED
+test fine ... ok
+
+failures:
+    runs_fixture
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+thread 'runs_fixture' panicked at tests/fixture.rs:9:5:
+fixture run failed
+
+failures:
+    runs_fixture
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+";
+        let root = extract_cargo_test_root_cause(output).expect("a named failure");
+        assert_eq!(root.cause, "1 test failed: runs_fixture");
+        assert_eq!(
+            root.hint,
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s"
+        );
+    }
+
+    #[test]
+    fn cargo_test_hint_does_not_quote_a_child_summary_when_the_outer_log_is_cut() {
+        let output = "\
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+running 2 tests
+test inner ... FAILED
+test fine ... ok
+
+failures:
+    inner
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let matching_totals = output
+            .replace("running 2 tests", "running 1 test")
+            .replace("test fine ... ok\n", "")
+            .replace("1 passed; 1 failed", "0 passed; 1 failed");
+        for output in [
+            output.to_string(),
+            format!("{output}\nfailures:\n    runs_fixture\n"),
+            matching_totals,
+        ] {
+            let root = extract_cargo_test_root_cause(&output).expect("a named failure");
+            assert_eq!(root.cause, "at least 1 test failed: runs_fixture");
+            assert!(
+                root.hint.starts_with("Run cargo test to reproduce"),
+                "{}",
+                root.hint
+            );
+            assert!(
+                root.hint.contains("stopped before printing its result"),
+                "{}",
+                root.hint
+            );
+        }
+    }
+
+    /// `--nocapture` output the parser cannot attribute leaves the count a
+    /// floor; the hint still quotes the log's own failing summary.
+    #[test]
+    fn cargo_test_hint_quotes_the_summary_of_an_unattributed_run() {
+        let output = r##"
+running 2 tests
+test a ... hello from a
+FAILED
+test b ... FAILED
+
+failures:
+
+failures:
+    a
+    b
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+thread 'a' panicked at src/lib.rs:3:5:
+a broke
+thread 'b' panicked at src/lib.rs:8:5:
+b broke
+error: test failed, to rerun pass `--lib`
+"##;
+        let root = extract_cargo_test_root_cause(output).expect("a named failure");
+        assert!(root.cause.starts_with("at least"), "{}", root.cause);
+        assert!(
+            root.hint
+                .starts_with("test result: FAILED. 0 passed; 2 failed; 0 ignored"),
+            "{}",
+            root.hint
+        );
     }
 
     #[test]

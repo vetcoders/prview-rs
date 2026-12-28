@@ -628,7 +628,7 @@ const REWRITTEN_RANGE_NOTE: &str = "Force-push detected: the file set reflects t
 /// On a rewritten range the two legitimately disagree: the file set is the
 /// literal pinned-base-to-target tree difference, so it carries what the
 /// force-push removed, while no commit in the list removed it. The pack says so
-/// once, beside the base, on both human surfaces.
+/// once, beside the base in the full narrative.
 #[test]
 fn gate_exact_base_states_the_rewritten_range_in_the_pack() {
     let (temp, before, _common_ancestor) = create_force_pushed_main_fixture();
@@ -644,9 +644,10 @@ fn gate_exact_base_states_the_rewritten_range_in_the_pack() {
 
     for surface in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
         let rendered = read_pack_file(&gate, surface);
-        assert!(
+        assert_eq!(
             rendered.contains(REWRITTEN_RANGE_NOTE),
-            "{surface} must state the rewritten range verbatim: {}",
+            surface == "PR_REVIEW.md",
+            "only the narrative should state the rewritten range, got {surface}: {}",
             rendered.lines().take(12).collect::<Vec<_>>().join("\n")
         );
     }

@@ -59,8 +59,11 @@ fn run_headless_sync_stage<T>(
 async fn run_local_heuristics(
     config: &Config,
     target_commit: &str,
+    ledger: &ledger::TaskLedger,
 ) -> Result<heuristics::HeuristicsResult> {
-    let mut result = heuristics::run_all(config, config.scan_dir_override.as_deref()).await?;
+    let mut result =
+        heuristics::run_with_diagnostics(config, config.scan_dir_override.as_deref(), Some(ledger))
+            .await?;
     if config.scan_dir_override.is_some() {
         result.analysis_sha = Some(target_commit.to_owned());
     }
@@ -107,7 +110,23 @@ pub struct App {
     /// Selection intent belongs to this run, outside the exhaustive Config API.
     explicit_bases: bool,
     execution_repo: Option<std::sync::Arc<review_workspace::IndependentReview>>,
+    /// What the checks stage had finished when a cancellation stopped the run
+    /// before artifact generation. Shared with the review-workspace `App` a
+    /// remote run executes in, and taken by `main` once the interrupt
+    /// supervisor has stopped — after the run's process groups are gone.
+    interrupted_checks: InterruptedChecksSlot,
+    /// The per-command caps this run's check and test commands run under.
+    /// Resolved from the command line by the caller (`with_command_caps`):
+    /// only it knows whether a budget was asked for or is the default.
+    command_caps: config::CommandCaps,
 }
+
+type InterruptedChecksSlot =
+    std::sync::Arc<std::sync::Mutex<Option<artifacts::interrupted::PendingChecksEvidence>>>;
+
+/// How long a stopped run may spend observing its caller once more before it
+/// keeps its checks evidence. A stuck filesystem must not hold the exit.
+const EVIDENCE_CALLER_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl App {
     fn should_emit_human_stdout(&self) -> bool {
@@ -122,7 +141,8 @@ impl App {
     pub fn new(cli: &Cli) -> Result<Self> {
         let config = Config::from_cli(cli)?;
         Ok(Self::from_config(config)?
-            .with_explicit_bases(!cli.bases.is_empty() || cli.pr.is_some()))
+            .with_explicit_bases(!cli.bases.is_empty() || cli.pr.is_some())
+            .with_command_caps(config::resolve_command_caps(cli)))
     }
 
     /// Create new App instance from Config
@@ -138,6 +158,8 @@ impl App {
             start_time: Instant::now(),
             governor,
             execution_repo: None,
+            interrupted_checks: InterruptedChecksSlot::default(),
+            command_caps: config::CommandCaps::Default,
         })
     }
 
@@ -152,10 +174,109 @@ impl App {
         self
     }
 
+    /// Run the check and test commands under `caps` instead of the default
+    /// per-command caps (see [`config::CommandCaps`]).
+    #[must_use]
+    pub fn with_command_caps(mut self, caps: config::CommandCaps) -> Self {
+        self.command_caps = caps;
+        self
+    }
+
     /// This run's resource governor, for a supervisor that has to cancel it.
     #[must_use]
     pub fn governor(&self) -> std::sync::Arc<governor::ResourceGovernor> {
         std::sync::Arc::clone(&self.governor)
+    }
+
+    /// The checks evidence a cancelled run left behind, if the cancellation
+    /// landed after the checks stage began and before artifact generation.
+    /// Taken once.
+    pub fn take_interrupted_checks(&self) -> Option<artifacts::interrupted::PendingChecksEvidence> {
+        self.interrupted_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Park `checks` for `main` when `error` is the run being cancelled, and
+    /// return the error the run ends in.
+    async fn park_interrupted_checks(
+        &self,
+        error: anyhow::Error,
+        known: Option<checks::ChecksInterrupted>,
+        ledger: &ledger::TaskLedger,
+        run_config: &Config,
+        target: &git::ResolvedRef,
+    ) -> anyhow::Error {
+        if !governor::is_cancellation(&error) || !self.governor.is_cancelled() {
+            return error;
+        }
+        let (mut evidence, error) = match known {
+            Some(evidence) => (evidence, error),
+            None => match error.downcast::<checks::ChecksInterrupted>() {
+                Ok(evidence) => (evidence, self.governor.cancellation_error()),
+                Err(error) => return error,
+            },
+        };
+        // A caller that drifted voids the finished results, whether the drift
+        // surfaced while the checks settled, the guard latched it since, or the
+        // checkout changed after the last observation (an edit during the
+        // heuristics, say): the caller is observed once more before any result
+        // is trusted. The observation is bounded, and one that does not finish
+        // in time vouches for nothing.
+        //
+        // Only a deadline keeps the evidence (`main` writes it for exit 3 and
+        // drops it for Ctrl-C), so only a deadline pays for the observation:
+        // Ctrl-C still exits at once, on the drift the guard already latched.
+        let deadline = matches!(
+            self.governor.cancel_reason(),
+            Some(governor::CancelReason::Deadline { .. })
+        );
+        if evidence.caller_drift.is_none() && !deadline {
+            evidence.caller_drift = ledger
+                .ensure_caller_valid()
+                .err()
+                .map(|drift| format!("{drift:#}"));
+        } else if evidence.caller_drift.is_none() {
+            let observed = tokio::time::timeout(
+                EVIDENCE_CALLER_OBSERVATION_LIMIT,
+                ledger.verify_caller("before-interrupted-evidence", None),
+            )
+            .await;
+            let drift = match observed {
+                Ok(Ok(())) => None,
+                Ok(Err(drift)) => Some(format!("{drift:#}")),
+                Err(_) => Some(format!(
+                    "caller observation before keeping the evidence did not finish within {}s",
+                    EVIDENCE_CALLER_OBSERVATION_LIMIT.as_secs()
+                )),
+            };
+            evidence.caller_drift = drift;
+        }
+        // A finished check whose command hit its own limit, or exited with
+        // its output still held open, has its captured output on the ledger,
+        // for its log.
+        for check in &evidence.finished {
+            if (checks::timed_out_limit_secs(check).is_some() || checks::output_not_drained(check))
+                && let Some(partial) = ledger.partial_output(&check.name)
+            {
+                evidence
+                    .partial_outputs
+                    .entry(check.name.clone())
+                    .or_insert(partial);
+            }
+        }
+        *self
+            .interrupted_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(artifacts::interrupted::PendingChecksEvidence::new(
+                run_config.clone(),
+                target.commit_id.clone(),
+                self.governor.stage().label(),
+                evidence,
+            ));
+        error
     }
 
     /// End the run here if a cancel has been asked for.
@@ -228,6 +349,8 @@ impl App {
             governor: std::sync::Arc::clone(&self.governor),
             explicit_bases: self.explicit_bases,
             execution_repo: Some(workspace),
+            interrupted_checks: std::sync::Arc::clone(&self.interrupted_checks),
+            command_caps: self.command_caps,
         })
     }
 
@@ -365,11 +488,17 @@ impl App {
                 .map(|paths| checks::scope::ChangeSet::new(paths, diff_bases.len() == 1)))
         })?;
         self.ensure_not_cancelled()?;
+        // An explicit --output-dir the pack writer will refuse must fail the run
+        // now, before the checks spend an hour, not when the pack is written.
+        if let Some(out_dir) = self.config.explicit_output_dir()? {
+            artifacts::validate_explicit_output_dir(&out_dir)?;
+        }
         // Where the run is, for an interrupt that has to say where it landed.
-        // A deadline in the checks leaves no pack at all; one in artifact
-        // generation leaves a pack marked incomplete.
+        // A deadline in the checks or the heuristics leaves incomplete evidence
+        // of the checks that finished; one in artifact generation leaves a
+        // pack marked incomplete.
         self.governor.enter_stage(governor::RunStage::Checks);
-        let (check_results, skipped_checks) = if self.config.update_mode {
+        let checks_outcome = if self.config.update_mode {
             // In update mode, skip heavy checks UNLESS user explicitly forced them
             // via --with-tests or --with-security (respect user intent over preset)
             let mut update_config = check_config.clone();
@@ -385,15 +514,29 @@ impl App {
             if emit_human_stdout && any_skipped {
                 println!("{}", "  Skipping heavy checks (--update mode)".yellow());
             }
-            checks::run_all(&update_config, &ledger, &self.governor).await?
+            checks::with_command_caps(
+                self.command_caps,
+                checks::run_all(&update_config, &ledger, &self.governor),
+            )
+            .await
         } else {
-            checks::run_all(&check_config, &ledger, &self.governor).await?
+            checks::with_command_caps(
+                self.command_caps,
+                checks::run_all(&check_config, &ledger, &self.governor),
+            )
+            .await
         };
-        // A cancel that arrived while nothing was running — a run whose gates all
-        // replayed from the cache never builds the dispatcher's `select!` loop at
-        // all — reaches the run here and nowhere earlier.
-        self.ensure_not_cancelled()?;
-
+        // A deadline that stops the checks keeps what they finished: the
+        // stage's cancellation carries it, and `main` writes it once the
+        // supervisor has killed what was still running.
+        let (check_results, skipped_checks) = match checks_outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(self
+                    .park_interrupted_checks(error, None, &ledger, &run_config, &target)
+                    .await);
+            }
+        };
         // The test scope as the CHECKS saw it. Decided inside `run_all`, at the
         // first point where the tree they read is known, and parked on the
         // ledger because the config it was installed on died with that frame.
@@ -409,14 +552,45 @@ impl App {
         // snapshotting the tip would compute the regression delta against base-only
         // files the patch excludes, fabricating regressions/caveats. All signals
         // must share one range.
-        self.ensure_not_cancelled()?;
-        let heuristics_result = if self.config.remote_mode || self.config.remote_only {
-            self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases)
-                .await?
-        } else {
-            run_local_heuristics(&run_config, &target.commit_id).await?
+        //
+        // Every check has finished by now. A cancel from here to artifact
+        // generation — including one that arrived while nothing was running: a
+        // run whose gates all replayed from the cache never builds the
+        // dispatcher's `select!` loop at all — must not lose them either.
+        let heuristics_outcome = async {
+            self.ensure_not_cancelled()?;
+            self.governor.enter_stage(governor::RunStage::Heuristics);
+            let heuristics_result = if self.config.remote_mode || self.config.remote_only {
+                self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases, &ledger)
+                    .await?
+            } else {
+                run_local_heuristics(&run_config, &target.commit_id, &ledger).await?
+            };
+            // This is the last cancellation check before artifact generation
+            // takes responsibility for marking an incomplete run. Keep it
+            // inside the path that preserves the completed checks.
+            self.ensure_not_cancelled()?;
+            self.governor.enter_stage(governor::RunStage::Artifacts);
+            Ok::<_, anyhow::Error>(heuristics_result)
+        }
+        .await;
+        let heuristics_result = match heuristics_outcome {
+            Ok(result) => result,
+            Err(error) => {
+                let finished = checks::ChecksInterrupted {
+                    finished: check_results,
+                    interrupted: Vec::new(),
+                    not_started: Vec::new(),
+                    skipped: skipped_checks,
+                    partial_outputs: std::collections::BTreeMap::new(),
+                    settle_error: None,
+                    caller_drift: None,
+                };
+                return Err(self
+                    .park_interrupted_checks(error, Some(finished), &ledger, &run_config, &target)
+                    .await);
+            }
         };
-        self.ensure_not_cancelled()?;
 
         // 7. Generate artifacts. The ledger is still alive here, and with it the
         // run's shared target snapshot — that is what lets the context
@@ -425,8 +599,6 @@ impl App {
         // `blocking_stage`: everything below is synchronous and does not yield
         // for as long as it runs, so the runtime is told to keep a thread free
         // for the interrupt supervisor.
-        self.ensure_not_cancelled()?;
-        self.governor.enter_stage(governor::RunStage::Artifacts);
         let artifacts_dir = governor::blocking_stage(|| {
             artifacts::generate(artifacts::GenerateInput {
                 config: &run_config,
@@ -480,6 +652,7 @@ impl App {
         run_config: &Config,
         target: &git::ResolvedRef,
         bases: &[git::ResolvedRef],
+        ledger: &ledger::TaskLedger,
     ) -> Result<heuristics::HeuristicsResult> {
         if !run_config.run_heuristics {
             return Ok(heuristics::HeuristicsResult::default());
@@ -527,7 +700,8 @@ impl App {
         //    provenance itself (see heuristics::run_all); the commit that root
         //    materialises is read off the snapshot here, since only this scope
         //    holds it.
-        let mut result = heuristics::run_all(&config, analysis_root).await?;
+        let mut result =
+            heuristics::run_with_diagnostics(&config, analysis_root, Some(ledger)).await?;
         result.analysis_sha = target_snap.as_ref().map(|snap| snap.sha.clone());
 
         // 3. Try base snapshot for regression detection in heavier modes only.
@@ -1023,18 +1197,58 @@ impl App {
                 .ok()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         };
-        let previous_report = read_json("report.json");
-        if read_json("00_summary/RUN.json")
-            .and_then(|run| run["project_execution"]["allowed"].as_bool())
-            != Some(true)
-        {
+        let (Some(previous_report), Some(previous_run)) =
+            (read_json("report.json"), read_json("00_summary/RUN.json"))
+        else {
+            return Ok(None);
+        };
+        if previous_run["project_execution"]["allowed"].as_bool() != Some(true) {
             // Opting in after an inert run must actually run the requested
             // checks. Legacy packs have no consent evidence either.
             return Ok(None);
         }
-        let previous_range = previous_report
-            .as_ref()
-            .and_then(|report| report.get("review_range"));
+
+        // A matching commit can still have an obsolete source/test pairing
+        // and a different review signal. Recompute once under the new rules.
+        if previous_report["regression"]["tests"]["metric_fingerprint"].as_str()
+            != Some(crate::regression::tests::COVERAGE_METRIC_FINGERPRINT)
+        {
+            return Ok(None);
+        }
+
+        // The same commits can be reviewed for a different PR. RUN records the
+        // original number and URL separately even when report.meta.pr is absent
+        // (for example, --pr-url without --pr). A display label alone can be
+        // ambiguous. Require the modern PR and risk contract before reuse.
+        let expected_url = artifacts::sanitize_pr_url(self.config.pr_url.as_deref());
+        let expected_display =
+            artifacts::pr_display(self.config.pr_number, self.config.pr_url.as_deref());
+        let meta = &previous_report["meta"];
+        let matching_pr = match self.config.pr_number {
+            Some(number) => {
+                meta["pr"]["number"].as_u64() == Some(number)
+                    && meta["pr"]["url"] == serde_json::json!(expected_url)
+            }
+            None => meta["pr"].is_null(),
+        };
+        let risk = &previous_report["quality"]["risk_heatmap"];
+        if !matching_pr
+            || meta["repo"]["full_name"].as_str() != self.config.gh_repo.as_deref()
+            || previous_run["repo"]["gh_repo"].as_str().unwrap_or("")
+                != self.config.gh_repo.as_deref().unwrap_or("")
+            || previous_run["repo"].get("pr_number")
+                != Some(&serde_json::json!(self.config.pr_number))
+            || previous_run["repo"]["pr_url"].as_str() != Some(expected_url.unwrap_or(""))
+            || meta["pr_display"].as_str() != Some(expected_display.as_str())
+            || meta["pr_status"].as_str() != Some(artifacts::pr_identity_status(&self.config))
+            || risk["risk_level"].as_str().is_none()
+            || risk["summary"].as_str().is_none()
+            || risk["fully_assessed"].as_bool().is_none()
+        {
+            return Ok(None);
+        }
+
+        let previous_range = previous_report.get("review_range");
         if let Some(range) = previous_range {
             let same_modes = range["current_only"].as_bool() == Some(self.config.current_only)
                 && range["explicit_bases"].as_bool()
@@ -1100,10 +1314,7 @@ impl App {
             if !matches!(
                 (verdict, disposition),
                 (Some("CONDITIONAL"), Some("review_required")) | (Some("BLOCK"), Some("block"))
-            ) || previous_report
-                .as_ref()
-                .and_then(|report| report["gate"]["status"].as_str())
-                != verdict
+            ) || previous_report["gate"]["status"].as_str() != verdict
                 || gate.get("review_range") != Some(range)
                 || provenance.get("review_range") != Some(range)
                 || decision["allow_merge"].as_bool() != Some(false)
@@ -1162,7 +1373,38 @@ impl App {
 
         entries.sort_by_key(|e| std::cmp::Reverse(e.path()));
 
-        Ok(entries.first().map(|e| e.path()))
+        let Some(previous_run) = entries.first().map(|e| e.path()) else {
+            return Ok(None);
+        };
+        // RUN and report are written before finalization. A crash can leave
+        // both files behind without SANITY or a committed publication row.
+        // Match the durable completion boundary used by the MCP readers;
+        // neither the newest directory nor a latest alias proves publication.
+        let sanity_path = std::path::Path::new("00_summary/SANITY.json");
+        if !crate::paths::metadata_within(&previous_run, sanity_path)
+            .is_ok_and(|metadata| metadata.is_file())
+            || crate::paths::read_to_string_within(&previous_run, sanity_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_none_or(|sanity| sanity["valid"].as_bool() != Some(true))
+        {
+            return Ok(None);
+        }
+        let (Some(run_id), Ok(canonical_path)) = (
+            previous_run.file_name().and_then(|name| name.to_str()),
+            previous_run.canonicalize(),
+        ) else {
+            return Ok(None);
+        };
+        let index = crate::storage::RunIndex::load_strict()?;
+        let published = index.entries().iter().any(|entry| {
+            entry.id == run_id
+                && entry
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|path| path == canonical_path)
+        });
+        Ok(published.then_some(previous_run))
     }
 
     fn read_previous_head(&self, prev_run: &std::path::Path) -> Result<String> {
@@ -1490,7 +1732,7 @@ mod tests {
         let selected = config.scan_dir_override.clone().expect("exact snapshot");
         assert_ne!(selected, config.repo_root);
 
-        let result = super::run_local_heuristics(&config, &target_sha)
+        let result = super::run_local_heuristics(&config, &target_sha, &ledger)
             .await
             .unwrap();
         assert_eq!(result.analysis_root, Some(selected.display().to_string()));
@@ -1627,7 +1869,7 @@ mod tests {
         ));
         crate::tui::run_analysis(config, tx, governor)
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("analysis failed: {error:#}"));
         let mut pack = None;
         let mut saw_profile = false;
         while let Ok(event) = rx.try_recv() {
@@ -1668,7 +1910,7 @@ mod tests {
             ));
             crate::tui::run_analysis_with_explicit_bases(config.clone(), tx, governor, explicit)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| panic!("analysis failed: {error:#}"));
             let read = |name: &str| -> serde_json::Value {
                 serde_json::from_slice(
                     &std::fs::read(config.output_dir.as_ref().unwrap().join(name)).unwrap(),
@@ -1690,7 +1932,10 @@ mod tests {
         for index in 0..2 {
             // Each immutable pack needs its own explicit output directory.
             app.config.output_dir = Some(out.path().join(format!("quick-watch-{index}")));
-            let report = app.run_quick().await.unwrap();
+            let report = app
+                .run_quick()
+                .await
+                .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
             let gate: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(report.artifacts_dir.join("00_summary/MERGE_GATE.json")).unwrap(),
             )
@@ -1721,7 +1966,10 @@ mod tests {
         config.run_lint = false;
         config.run_tests = false;
         let app = crate::App::from_config(config).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_slice(
             &std::fs::read(report.artifacts_dir.join("00_summary/MERGE_GATE.json")).unwrap(),
         )
@@ -1771,7 +2019,10 @@ mod tests {
             "pub fn keep() {}\n// watched edit\n",
         )
         .unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
 
         let provenance: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/PROVENANCE.json"))
@@ -1819,6 +2070,36 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    async fn ambient_provenance_follows_the_tree_used_by_context() {
+        for remote_label in [true, false] {
+            let repo = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let mut config = reviewable_repo(repo.path(), out.path());
+            config.target = None;
+            config.allow_project_execution = false;
+            config.pinned_target = Some(crate::git::ResolvedRef {
+                name: "feature".into(),
+                commit_id: rev_parse(repo.path(), "HEAD"),
+                is_remote: remote_label,
+            });
+            if !remote_label {
+                config.scan_dir_override = Some(other.path().to_owned());
+            }
+            let report = crate::App::from_config(config)
+                .unwrap()
+                .run_quick()
+                .await
+                .unwrap();
+            let provenance: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(report.artifacts_dir.join("00_summary/PROVENANCE.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(provenance["operator_worktree"]["used_for_analysis"], true);
+        }
+    }
+
     /// A programmatic Config may supply its own profile through the public
     /// App::from_config entrypoint. Only CLI/opt-in Configs re-detect markers
     /// from the target tree; both paths still review the same exact target.
@@ -1831,7 +2112,10 @@ mod tests {
         assert_eq!(supplied.requested_profile, None);
 
         let app = crate::App::from_config(supplied.clone()).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -1843,7 +2127,10 @@ mod tests {
         automatic.requested_profile = Some(crate::cli::Profile::Auto);
         automatic.output_dir = Some(out.path().join("auto-pack"));
         let app = crate::App::from_config(automatic).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -1859,7 +2146,10 @@ mod tests {
         overridden_cli.profile_at_cli_detection = Some(crate::config::test_generic_profile());
         overridden_cli.output_dir = Some(out.path().join("overridden-cli-pack"));
         let app = crate::App::from_config(overridden_cli).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -2050,7 +2340,7 @@ mod tests {
         let started = std::time::Instant::now();
 
         let error = crate::governor::with_cancellation(
-            app.run_heuristics_with_snapshots(&app.config, &target, &[]),
+            app.run_heuristics_with_snapshots(&app.config, &target, &[], &Default::default()),
             &governor,
             InterruptWhenFileExists::new(pidfile.clone()),
         )
@@ -2145,6 +2435,19 @@ mod tests {
         );
     }
 
+    fn modern_update_report() -> serde_json::Value {
+        serde_json::json!({
+            "meta": {"pr_display": "not queried", "pr_status": "not_queried"},
+            "regression": {"tests": {
+                "metric_fingerprint": crate::regression::tests::COVERAGE_METRIC_FINGERPRINT
+            }},
+            "quality": {"risk_heatmap": {
+                "risk_level": "not_fully_assessed", "summary": "not fully assessed",
+                "fully_assessed": false
+            }}
+        })
+    }
+
     #[test]
     fn project_execution_update_requires_current_and_previous_consent() {
         let repo = tempfile::tempdir().unwrap();
@@ -2158,16 +2461,21 @@ mod tests {
             format!("HEAD: feature ({head})\n"),
         )
         .unwrap();
+        std::fs::write(
+            previous.path().join("report.json"),
+            modern_update_report().to_string(),
+        )
+        .unwrap();
         let target = resolved(&head);
         for allowed_now in [false, true] {
             for allowed_before in [None, Some(false), Some(true)] {
                 let mut current = config.clone();
                 current.allow_project_execution = allowed_now;
                 let app = crate::App::from_config(current).unwrap();
-                let run = match allowed_before {
-                    Some(allowed) => serde_json::json!({"project_execution":{"allowed":allowed}}),
-                    None => serde_json::json!({}),
-                };
+                let mut run = serde_json::json!({"repo":{"pr_number":null,"pr_url":""}});
+                if let Some(allowed) = allowed_before {
+                    run["project_execution"] = serde_json::json!({"allowed":allowed});
+                }
                 std::fs::write(previous.path().join("00_summary/RUN.json"), run.to_string())
                     .unwrap();
                 let reused = app
@@ -2178,6 +2486,88 @@ mod tests {
                     allowed_now && allowed_before == Some(true)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn update_reuse_requires_consistent_pr_identity_and_modern_risk_contract() {
+        let repo = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut config = reviewable_repo(repo.path(), out.path());
+        let url = "https://example.test/team/repo/pull/42";
+        config.pr_number = Some(42);
+        config.pr_url = Some(format!(" {url} "));
+        config.gh_repo = Some("team/repo".to_owned());
+        let app = crate::App::from_config(config).unwrap();
+        let head = rev_parse(repo.path(), "HEAD");
+        let target = resolved(&head);
+        let previous = tempfile::tempdir().unwrap();
+        std::fs::create_dir(previous.path().join("00_summary")).unwrap();
+        std::fs::write(
+            previous.path().join("00_summary/pr-metadata.txt"),
+            format!("HEAD: feature ({head})\n"),
+        )
+        .unwrap();
+
+        for flaw in [
+            "none",
+            "run-number",
+            "run-url",
+            "run-repo",
+            "report-repo",
+            "report-number",
+            "report-url",
+            "display",
+            "status",
+            "risk-level",
+            "summary",
+            "fully-assessed",
+            "old-matching-rules",
+            "missing-matching-rules",
+        ] {
+            let mut run = serde_json::json!({
+                "project_execution": {"allowed": true},
+                "repo": {"pr_number": 42, "pr_url": url, "gh_repo": "team/repo"}
+            });
+            let mut report = modern_update_report();
+            report["meta"] = serde_json::json!({
+                "repo": {"full_name": "team/repo"},
+                "pr": {"number": 42, "url": url},
+                "pr_display": format!("42 ({url})"), "pr_status": "provided_number"
+            });
+            match flaw {
+                "run-repo" => run["repo"]["gh_repo"] = serde_json::json!("another/repo"),
+                "report-repo" => {
+                    report["meta"]["repo"]["full_name"] = serde_json::json!("another/repo");
+                }
+                "run-number" => run["repo"]["pr_number"] = serde_json::json!(43),
+                "run-url" => run["repo"]["pr_url"] = serde_json::json!("other"),
+                "report-number" => report["meta"]["pr"]["number"] = serde_json::json!(43),
+                "report-url" => report["meta"]["pr"]["url"] = serde_json::json!("other"),
+                "display" => report["meta"]["pr_display"] = serde_json::json!("other"),
+                "status" => report["meta"]["pr_status"] = serde_json::json!("not_queried"),
+                "risk-level" => {
+                    report["quality"]["risk_heatmap"]["risk_level"] = serde_json::json!(0);
+                }
+                "summary" => {
+                    report["quality"]["risk_heatmap"]["summary"] = serde_json::Value::Null;
+                }
+                "fully-assessed" => {
+                    report["quality"]["risk_heatmap"]["fully_assessed"] = serde_json::Value::Null;
+                }
+                "old-matching-rules" => {
+                    report["regression"]["tests"]["metric_fingerprint"] =
+                        serde_json::json!("source_test_change_match/js-hop-v15");
+                }
+                "missing-matching-rules" => report["regression"] = serde_json::Value::Null,
+                _ => {}
+            }
+            std::fs::write(previous.path().join("00_summary/RUN.json"), run.to_string()).unwrap();
+            std::fs::write(previous.path().join("report.json"), report.to_string()).unwrap();
+            let reused = app
+                .reuse_unchanged_run(&target, &[], &[], previous.path().to_owned(), false)
+                .unwrap();
+            assert_eq!(reused.is_some(), flaw == "none", "flaw={flaw}");
         }
     }
 
@@ -2199,7 +2589,7 @@ mod tests {
         std::fs::create_dir(prev.path().join("00_summary")).unwrap();
         std::fs::write(
             prev.path().join("00_summary/RUN.json"),
-            r#"{"project_execution":{"allowed":true}}"#,
+            r#"{"project_execution":{"allowed":true},"repo":{"pr_number":null,"pr_url":""}}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2222,7 +2612,8 @@ mod tests {
             ("CONDITIONAL", "allow-merge", false),
             ("CONDITIONAL", "complete", false),
         ] {
-            let mut report = serde_json::json!({"gate": {"status": verdict}});
+            let mut report = modern_update_report();
+            report["gate"] = serde_json::json!({"status": verdict});
             if flaw != "legacy" {
                 report["review_range"] = serde_json::json!({
                     "current_only": false, "explicit_bases": true,
@@ -2298,7 +2689,7 @@ mod tests {
         std::fs::create_dir(prev.path().join("00_summary")).unwrap();
         std::fs::write(
             prev.path().join("00_summary/RUN.json"),
-            r#"{"project_execution":{"allowed":true}}"#,
+            r#"{"project_execution":{"allowed":true},"repo":{"pr_number":null,"pr_url":""}}"#,
         )
         .unwrap();
 
@@ -2317,17 +2708,14 @@ mod tests {
             )
             .unwrap();
             for previous_effective in [different, expected] {
-                std::fs::write(
-                    prev.path().join("report.json"),
-                    serde_json::json!({"review_range": {
-                        "current_only": false, "explicit_bases": true,
-                        "comparisons": [{"base": "other", "requested_base_sha": other,
-                            "effective_base_sha": previous_effective,
-                            "target_sha": target.commit_id}]
-                    }})
-                    .to_string(),
-                )
-                .unwrap();
+                let mut report = modern_update_report();
+                report["review_range"] = serde_json::json!({
+                    "current_only": false, "explicit_bases": true,
+                    "comparisons": [{"base": "other", "requested_base_sha": other,
+                        "effective_base_sha": previous_effective,
+                        "target_sha": target.commit_id}]
+                });
+                std::fs::write(prev.path().join("report.json"), report.to_string()).unwrap();
                 let reused = app
                     .reuse_unchanged_run(
                         &target,
@@ -2370,12 +2758,17 @@ mod tests {
         std::fs::create_dir_all(prev.path().join("00_summary")).unwrap();
         std::fs::write(
             prev.path().join("00_summary/RUN.json"),
-            r#"{"project_execution":{"allowed":true}}"#,
+            r#"{"project_execution":{"allowed":true},"repo":{"pr_number":null,"pr_url":""}}"#,
         )
         .unwrap();
         std::fs::write(
             prev.path().join("00_summary/pr-metadata.txt"),
             format!("HEAD: feature ({head})\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            prev.path().join("report.json"),
+            modern_update_report().to_string(),
         )
         .unwrap();
 
@@ -2398,6 +2791,212 @@ mod tests {
             crate::governor::is_cancellation(&err),
             "the run must end as cancelled, not as some other failure: {err:?}",
         );
+    }
+
+    /// Rerunning a deadline-stopped command with the same `--output-dir` used
+    /// to run every check and only then fail to claim the directory its
+    /// evidence now occupies. It must fail before the checks start.
+    #[tokio::test]
+    async fn a_taken_output_dir_fails_the_run_before_the_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let config = reviewable_repo(tmp.path(), out.path());
+        let taken = config.output_dir.clone().unwrap();
+        std::fs::create_dir_all(taken.join("00_summary")).unwrap();
+        std::fs::write(taken.join("00_summary/INCOMPLETE.json"), "{}").unwrap();
+
+        let app = crate::App::from_config(config).unwrap();
+        let error = app
+            .run()
+            .await
+            .expect_err("the directory can never be claimed");
+        assert!(
+            error
+                .to_string()
+                .contains("--output-dir must name a new directory for one immutable pack"),
+            "{error:#}"
+        );
+        assert_eq!(
+            app.governor().stage(),
+            crate::governor::RunStage::Preparing,
+            "refused before the checks stage began"
+        );
+    }
+
+    /// `--update` reuses the newest run directory when HEAD has not moved. A
+    /// deadline-stopped run's evidence is the newest directory after such a
+    /// run, at the very same HEAD — and it must never be reused as a review.
+    #[tokio::test]
+    async fn update_never_reuses_incomplete_checks_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let config = reviewable_repo(tmp.path(), out.path());
+        let head = rev_parse(tmp.path(), "HEAD");
+
+        let evidence_root = tempfile::tempdir().unwrap();
+        let evidence = evidence_root.path().join("run");
+        let mut evidence_config = config.clone();
+        evidence_config.output_dir = Some(evidence.clone());
+        crate::artifacts::interrupted::write_now(
+            crate::artifacts::interrupted::PendingChecksEvidence::new(
+                evidence_config,
+                head.clone(),
+                "checks",
+                crate::checks::ChecksInterrupted {
+                    finished: vec![crate::checks::CheckResult {
+                        name: "Cargo check".to_string(),
+                        status: crate::checks::CheckStatus::Passed,
+                        duration: std::time::Duration::from_secs(1),
+                        output: String::new(),
+                        cached: false,
+                        provenance: None,
+                    }],
+                    interrupted: vec!["Cargo test".to_string()],
+                    not_started: Vec::new(),
+                    skipped: Vec::new(),
+                    partial_outputs: std::collections::BTreeMap::new(),
+                    settle_error: None,
+                    caller_drift: None,
+                },
+            ),
+            evidence_root.path().join("home"),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("evidence is written");
+
+        let app = crate::App::from_config(config).unwrap();
+        let reused = app
+            .reuse_unchanged_run(&resolved(&head), &[], &[], evidence, false)
+            .expect("an incomplete directory is not an error, just not a review");
+        assert!(
+            reused.is_none(),
+            "incomplete evidence must never be reused as a previous review"
+        );
+    }
+
+    fn finished_check(name: &str, output: &str) -> crate::checks::CheckResult {
+        crate::checks::CheckResult {
+            name: name.to_string(),
+            status: crate::checks::CheckStatus::Error,
+            duration: std::time::Duration::from_secs(1),
+            output: output.to_string(),
+            cached: false,
+            provenance: None,
+        }
+    }
+
+    fn only_finished(checks: Vec<crate::checks::CheckResult>) -> crate::checks::ChecksInterrupted {
+        crate::checks::ChecksInterrupted {
+            finished: checks,
+            interrupted: Vec::new(),
+            not_started: Vec::new(),
+            skipped: Vec::new(),
+            partial_outputs: std::collections::BTreeMap::new(),
+            settle_error: None,
+            caller_drift: None,
+        }
+    }
+
+    /// A deadline after the checks finished: the caller is observed once more
+    /// before their results are kept, so an edit made after the last check
+    /// (during the heuristics, say) turns them into untrusted logs. An
+    /// unchanged caller keeps them as results. Ctrl-C keeps no evidence, so it
+    /// does not wait on an observation and relies on the latched drift only.
+    #[tokio::test]
+    async fn interrupted_evidence_observes_the_caller_once_more() {
+        for (edited, deadline) in [(false, true), (true, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::config::override_test_prview_home(home.path());
+            let config = reviewable_repo(tmp.path(), out.path());
+            let head = rev_parse(tmp.path(), "HEAD");
+            let app = crate::App::from_config(config.clone()).unwrap();
+            let ledger = crate::ledger::TaskLedger::new();
+            ledger
+                .initialize_caller_guard(&config.repo_root)
+                .await
+                .unwrap();
+            if edited {
+                std::fs::write(tmp.path().join("src/lib.rs"), "pub fn edited() {}\n").unwrap();
+            }
+            app.governor().cancel_with(if deadline {
+                crate::governor::CancelReason::Deadline {
+                    budget: std::time::Duration::from_secs(60),
+                }
+            } else {
+                crate::governor::CancelReason::Operator
+            });
+            let error = app
+                .park_interrupted_checks(
+                    app.governor().cancellation_error(),
+                    Some(only_finished(vec![finished_check("Cargo check", "")])),
+                    &ledger,
+                    &config,
+                    &resolved(&head),
+                )
+                .await;
+            assert!(crate::governor::is_cancellation(&error), "{error:#}");
+            let kept = crate::artifacts::interrupted::write_now(
+                app.take_interrupted_checks()
+                    .expect("the evidence is parked"),
+                home.path().join("home"),
+                std::time::Duration::from_secs(60),
+            )
+            .expect("evidence is written");
+            let voided = edited && deadline;
+            assert_eq!(
+                kept.caller_drift.is_some(),
+                voided,
+                "{:?}",
+                kept.caller_drift
+            );
+            assert_eq!(kept.finished.is_empty(), voided, "{kept:?}");
+        }
+    }
+
+    /// A finished check whose tool exited with its output held open keeps
+    /// what it captured in its log when the deadline stops the run later.
+    #[tokio::test]
+    async fn interrupted_evidence_keeps_the_output_of_an_undrained_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let config = reviewable_repo(tmp.path(), out.path());
+        let head = rev_parse(tmp.path(), "HEAD");
+        let app = crate::App::from_config(config.clone()).unwrap();
+        let ledger = crate::ledger::TaskLedger::new();
+        let captured = "--- stdout captured before the output was abandoned (partial output, not a result) ---\nfound 3 errors\n";
+        ledger.record_partial_output("Mypy", captured.to_string());
+        let check = finished_check(
+            "Mypy",
+            "exited but its output stayed open (exit status: 1; held by a process outside its tree), no result: `mypy`",
+        );
+        assert!(crate::checks::output_not_drained(&check));
+        app.governor()
+            .cancel_with(crate::governor::CancelReason::Deadline {
+                budget: std::time::Duration::from_secs(60),
+            });
+        let _ = app
+            .park_interrupted_checks(
+                app.governor().cancellation_error(),
+                Some(only_finished(vec![check])),
+                &ledger,
+                &config,
+                &resolved(&head),
+            )
+            .await;
+        let kept = crate::artifacts::interrupted::write_now(
+            app.take_interrupted_checks()
+                .expect("the evidence is parked"),
+            home.path().join("home"),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("evidence is written");
+        let gate = crate::check_id::check_id_from_name("Mypy");
+        let log = std::fs::read_to_string(kept.dir.join(format!("20_quality/{gate}.log"))).unwrap();
+        assert!(log.contains("found 3 errors"), "{log}");
     }
 
     /// The snapshot-regression base must be exactly the base ref handed to
@@ -2452,7 +3051,12 @@ mod tests {
 
         // Handed the merge-base: regression anchors to it (what `run()` now does).
         let via_merge_base = app
-            .run_heuristics_with_snapshots(&app.config, &target_ref, &[resolved(&merge_base)])
+            .run_heuristics_with_snapshots(
+                &app.config,
+                &target_ref,
+                &[resolved(&merge_base)],
+                &Default::default(),
+            )
             .await
             .unwrap();
         let reg_mb = via_merge_base
@@ -2465,7 +3069,12 @@ mod tests {
 
         // Handed the base tip: it would anchor there instead — the pre-fix bug.
         let via_tip = app
-            .run_heuristics_with_snapshots(&app.config, &target_ref, &[resolved(&base_tip)])
+            .run_heuristics_with_snapshots(
+                &app.config,
+                &target_ref,
+                &[resolved(&base_tip)],
+                &Default::default(),
+            )
             .await
             .unwrap();
         let reg_tip = via_tip
@@ -2572,6 +3181,7 @@ mod tests {
                     &app.config,
                     &resolved(&target.to_string()),
                     &[resolved(&base.to_string())],
+                    &Default::default(),
                 )
                 .await
                 .unwrap();
@@ -2616,6 +3226,7 @@ mod tests {
             &app.config,
             &resolved(&target.to_string()),
             &[resolved(&base.id().to_string())],
+            &Default::default(),
         )
         .await
         .unwrap();

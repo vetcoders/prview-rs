@@ -19,6 +19,461 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Lint findings no longer vanish when the snapshot lives under `/tmp`.**
+  ESLint prints absolute paths, and prview dropped every finding whose path
+  contained `/tmp/`, `/dist/` or another generated-output directory — including
+  the location of its own snapshot. With a temp directory under `/tmp` (the
+  Linux default) a run with findings was reported as passed. Only the path
+  inside the scanned tree is judged now, for ESLint and Stylelint, and a linter
+  that fails without printing anything is a failure instead of a pass.
+- **A failed Rust test is counted once when another test runs a nested test
+  binary.** The failure's name was credited to the finished nested run and its
+  `1 failed` summary to the outer one, so one failure read as two, one of them
+  "not named in the log".
+- **Failed-test parsing follows the replayed run, not the names in it.** A
+  nested libtest run replayed in a test's captured output whose clean list
+  named the outer test (`runs_fixture` inside `runs_fixture`) was taken as the
+  outer list, so one failure read as two. A replayed run now owns everything
+  up to its own `test result:` line, its panics included; a replayed run that
+  never prints its result (killed, or only text) no longer hides the binaries
+  after it — the binary's own result is the line with its own totals, and a
+  `running` header right after a result line starts the next binary unless
+  that own result is still to come (a replayed run of several binaries),
+  leaving an unresolved binary's count "at least" and quoting the log's
+  failing summary in the hint. A panic location is
+  no longer borrowed from another binary: a captured panic belongs to its own
+  binary, and a panic printed outside every binary locates a test only when
+  just one binary reported that name, including successful tests. The
+  root-cause hint quotes the summary of
+  the run's own binary, never one replayed in captured output.
+- **Script pairing reads one rule for what a runner executes.** A list was an
+  argv wherever it stood, so `assert run(["git", "ls-files"]) ==
+  ["scripts/deploy.sh"]` made the script `Medium`; any argument of a by-path
+  loader counted, so `run_path(driver, run_name="scripts/deploy.py")` loaded
+  `deploy.py`; `from subprocess import CompletedProcess` made a result object
+  a runner; a reassigned variable (`script = deploy; script = other;
+  run([script])`) still ran its first value; and a `bash scripts/deploy.sh`
+  line inside a heredoc body ran it. A list or tuple now runs only as a
+  runner's command argument, a loader loads only its file-path argument, only
+  imported names that start a process count, a variable runs only through
+  the binding its read sees (reassignment, parameters, loop variables and
+  shadowing respected, nested functions see their enclosing scope), heredoc
+  bodies are data, and a shell variable runs only through the assignment its
+  read sees. Each of those cases is now `Low`. Reads through a class
+  attribute (`self.SCRIPT`, `cls.script`, `TestDeploy.SCRIPT`, resolved in
+  the class that holds it), a path method
+  (`SCRIPT.resolve()`) or a one-line function run the script; a helper (also one
+  called as `self._invoke(…)`) is a runner only when it makes a running call
+  (not `subprocess.CompletedProcess`),
+  and `bash -n`, `python -m` and `python -c` do not run the path. Shell tests
+  are read by one scanner that carries quotes, substitutions and heredocs
+  across lines, so a quoted `1 << 2`, `$'don\'t'` and
+  `if (( 1 << 2 ))` open no heredoc, a heredoc inside
+  `"$(cat <<EOF` is seen, `bash <<EOF` runs its body, and a helper function
+  reads the assignment of each test that calls it. A test file costs work
+  linear in its size.
+- **Declared Rust test modules are read on resolved code.** The declaration
+  reader re-lexed the scanner's output line by line, so a `#[cfg(test)]
+  #[path = "…"] mod …;` written inside a multi-line or raw string paired an
+  unrelated test at `High`, a `'{'` char literal hid every later declaration,
+  and `#[path = "../../x_tests.rs"]` above the repository root resolved to
+  `x_tests.rs`. It now reads the literal spans the shared `SourceScanner`
+  resolves (strings carried across lines, raw strings with hashes, byte
+  strings, char literals; lifetimes stay code), and a path above the root
+  names no file.
+- **A local `Result` is unwrapped only through its own binding.** The Rust
+  environment scan looked for `value.unwrap()` in the next twelve lines,
+  across function boundaries, rebinding and fallbacks, so an optional
+  `let value = std::env::var("APP_TOKEN"); value.unwrap_or_default()`
+  followed by another function's `value.unwrap()` was a requirement — and, read
+  at the base, hid a genuinely new `.expect(...)` of `APP_TOKEN`. The walk now
+  stops at the end of the enclosing block, a rebind or reassignment, and the
+  first other consumption of the result. It reads code through the shared
+  Rust source scanner (literals, comments and non-ASCII text are not code),
+  keeps the shadowing idiom `let token = token.expect(…)` as required, also
+  when rustfmt splits it over lines, and a
+  `ref` pattern does not consume the result.
+- Environment names in inline Rust tests no longer count as production
+  requirements. Moving a required read from a test into the application
+  now appears as a new requirement.
+- **A script handed straight to a `subprocess` call counts as run.**
+  `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and
+  `subprocess.call(...)` with a path rather than a list made a changed test a
+  `Low` pair for the script it runs, because the callee after `subprocess.`
+  was not read as a runner. The first argument of `subprocess.run`, `call`,
+  `check_call`, `check_output`, `Popen`, `getoutput` and `getstatusoutput` is
+  now command position (`Medium`); `subprocess.run(["git", "add", path])`
+  stays `Low`.
+
+- **Coverage metric fingerprint `source_test_change_match/runner-binding-v16`.**
+  Version 16 combines the JS/TS pairing rules with the revised Rust and
+  script checks. It excludes text in documentation attributes, follows raw
+  module paths and accounts for runner aliases and edits to command lists.
+  Earlier runs retain their recorded values. Trend comparisons require the
+  same fingerprint and `--update` recomputes older packs. A program that
+  only reads a script as input provides weak evidence of test coverage.
+  `subprocess.run("shellcheck " + str(HOOK), shell=True)`,
+  `subprocess.run(f"shellcheck {ROOT}/scripts/deploy.sh", shell=True)` and the
+  same under `os.system` are `Low`; text before the path makes it `Medium`
+  only when it is empty or a known interpreter with flags (`"bash " +
+  str(HOOK)`, `f"bash {ROOT}/x.sh"`). A keyword argument other than `args=`,
+  such as `cwd=`, is never the command.
+
+- **A process that escapes a command can no longer hang prview.** prview read
+  a command's output until every holder of its pipes closed them. A process
+  that left the command's process group after its parent exited — git's
+  detached `git maintenance run --auto` after a commit or fetch was seen
+  stopped while still holding stdout and stderr — kept the synchronous runner
+  (used for prview's own git calls) waiting forever, and kept a check waiting
+  until its whole cap (unbounded with `--no-deadline`), then reported a tool
+  that had finished as timed out. After the command and the tree prview owns
+  have exited, output is now drained for at most 30 seconds (less when the
+  command's own limit is nearer, and Ctrl-C or the run deadline ends the wait
+  at once). A helper that closes the output within that time still gives a
+  complete result. Output still held open after that may be incomplete, so it is never used as a result: the
+  command fails with its exit status, and a check becomes an `Error` (`exited
+  but its output stayed open …, no result`) with its exit code and the
+  captured text in its log, labelled as partial, never cached. When the run's
+  cancel ends that wait, what was captured goes to the interrupted check's
+  partial log instead of being dropped, and a holder of stderr alone no longer
+  makes the cleanup panic. Semgrep also retains the actual scan directory,
+  any available exit status and the captured tail in the appropriate log.
+  prview's own git
+  commands also no longer start that maintenance: each one runs with
+  `maintenance.auto=false` and `gc.auto=0` for that invocation only; the
+  repository's configuration is not changed.
+
+- **A check is interrupted only when the cancel cut it short.** A check counted
+  as interrupted whenever the run was cancelled by the time its result was
+  collected, so a tool that had genuinely exited FAILED just before the
+  deadline lost its result if its check was still processing it. A check is
+  now interrupted when the cancel killed one of its tools or refused one of its
+  commands (or its caller verification did not succeed once the run was
+  cancelled); checks still settling get up to 10 seconds. A killed tool is
+  still never finished or cached. The TUI uses the same classification and no
+  longer shows a killed check as completed.
+
+- **Another prview run taking the index lock is no longer caller drift.**
+  Every run writes its token into `index.jsonl.lock.v2` in the prview home
+  while it holds the lock. A run that released the lock and needed it again
+  (a publication retried behind another run) or looked at it later compared
+  it with its own last token, and failed with "shared output preimage
+  changed" when another run had taken the lock meanwhile. Changes to the
+  reviewed checkout are still caller drift.
+
+- **A command the cancel killed is no longer reported as uncontained on
+  macOS.** macOS refuses every signal to a process group left with only
+  zombies, so the cleanup after a cancelled tool, or after an orphan that had
+  just exited, failed with "failed to terminate descendants". A group with no
+  live member is now settled as terminated; a live member or an unreadable
+  process table still fails closed. A command the cancel killed whose tree is
+  not yet provably gone (the kill still landing) ends in the run's
+  cancellation, with what it printed kept for its partial log.
+
+- **mypy's configuration files are read with the bounded reader.** A FIFO
+  named like a requirements file hung the check after its command had
+  finished; special files are now refused and every candidate is read without
+  blocking and within the size limit.
+
+- **The TUI applies the per-command limits of an explicit budget.** It honoured
+  `--deadline` and `--no-deadline`, but its checks still stopped at the default
+  caps. A `--ci` run in `--update` mode keeps the CI default as a default, not
+  as an extension that raises the caps.
+
+- **A taken `--output-dir` fails before the checks.** The directory was claimed
+  only when the pack was written, so rerunning a deadline-stopped command with
+  the same `--output-dir` ran every check and then exited 1. It is now checked
+  before the checks start, with the same rule and message (an MCP reservation
+  still passes), and the deadline message says a rerun needs a new
+  `--output-dir`.
+
+- **`prview runs --rebuild` registers only runs with a report.** A directory
+  without `report.json` — an empty allocation, a crash, an evidence writer
+  stopped before its marker — came back as a run with merge status N/A, which
+  MCP `state` reported as completed.
+
+- **Ctrl-C ends the incomplete-evidence write at once.** It was ignored for up
+  to 20 seconds while the evidence was written; it now exits 130 immediately.
+
+- **A stopped check keeps what its tool printed.** A check stopped by its
+  time limit or by the run deadline lost all of its output, so nobody could see
+  libtest's "has been running for over 60 seconds" lines. A timed-out check's
+  log now holds the timeout statement and then the captured tail, labelled as
+  partial output; an interrupted check gets `20_quality/<id>.partial.log`,
+  referenced from `checks_interrupted` in `INCOMPLETE.json`, with no
+  `result.json`. Slow `cargo test` tests without a later result are named as
+  still running when stopped. The status and reason are unchanged, partial
+  output is never parsed or cached, and successful output is byte for byte the
+  same. A finished check that timed out or left its output open keeps that
+  output in the evidence too, also in its untrusted log after a caller drift.
+
+- **Incomplete runs no longer pile up.** Evidence directories prview allocated
+  under `runs/` follow the same count and size retention as published runs,
+  counted among themselves and removed through the same reversible staging.
+  Only directories whose own `INCOMPLETE.json` names them (`artifacts_root`,
+  additive) are touched: those prview allocated, including the run directories
+  MCP reviews reserve, for checks-stage evidence and for packs cancelled during
+  artifact generation. An operator's explicit `--output-dir` and a pack kept
+  after a caller drift never are, and a run whose `00_summary` is a link is
+  skipped instead of stopping retention for all others. Evidence names itself
+  only once it is fully written, so a concurrent publication never separates
+  its marker from logs still being written.
+
+- **A check failing while a cancelled run settles no longer loses the
+  evidence.** Any error other than the cancellation from a check still
+  settling made the whole checks stage fail, so the checks that had finished
+  were lost. That check is now recorded as interrupted and the others are kept,
+  unless the error is a caller drift (the reviewed checkout changed during
+  the run, observed afresh when the evidence is kept): then `INCOMPLETE.json`
+  says `reason: "caller drift"`, the checks that finished are listed as
+  `checks_untrusted` with logs only and no result, the directory is never
+  pruned by retention, and the terminal says the results are not trusted. A
+  drift that arrives together with the cancel keeps the evidence the same way
+  instead of failing the stage.
+
+- **A run stopped by its deadline keeps the checks it finished.** A deadline
+  that fired during the checks (or the heuristics after them) published
+  nothing, so every finished `tsc`, Vitest or Clippy result was lost, with no
+  record of what had finished, what was running and what never started. The
+  run now leaves an incomplete-evidence directory: `00_summary/INCOMPLETE.json`
+  (`reason: "deadline exceeded"`, `deadline_secs`, `stage`, plus additive
+  `checks_finished` / `checks_interrupted` / `checks_not_started` /
+  `checks_skipped` lists; schema `1.0` unchanged) and `20_quality/<id>.result.json`
+  and `.log` for each finished check. It is written after every child process
+  is gone, within a 20-second limit, and never carries a verdict: no
+  MERGE_GATE, report, RUN, SANITY, PR_REVIEW, AI_INDEX, dashboard or ZIP, and
+  `latest` and the run index are untouched. Exit code stays 3, and stderr names
+  the directory and the finished, interrupted and not-started checks. A result
+  that came back after the deadline (a tool the deadline killed) counts as
+  interrupted and is no longer cached, so the re-run cannot replay it as a
+  failure. `prview runs --rebuild` no longer indexes a directory marked
+  incomplete. Ctrl-C is unchanged: no evidence, exit 130.
+
+- **An explicit budget governs per-command time limits.** `--deadline 2h` or
+  `--no-deadline` did not help a big workspace, because `cargo test` still died
+  at its fixed 900 s cap (and check commands at 300 s, `cargo geiger` at 600 s).
+  When the budget is longer than the mode's default (30 minutes locally, 60 for
+  `--ci` and `prview gate`), no check or test command — Cargo, Clippy, Vitest,
+  Pytest, TypeScript, ESLint, Stylelint, Ruff, Mypy, Semgrep, `cargo geiger`,
+  `uv sync` — is capped below that budget; with `--no-deadline` none is capped
+  and the "still running" notice repeats every 15 minutes, on stderr when stdout
+  is reserved. Default runs and budgets at or below the default keep the
+  default caps. A timeout reports the limit that actually applied.
+
+- **An unavailable Loctree says why.** When the Loctree scan failed, the
+  terminal printed only the outermost error context ("snapshot load/create
+  failed") and the check row, its log and the gate caveat said only
+  "heuristics unavailable". The whole cause chain — a worker timeout with its
+  limit, the worker's stderr, a snapshot that could not be read or parsed —
+  is now kept as one bounded line, with the analysis root and the temporary
+  directory replaced by placeholders, in the terminal, `heuristics_loctree`
+  (`heuristics unavailable: <cause>`) and the review signal.
+
+- **A script path is run only in command position, within its own test.** A
+  variable was matched by bare name across the file, so one test running its
+  own `script` made another test's asserted `script` path a `Medium` pair, and
+  `subprocess.run(["git", "add", "scripts/deploy.sh"])` counted as running the
+  script. A path now runs only as the command (first argv item, the script
+  after an interpreter, the first argument of a runner call or test helper),
+  and a variable counts only in its own function or as a module/class
+  constant. Real runners that were `Low` are read: `from subprocess import
+  run`, annotated assignments, and the shell prefixes `run` (bats), `env`,
+  `timeout`, `exec` and `uv run`. A path carried by a pytest fixture or
+  parametrize argument stays `Low` (documented).
+
+- **mypy declared only for another tool no longer turns a missing mypy into
+  an error.** mypy listed only in pre-commit, tox, a Poetry or Hatch
+  environment, another dependency group, an optional extra or a requirements
+  file made the check an `error`, a new false alarm. Only mypy's own
+  configuration, or a dependency `uv run` installs (`[project].dependencies`,
+  the default `dev` group, `[tool.uv].dev-dependencies`), does that now;
+  other declarations only change the skip reason. Without a `.git` above the
+  check directory (a target snapshot), the reason no longer claims to have
+  read up to the repository root.
+
+- **`compile_fail` / `no_run` doctests and nested cargo output no longer skew
+  the failed-test count.** libtest marks a failing `compile_fail` doctest
+  ` - compile fail` and a `no_run` one ` - compile` on its progress line but
+  not in its failure list; the mismatch left the block open, claimed a
+  stopped binary and swallowed later doctest blocks. Both suffixes are now
+  stripped like ` - should panic`. Cargo's own `error: test failed …` lines
+  are read only after the last libtest result, where its stderr sits, so the
+  same words in a test's captured output no longer make the count "at least".
+
+- **Test pairing no longer treats a name or a mention as a test.** A Rust
+  source declaring a production child module named like a test
+  (`mod ab_test;`, `mod spec;`) was paired with it at `High`; a declared module
+  now pairs only when the declaration is `#[cfg(test)]` or the module holds a
+  `#[test]`. A changed test that only names or checks a script's path
+  (`assert "scripts/deploy.sh" in listed`, `.exists()`, `[ -x … ]`) was a
+  `Medium` match; `Medium` now needs evidence that the test runs or loads the
+  script — a process or loader call in the statement, through the variable the
+  path was assigned to, or through a helper defined in the test, or the
+  command/interpreter position in a shell test — and anything else is `Low`.
+
+- **A missing mypy is no longer skipped on a claim wider than what was read.**
+  The configured-mypy check read only a few root files and then reported "the
+  project does not configure it". It now also reads Poetry/Pipfile
+  `mypy = …` keys, `[[tool.mypy.overrides]]`, `setup.py`, `tox.ini`,
+  `.pre-commit-config.yaml` and `requirements/*.txt` / `*-requirements.txt`
+  files, from the check's directory up to the repository root. The skip
+  reason names the files read; a file it could not read makes the reason say
+  the configuration was not checked. A bare `mypy` that never started now
+  records no command, so the task ledger counts it as a skip instead of a run.
+
+- **Failed-test counting no longer reads a replayed nested run or misses an
+  unlisted target.** A clean `failures:` list inside a test's captured output
+  (a nested libtest run the test replays) was taken as the binary's own and
+  counted names that never ran in this run; a list is now this binary's only
+  if it names tests the binary reported failing. A target cargo reports as
+  failed (`error: test failed, to rerun pass ...`, `doctest failed`) that
+  printed no libtest block — a `harness = false` target, or one stopped before
+  its tests ran — now makes the count "at least" and is named in the hint.
+
+- **A base marker no longer hides a new environment requirement read in code.**
+  The base-revision check added in this release built its suppression set
+  with the same `.env` / `REQUIRED_ENV` marker heuristic that caused the false
+  positive, so a base comment or log line naming a variable hid a new
+  `.expect(...)` read of it. Base evidence is now split: a requirement the
+  target reads in code is dropped only if the base read it in code too; a
+  base marker can drop only a target finding that is itself just a marker.
+
+- **A Rust source is paired with the test module it declares.** A source with
+  `#[cfg(test)] #[path = "parser_limits_tests.rs"] mod limits_tests;` was
+  paired with an unrelated changed test that merely imported it, while its own
+  changed test module was ignored. A changed test file the source declares as
+  an out-of-line module (`mod name;` or `#[path]`, top level only, resolved as
+  rustc does) is now its `High` match, ahead of filename and import guesses.
+
+- **Unknown Rust API findings name their snapshot.** `BREAKING_CHANGES.md`
+  listed the same unresolved fact on the base and the target revision as two
+  identical lines. Each unknown now says whether it comes from the base or the
+  target snapshot; both stay visible and keep requiring review.
+
+- **An environment variable the base already required is not reported as
+  new.** Environment requirements are read from diff hunks, so a hunk that
+  only rewrote an existing line (here a log message naming the variable beside
+  a `.env` marker) produced "New env requirement" in `BREAKING_CHANGES.md` and
+  counted toward "breaking API change detected". The changed files are now
+  also read whole at every base with the same analyzer, and a variable
+  required at all of them is dropped; a variable that is new, or that was only
+  read optionally before, is still reported.
+
+- **Smaller misleading signals.** A check's own review signal
+  (`<check> returned <status>…`) is now the message of its `CHECK_FAIL` /
+  `CHECK_WARN` row in `report.json` `gate.reasons` instead of a second,
+  unlinked `REVIEW_SIGNAL` entry for the same fact (the decision's
+  `review_caveats` are unchanged). `AI_INDEX.md` no longer prints
+  "Inline findings: `failed` (`PASS`)": when the pre-existing downgrade changes
+  the class it states the counts and both statuses. `PATTERN_SCAN.json` reports
+  Rust `.expect(` as `expect`, with the same production/test split as
+  `unwrap`; it is matched last, so a line that also holds `unsafe`, `dbg!`, a
+  `panic!` or any other pattern keeps reporting that one. JS/TS and Python
+  `.expect(` assertions are not matched.
+
+- **A changed script is paired with a changed test that runs it by path.**
+  Python and shell scripts were paired only by file name or import, so a
+  Python test driving `hooks/*.sh` hooks, or loading a hyphenated script with
+  `spec_from_file_location`, left the script listed as changed without tests.
+  A changed Python or shell test now pairs with a changed script when its code
+  (not a comment or docstring) spells out a path resolving to the script from
+  the test's directory, an ancestor or the repository root. A resolved path
+  requires evidence of execution or loading for `Medium` confidence. A bare
+  file name joined onto an unresolved base stays `Low`.
+
+- **A missing mypy is skipped only when the project does not ask for it, and
+  tool text no longer breaks review-signal Markdown.** `uv run mypy` in a
+  project without mypy was skipped with the raw launcher error as its reason,
+  so the gate row read `outcome: unknown` and the multi-line text (leading
+  newline, `Caused by:` line, trailing blank) split the `Review signals` list
+  in `MERGE_GATE.md` and `AI_INDEX.md`. It is now skipped as unavailable with
+  a one-line reason, while a project that configures mypy (config file,
+  `[tool.mypy]`, `[mypy]` in `setup.cfg`, or a `mypy` dependency) gets an
+  `error` when mypy cannot start. The skip caveat uses the same one-line
+  reason as the check row, and every review signal is rendered as a single
+  Markdown list item without blank lines, whichever check produced it.
+
+- **A timeout says "timed out, no result" instead of reading as a failure of
+  unknown origin.** A check stopped at its time limit was recorded with
+  `<no command recorded>`, no exit code and a bare `error`, and the failures
+  summary guessed "Process timed out" from `Exit code: None`. The stopped
+  command and its limit are now recorded (`command`, additive
+  `timed_out_after_secs` in `<id>.result.json`), the check's `reason` in
+  `MERGE_GATE.json` and its review signal read `timed out after <N>s, no
+  result`, and the failures summary states the limit and the command. The
+  verdict is unchanged: a timeout stays `status: error` / `class: FAIL`, is
+  never classified as pre-existing, and is never cached. No contract enum or
+  schema version changes; `reason` was already a free-text field.
+
+- **Failed Rust tests are counted in every test binary.** The `cargo test`
+  parser read only the first binary's failure list, so a run failing 66 tests
+  across 7 binaries reported 33 in `cargo_test.result.json`, the failures
+  summary and `report.json`. Failures are now collected per binary from both
+  the `... FAILED` progress lines and the clean `failures:` list, including
+  doc tests and the same name failing in two binaries; a binary's own
+  `N failed` summary keeps the count when a name is missing, a binary that
+  stops before its result makes the count "at least", and panic locations are
+  read again from toolchains that print a thread id.
+
+- **A tool's JSON result no longer reads as a crash of the tool.**
+  Hard-fail signatures (panic, segfault, stack overflow, sanitizers…) were
+  matched against every line of a check's output, including the JSON document
+  `cargo audit --json` and `semgrep --json` print. An advisory titled "Stack
+  overflow in …" made `FAILURES_SUMMARY.md` call the audit "a crash or
+  unhandled exception", and the same match could turn a cached `Warnings`
+  result into `Error`. Complete JSON documents are now skipped; crash text the
+  runtime prints beside or after them, or that cuts a document short, is still
+  detected.
+
+- **A green Cargo check no longer hides an uncovered workspace member.** At a
+  workspace root that is also a package, `cargo check`, `cargo clippy` and a
+  full `cargo test` ran without a package flag, so cargo covered only the root
+  package and its dependencies: a changed member the root does not depend on
+  was never compiled, linted or tested, yet all three checks were green — and a
+  "full" test run (for example after a `Cargo.lock` change) was narrower than a
+  `-p` narrowing. These three commands now add `--workspace` whenever the
+  manifest cargo reads declares `[workspace]` (or cannot be parsed); a
+  single-package repository keeps the same commands and a change-scoped run
+  keeps only its `-p` list. `default-members` is no longer honoured by these
+  checks, so a member that does not build on the reviewing host now fails them
+  instead of being skipped. Cached Cargo check and Clippy results from the
+  narrower command are invalidated, and the cache key now covers every
+  member's manifest. For a reviewed commit, the guard against dependencies
+  escaping the snapshot now checks every member cargo reports (from
+  `cargo metadata --no-deps --frozen`) and the path dependencies they lead to,
+  instead of manifests up to three levels deep, and refuses the run when the
+  members cannot be established. For a configured member, the check validates
+  the effective workspace lockfile and accounts for inherited dependencies.
+  Local cache entries reflect changes to sibling packages. A read that cannot
+  establish the inputs skips cache reuse.
+
+- The review summary links to the full narrative and shows the three largest
+  changes. Read `PR_REVIEW.md` for test scope, force-push details and API
+  evidence. Loop evidence in the narrative is limited to 50 distinct hits,
+  with production first. The JSON report retains every hit.
+- Provenance records whether analysis used the operator checkout. Unstamped
+  builds explain why the generator commit is unknown.
+
+- Reports say when no pull request was queried. Skipped or incomplete analysis
+  no longer gives a low risk rating. Consumers of the `report.json` risk
+  level should accept `not_fully_assessed`. Updating an unchanged revision
+  also checks the PR identity and assessment fields before reuse.
+
+- The performance report shows the file, new line number and source excerpt
+  for detected clone or collect calls near a loop marker. Both must be on
+  added lines. Calls inside unchanged loops can go unreported. It counts
+  test and production files separately.
+
+- **Canceling a tool no longer gives up after one slow `/bin/ps` run.** On a busy
+  Mac or Linux machine, prview could report that it had not confirmed the
+  shutdown of a tool's child processes. The initial listing and retries share
+  1.5 seconds. A late result or a missing root after a timeout cannot confirm
+  cleanup.
+
+- **Ctrl-C and deadlines keep the process tree visible during cleanup.** A
+  running test that started a separate process group could leave it behind
+  when the review dropped its command handle before cleanup began.
+
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links
   are indexed. A medium-confidence match now needs a sound link that is not
@@ -70,6 +525,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moves from 4.1.9 to 4.1.11, which fixes incorrect namespace handling on the
   `set` tag that could allow XSS via `javascript:` `href` URLs. The requirement
   stays on the patched 4.1 line (`~4.1.11`).
+
+### Changed
+
+- **Compiling Cargo checks get a 900 s default cap.** `cargo check` and Clippy
+  were capped at 300 s like linters, and a cold large workspace under the
+  default `safe` budget measured 212 s on one run and was stopped at 300 s on
+  another (39 s warm). Linters and scanners keep 300 s.
 
 ## [0.9.0] - 2026-12-22
 

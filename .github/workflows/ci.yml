@@ -6,6 +6,18 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
+# A new push may supersede this workflow for the same ordinary PR only.
+# Isolate other events too. GitHub replaces pending runs in a shared group
+# even when cancel-in-progress is false.
+concurrency:
+  group: >-
+    prview-ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number &&
+    (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+    github.run_attempt == '1' && !startsWith(github.head_ref, 'release/') &&
+    format('pr-{0}', github.event.pull_request.number) ||
+    format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
 permissions:
   contents: read
 
@@ -55,13 +67,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
 
-  test:
-    name: Test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
+  # Require each platform directly. A single matrix result cannot prove
+  # that both runners picked up their jobs and completed their steps.
+  test-linux:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps: &test-steps
       - uses: actions/checkout@v7
       # Pinned master snapshot verified 2026-09-14; supports Rust branches through 1.120.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -70,14 +81,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 
-  installer:
-    name: Installer contract
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
+  test-macos:
+    name: Test (macos-latest)
+    runs-on: macos-latest
+    steps: *test-steps
+
+  installer-linux:
+    name: Installer contract (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps: &installer-steps
       - uses: actions/checkout@v7
       - name: Install shellcheck
         if: runner.os == 'macOS'
@@ -88,6 +100,11 @@ jobs:
       # No cargo, no toolchain, no real release download.
       - name: Prove the installer fails closed
         run: sh tools/tests/test_install.sh
+
+  installer-macos:
+    name: Installer contract (macos-latest)
+    runs-on: macos-latest
+    steps: *installer-steps
 
   release-automation:
     name: Release automation contracts
@@ -106,7 +123,9 @@ jobs:
             tools/tests/test_release_automation.sh \
             tools/tests/test_release_publication_recovery.sh
       - name: Validate workflow syntax and expressions
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
+      - name: Test the merge checks and cancellation boundaries
+        run: python3 tools/tests/test_gate_workflow.py
       - name: Prove release preparation and workflow guards
         run: |
           tools/tests/test_release_automation.sh
@@ -293,3 +312,26 @@ jobs:
       # graph excludes OAuth/HTTP clients. See CONTRIBUTING.md for removal.
       - name: Audit dependencies
         run: python3 tools/audit_dependencies.py
+
+  required:
+    name: CI required
+    # A skipped dependent job can satisfy branch protection. Always evaluate
+    # the actual results, including both platforms for tests and installation.
+    if: ${{ always() }}
+    needs: [clippy, fmt, installer-linux, installer-macos, release-automation, security, test-linux, test-macos, windows-process-tree]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every merge check to succeed
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+        shell: bash
+        run: |
+          jq -r 'to_entries[] | "\(.key) = \(.value.result)"' <<<"$CHECKS"
+          jq -e '
+            keys == [
+              "clippy", "fmt", "installer-linux", "installer-macos", "release-automation",
+              "security", "test-linux", "test-macos", "windows-process-tree"
+            ]
+            and all(.[]; .result == "success")
+          ' <<<"$CHECKS" >/dev/null

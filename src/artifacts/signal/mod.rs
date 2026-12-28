@@ -11,6 +11,7 @@ mod common;
 pub mod consistency;
 mod coverage;
 mod coverage_js_ts;
+mod coverage_script_paths;
 mod deps;
 mod diffs;
 mod env_requirements;
@@ -34,7 +35,7 @@ mod test_helpers;
 // Re-export facade — callers use `signal::*` unchanged.
 // `pub` and `pub(crate)` items from each submodule are re-exported and
 // accessible as `signal::X` within this crate (including via glob import).
-// `pub(super)` items (e.g. parse_patch_new_start) remain internal to signal/.
+// `pub(super)` items (e.g. is_identifier_byte) remain internal to signal/.
 pub use breaking::*;
 pub use checks_log::*;
 pub use common::*;

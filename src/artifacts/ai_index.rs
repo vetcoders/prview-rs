@@ -168,7 +168,45 @@ pub(crate) fn generate_ai_index(
                     "- Inline findings: `{status}` (`{class}`; 0 findings, no SARIF artifact emitted)"
                 )?;
             } else {
-                writeln!(md, "- Inline findings: `{status}` (`{class}`)")?;
+                let count = |key: &str| gate["inline_findings"][key].as_u64();
+                let raw_class = if status.eq_ignore_ascii_case("failed") {
+                    Some("FAIL")
+                } else if status.eq_ignore_ascii_case("passed") {
+                    Some("PASS")
+                } else {
+                    None
+                };
+                match (
+                    count("findings_count"),
+                    count("introduced_count"),
+                    count("preexisting_count"),
+                ) {
+                    // The effective class differs from what the raw status
+                    // says only after the pre-existing downgrade; name it, or
+                    // "`failed` (`PASS`)" reads as a contradiction.
+                    (Some(total), Some(introduced), Some(preexisting))
+                        if raw_class.is_some_and(|raw| raw != class) =>
+                    {
+                        let unclassified = total.saturating_sub(introduced + preexisting);
+                        let unclassified = if unclassified > 0 {
+                            format!(", {unclassified} unclassified")
+                        } else {
+                            String::new()
+                        };
+                        // Name the downgrade only when something was
+                        // pre-existing; otherwise state the two values.
+                        let why = if preexisting > 0 {
+                            " after the pre-existing downgrade"
+                        } else {
+                            ""
+                        };
+                        writeln!(
+                            md,
+                            "- Inline findings: {total} ({introduced} introduced, {preexisting} pre-existing{unclassified}) — raw status `{status}`, effective `{class}`{why}"
+                        )?;
+                    }
+                    _ => writeln!(md, "- Inline findings: `{status}` (`{class}`)")?,
+                }
             }
         }
         append_review_signals(
@@ -408,18 +446,55 @@ pub(crate) fn sanitize_pr_url(pr_url: Option<&str>) -> Option<&str> {
     }
 }
 
+/// A library caller can label a run with just a number. Only a pinned
+/// comparison supplies evidence that the numbered PR was resolved.
+pub(crate) fn pr_identity_status(config: &Config) -> &'static str {
+    if config.pr_number.is_some() {
+        let pinned = |oid: &Option<String>| {
+            oid.as_deref()
+                .and_then(crate::git::parse_full_oid)
+                .is_some()
+        };
+        if pinned(&config.pr_head_oid) && pinned(&config.pr_base_oid) {
+            "resolved"
+        } else {
+            "provided_number"
+        }
+    } else if sanitize_pr_url(config.pr_url.as_deref()).is_some() {
+        "provided_url"
+    } else {
+        "not_queried"
+    }
+}
+
+#[test]
+fn pr_status_requires_pinned_revisions() {
+    let mut config = crate::config::test_config();
+    config.pr_number = None;
+    config.pr_url = None;
+    assert_eq!(pr_identity_status(&config), "not_queried");
+    config.pr_url = Some("https://example.test/team/repo/pull/42".into());
+    assert_eq!(pr_identity_status(&config), "provided_url");
+    config.pr_number = Some(42);
+    config.pr_head_oid = Some("a".repeat(40));
+    config.pr_base_oid = Some("abcdef".into());
+    assert_eq!(pr_identity_status(&config), "provided_number");
+    config.pr_base_oid = Some("b".repeat(40));
+    assert_eq!(pr_identity_status(&config), "resolved");
+}
+
 /// Format the `- PR:` header line from `pr_number` and `pr_url`.
 ///
 /// Reviewing a local SHA with `--pr-url` populates `pr_url` without a
 /// `pr_number`, so showing `pr_url` prevents `AI_INDEX.md` from falling back
-/// to `PR: n/a` while keeping the displayed URL aligned with `pr-metadata.txt`.
+/// to `PR: not queried` while keeping the displayed URL aligned with `pr-metadata.txt`.
 pub(crate) fn pr_display(pr_number: Option<u64>, pr_url: Option<&str>) -> String {
     let pr_url = sanitize_pr_url(pr_url);
     match (pr_number, pr_url) {
         (Some(num), Some(url)) => format!("{num} ({url})"),
         (Some(num), None) => num.to_string(),
         (None, Some(url)) => url.to_string(),
-        (None, None) => "n/a".to_string(),
+        (None, None) => "not queried".to_string(),
     }
 }
 

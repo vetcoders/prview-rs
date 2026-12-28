@@ -40,6 +40,10 @@ fn commit_all(repo: &Path, msg: &str) {
 
 fn prview_scope(repo: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
     Command::new(assert_cmd::cargo::cargo_bin!("prview"))
+        .env(
+            "PRVIEW_HOME",
+            std::env::temp_dir().join(format!("prview-test-home-{}", std::process::id())),
+        )
         .current_dir(repo)
         .arg("scope")
         .args(args)
@@ -180,6 +184,10 @@ fn scope_runs_from_subdirectory() {
 
     let subdir = repo.join("src");
     let assert = Command::new(assert_cmd::cargo::cargo_bin!("prview"))
+        .env(
+            "PRVIEW_HOME",
+            std::env::temp_dir().join(format!("prview-test-home-{}", std::process::id())),
+        )
         .current_dir(&subdir)
         .arg("scope")
         .args(["--include", "src/**", "--base", "main", "-o", "pack"])

@@ -302,9 +302,9 @@ pub trait Check: Send + Sync {
 Implementations:
 - `TypeScriptCheck` - `tsc --noEmit`
 - `VitestCheck` - `vitest`
-- `CargoCheck` - `cargo check`
-- `ClippyCheck` - `cargo clippy`
-- `CargoTestCheck` - `cargo test`
+- `CargoCheck` - `cargo check [--workspace]`
+- `ClippyCheck` - `cargo clippy [--workspace] -- -D warnings`
+- `CargoTestCheck` - `cargo test [--workspace] --all-targets --no-fail-fast`
 - `CargoAuditCheck` - `cargo audit`
 - `SemgrepCheck` - Semgrep JSON scan; default is diff-scoped with
   `--baseline-commit <merge-base>` when the git baseline is clean and available,
@@ -316,6 +316,28 @@ Implementations:
 - `RuffCheck` - `ruff check`
 - `MypyCheck` - `mypy`
 - `PytestCheck` - `pytest`
+
+**Cargo workspace coverage.** Without a package flag, cargo selects only the
+package in the directory it runs in — at a workspace root whose manifest also
+has a `[package]`, that is the root package alone, and `default-members` narrows
+any root the same way. A changed member the root package does not depend on was
+then never compiled, linted or tested while all three checks reported green.
+`CargoCheck`, `ClippyCheck` and a full `CargoTestCheck` therefore read the
+manifest in the directory cargo runs in (`checks::cargo::cargo_selection`) and
+add `--workspace` whenever it declares `[workspace]` or cannot be read and
+parsed. A plain package (no `[workspace]` table) keeps the unchanged command,
+and so does a configured `cargo_root` that is a member of a larger workspace:
+the operator scoped the review to it. `--workspace` selects every member
+(`exclude`d paths are not members) and deliberately ignores `default-members`,
+so a member that does not build on the host or with default features now fails
+these checks; the failure is reported as it is, and cargo check, clippy and
+cargo test are not baseline signals, so the gate does not discount it as
+pre-existing. A change-scoped test run never carries the flag — cargo lets
+`--workspace` override `-p`. The check and clippy cache keys carry the
+selection contract (`CARGO_SELECTION_KEY`), so a green cached under the
+narrower command is never replayed. `cargo fmt --check` already covers every
+member from the workspace root and `cargo audit` reads the shared
+`Cargo.lock`, so neither changed.
 
 Cargo-audit baseline comparison covers vulnerability findings and the
 informational warning families (`unmaintained`, `unsound`, `yanked`, `notice`,
@@ -733,9 +755,12 @@ selection cannot be confused with a check that was skipped by a preset, lost its
 tool, or died before it built a command. Absence of provenance is absence of
 evidence, and buys no exception anywhere.
 
-**Rust workspace resolution.** One `cargo metadata --format-version 1 --no-deps
---frozen` per run, with its own timeout, read from the cargo root **inside the
-reviewed tree**. An exact review detects `profile.cargo_root` in the pinned
+**Rust workspace resolution.** The selector and checks share one
+`cargo metadata --format-version 1 --no-deps --frozen` result per canonical
+Cargo root **inside the reviewed tree**. Each run owns its lookup table,
+including any failed lookups. A dependency that inherits from a separate
+workspace may require a separate lookup. An exact review detects
+`profile.cargo_root` in the pinned
 target tree and expresses it relative to the logical repository root. Profile
 markers and Cargo-root eligibility include gitlinks recursively at each pinned
 commit, using the same offline object-store resolver as snapshot materialization.
@@ -774,7 +799,7 @@ advisory review caveat that never moves the verdict. See
 
 | Decision | `Cargo test` | `Vitest` |
 |---|---|---|
-| `Full { reason }`, or no decision at all | `cargo test --all-targets --no-fail-fast [<literal filter>]` — today's command, unchanged | `vitest run --maxWorkers 1 [--testNamePattern <p>]` — today's command, unchanged |
+| `Full { reason }`, or no decision at all | `cargo test [--workspace] --all-targets --no-fail-fast [<literal filter>]` — `--workspace` whenever the manifest the command reads declares `[workspace]` (see *Cargo workspace coverage*), so a full run covers every member | `vitest run --maxWorkers 1 [--testNamePattern <p>]` — today's command, unchanged |
 | `ChangeScoped`, non-empty selection | the same command plus `-p <pkg>` per selected package, inserted **before** the positional filter | `vitest related --run --maxWorkers 1 --passWithNoTests [--testNamePattern <p>] <selector inputs>`, followed by `--reporter=default --reporter=json --outputFile.json=<temp>/vitest-scope.json` |
 | `ChangeScoped`, empty selection | nothing is spawned: `Skipped` with `no tests related to the change`, and provenance whose `command` is `<no command recorded>` and whose `executed_scope` is `nothing-selected` | the same |
 
@@ -831,7 +856,7 @@ command that produced it without trusting either alone.
 
 **The human artifacts say it too** (contract §7). `PR_REVIEW.md` renders a
 `## Test Scope` section — one sentence per scope-owning check that produced a
-result — and `REVIEW_SUMMARY.md` embeds that file. Both come from
+result. The sentences come from
 `ScopeDecisions::review_sentences`, which renders the same `ScopeReport` the gate
 rows carry: the prose is a view of the report, never a second count, and each
 sentence uses the ecosystem's own unit (packages for Cargo, test files for
@@ -1466,16 +1491,18 @@ ordinary target-less local review is about the working tree as it stands, where
 a path dependency on a sibling checkout is an ordinary setup and no claim is
 made about a commit's contents.
 
-`cargo check` at a workspace root builds its members, and a member declares its
-own dependencies, so every manifest within three levels of the cargo root is
-read the same way — a bounded directory walk that never enters a symlinked
-directory (the snapshot links `node_modules` in) and skips `target/` and
-`.git/`. A member manifest that is itself a link out of the snapshot is refused
-with them. What the walk still does not cover is a member outside that subtree,
-a `[patch]` in `.cargo/config.toml`, and anything a build script does: it
-refuses what it can prove escapes rather than pretending to be complete, because
-resolving the true graph means `cargo metadata`, a network-capable second
-resolve for each of six gates.
+Cargo metadata selects the effective workspace root and members, including
+glob matches and automatic path members. A standalone package in `exclude`
+keeps its own root. A configured member uses the effective root's lockfile,
+whose resolved location must also stay in the snapshot. The guard follows
+local dependencies, patches and replacements transitively, including legacy
+`dev_dependencies` and `build_dependencies` sections and local paths reported
+by Cargo outside the member list. An unresolved member list, missing dependency
+or path outside the snapshot prevents the check from certifying the commit.
+The metadata command uses `--no-deps --frozen` so workspace discovery works
+offline without writing a lockfile. The guard covers manifest declarations.
+It cannot establish what a build script does or account for a `[patch]` in
+`.cargo/config.toml`.
 
 Whether cargo applies at all is decided by the **reviewed** commit. The run
 profile now comes from that tree before check selection. Cargo eligibility also
@@ -1634,6 +1661,14 @@ unknown instead of being recorded as clean. They surface in
 `00_summary/RUN.json` (`checks[]`), `00_summary/PROVENANCE.json` and
 `report.json` (`checks[]`).
 
+`hard_fail_signatures` (a panic, segfault, sanitizer report, stack overflow…) are
+searched only in the text a tool prints outside its structured output. A JSON
+document on stdout — `cargo audit --json`, `semgrep --json` — is data about the
+reviewed project: an advisory titled "Stack overflow in …" is not a crash of the
+auditor. A real crash is printed as plain text beside or after the document, and
+a document cut short by one fails to parse at that point, so the crash text
+stays searched.
+
 **A check that errors keeps its substrate.** A command that times out or crashes
 returns an error, and that row used to carry no provenance at all — null `cwd`,
 `target_sha` and `tree_state` for exactly the rows a reviewer most needs to
@@ -1641,7 +1676,8 @@ place. The error path now reconstructs the directory the check was about to read
 without materialising anything: the run-wide shared snapshot is already on disk,
 and only an ambient local review reads the repo root. Two
 absences stay absences rather than being filled: `command` is an explicit
-`<no command recorded>`, and an off-`HEAD` check with no shared snapshot keeps a
+`<no command recorded>` (except after a timeout, whose error carries the
+command line that was stopped and the limit it hit), and an off-`HEAD` check with no shared snapshot keeps a
 `None` provenance, because its own worktree is gone by then and naming the local
 checkout would name the one tree it was *not* reading.
 
@@ -1789,7 +1825,11 @@ the original claimed handles are boundedly hashed and sealed, then closed before
 collection or unlink. ZIP and streamed valid JSON use the same completion seam.
 On Windows, claimed handles deny delete-sharing until closed; the held v2
 publication lock is read and written through its original mutex-protected handle,
-including guard observations, without reopening the locked region. MCP nonce/sentinel validation seeds only the reservation’s
+including guard observations, without reopening the locked region. Once the
+run releases that lock, a lock file outside the checkout is no longer held to
+the run's last token: every prview run writes its own there, so another run
+taking the lock (between two attempts of this one, or after its publication)
+is not caller drift. MCP nonce/sentinel validation seeds only the reservation’s
 exact control/log leaves before the first observation, preserving its existing
 one-shot handoff and rejecting tracked collisions or foreign reservation files.
 
@@ -1962,6 +2002,11 @@ The per-check rows answer "what did *this gate* read". `PROVENANCE.json` answers
   starting provenance. With a stable captured non-target checkout, only checks
   known to read a target snapshot remain eligible. A detected checkout change
   disables the downgrade for the run, including these checks;
+- `operator_worktree.used_for_analysis` — `true` when analysis used the operator
+  checkout, `false` for an independent execution repository or a separate
+  target snapshot, and `null` when the source cannot be established.
+  A remote ref name alone does not establish which checkout was used.
+  Cleanliness describes the operator checkout independently of this field.
 - `operator_worktree.status_digest` — `sha256:<hex>` over a canonical rendering of the
   working-tree status, from the *same* read as `clean`. Each line is
   `XY <path>\0<content>`, where `<content>` fingerprints the file the entry
@@ -2402,12 +2447,41 @@ pub fn register_active_child(pid: u32) -> Option<ChildRegistration>;
   process-group identity; Windows check and context runners attach the child to
   a Job Object before it starts. A success-shaped wrapper therefore cannot
   orphan background work by making its root PID unavailable to `taskkill`.
-- **The command deadline includes output drain.** Async children are reaped,
-  residual Unix process-group or Windows Job Object members are terminated, and
-  the registry guard is dropped before buffered stdout/stderr are drained. Reader tasks share the
-  command's original deadline and are aborted *and awaited* on every terminal
-  error, so a background descendant holding a pipe cannot turn a bounded check
-  into an unbounded join.
+- **Output drain after a root exits is bounded by a short grace.** Async and
+  synchronous children are reaped, residual Unix process-group or Windows Job
+  Object members are terminated, and the registry guard is dropped before
+  buffered stdout/stderr are drained. What the owned tree wrote is then read
+  within `OUTPUT_DRAIN_GRACE` (30 s, or the command's remaining limit when
+  shorter, never under 250 ms) — not within the rest of the command's limit,
+  which `--no-deadline` makes unbounded. The grace is generous so that a
+  leaked helper closing the pipe a few seconds after the tool still yields a
+  complete result; the run's cancel (Ctrl-C or its deadline) ends the wait at
+  once, returns the run's typed cancellation and marks the check as cut
+  short. What the command printed until then rides beneath that cancellation
+  (`proc::CapturedAtCancel`, reachable by downcast; the error a caller reads is
+  unchanged) and becomes the interrupted check's partial log. Cleanup stops
+  only the pipe readers still running, never awaiting one whose result the
+  drain already took. A command the cancel killed whose own cleanup cannot yet
+  prove its tree gone (the kill still landing, or the process table unreadable
+  in time) likewise ends in the cancellation with its captured bytes, in a
+  scope the cancel stopped; anywhere else that failure stands. A group left
+  with only zombies, which macOS refuses to signal, is settled by the same
+  census as an exited child's group. A pipe still open after that is held
+  by a process that escaped the tree (it left the process group and its parent
+  exited, e.g. a detached `git maintenance run --auto`). The command then ends
+  as `proc::OutputNotDrained`: an error carrying the real exit status and the
+  captured bytes, never an `Output`, because a possibly truncated diff, patch,
+  archive or test summary must not be parsed as complete. A check reports it
+  as an `Error` (`exited but its output stayed open (…), no result: `…``) with
+  its exit code, its partial output in the log only, and no cache entry. The
+  synchronous readers poll their pipes with a stop flag and the stdin writer
+  writes through a non-blocking descriptor, so no thread stays pinned; the
+  timeout and cancel paths use the same bounded collection. Every git prview
+  starts through `git::cmd::git_cmd` (including the isolated fetch transport)
+  carries `maintenance.auto=false` and `gc.auto=0` for that invocation through
+  `GIT_CONFIG_COUNT`, after any entries the caller's environment declares, so
+  prview's own git never starts that maintenance and the repository's config
+  is never changed.
 
 The budget remains `tokio::sync::Semaphore::acquire_many_owned` and the signal
 remains `tokio::sync::watch`. Durable Windows ownership promotes `process-wrap`,
@@ -2709,13 +2783,26 @@ returned guard unregisters on drop, so the success, timeout and error paths all
 leave the registry clean — a pid the governor still believes in is a pid it may
 signal, and pids are reused.
 
+The governor takes the registered children before it announces cancellation.
+Both check dispatchers keep their live command handles until that first
+termination worker finishes, even when a queued check wakes up first because
+its permit was refused. Otherwise dropping a handle can kill a wrapper before
+the worker can discover its descendants. The interrupt supervisor remains
+available for a second Ctrl-C throughout this wait.
+
 On Unix, cancellation and timeout do not assume that inherited PGID membership
 is permanent. The owner first stops the hardened root group, repeatedly takes a
 bounded process-table snapshot, follows the live transitive PPID closure, and
 stops every newly discovered `setsid`/`setpgid` group until the census reaches a
 fixed point. Stability requires every visible member of every owned group to be
 stopped or zombie in two consecutive censuses, including the case where no
-detached group was found. Each detached group is paired with its native
+detached group was found. The first process listings each get up to 250 ms.
+A timeout resets the stability count. Subsequent listings may use the rest
+of the same 1.5-second census budget, leaving time for cleanup within the
+two-second cooperative shutdown window. A late listing or a root missing
+after a timeout cannot establish containment. The owner still terminates
+the groups it has already identified and signals the root group.
+Each detached group is paired with its native
 process-birth identity and killed leaf-first before the root PGID. An unreadable
 or unstable census is unconfirmed containment, never success. This portable
 guarantee ends when a descendant has already double-forked and been reparented
@@ -2840,8 +2927,9 @@ cancellation seam keeps working, and only `main` separates them: cancellation
 exits 130, an expired deadline exits `GATE_EXECUTION_ERROR_EXIT_CODE` (3). 130
 means "the operator stopped this"; a deadline is prview failing to reach a
 verdict in the time it was given, which is exactly what 3 already means. The
-governor also records the stage it entered (`preparing` / `checks` / `artifact
-generation`) so the stderr line can name where the time went.
+governor also records the stage it entered (`preparing` / `checks` /
+`heuristics` / `artifact generation`) so the stderr line can name where the
+time went.
 
 A deadline reaching artifact generation takes the existing incomplete-pack path
 and adds its cause to the marker, additively (schema `1.0` is unchanged):
@@ -2853,6 +2941,153 @@ and adds its cause to the marker, additively (schema `1.0` is unchanged):
 `reason: "cancelled"` is still what an operator interrupt writes. Either way the
 pack keeps no success-shaped surface, `latest` and the run index are untouched,
 and no partial PASS exists to be mistaken for a verdict.
+
+**A deadline in the checks keeps what they finished.** It used to publish
+nothing at all, so a `--deep` run that expired after twenty minutes of `tsc`,
+Vitest and Clippy lost every finished result. The path now is:
+
+```
+checks dispatcher (cancel arm, or a result that came back after the cancel)
+      └─► Err(Cancelled) with context ChecksInterrupted { finished, interrupted,
+      │                                                     not_started, skipped }
+App::run_inner ── park_interrupted_checks: downcast the context into a shared
+      │           slot (also filled from the heuristics stage, with every check
+      │           finished), return the governor's typed cancellation
+with_cancellation_after_commit_if returns ── the supervisor has stopped, so the
+      │                                      governor has killed every child group
+main::keep_interrupted_checks (deadline only) ── artifacts::interrupted::write_bounded_unless
+      └─► thread + 20 s limit: INCOMPLETE.json first, then 20_quality/<id>.result.json
+          and <id>.log for each finished check; exit 3 either way
+```
+
+Three rules keep the evidence honest. A check is *interrupted* exactly when the
+cancel cut it short: every child a check spawns registers in its own child
+scope, and the governor raises that scope's `stopped` flag when the cancel
+drains one of its live children to kill it or refuses a new one
+(`with_child_scope_observed`). A killed `cargo test` exits like a failing one,
+so it must never read as finished; a tool that exited on its own a moment
+before the deadline reached a real result, and must not be lost because its
+check was still parsing it — whether the run *is* cancelled by the time the
+future is polled decides nothing. One conservative exception: a check whose
+after-run caller verification did not succeed in a cancelled run is not
+vouched for, so it counts as interrupted (`cut_short_by_cancel`). The
+dispatcher gives outstanding checks up to 10 seconds to settle. Before it
+drops their handles, it also waits for the worker that claimed the live
+children to finish its termination attempt. The governor installs this
+completion signal before taking ownership of any child. Both dispatchers
+honor the handoff even if a caller error arrives before the cancellation
+notification. A check that fails with another
+error while settling stays interrupted, and the first such error is kept typed
+in `ChecksInterrupted::settle_error`. An error that arrives in the same poll as
+the cancel, during Python pre-sync or at final caller verification follows
+the same rules in both dispatchers. If it
+is a caller drift — or a fresh observation of the caller, bounded to 10 s, finds
+one when a deadline's evidence is parked (Ctrl-C keeps no evidence and does not
+wait for it), or does not finish in time — the evidence follows the
+caller-drift policy of an artifact-stage pack: `INCOMPLETE.json` says
+`reason: "caller drift"` with the `caller_drift` text and
+`partial_output_dir`, lists those checks under `checks_untrusted`
+(`reported_status`, `<id>.untrusted.log` — which, like a trusted log, keeps the
+captured output of a check that timed out or left its output open — no
+`result.json`) with an empty
+`checks_finished`, records no `artifacts_root`, and the terminal says the
+results are not trusted. Any other settle error keeps the finished results.
+
+The ledger holds the captured tail before any post-check observation can
+block. An ordinary result's temporary tail is released on verification.
+Semgrep records its own scan directory before releasing the private checkout.
+It shares timeout, exit-status and pipe-drain classification with the other
+checks. Only the diagnostic log receives the partial stream. The same
+`stopped` flag keeps a
+cut-short result out of the check cache, or the re-run the expired deadline
+asks for would replay it. The TUI dispatcher shares the classification and
+never shows a cut-short check as completed. And the directory carries no
+success-shaped surface,
+so every reader that keys on one treats it as unfinished: MCP `run_status`
+needs `SANITY.json` plus the index row, `--update` needs `RUN.json`, history and
+regression baselines read `report.json`. The one reader that used to admit any
+directory, `RunIndex::rebuild`, now registers only a directory with a readable
+`report.json` — an evidence writer stopped before its marker, or an empty
+allocation, never comes back as a run — and skips one marked `INCOMPLETE.json`.
+Ctrl-C keeps the old behaviour — no evidence, exit 130: the operator is watching
+each finished check print, can press Ctrl-C again to exit at once, and the MCP
+server's quick-budget cleanup is itself a Ctrl-C. Once the supervisor has
+stopped nothing else listens for Ctrl-C, so `write_bounded_unless` races the
+evidence writer against it and `main` exits 130 at once.
+
+An explicit `--output-dir` is claimed only when something is written into it,
+which for a deep run is long after the checks.
+`artifacts::validate_explicit_output_dir` applies the claim's own rule
+(`reserved_output_dir`: a new path, or an MCP reservation holding only its
+control files) without creating or consuming anything, right before the checks
+stage in both `App::run` and the TUI. A rerun into a directory the evidence occupies therefore fails
+immediately, and the deadline message says that a rerun needs a new one.
+
+Incomplete runs never enter the index, so index-driven retention could not see
+them. `register_and_prune` now also collects `runs/<repo>/<branch>/<id>`
+directories that are real directories, absent from the index, and carry an
+`INCOMPLETE.json` whose `artifacts_root` names that very directory, applies the
+same `RetentionPolicy` to that population on its own, and stages the result
+through the same reversible prune transaction. Prune identity accepts that
+marker where a pack has no `RUN.json`. The checks-evidence writer writes its
+marker first, so a directory it could not finish is still typed, but without
+`artifacts_root`; it replaces the marker in one rename with the
+retention-named one only after every log is written. A publication running
+meanwhile therefore cannot move the marker away from logs still being written,
+and a writer abandoned at its time limit leaves a directory retention never
+takes. Only a directory prview owns under the
+runs root records `artifacts_root`: one it allocated, or the one MCP reserved
+for the run and passed as `--output-dir` (`ClaimedOutputDir::McpReservation`,
+known only by consuming that reservation). This holds for checks-stage
+evidence and for packs cancelled during artifact generation alike. An
+operator's explicit `--output-dir` never records it and is never pruned;
+neither is a caller-drift pack, whose marker is written through the abort path
+and is kept as diagnostics. A run whose `00_summary` is not prview's own
+directory (a link) is skipped by the selection rather than failing the staging,
+so one odd directory cannot switch retention off for all the others.
+
+A check that fails with a non-cancellation error while a cancelled run settles
+stays on the board and is recorded as interrupted; the checks that finished
+are kept, instead of the whole evidence being lost to that one error.
+
+**A stopped command keeps what it printed.** `proc::run_capture_with_timeout`
+used to read each pipe with `read_to_end` into a task-local buffer and abort the
+readers on a timeout, so libtest's "has been running for over 60 seconds" line
+died with them. The readers now append each chunk to a shared buffer;
+`run_capture_with_timeout_keeping_partial` hands what was read so far to its
+`on_timeout` (`CapturedBeforeStop`) on the command timeout; a root that exited
+with its output still held open returns `OutputNotDrained` with the same
+captured bytes instead (see the drain grace above). Termination and
+registration order are unchanged, and the successful `Output` is the same
+bytes. Checks keep it in
+`CommandTimedOut::captured`; `execute_live_check` renders it
+(`render_captured_before_stop`: tail-bounded, UTF-8 safe, labelled partial) onto
+the ledger, and only the log writer reads it back, appending it after the
+timeout statement. A check the run's cancel killed keeps its output in
+`ChecksInterrupted::partial_outputs`, written as `<id>.partial.log`. The
+result, its output field and every parser stay untouched, so partial text never
+becomes findings, counts or a verdict, and timed-out or cut-short results are
+never cached.
+
+**Per-command caps follow an explicit budget.** `CHECK_TIMEOUT_SECS` (300),
+`COMPILE_TIMEOUT_SECS` (900, `cargo check` and Clippy), `TEST_TIMEOUT_SECS`
+(900) and geiger's 600 were the only bound a run had before
+the deadline, and they kept killing work the operator had bought time for.
+`config::CommandCaps` encodes the one rule: a budget longer than the mode's
+default (`--deadline` above 30 min locally, above 60 min for `--ci` / `gate`)
+makes each capped command's limit `max(default, budget)`; `--no-deadline` lifts
+the caps (a far-future 30-year cap keeps the timer arithmetic in range); every
+other case keeps the defaults. Only the command line knows whether a budget was
+asked for, and `Config` is an exhaustive public struct, so the caps are resolved
+by `config::resolve_command_caps` / `resolve_gate_command_caps`, handed to
+`App::with_command_caps` (the TUI derives them from its `Config` with
+`config::command_caps_for_config`), and reach the call sites through the
+`checks::with_command_caps` task-local the checks stage is polled under —
+the same mechanism, and the same one-task limitation, as the governor's child
+scope. Call sites ask `command_cap_secs(DEFAULT)`, so a timeout still reports
+the limit that actually applied. With no cap left, the dispatcher's "still
+running" notice repeats every 900 s after its fixed thresholds and goes to
+stderr when stdout is reserved.
 
 **The number comes from measurement, not taste.** A full
 `prview --deep --no-cache --local-only` of prview-rs itself is the heaviest
@@ -2978,7 +3213,9 @@ values with a `generator_` prefix. The existing tool name/version and runner
 OS/architecture remain available.
 
 `git_sha` is the embedded `PRVIEW_BUILD_SOURCE_SHA`; an unstamped build reports
-`unknown`. A process-wide identity value hashes the executable with streaming
+`unknown` with `git_sha_unavailable_reason` explaining the missing build input.
+Stamped builds omit the reason. The generator line in `PR_REVIEW.md` shows
+the same SHA and any reason. A process-wide identity value hashes the executable with streaming
 SHA256 once, yielding `binary_build_id: "sha256:<64 lowercase hex digits>"`.
 An unreadable executable produces a null build ID, status `unavailable`, and an
 explicit reason. On Linux, the file is opened through `/proc/self/exe`, so an
@@ -3938,9 +4175,16 @@ separate non-API environment-requirement signal across code and shell scripts:
 - `write_breaking_changes_with_api(...)` — writes lossless Rust JSON and the compatible Markdown view
 
 Environment-requirement semantics (`signal/env_requirements.rs`):
+- A review uses the pinned target and each base revision to identify inline
+  Rust tests with the pattern scanner. A hunk inside a test can begin after
+  its attribute. An example in such a hunk cannot add a runtime requirement,
+  and a test at the base cannot suppress a new requirement in production.
+  If the target source is unavailable the scan keeps the patch evidence.
+  Coverage, API analysis and the exported patch retain the original lines.
 - Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
 - Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
 - Repeated references to the same variable across lines, hunks, files, or languages are deduplicated to a single `NewEnvRequirement` finding.
+- A Rust read bound to a local (`let value = std::env::var("FOO");`) is required only if that binding is unwrapped (`value.unwrap()` / `value.expect(...)`) while it is still in scope: the walk stops when the enclosing block closes, when the name is rebound or reassigned, and when the result is first consumed another way (`unwrap_or*`, `.ok()`, `?`, `match`, `if let`, a move into a call). The base-revision scan reads the same rule, so an unwrap of another function's `value` neither reports a requirement nor hides one at the base. The walk reads code through the shared `SourceScanner` (literals and comments dropped, carried across lines, walked by char), a rebinding lets the rest of its own statement read the old binding (`let token = token.expect(...)` is required), and a pattern that moves nothing (`Err(ref e)`, `Err(_)`) does not consume the result.
 
 Production Rust public symbols no longer enter this diff-only API analyzer.
 JS/TS `export` removals/signature changes remain here. Rust env requirements are
@@ -4501,7 +4745,84 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/ts-import-v9` definition extends `pwsh-test-v8`
+`source_test_change_match/runner-binding-v16` definition retains the v15
+JS/TS rules. It accounts for runner aliases, argument reassignment, interpreter
+options and Rust attribute boundaries. Earlier packs can contain different
+matches at the same commit, so `--update` also verifies the fingerprint.
+
+A changed Rust source is paired at `High` with
+a changed test file it declares as one of its own out-of-line modules — `mod
+name;` or `#[path = "file.rs"] mod name;` at the file's top level (not inside an
+inline module, a comment or a string), resolved as rustc resolves them — before
+any filename or import guess, because the declaration is the compiler's own
+link. A file name that merely looks like a test is not enough: the declaration
+must be `#[cfg(test)]` or the declared file must hold a `#[test]`. Declarations
+are read on the code the shared `SourceScanner` resolves, literal spans
+included: text inside a string carried across lines, a raw string with any
+number of hashes, a byte string or a char literal (`'{'`) is neither a
+declaration nor a brace, a lifetime stays code, and a `#[path]` that climbs
+above the repository root names no file. Documentation and other attribute
+contents stay outside the declaration matcher. Direct path attributes support
+ordinary and raw string literals. Ambiguous escaped paths stay unresolved.
+
+A `Medium` script pair requires run evidence. The statement spelling the
+path, a statement using the variable it was assigned to, or a helper defined
+in the test must start a process or load a module (`subprocess`, `os.system`,
+`exec*`, `spec_from_file_location`, `run_path`, …); in a shell test the path
+must be the command word or the script handed to an interpreter. A path the
+test only names or checks (`assert … in listed`, `.exists()`, `[ -x … ]`) is
+`Low`. Only command position counts — the first argv item, the script after
+an interpreter, the first argument of a runner call or test helper (including
+`subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and the other
+`subprocess.<call>(…)` forms, read since v14) — so
+`subprocess.run(["git", "add", path])` does not run the script. One rule
+reads every form outward from the path: a list or tuple is an argv only as the
+first positional argument or `args=` of a runner (`assert run([...]) ==
+["scripts/deploy.sh"]` runs nothing), a by-path loader loads only its file-path
+argument (`run_path(path, run_name=…)`, `spec_from_file_location(name,
+location)`), and a variable counts only through the binding its read sees — a
+reassignment, a parameter, a loop variable or a same-named local stops an
+earlier value, a nested function sees its enclosing function's binding, and a
+function reading a module-level name sees the module's last one. Names
+imported from `subprocess` count only if they start a process
+(`CompletedProcess` does not). Aliases retain the original call's argument
+roles. Writes to command list items or class attributes invalidate a prior
+path. A shell variable runs only through the assignment its read sees.
+A class attribute read through
+`self.`/`cls.` (in the enclosing class) or `ClassName.` (in that class), a path method (`resolve()`, `as_posix()`) and the body of a
+one-line function count as reads; a test helper (also a method called on
+`self`/`cls`/a class of the file) is a runner only if its body makes a
+running call, and an interpreter flag that does not run its argument
+(`bash -n`, `python -m`/`-c`) leaves the path data. Shell tests go through one
+pre-scan that carries quotes, command and arithmetic substitutions and
+heredocs across lines. A heredoc body is data unless it feeds a shell
+that executes it (`bash <<EOF` executes it, `bash -n <<EOF` checks syntax).
+A shell function reads the assignments made by each
+caller. Brackets, statements and bindings are indexed once per file, so the
+cost is linear in the file. Since v15 the
+command text written before the path inside that argument counts too: only
+nothing or a known interpreter with flags (`"bash " + str(HOOK)`,
+`f"bash {ROOT}/x.sh"`) runs it, while `"shellcheck " + str(HOOK)` and
+`f"shellcheck {ROOT}/x.sh"` (also under `os.system`) hand it to another
+program as data, and a keyword argument other than `args=` (`cwd=`, …) is
+never the command; a variable
+counts only in the function that assigns it, or anywhere for a module- or
+class-level constant. Runners imported from `subprocess`/`os`/`runpy`,
+annotated assignments and the shell prefixes `run` (bats), `env`, `timeout`,
+`exec` and `uv run` are read. Not followed, so those pairs stay `Low`: a
+pytest fixture or parametrize argument that carries the path, and a path
+passed through more than one helper parameter. A test that reaches a sibling module only through `use super::*` is not
+paired this way. The `script-path-v10` definition extends `ts-import-v9`
+with script pairing through explicit paths: a changed Python or shell script is
+paired with a changed Python or shell test whose code (not a comment or
+docstring) spells out a path that resolves to it from the test's directory, one
+of its ancestors, or the repository root — a `/`-joined or `os.path.join`
+literal chain, an f-string tail after its last placeholder, or a shell word
+after a leading `$VAR/`. A path with a directory component, or a bare file name
+loaded as a module by path (`spec_from_file_location`, `run_path`,
+`SourceFileLoader`), is `Medium`; a bare file name joined onto an unresolved
+base is `Low`; a string merely equal to a file name is no evidence. The
+`ts-import-v9` definition extends `pwsh-test-v8`
 (PowerShell `.ps1` test classification `*.Tests.ps1` Pester specs and
 `test-*.ps1` test scripts keeping `.ps1` outside `CODE_EXTENSIONS`, `.sh`
 scripts in source code classification, `-selftest`/`_selftest`/`.selftest` test
@@ -4815,7 +5136,10 @@ Scans added lines in diff patches for 11 risky patterns:
 - `generate_pattern_scan(dir, diffs, repo)` — produces `PATTERN_SCAN.json` with per-pattern
   aggregation, prod/test split counts, and sample contexts
 
-Scanned patterns: `unwrap`, `println`/`print`/`eprintln`/`eprint`, `dbg`,
+Scanned patterns: `unwrap`, `expect` (Rust files only: `.expect(` is an
+assertion in chai, supertest and pexpect; in Rust it is the same panic site as
+`unwrap`, with the same production/test split; it is matched last, so a line
+that also holds another pattern or a `panic!` keeps reporting that), `println`/`print`/`eprintln`/`eprint`, `dbg`,
 `todo`/`FIXME`/`HACK`/`XXX`,
 `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `eslint-disable`, `console.log`/`error`/`warn`,
 bare `catch`, `unsafe`, `#[allow(...)]`, `as unknown as`/`as any`.
@@ -5099,7 +5423,8 @@ impl Cache {
 
 // Key generation
 pub fn rust_hash(root: &Path) -> String {
-    // Cargo.toml/Cargo.lock hash + Rust source hash, 16-byte digest segments
+    // manifest and lockfile digest plus Rust source digest,
+    // 16-byte digest segments
 }
 ```
 
@@ -5107,6 +5432,15 @@ Cargo file fingerprints frame each relative filename and content length before
 hashing its bytes. Moving bytes between manifests or renaming a Rust source
 file therefore invalidates the cache even when concatenated contents match.
 The versioned framing also separates these keys from older unframed entries.
+The public hash helpers return strings. For persistent reuse, the checked
+reader can decline a key. The `cargo-files-v3` digest covers Cargo manifests,
+lockfiles and Rust sources under the selected root, including the enclosing
+workspace for a configured member. The local cache skips uncertain inputs
+such as unreadable files, FIFOs, files over 16 MiB and dependencies beyond
+the fingerprinted tree. The size cutoff applies only to caching. Snapshot
+checks still inspect large regular manifests and reject a size change during
+the read. The `guard-v3` and `sel-workspace-v2` key components invalidate
+entries from earlier snapshot and selection rules.
 This bounded fix does not claim a complete fingerprint of compiler/tool versions,
 Cargo configuration, environment, external path dependencies, or advisory database
 updates within the existing daily audit window.
@@ -5265,7 +5599,7 @@ The command label identifies npm or pnpm; the existing `npm-sbom.txt` filename
 remains compatible for both. Other package managers retain the existing fallback
 behavior; this is not a claim of Yarn/Bun support. Failed commands record their exit status in RUN.
 
-`PR_REVIEW.md` (also embedded in `REVIEW_SUMMARY.md`) reports Loctree twins
+`PR_REVIEW.md` reports Loctree twins
 and unused-symbol counts only for an available scan of at least one file.
 Disabled/absent heuristics display `NOT_RUN`; unavailable/empty scans display
 `NOT_MEASURED`. A measured zero remains zero. Machine-readable counters and
@@ -5416,8 +5750,10 @@ as display paths, including on Unix paths containing non-UTF-8 bytes. It
 explicitly reports `host_write_confinement: false`.
 The live pack preserves those local operational locators. The ZIP is a portable
 projection: it replaces them with non-resolvable roles (`path_encoding:
-portable_roles`) and rewrites its own manifest for the projected bytes; source
-and diff evidence are not rewritten.
+portable_roles`) and rewrites its own manifest for the projected bytes. Raw
+patches are unchanged. Display excerpts in the portable report can contain
+path substitutions. The JSON marks affected loop snippets with
+`snippet_redacted: true`.
 This is separation of Git ownership and ordinary execution paths, not OS access
 control: arbitrary tests/plugins may still address absolute host paths. Default
 host home/tool caches and target-owned external links are not made into a sandbox

@@ -71,7 +71,8 @@ fn run_on_root_thread() {
         if let Some(budget) = deadline_exceeded(&err) {
             eprintln!(
                 "{} run deadline of {} exceeded — no verdict was reached; \
-                 re-run with --deadline <time> for a longer budget or --no-deadline for none",
+                 re-run with --deadline <time> for a longer budget or --no-deadline for none \
+                 (a budget longer than the default, or none, also lifts the per-command check and test time limits)",
                 "⏱".yellow().bold(),
                 format_budget(budget),
             );
@@ -238,7 +239,9 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let app = App::from_config(config)?.with_explicit_bases(explicit_bases);
+    let app = App::from_config(config)?
+        .with_explicit_bases(explicit_bases)
+        .with_command_caps(prview::config::resolve_command_caps(&cli));
     let governor = app.governor();
 
     // Watch mode. Deliberately unbounded: the deadline bounds ONE review, and
@@ -257,7 +260,14 @@ async fn run() -> Result<()> {
         DeadlineOrCtrlC::new(app.config.deadline),
         |report| !report.unchanged,
     )
-    .await?;
+    .await;
+    let report = match report {
+        Ok(report) => report,
+        Err(err) => {
+            keep_interrupted_checks(&app, &err).await;
+            return Err(err);
+        }
+    };
 
     // The verdict comes from the pack's MERGE_GATE.json and nowhere else. If it
     // cannot be read, prview cannot report a verdict — that is an execution
@@ -385,6 +395,73 @@ fn run_private_rust_api_worker() -> Result<()> {
     Ok(())
 }
 
+/// Keep what an expired run's checks had finished, as incomplete evidence.
+///
+/// Called once `with_cancellation_after_commit_if` has returned, which is after
+/// the interrupt supervisor has stopped and, with it, after the governor has
+/// killed every process group the run started. Only a deadline gets here with
+/// evidence to keep: an operator's Ctrl-C stays what it has always been — no
+/// pack, exit 130. The operator is present, has watched each finished check
+/// print its own line, and may press Ctrl-C again to exit immediately; a
+/// deadline usually fires with nobody watching (CI, an MCP deep review, a long
+/// local run), which is exactly when the finished work used to be lost.
+///
+/// Bounded and best effort: a failure or a stuck filesystem is reported on
+/// stderr and never replaces the exit code the deadline already owns. A Ctrl-C
+/// while it writes exits 130 at once.
+async fn keep_interrupted_checks(app: &App, err: &anyhow::Error) {
+    let Some(budget) = deadline_exceeded(err) else {
+        return;
+    };
+    if let Some(pending) = app.take_interrupted_checks() {
+        // The interrupt supervisor has stopped, so nothing else answers Ctrl-C
+        // now; without this the operator would wait out the writer's limit.
+        let ctrl_c = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        match prview::artifacts::interrupted::write_bounded_unless(
+            pending,
+            prview::config::prview_home(),
+            budget,
+            prview::artifacts::interrupted::EVIDENCE_WRITE_LIMIT,
+            ctrl_c,
+        )
+        .await
+        {
+            None => {
+                eprintln!(
+                    "{} interrupted while keeping incomplete evidence — exiting now",
+                    "^C".yellow().bold()
+                );
+                std::process::exit(prview::governor::CANCELLED_EXIT_CODE);
+            }
+            Some(Ok(kept)) => {
+                for line in kept.describe() {
+                    eprintln!("{} {line}", "⏱".yellow().bold());
+                }
+            }
+            Some(Err(error)) => eprintln!(
+                "{} incomplete evidence could not be kept: {error:#}",
+                "⏱".yellow().bold()
+            ),
+        }
+    }
+    // An explicit --output-dir is single-use: whatever this run left in it —
+    // checks evidence, or an incomplete pack from artifact generation — the
+    // rerun the deadline message suggests needs a directory of its own.
+    if let Ok(Some(out_dir)) = app.config.explicit_output_dir()
+        && out_dir.exists()
+    {
+        eprintln!(
+            "{} {} now holds this run's incomplete output; re-run with a new --output-dir",
+            "⏱".yellow().bold(),
+            out_dir.display()
+        );
+    }
+}
+
 async fn supervised_config(cli: &Cli) -> Result<Config> {
     supervise_startup_stage(|| Config::from_cli(cli), CtrlC).await
 }
@@ -436,7 +513,8 @@ async fn run_gate_command(cli: &Cli, args: &GateArgs) -> Result<i32> {
     );
     config.apply_gate_profile(enforcement_mode, prview::config::resolve_gate_deadline(cli));
     let mut app = App::from_config(config)?
-        .with_explicit_bases(!run_cli.bases.is_empty() || run_cli.pr.is_some());
+        .with_explicit_bases(!run_cli.bases.is_empty() || run_cli.pr.is_some())
+        .with_command_caps(prview::config::resolve_gate_command_caps(cli));
     if let Some(base) = &args.base {
         pin_explicit_gate_base(&mut app, base, args.exact_base)?;
     }
@@ -447,8 +525,14 @@ async fn run_gate_command(cli: &Cli, args: &GateArgs) -> Result<i32> {
         DeadlineOrCtrlC::new(app.config.deadline),
         |report| !report.unchanged,
     )
-    .await
-    .context("gate review run failed")?;
+    .await;
+    let report = match report {
+        Ok(report) => report,
+        Err(err) => {
+            keep_interrupted_checks(&app, &err).await;
+            return Err(err.context("gate review run failed"));
+        }
+    };
     let cli_summary = prview::output::build_cli_json_summary(&app.config, &report)?;
     let merge_gate_path = report
         .artifacts_dir
