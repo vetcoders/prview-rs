@@ -4010,6 +4010,57 @@ fn raw_name() { std::env::var(r"RAW_TOKEN").unwrap(); }
     }
 
     #[test]
+    fn only_a_compound_cfg_that_requires_test_excludes_environment_evidence() {
+        for (attribute, test_only) in [
+            ("#[cfg(test)]", true),
+            ("#[cfg(all(test, unix))]", true),
+            ("#[cfg(all(unix, all(test, feature = \"x\")))]", true),
+            ("#[cfg(any(all(test, unix), all(test, windows)))]", true),
+            ("#[cfg(any(test, unix))]", false),
+            ("#[cfg(all(unix, any(test, feature = \"bench\")))]", false),
+            ("#[cfg(not(test))]", false),
+            ("#[cfg(all(unix, feature = \"all(test, windows)\"))]", false),
+        ] {
+            let base = format!(
+                "{attribute}\nfn fixture() {{\n    std::env::var(\"APP_TOKEN\").unwrap();\n    // REQUIRED_ENV FIXTURE_TOKEN\n}}\nfn live() {{ std::env::var(\"LIVE_TOKEN\").unwrap(); }}\n"
+            );
+            let required = env_requirements_required_at_base([("src/config.rs", base.as_str())]);
+            assert!(required.code.contains("LIVE_TOKEN"), "{attribute}");
+            assert_eq!(
+                required.code.contains("APP_TOKEN"),
+                !test_only,
+                "{attribute}"
+            );
+            assert_eq!(
+                required.code_or_marker.contains("FIXTURE_TOKEN"),
+                !test_only,
+                "{attribute}"
+            );
+
+            let target = hunk_lines("fn new_live() { std::env::var(\"APP_TOKEN\").unwrap(); }\n");
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(&mut findings, &[target], &required);
+            let expected = if test_only {
+                vec!["APP_TOKEN"]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(env_vars(&findings), expected, "{attribute}");
+
+            let patches = [hunk_lines(&base)];
+            let production = production_env_patches(&patches, |_| Some(base.clone()));
+            let mut vars = env_vars(&analyze_rust_env_requirements(&production));
+            vars.sort();
+            let expected = if test_only {
+                vec!["LIVE_TOKEN"]
+            } else {
+                vec!["APP_TOKEN", "FIXTURE_TOKEN", "LIVE_TOKEN"]
+            };
+            assert_eq!(vars, expected, "{attribute}");
+        }
+    }
+
+    #[test]
     fn production_filter_removes_test_literal_delimiters_with_the_test_body() {
         let target = r##"#[test]
 fn example() {

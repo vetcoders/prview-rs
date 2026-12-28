@@ -259,6 +259,87 @@ struct CfgTestSemicolonItem {
     bracket_depth: u32,
 }
 
+/// Prove that a `cfg` attribute cannot hold when the Rust `test` flag is off.
+/// Other flags and values remain unknown. In particular `any(test, unix)`
+/// can hold in production, whereas `all(unix, test)` cannot.
+fn cfg_attribute_requires_test(attribute: &str) -> bool {
+    use syn::Meta;
+    use syn::parse::Parser as _;
+    use syn::punctuated::Punctuated;
+
+    type Operands = Punctuated<Meta, syn::Token![,]>;
+
+    fn evaluate(meta: &Meta, depth: usize) -> Option<bool> {
+        if depth == 0 {
+            return None;
+        }
+        let Meta::List(list) = meta else {
+            return matches!(meta, Meta::Path(path) if path.is_ident("test")).then_some(false);
+        };
+        let operands = Operands::parse_terminated
+            .parse2(list.tokens.clone())
+            .ok()?;
+        if list.path.is_ident("not") {
+            return if operands.len() == 1 {
+                evaluate(operands.first()?, depth - 1).map(|value| !value)
+            } else {
+                None
+            };
+        }
+        let any = list.path.is_ident("any");
+        if !any && !list.path.is_ident("all") {
+            return None;
+        }
+        // `any` short-circuits on true, `all` on false. Otherwise an unknown
+        // operand keeps the result unknown, including nested predicates.
+        let mut result = Some(!any);
+        for operand in &operands {
+            let value = evaluate(operand, depth - 1);
+            if value == Some(any) {
+                return value;
+            }
+            if value.is_none() {
+                result = None;
+            }
+        }
+        result
+    }
+
+    // SourceScanner replaces every literal fragment with a quote marker.
+    // Restore it as an opaque, syntactically valid string value so syn can
+    // parse the predicate without treating literal contents as cfg operands.
+    // Adjacent markers can be fragments of one multiline raw string.
+    let mut parseable = String::with_capacity(attribute.len());
+    let mut in_literal = false;
+    for ch in attribute.chars() {
+        if ch == '"' {
+            if !in_literal {
+                parseable.push_str("\"\"");
+            }
+            in_literal = true;
+        } else {
+            parseable.push(ch);
+            if !ch.is_whitespace() {
+                in_literal = false;
+            }
+        }
+    }
+    let Ok(Meta::List(cfg)) = syn::parse_str::<Meta>(&parseable) else {
+        return false;
+    };
+    if !cfg.path.is_ident("cfg") {
+        return false;
+    }
+    Operands::parse_terminated
+        .parse2(cfg.tokens)
+        .is_ok_and(|operands| {
+            operands.len() == 1
+                && operands
+                    .first()
+                    .is_some_and(|meta| evaluate(meta, 64) == Some(false))
+        })
+}
+
 /// Build a set of 1-indexed line numbers that fall inside Rust test items.
 ///
 /// Used by `generate_pattern_scan` to correctly classify additions inside
@@ -271,7 +352,11 @@ pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
         let is_test = path == "should_panic"
             || (path.rsplit("::").next() == Some("test")
                 && path.split("::").all(|segment| !segment.is_empty()));
-        (compact == "cfg(test)", is_test)
+        let cfg_test = attribute.trim() == "cfg(test)"
+            || (path == "cfg"
+                && compact.contains("test")
+                && cfg_attribute_requires_test(attribute));
+        (cfg_test, is_test)
     }
 
     let mut scanner = SourceScanner::default();
@@ -334,6 +419,9 @@ pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
                 } else {
                     item_code.push(ch);
                 }
+            }
+            if attribute_depth > 0 {
+                attribute.push(' ');
             }
             item_code.trim()
         };
@@ -1648,6 +1736,55 @@ fn prod() {}
 fn also_prod() {}
 "##;
         assert!(build_test_line_set(content).is_empty());
+    }
+
+    #[test]
+    fn build_test_line_set_requires_test_in_compound_cfg_predicates() {
+        for (attribute, test_only) in [
+            ("#[cfg(test)]", true),
+            ("#[cfg(all(test, unix))]", true),
+            ("#[cfg(all(unix, test))]", true),
+            ("#[cfg(all(not(windows), test))]", true),
+            ("#[cfg(all(unix, all(test, feature = \"x\")))]", true),
+            ("#[cfg(any(all(test, unix), all(windows, test)))]", true),
+            ("#[cfg(not(not(test)))]", true),
+            (
+                "#[cfg(unix)] #[cfg(all(\n    test,\n    feature = \"all(not(test), unix)\",\n))]",
+                true,
+            ),
+            (
+                "#[cfg(all(test, feature = r#\"example\n(not(test), unix)\"#))]",
+                true,
+            ),
+            ("#[cfg(any(test, unix))]", false),
+            ("#[cfg(all(unix, any(test, feature = \"bench\")))]", false),
+            ("#[cfg(not(test))]", false),
+            ("#[cfg(all(not(test), unix))]", false),
+            ("#[cfg(not(all(test, unix)))]", false),
+            ("#[cfg(feature = \"test\")]", false),
+            (
+                "#[cfg(all(unix, feature = r#\"all(test, windows)\"#))]",
+                false,
+            ),
+            ("#[cfg_attr(test, cfg(unix))]", false),
+        ] {
+            let content = format!(
+                "fn before() {{}}\n{attribute}\nfn guarded() {{\n    let x = foo.unwrap();\n}}\nfn after() {{}}\n"
+            );
+            let body = attribute.lines().count() + 2;
+            let expected = if test_only {
+                HashSet::from([body, body + 1, body + 2])
+            } else {
+                HashSet::new()
+            };
+            assert_eq!(build_test_line_set(&content), expected, "{attribute}");
+        }
+    }
+
+    #[test]
+    fn compound_cfg_test_semicolon_item_does_not_mark_the_following_production_body() {
+        let content = "#[cfg(all(unix, test))]\nconst FIXTURE: &str = {\n    test_data()\n};\nfn live() { real_data() }\n";
+        assert_eq!(build_test_line_set(content), HashSet::from([2, 3, 4]));
     }
 
     #[test]
