@@ -17,6 +17,24 @@ CI = WORKFLOW.with_name("ci.yml")
 
 
 class GateWorkflowContractTests(unittest.TestCase):
+    def test_action_examples_pair_strict_mode_with_execution_consent(self) -> None:
+        for path in ("README.md", "docs/usage.md", "docs/gate-playbook.md"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            examples = re.findall(
+                r"^([ \t]*)- uses: vetcoders/prview-rs@[^\n]+\n(.*?)(?=^\1- |^```)",
+                text,
+                re.MULTILINE | re.DOTALL,
+            )
+            self.assertTrue(examples, path)
+            for _, step in examples:
+                with self.subTest(path=path, step=step):
+                    strict = re.search(r'(?m)^\s*strict: "(true|false)"\s*$', step)
+                    self.assertIsNotNone(strict)
+                    if strict.group(1) == "true":
+                        self.assertRegex(
+                            step, r"(?m)^\s*args: [^\n]*--allow-project-execution\b"
+                        )
+
     def test_only_the_same_pull_request_can_supersede_a_run(self) -> None:
         for path, prefix in ((CI, "prview-ci"), (WORKFLOW, "prview-gate")):
             with self.subTest(workflow=path.name):

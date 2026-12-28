@@ -109,9 +109,10 @@ branch is the right base. The following example authorizes project commands.
 Use it only for trusted code on a trusted runner.
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@v7
   with:
     fetch-depth: 0 # the pre-push commit must be present locally
+    persist-credentials: false
 - uses: vetcoders/prview-rs@v0.9.0
   with:
     strict: "true"
@@ -214,8 +215,8 @@ which command you run. Two contract lines, deliberately distinct:
   lane exit `2` too. The disposition is emitted from typed policy facts; the
   adapter never infers it by parsing caveat prose.
 
-So a breaking change never fails `prview --ci` on its own — to block CI on a
-breaking change, run **`prview gate --strict`** as the Required check.
+To enforce review-required decisions in a trusted environment, use the
+[required check](#ci-required-check) after checking your policy.
 
 ## Rollout ladder: Shadow -> Warn -> Block
 
@@ -225,8 +226,8 @@ Start advisory. A gate that blocks too early trains people to bypass it.
 |-------|---------|-------------|-------------------|
 | Shadow / advisory | `prview gate` | Report only; hook exits `0` even when the gate exits non-zero | At least 7 days of runs, no false `BLOCK`, no repeated exit `3`, and runtime fits the team budget |
 | Warn | `prview gate` | Block only `BLOCK` (`1`) and execution errors (`3`); `CONDITIONAL` remains exit `0` | At least 14 days of runs, false-block rate under 2%, flaky tools fixed, and caveats are triaged quickly |
-| Block / required | `prview gate --strict` | Required CI check; blocks `BLOCK`, typed review-required, and execution errors; warnings-only remains accepted | Keep only after owners agree that breaking/degraded/quality review requirements are actionable enough to block merges |
-| Warning-clean required | `prview gate --strict --fail-on-warnings` | The Block stage plus exit `2` for a canonical warning tally | Use only where every warning is actionable and owned |
+| Block / required | `prview gate --strict --allow-project-execution` | Rejects `BLOCK`, review-required decisions and execution errors | Trusted code and runners only, after validating policy and tools |
+| Warning-clean required | `prview gate --strict --fail-on-warnings --allow-project-execution` | The Block stage plus exit `2` for a canonical warning tally | Trusted code and runners only, where every warning is actionable and owned |
 
 Measured baselines from the initial gate profile:
 
@@ -265,6 +266,10 @@ hook prints a note and exits 0, because formatting is enforced in CI. Re-running
 
 ## Hook recipes
 
+The strict recipes below authorize project tools. Use them only when you
+trust both the checked-out code and the environment. The advisory recipes
+keep project execution disabled.
+
 ### Lefthook
 
 `lefthook.yml`:
@@ -297,7 +302,7 @@ Required strict variant:
 pre-push:
   commands:
     prview-gate:
-      run: prview gate --strict
+      run: prview gate --strict --allow-project-execution
 ```
 
 ### pre-commit
@@ -346,7 +351,7 @@ repos:
     hooks:
       - id: prview-gate-strict
         name: prview gate strict
-        entry: prview gate --strict
+        entry: prview gate --strict --allow-project-execution
         language: system
         pass_filenames: false
         stages: [pre-push]
@@ -372,7 +377,7 @@ exit 0
 Required strict variant:
 
 ```sh
-prview gate --strict
+prview gate --strict --allow-project-execution
 ```
 
 ### Raw Git hook
@@ -415,12 +420,14 @@ Required strict variant:
 #!/bin/sh
 set -u
 
-prview gate --strict
+prview gate --strict --allow-project-execution
 ```
 
 ## CI required check
 
-Pin the composite Action and its runtime for the final required stage.
+Use this step only for trusted code on a trusted runner. It authorizes
+project commands. For untrusted pull requests, start with the
+[advisory example](usage.md#github-actions) instead.
 
 ```yaml
 - uses: vetcoders/prview-rs@v0.9.0
@@ -428,14 +435,16 @@ Pin the composite Action and its runtime for the final required stage.
   with:
     strict: "true"
     version: "0.9.0"
+    args: --allow-project-execution
 ```
 
-This copy-pasteable example uses the strict contract: `strict: "true"`
-rejects `CONDITIONAL`, while `strict: "false"` accepts it and `BLOCK` remains
-exit `1`. Typed review-required/warnings-only policy and the
-`fail-on-warnings` input ship from `0.8.0`; add
-`fail-on-warnings: "true"` on top of `strict: "true"` to require a
-warning-clean pack as well.
+Before requiring this check, try it on a clean change and inspect
+`MERGE_GATE.json`. Missing consent leaves project checks unrun. Even with
+consent, the fast preset disables heuristics. If the policy rates this as
+degraded analysis, the decision is `review_required` and strict mode exits
+`2`. Check the reported reasons before rollout. Strict mode accepts
+`warnings_only` unless `fail-on-warnings: "true"` is set. A `BLOCK`
+decision always exits `1`.
 
 ## Troubleshooting
 

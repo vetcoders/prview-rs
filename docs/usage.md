@@ -170,11 +170,13 @@ prview --pr 23 --quick
 
 ```bash
 prview gate
-prview gate --strict
-prview gate --strict --fail-on-warnings
 prview gate --json
 prview gate --base origin/main
 prview gate --base "$GIT_PUSH_BEFORE" --exact-base
+
+# Only for trusted code in a trusted environment
+prview gate --strict --allow-project-execution
+prview gate --strict --fail-on-warnings --allow-project-execution
 ```
 
 `prview gate` runs the standard fast gate profile, consumes the existing
@@ -244,7 +246,8 @@ from the gate exit-code contract:
 | `2` | failure (strict review-required, or warnings-only with `fail-on-warnings`) |
 | `3` | failure (gate execution error) |
 
-Minimal blocking gate:
+Advisory pull request example. Project commands stay disabled, so inspect
+the reported `NOT_RUN` checks even when the Action succeeds.
 
 ```yaml
 permissions:
@@ -255,25 +258,28 @@ jobs:
   prview:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: vetcoders/prview-rs@v0.9.0
         id: prview
         with:
-          strict: "true"
+          strict: "false"
           version: "0.9.0"
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         if: ${{ steps.prview.outputs['sarif-path'] != '' }}
         with:
           sarif_file: ${{ steps.prview.outputs['sarif-path'] }}
 ```
 
-Use `strict: "false"` for advisory rollout: `CONDITIONAL` remains exit `0`,
-while `BLOCK` still exits `1`. Extra CLI flags can be passed as whitespace-
-separated `args`. Under `strict: "true"` every `CONDITIONAL` is rejected while
-typed warnings-only remains successful; set `fail-on-warnings: "true"` to
-require a warning-clean pack as well.
+With `strict: "false"`, `CONDITIONAL` exits `0` and `BLOCK` exits `1`.
+For trusted code on a trusted runner, the
+[required check example](gate-playbook.md#ci-required-check) pairs
+`strict: "true"` with `args: --allow-project-execution`. Without permission,
+project checks are skipped and strict mode exits `2`. Strict mode also
+rejects degraded analysis. It accepts a typed warnings-only result unless
+`fail-on-warnings: "true"` is set.
 
 On `push` events the checkout is the pushed tip, so a push to the default
 branch auto-detects that branch as its own base and reviews an empty change.
@@ -288,9 +294,7 @@ The Action prefers `cargo-binstall` when that binary is already available on the
 runner and falls back to `cargo install prview --locked --force`. The base gate
 exists from `0.6.0`; typed warnings-only enforcement and the
 `fail-on-warnings` Action input ship from `0.8.0`. The example pins both the
-Action and the runtime to 0.9.0. It leaves project commands disabled.
-To authorize project commands for trusted code on a trusted runner, add
-`args: --allow-project-execution` to the Action inputs.
+Action and the runtime to 0.9.0.
 
 SARIF upload requires `permissions: security-events: write`. prview writes
 `30_context/INLINE_FINDINGS.sarif` only when there are inline findings or

@@ -195,7 +195,9 @@ see [`docs/gate-playbook.md`](docs/gate-playbook.md).
 
 ### GitHub Action
 
-External repositories can run the gate with one composite Action step:
+Start with an advisory review for pull requests. This example leaves project
+commands disabled. A `CONDITIONAL` result can pass with checks marked
+`NOT_RUN`. A `BLOCK` decision or an execution error still fails the step.
 
 ```yaml
 permissions:
@@ -206,15 +208,16 @@ jobs:
   prview:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: vetcoders/prview-rs@v0.9.0
         id: prview
         with:
-          strict: "true"
+          strict: "false"
           version: "0.9.0"
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         if: ${{ steps.prview.outputs['sarif-path'] != '' }}
         with:
           sarif_file: ${{ steps.prview.outputs['sarif-path'] }}
@@ -224,11 +227,13 @@ The Action maps pass/fail only from the `prview gate` exit-code contract. JSON
 stdout is used for step-summary details and artifact paths, not for deciding
 whether the check passed. `cargo-binstall` is used when available, with
 `cargo install prview --locked --force` as the fallback. The example pins
-the Action and runtime to 0.9.0. Project commands stay disabled by default.
-On a trusted runner reviewing trusted code, use
-`args: --allow-project-execution` to authorize project commands. Set
-`fail-on-warnings: "true"` alongside `strict: "true"` to require a
-warning-clean pack as well.
+the Action and runtime to 0.9.0.
+
+For a [required check](docs/gate-playbook.md#ci-required-check), use
+`strict: "true"` with `args: --allow-project-execution` only for trusted
+code on a trusted runner. Missing consent or a degraded analysis causes a
+strict review to exit 2. Verify the policy and available tools before making
+the check mandatory.
 
 On `push` events the gate auto-detects the base from `develop`, `main`, and
 `master`, so a push to the default branch ends up comparing that branch with
