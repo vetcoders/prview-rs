@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Canceling a tool no longer gives up after one slow `/bin/ps` run.** On a busy
   Mac or Linux machine, prview could report that it had not confirmed the
-  shutdown of a tool's child processes. It now retries for up to two seconds.
+  shutdown of a tool's child processes. The initial listing and retries share
+  1.5 seconds. A late result or a missing root after a timeout cannot confirm
+  cleanup.
 
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links

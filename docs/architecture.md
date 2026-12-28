@@ -2715,7 +2715,13 @@ bounded process-table snapshot, follows the live transitive PPID closure, and
 stops every newly discovered `setsid`/`setpgid` group until the census reaches a
 fixed point. Stability requires every visible member of every owned group to be
 stopped or zombie in two consecutive censuses, including the case where no
-detached group was found. Each detached group is paired with its native
+detached group was found. The first process listings each get up to 250 ms.
+A timeout resets the stability count. Subsequent listings may use the rest
+of the same 1.5-second census budget, leaving time for cleanup within the
+two-second cooperative shutdown window. A late listing or a root missing
+after a timeout cannot establish containment. The owner still terminates
+the groups it has already identified and signals the root group.
+Each detached group is paired with its native
 process-birth identity and killed leaf-first before the root PGID. An unreadable
 or unstable census is unconfirmed containment, never success. This portable
 guarantee ends when a descendant has already double-forked and been reparented
