@@ -986,6 +986,11 @@ async fn run_all_checks_inner(
                         }
                         break;
                     };
+                    // Closing the budget can reject an admission before this
+                    // loop observes the cancellation signal.
+                    if outcome.is_err() {
+                        governor.wait_for_child_termination().await;
+                    }
                     let (queued_name, result) = outcome?;
                     lock_board(&board).finish(&queued_name);
 
@@ -1017,15 +1022,10 @@ async fn run_all_checks_inner(
                     }
                 }
 
-                // Cancellation, as its own arm rather than as a thing noticed
-                // the next time a check happens to finish: the checks still
-                // running have just had their process groups SIGKILLed, but a
-                // gate with a long timeout and no child yet would otherwise
-                // hold the stage open. Returning here unwinds `App::run`
-                // through its ordinary `?`, which is what lets the ledger's
-                // shared worktree snapshot and the analysis snapshots be
-                // dropped — an aborted process leaves both on disk.
+                // The worker needs the live wrapper to discover detached
+                // descendants. Dropping futs now would kill just the wrapper.
                 _ = governor.cancelled() => {
+                    governor.wait_for_child_termination().await;
                     if emit {
                         let board = lock_board(&board);
                         print!("\r\x1b[2K");
@@ -1476,11 +1476,8 @@ where
             })
             .collect();
 
-        // Same shape as the headless dispatcher's loop, and for the same reason:
-        // cancellation is its own arm, not a thing noticed the next time a check
-        // happens to finish. A gate with a long timeout that has not spawned a
-        // child yet would otherwise hold the stage open after `cancel` has
-        // already SIGKILLed everything that had. The board condition covers the
+        // As in the headless dispatcher, keep live handles until the worker
+        // finishes, including on refused admission. The board covers the
         // empty runnable set — with no futures left, its arm is disabled and a
         // `select!` would have nothing to wait on but the cancel.
         while !lock_board(&board).is_empty() {
@@ -1497,6 +1494,9 @@ where
                         }
                         break;
                     };
+                    if outcome.is_err() {
+                        governor.wait_for_child_termination().await;
+                    }
                     let (queued_name, result) = outcome?;
                     lock_board(&board).finish(&queued_name);
                     on_event(CheckEvent::Completed {
@@ -1506,6 +1506,7 @@ where
                 }
 
                 _ = governor.cancelled() => {
+                    governor.wait_for_child_termination().await;
                     return Err(Cancelled.into());
                 }
             }
@@ -6346,6 +6347,79 @@ fi
         assert_eq!(parent_peak.load(Ordering::SeqCst), 2);
         assert_eq!(descendant_peak.load(Ordering::SeqCst), 4);
         assert_eq!(descendants.load(Ordering::SeqCst), 0);
+    }
+
+    /// Dropping the child handle before the cancellation worker can inventory
+    /// its descendants destroys the live ancestry needed to find other groups.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_keeps_live_commands_until_the_worker_finishes() {
+        use async_trait::async_trait;
+
+        struct SleepingCheck(&'static str);
+
+        #[async_trait]
+        impl Check for SleepingCheck {
+            fn name(&self) -> &str {
+                self.0
+            }
+
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+
+            async fn run(&self, config: &Config) -> Result<CheckResult> {
+                run_command_with_timeout("/bin/sleep", &["30"], &config.repo_root, 40).await?;
+                Err(Cancelled.into())
+            }
+        }
+
+        let (repo, _) = repo_with_one_commit();
+        let mut config = rust_config(false, false, false);
+        config.repo_root = repo.path().to_path_buf();
+        config.quiet = true;
+        // A refused admission can win the select over the cancellation arm.
+        for (events, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+            let governor = Arc::new(ResourceGovernor::with_budget(1, 1));
+            let cache_dir = tempfile::tempdir().unwrap();
+            let cache = Cache::with_dir(cache_dir.path().to_path_buf(), false);
+            let ledger = TaskLedger::new();
+            let mut checks: Vec<Box<dyn Check>> = vec![Box::new(SleepingCheck("first"))];
+            if queued {
+                checks.push(Box::new(SleepingCheck("second")));
+            }
+            let run = async {
+                if events {
+                    run_all_checks_with_events(checks, cache, &config, &ledger, &governor, |_| {})
+                        .await
+                } else {
+                    run_all_checks(checks, cache, &config, &ledger, &governor).await
+                }
+            };
+            tokio::pin!(run);
+            let registered = async {
+                while governor.inflight_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                result = &mut run => panic!("check exited before cancellation: {result:?}"),
+                ready = tokio::time::timeout(Duration::from_secs(5), registered) => ready.unwrap(),
+            }
+            let terminate = governor.hold_termination_for_test();
+            // A second cancellation has no children and cannot release the first.
+            governor.cancel();
+            let early = tokio::time::timeout(Duration::from_millis(30), &mut run).await;
+            terminate();
+            assert!(
+                early.is_err(),
+                "dropped the child early: events={events}, queued={queued}"
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), run)
+                .await
+                .expect("dispatcher should unwind once the worker finishes");
+            assert!(crate::governor::is_cancellation(&result.unwrap_err()));
+        }
     }
 
     /// Cancelling must take the dispatcher down through its ordinary error

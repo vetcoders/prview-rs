@@ -193,8 +193,9 @@ fn source_test_sidebar_preserves_full_matching_fraction() {
     ctx.coverage.pct = Some(100);
     ctx.coverage.covered_count = 21;
     ctx.coverage.total_source = 21;
-    let dir = std::env::temp_dir();
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     let navigation = html
         .split("<nav")
         .nth(1)
@@ -219,9 +220,10 @@ fn test_deep_links_consistency() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
 
     // Extract all href="#file-..." targets
     let href_re = Regex::new(r##"href="#file-([^"]+)""##).unwrap();
@@ -252,9 +254,10 @@ fn test_collapsible_wrappers_use_data_section_ids() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
 
     assert!(html.contains(r#"data-section-id="section-checks""#));
     assert!(html.contains(r#"data-section-id="section-files""#));
@@ -1007,9 +1010,10 @@ fn test_sidebar_has_blockers_when_failures() {
     let mut ctx = mock_ctx();
     ctx.quality_pass = false;
     ctx.recommended_merge = false;
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
 
     assert!(
         !html.contains(r##"href="#section-blockers""##),
@@ -1031,9 +1035,10 @@ fn test_sidebar_no_blockers_when_all_pass() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks(); // no failures
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
 
     assert!(
         !html.contains(r##"href="#section-blockers""##),
@@ -1114,9 +1119,10 @@ fn test_delta_nav_conditional() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx(); // no previous_run
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         !html.contains(r##"href="#section-delta""##),
         "Nav should NOT have Delta link when no previous run"
@@ -1262,9 +1268,10 @@ fn test_view_mode_toggle_present() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         html.contains("view-mode-review"),
         "Should have review view toggle button"
@@ -1289,9 +1296,10 @@ fn test_language_toggle_present() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         html.contains("lang-toggle-en"),
         "Should have English language toggle"
@@ -1316,9 +1324,10 @@ fn test_author_mode_css_classes_on_sections() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         html.contains("section-system"),
         "Should have section-system class"
@@ -1343,9 +1352,10 @@ fn test_collapsible_sections_keep_single_visible_title_row() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
 
     assert!(
         html.contains(".section-collapsible > .section-header"),

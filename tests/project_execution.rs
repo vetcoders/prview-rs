@@ -3,6 +3,12 @@ use clap::Parser;
 use prview::checks::{Check, CheckStatus, PROJECT_EXECUTION_NOT_AUTHORIZED};
 use std::path::Path;
 
+#[cfg(unix)]
+#[path = "support/executable.rs"]
+mod executable;
+#[cfg(unix)]
+use executable::write_executable;
+
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".gitignore"), "/target/\n").unwrap();
@@ -142,16 +148,13 @@ async fn project_execution_both_dispatchers_skip_before_cache_or_scope() {
 #[cfg(unix)]
 #[test]
 fn project_execution_state_does_not_invoke_git_filters() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = fixture();
     let marker = dir.path().join("marker");
     let filter = dir.path().join("filter");
-    std::fs::write(
+    write_executable(
         &filter,
-        format!("#!/bin/sh\nprintf x >> '{}'\ncat\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nprintf x >> '{}'\ncat\n", marker.display()),
+    );
     std::fs::write(
         dir.path().join(".gitattributes"),
         "src/lib.rs filter=fixture\n",
@@ -256,17 +259,14 @@ fn project_execution_cli_optin_after_inert_pack_runs_the_owned_build_once() {
 #[cfg(unix)]
 #[test]
 fn project_execution_snapshot_never_executes_checkout_drivers() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = fixture();
     let owned = tempfile::tempdir().unwrap();
     let marker = owned.path().join("marker");
     let filter = owned.path().join("filter");
-    std::fs::write(
+    write_executable(
         &filter,
-        format!("#!/bin/sh\nprintf x >> '{}'\ncat\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nprintf x >> '{}'\ncat\n", marker.display()),
+    );
     std::fs::write(
         dir.path().join(".gitattributes"),
         "src/lib.rs filter=fixture\n",
@@ -319,7 +319,6 @@ fn project_execution_state_preserves_staged_rename_accounting() {
 #[cfg(unix)]
 #[test]
 fn review80_round2_inert_review_refuses_unmaterialized_source() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let owned = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("deleted.js"), "export const gone = 1;\n").unwrap();
@@ -345,15 +344,13 @@ fn review80_round2_inert_review_refuses_unmaterialized_source() {
     commit(dir.path());
     let marker = owned.path().join("driver-ran");
     let driver = owned.path().join("owned-smudge");
-    std::fs::write(
+    write_executable(
         &driver,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf x >> '{}'\nprintf \"import './deleted.js';\\n\"\n",
             marker.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     repo.config()
         .unwrap()
         .set_str("filter.review80static.smudge", driver.to_str().unwrap())
@@ -400,4 +397,24 @@ fn review80_round2_inert_review_refuses_unmaterialized_source() {
         std::fs::read(repo.path().join("index")).unwrap(),
         before_index
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_fixture_preserves_literal_bytes_and_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a 'quoted' %s script");
+    let script = r#"#!/bin/sh
+printf '%s' '100% "quoted" \n \\ $HOME'
+"#;
+    write_executable(&path, script);
+    assert_eq!(std::fs::read(&path).unwrap(), script.as_bytes());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    let output = std::process::Command::new(path).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, br#"100% "quoted" \n \\ $HOME"#);
 }

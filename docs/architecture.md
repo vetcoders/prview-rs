@@ -2709,13 +2709,26 @@ returned guard unregisters on drop, so the success, timeout and error paths all
 leave the registry clean — a pid the governor still believes in is a pid it may
 signal, and pids are reused.
 
+The governor takes the registered children before it announces cancellation.
+Both check dispatchers keep their live command handles until that first
+termination worker finishes, even when a queued check wakes up first because
+its permit was refused. Otherwise dropping a handle can kill a wrapper before
+the worker can discover its descendants. The interrupt supervisor remains
+available for a second Ctrl-C throughout this wait.
+
 On Unix, cancellation and timeout do not assume that inherited PGID membership
 is permanent. The owner first stops the hardened root group, repeatedly takes a
 bounded process-table snapshot, follows the live transitive PPID closure, and
 stops every newly discovered `setsid`/`setpgid` group until the census reaches a
 fixed point. Stability requires every visible member of every owned group to be
 stopped or zombie in two consecutive censuses, including the case where no
-detached group was found. Each detached group is paired with its native
+detached group was found. The first process listings each get up to 250 ms.
+A timeout resets the stability count. Subsequent listings may use the rest
+of the same 1.5-second census budget, leaving time for cleanup within the
+two-second cooperative shutdown window. A late listing or a root missing
+after a timeout cannot establish containment. The owner still terminates
+the groups it has already identified and signals the root group.
+Each detached group is paired with its native
 process-birth identity and killed leaf-first before the root PGID. An unreadable
 or unstable census is unconfirmed containment, never success. This portable
 guarantee ends when a descendant has already double-forked and been reparented
