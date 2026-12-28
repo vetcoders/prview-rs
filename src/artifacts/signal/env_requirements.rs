@@ -193,9 +193,7 @@ pub(crate) fn production_env_patches<'a>(
                 continue;
             }
             next = number.checked_add(1);
-            if !sides.new.ends_with(".rs")
-                || !(line.contains("env") || line.contains("REQUIRED_ENV"))
-            {
+            if !sides.new.ends_with(".rs") {
                 continue;
             }
             let tests = test_lines.entry(sides.new.clone()).or_insert_with(|| {
@@ -204,6 +202,8 @@ pub(crate) fn production_env_patches<'a>(
                     .unwrap_or_default()
             });
             if tests.contains(&number) {
+                // Remove the entire test body, including delimiters that
+                // could otherwise change the lexical state of a later line.
                 // Leave the diff sign and newline in place.
                 kept.push_str(&patch[copied..start + 1]);
                 copied = start + line.len();
@@ -445,6 +445,61 @@ struct LineCtx<'a> {
     active_guards: &'a HashSet<String>,
 }
 
+/// A stateful Rust code view that hides comments and literal examples while
+/// retaining ordinary string literals, which can name an environment variable.
+#[derive(Default)]
+struct RustEnvScanner {
+    literals: SourceScanner,
+    tokens: SourceScanner,
+}
+
+impl RustEnvScanner {
+    fn code<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
+        let started_in_literal = self.literals.carries_literal();
+        let (code, spans) = self.literals.code_with_literal_spans(line);
+        let ends_in_literal = self.literals.carries_literal();
+        // The token view inserts a separator for each block comment and a
+        // quote marker for every literal fragment. Restore only the literals
+        // understood by the downstream statement scanner. In particular,
+        // `let/*comment*/value` must not turn into a single identifier.
+        let tokens = self.tokens.code_for_tokens(line);
+        if spans.is_empty() {
+            return tokens;
+        }
+
+        let mut masked = String::with_capacity(code.len());
+        let mut copied = 0;
+        for (index, ((marker, _), span)) in tokens.match_indices('"').zip(&spans).enumerate() {
+            masked.push_str(&tokens[copied..marker]);
+            let literal = &code[span.clone()];
+            let fragment =
+                (started_in_literal && index == 0) || (ends_in_literal && index + 1 == spans.len());
+            let raw =
+                literal.starts_with('r') || literal.starts_with("br") || literal.starts_with("cr");
+            if !fragment && !raw {
+                masked.push_str(literal);
+            } else {
+                masked.push('"');
+                // A complete raw string can itself name an environment
+                // variable. Keep that simple value, never arbitrary example
+                // code that could be mistaken for an executable expression.
+                if !fragment
+                    && literal.starts_with('r')
+                    && let Some((_, rest)) = literal.split_once('"')
+                    && let Some((value, _)) = rest.rsplit_once('"')
+                    && is_valid_env_var_name(value)
+                {
+                    masked.push_str(value);
+                }
+                masked.push('"');
+            }
+            copied = marker + 1;
+        }
+        masked.push_str(&tokens[copied..]);
+        Cow::Owned(masked)
+    }
+}
+
 fn analyze_hunk(
     file: &str,
     dialect: EnvDialect,
@@ -452,10 +507,18 @@ fn analyze_hunk(
     markers: MarkerReads,
     findings: &mut Vec<BreakingFinding>,
 ) {
-    let clean_lines: Vec<&str> = lines
+    let mut rust_scanner = RustEnvScanner::default();
+    let code_lines: Vec<Cow<'_, str>> = lines
         .iter()
-        .map(|l| strip_inline_comment(l.raw, dialect).trim())
+        .map(|line| {
+            if dialect == EnvDialect::Rust {
+                rust_scanner.code(line.raw)
+            } else {
+                Cow::Borrowed(strip_inline_comment(line.raw, dialect))
+            }
+        })
         .collect();
+    let clean_lines: Vec<&str> = code_lines.iter().map(|line| line.trim()).collect();
     let indents: Vec<usize> = lines.iter().map(|l| leading_indent(l.raw)).collect();
 
     let mut brace_depth: usize = 0;
@@ -3730,6 +3793,155 @@ pub fn live() { let _ = std::env::var("LIVE_TOKEN").unwrap(); }
         let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&change));
         drop_env_requirements_required_at_base(&mut findings, &[change], &required);
         assert_eq!(env_vars(&findings), ["SERVICE_TOKEN"]);
+    }
+
+    #[test]
+    fn rust_comment_and_literal_examples_cannot_hide_a_new_code_requirement() {
+        let target =
+            hunk_lines("fn live() {\n    std::env::var(\"APP_TOKEN\").expect(\"required\");\n}\n");
+        for (name, base) in [
+            (
+                "block comment",
+                "/*\nstd::env::var(\"APP_TOKEN\").unwrap();\n*/\npub fn config() {}\n",
+            ),
+            (
+                "nested block comments",
+                "/* outer\n/* inner */\nstd::env::var(\"APP_TOKEN\").unwrap();\n*/\n",
+            ),
+            (
+                "inline block comment",
+                "fn config() { /* std::env::var(\"APP_TOKEN\").unwrap(); */ }\n",
+            ),
+            (
+                "comment separating a later binding",
+                "fn config() {\n    let value = std::env::var(\"APP_TOKEN\");\n    let/* shadow */value = Some(1u8);\n    value.unwrap();\n}\n",
+            ),
+            (
+                "multiline ordinary string",
+                "const EXAMPLE: &str = \"\nstd::env::var(\\\"APP_TOKEN\\\").unwrap();\n\";\n",
+            ),
+            (
+                "multiline raw string",
+                r##"const EXAMPLE: &str = r#"
+std::env::var("APP_TOKEN").unwrap();
+"#;
+"##,
+            ),
+            (
+                "raw string with an interior quote",
+                r##"const EXAMPLE: &str = r#"" std::env::var("APP_TOKEN").unwrap();"#;
+"##,
+            ),
+        ] {
+            let required = env_requirements_required_at_base([("src/config.rs", base)]);
+            assert!(!required.code.contains("APP_TOKEN"), "{name}: {required:?}");
+            assert!(
+                !required.code_or_marker.contains("APP_TOKEN"),
+                "{name}: {required:?}"
+            );
+            assert!(
+                env_vars(&analyze_rust_env_requirements(&[hunk_lines(base)])).is_empty(),
+                "example text in an added hunk: {name}"
+            );
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &required,
+            );
+            assert_eq!(env_vars(&findings), ["APP_TOKEN"], "{name}");
+        }
+    }
+
+    #[test]
+    fn rust_lexical_context_preserves_markers_and_real_reads() {
+        let base = r##"/*
+REQUIRED_ENV DOC_TOKEN
+std::env::var("DOC_TOKEN").unwrap();
+*/ fn live() { std::env::var("REAL_TOKEN").unwrap(); }
+const EXAMPLE: &str = r#"
+std::env::var("FAKE_TOKEN").unwrap();
+"#; fn other() { std::env::var("ANOTHER_TOKEN").unwrap(); }
+fn raw_name() { std::env::var(r"RAW_TOKEN").unwrap(); }
+"##;
+        let mut findings = analyze_rust_env_requirements(&[hunk_lines(base)]);
+        let required = env_requirements_required_at_base([("src/config.rs", base)]);
+        let mut code: Vec<_> = required.code.iter().cloned().collect();
+        code.sort();
+        assert_eq!(code, ["ANOTHER_TOKEN", "RAW_TOKEN", "REAL_TOKEN"]);
+        let mut vars = env_vars(&findings);
+        vars.sort();
+        assert_eq!(
+            vars,
+            ["ANOTHER_TOKEN", "DOC_TOKEN", "RAW_TOKEN", "REAL_TOKEN"]
+        );
+        assert!(required.code_or_marker.contains("DOC_TOKEN"));
+        let target = hunk_lines(
+            "fn live() {\n    std::env::var(\"DOC_TOKEN\").expect(\"required\");\n    std::env::var(\"REAL_TOKEN\").unwrap();\n}\n",
+        );
+        findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+        drop_env_requirements_required_at_base(&mut findings, &[target], &required);
+        assert_eq!(env_vars(&findings), ["DOC_TOKEN"]);
+        let marker = hunk_lines("// REQUIRED_ENV DOC_TOKEN\n");
+        findings = analyze_rust_env_requirements(std::slice::from_ref(&marker));
+        drop_env_requirements_required_at_base(&mut findings, &[marker], &required);
+        assert!(
+            findings.is_empty(),
+            "the existing textual marker still suppresses a marker"
+        );
+    }
+
+    #[test]
+    fn parameterized_test_attributes_cannot_hide_a_new_production_requirement() {
+        for attribute in [
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"current_thread\")]",
+            "#[tokio::test(\n    flavor = \"multi_thread\",\n    worker_threads = 2,\n)]",
+            "#[ignore] #[tokio :: test(flavor = \"current_thread\")]",
+        ] {
+            let base = format!(
+                "{attribute}\nasync fn example() {{\n    std::env::var(\"SERVICE_TOKEN\").unwrap();\n    // REQUIRED_ENV TEST_TOKEN\n}}\nfn live() {{ std::env::var(\"LIVE_TOKEN\").unwrap(); }}\n"
+            );
+            let required = env_requirements_required_at_base([("src/config.rs", base.as_str())]);
+            assert!(required.code.contains("LIVE_TOKEN"), "{attribute}");
+            assert!(!required.code.contains("SERVICE_TOKEN"), "{attribute}");
+            assert!(
+                !required.code_or_marker.contains("TEST_TOKEN"),
+                "{attribute}"
+            );
+            let target =
+                hunk_lines("fn new_live() { std::env::var(\"SERVICE_TOKEN\").unwrap(); }\n");
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(&mut findings, &[target], &required);
+            assert_eq!(env_vars(&findings), ["SERVICE_TOKEN"], "{attribute}");
+
+            let patches = [hunk_lines(&base)];
+            let production = production_env_patches(&patches, |_| Some(base.clone()));
+            assert_eq!(
+                env_vars(&analyze_rust_env_requirements(&production)),
+                ["LIVE_TOKEN"],
+                "{attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn production_filter_removes_test_literal_delimiters_with_the_test_body() {
+        let target = r##"#[test]
+fn example() {
+    let _snippet = r#"std::env::var("TEST_TOKEN").unwrap();
+    example text
+    "#;
+}
+fn live() { std::env::var("LIVE_TOKEN").unwrap(); }
+"##;
+        let patches = [hunk_lines(target)];
+        let production = production_env_patches(&patches, |_| Some(target.to_owned()));
+        assert_eq!(
+            env_vars(&analyze_rust_env_requirements(&production)),
+            ["LIVE_TOKEN"]
+        );
+        assert!(!production[0].contains("example text"));
     }
 
     #[test]
