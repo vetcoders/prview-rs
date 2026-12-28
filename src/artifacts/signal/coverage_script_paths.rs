@@ -377,40 +377,93 @@ fn f_string_head(text: &str) -> Option<String> {
     (!head.trim().is_empty() && f_string_literal_tail(text).is_some()).then(|| head.to_string())
 }
 
-/// Names a test imports from a process or loader module, so a bare call to
-/// them runs something: `from subprocess import run` makes `run(...)` a runner.
-/// Only names that start a process or load a file count — `CompletedProcess`
-/// comes from `subprocess` too, and constructing one runs nothing.
-fn python_imported_runners(source: &str) -> Vec<String> {
+/// The imported symbol determines the execution signature, even when it is
+/// bound under a different name.
+#[derive(Clone, Copy)]
+enum PythonRunner {
+    Process,
+    Loader {
+        position: usize,
+        keyword: &'static str,
+    },
+}
+
+fn named_runner(name: &str) -> Option<PythonRunner> {
+    if let Some(&(_, position, keyword)) =
+        PATH_LOADERS.iter().find(|(loader, _, _)| *loader == name)
+    {
+        return Some(PythonRunner::Loader { position, keyword });
+    }
+    (name != "subprocess" && PYTHON_RUNNERS.contains(&name)).then_some(PythonRunner::Process)
+}
+
+/// Imported constructors and symbols from other modules still bind their
+/// local name, but they are not runners.
+fn imported_runner(module: &str, name: &str) -> Option<PythonRunner> {
+    match module {
+        "subprocess" => SUBPROCESS_RUNNING_CALLS
+            .contains(&name)
+            .then_some(PythonRunner::Process),
+        "os" if matches!(
+            name,
+            "system"
+                | "execv"
+                | "execve"
+                | "execvp"
+                | "execvpe"
+                | "execl"
+                | "execle"
+                | "execlp"
+                | "spawnv"
+                | "spawnl"
+        ) =>
+        {
+            named_runner(name)
+        }
+        "asyncio" if matches!(name, "create_subprocess_exec" | "create_subprocess_shell") => {
+            named_runner(name)
+        }
+        "runpy" if name == "run_path" => named_runner(name),
+        "importlib.util" if name == "spec_from_file_location" => named_runner(name),
+        "importlib.machinery" if name == "SourceFileLoader" => named_runner(name),
+        "imp" if name == "load_source" => named_runner(name),
+        _ => None,
+    }
+}
+
+/// Bind each name in `from module import name [as alias], ...` with its
+/// original symbol's execution signature. Read tokens so comments and
+/// strings cannot manufacture imports.
+fn from_imports(statement: &[Token]) -> Vec<(&str, Option<PythonRunner>)> {
+    if !matches!(statement.first(), Some(Token::Ident(word)) if word == "from") {
+        return Vec::new();
+    }
+    let Some(import_at) = statement
+        .iter()
+        .position(|token| matches!(token, Token::Ident(word) if word == "import"))
+    else {
+        return Vec::new();
+    };
+    let module: String = statement[1..import_at]
+        .iter()
+        .filter_map(|token| match token {
+            Token::Ident(name) => Some(name.as_str()),
+            Token::Punct('.') => Some("."),
+            _ => None,
+        })
+        .collect();
     let mut names = Vec::new();
-    for line in source.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("from ") else {
-            continue;
+    for item in statement[import_at + 1..].split(|token| *token == Token::Punct(',')) {
+        let mut words = item.iter().filter_map(|token| match token {
+            Token::Ident(word) => Some(word.as_str()),
+            _ => None,
+        });
+        let Some(name) = words.next() else { continue };
+        let bound = match (words.next(), words.next()) {
+            (Some("as"), Some(alias)) => alias,
+            _ => name,
         };
-        let Some((module, imported)) = rest.split_once(" import ") else {
-            continue;
-        };
-        let module = module.trim();
-        if !matches!(
-            module,
-            "subprocess" | "os" | "runpy" | "importlib.util" | "asyncio"
-        ) {
-            continue;
-        }
-        for item in imported.trim_matches(['(', ')', ' ']).split(',') {
-            let mut parts = item.split_whitespace();
-            let Some(name) = parts.next() else { continue };
-            let bound = match (parts.next(), parts.next()) {
-                (Some("as"), Some(alias)) => alias,
-                _ => name,
-            };
-            let runs = PYTHON_RUNNERS.contains(&name)
-                || (module == "subprocess" && SUBPROCESS_RUNNING_CALLS.contains(&name));
-            if runs {
-                names.push(bound.to_string());
-            }
-        }
+        names.push((bound, imported_runner(&module, name)));
     }
     names
 }
@@ -518,6 +571,14 @@ impl PythonScopes {
 
     fn of(&self, line: usize) -> Option<usize> {
         self.of_line.get(line).copied().flatten()
+    }
+
+    fn class_for_owner(&self, owner: &str, line: usize) -> Option<usize> {
+        if matches!(owner, "self" | "cls") {
+            self.class_of_line.get(line).copied().flatten()
+        } else {
+            self.class_names.get(owner).copied()
+        }
     }
 
     /// The scopes a name read in `scope` is looked up in, innermost first,
@@ -685,17 +746,50 @@ fn is_argument(
 /// Whether the first item of the list opened at `open` is a program that runs
 /// the script after it: `["bash", script]`, `[sys.executable, script]`.
 fn first_item_runs_scripts(tokens: &[Token], open: usize, k: usize) -> bool {
-    tokens[open + 1..k]
+    let mut first = tokens[open + 1..k]
         .iter()
-        .take_while(|token| !matches!(token, Token::Punct(',')))
-        .any(|token| match token {
-            Token::Str(Some(text)) => {
-                let program = text.rsplit('/').next().unwrap_or(text);
-                PYTHON_INTERPRETER_WORDS.contains(&program)
-            }
-            Token::Ident(name) => name == "executable",
-            _ => false,
-        })
+        .filter(|token| **token != Token::Newline);
+    let known = match first.next() {
+        Some(Token::Str(Some(text))) => {
+            let program = text.rsplit('/').next().unwrap_or(text);
+            PYTHON_INTERPRETER_WORDS.contains(&program)
+        }
+        Some(Token::Ident(name)) if name == "sys" => {
+            first.next() == Some(&Token::Punct('.'))
+                && matches!(first.next(), Some(Token::Ident(name)) if name == "executable")
+        }
+        _ => false,
+    };
+    known && first.next() == Some(&Token::Punct(','))
+}
+
+/// A process call can select another program with `executable=`. Index
+/// that keyword's owning call once, so every path and variable read agrees.
+fn executable_overrides(tokens: &[Token], enclosing: &[Option<Enclosing>]) -> HashSet<usize> {
+    let mut overrides = HashSet::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        if !matches!(token, Token::Ident(name) if name == "executable")
+            || keyword_of(tokens, idx) != Some("executable")
+        {
+            continue;
+        }
+        let Some(bracket) = enclosing[idx] else {
+            continue;
+        };
+        if bracket.arg_start != idx || tokens[bracket.open] != Token::Punct('(') {
+            continue;
+        }
+        let value = next_code_index(tokens, idx + 2);
+        let default = value.is_some_and(|at| {
+            matches!(&tokens[at], Token::Ident(name) if name == "None")
+                && next_code_index(tokens, at + 1)
+                    .is_some_and(|next| matches!(tokens[next], Token::Punct(',' | ')')))
+        });
+        if !default {
+            overrides.insert(bracket.open);
+        }
+    }
+    overrides
 }
 
 /// Where the expression at a token ends up, read outward through the brackets
@@ -735,7 +829,7 @@ fn reach(
     enclosing: &[Option<Enclosing>],
     statement_start: usize,
     mut k: usize,
-    is_runner: &dyn Fn(&str) -> bool,
+    runner_at: &dyn Fn(usize) -> Option<PythonRunner>,
 ) -> Reach {
     loop {
         count_work(1);
@@ -772,25 +866,25 @@ fn reach(
             );
         let as_argv = match kind {
             '(' => match callee {
-                Some(name) if PATH_WRAPPERS.contains(&name) => {
-                    k = open - 1;
-                    continue;
-                }
-                Some(name) => {
-                    if let Some(&(_, position, keyword)) =
-                        PATH_LOADERS.iter().find(|(loader, _, _)| *loader == name)
-                    {
+                Some(name) => match runner_at(open) {
+                    Some(PythonRunner::Loader { position, keyword }) => {
                         return if is_argument(tokens, arg_start, commas, position, keyword) {
                             Reach::Loads
                         } else {
                             Reach::Elsewhere
                         };
                     }
-                    let runs = (is_runner(name) || is_subprocess_running_call(tokens, open))
-                        && is_argument(tokens, arg_start, commas, 0, "args")
-                        && command_text_runs_the_path(tokens, arg_start, k);
-                    return if runs { Reach::Runs } else { Reach::Elsewhere };
-                }
+                    Some(PythonRunner::Process) => {
+                        let runs = is_argument(tokens, arg_start, commas, 0, "args")
+                            && command_text_runs_the_path(tokens, arg_start, k);
+                        return if runs { Reach::Runs } else { Reach::Elsewhere };
+                    }
+                    None if PATH_WRAPPERS.contains(&name) => {
+                        k = open - 1;
+                        continue;
+                    }
+                    None => return Reach::Elsewhere,
+                },
                 None if after_value => return Reach::Elsewhere,
                 // `(ROOT / "x.sh")` groups; `("bash", path)` is a tuple.
                 None => commas > 0,
@@ -915,8 +1009,57 @@ fn assignment_targets(statement: &[Token]) -> Vec<&str> {
     targets
 }
 
+/// A direct write to an existing object's item or attribute can invalidate
+/// an earlier path without rebinding the name: `CMD[0] = other` or
+/// `self.SCRIPT = other`. Return its name and, for an attribute, its owner.
+fn mutation_target(statement: &[Token]) -> Option<(&str, Option<&str>)> {
+    let Token::Ident(first) = statement.first()? else {
+        return None;
+    };
+    let (name, owner, mut end) = match statement.get(1..) {
+        Some([Token::Punct('.'), Token::Ident(name), ..]) => {
+            (name.as_str(), Some(first.as_str()), 3)
+        }
+        Some([Token::Punct('['), ..]) => (first.as_str(), None, 1),
+        _ => return None,
+    };
+    if statement.get(end) == Some(&Token::Punct('[')) {
+        let mut depth = 1;
+        let close = statement[end + 1..].iter().position(|token| {
+            match token {
+                Token::Punct('[') => depth += 1,
+                Token::Punct(']') => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        end += close + 2;
+    }
+    // Also recognize augmented assignments. In particular, a comparison
+    // against an item or attribute must not be mistaken for a write.
+    let mut operator = end;
+    while matches!(
+        statement.get(operator),
+        Some(Token::Punct(
+            '+' | '-' | '*' | '/' | '%' | '@' | '&' | '|' | '^' | '<' | '>'
+        ))
+    ) {
+        operator += 1;
+    }
+    let comparison =
+        operator == end + 1 && matches!(statement.get(end), Some(Token::Punct('<' | '>')));
+    let assigns = operator <= end + 2
+        && !comparison
+        && statement.get(operator) == Some(&Token::Punct('='))
+        && statement.get(operator + 1) != Some(&Token::Punct('='));
+    assigns.then_some((name, owner))
+}
+
 /// A name in a scope (a function's `def` line, `None` at module level).
 type BindingKey<'a> = (&'a str, Option<usize>);
+
+/// Name, owning class (if any), and lexical scope of a mutation.
+type MutationKey<'a> = (&'a str, Option<usize>, Option<usize>);
 
 /// A statement binding `name` in `scope` (a function's `def` line, or `None`
 /// for module level).
@@ -926,10 +1069,11 @@ struct Binding {
     /// The binding statement's token range.
     from: usize,
     to: usize,
+    runner: Option<PythonRunner>,
 }
 
 /// Every name binding in a test file: assignments, `for` targets, `as`
-/// targets, `:=`, `def`/`class` names and function parameters.
+/// targets, `:=`, imported names, `def`/`class` names and function parameters.
 fn python_bindings(
     tokens: &[Token],
     statements: &[(usize, usize)],
@@ -941,12 +1085,24 @@ fn python_bindings(
         let statement = &tokens[from..to];
         let line = token_lines.get(from).copied().unwrap_or(0);
         let scope = scopes.of(line);
+        let imported = from_imports(statement);
+        if !imported.is_empty() {
+            bindings.extend(imported.into_iter().map(|(name, runner)| Binding {
+                name: name.to_string(),
+                scope,
+                from,
+                to,
+                runner,
+            }));
+            continue;
+        }
         let mut bind = |name: &str, scope: Option<usize>| {
             bindings.push(Binding {
                 name: name.to_string(),
                 scope,
                 from,
                 to,
+                runner: None,
             });
         };
         let header = match statement {
@@ -1056,7 +1212,7 @@ fn python_runner_helpers(
     scope_of: &[Option<usize>],
     def_names: &HashMap<usize, String>,
     class_names: &HashMap<String, usize>,
-    imported: &[String],
+    direct_runner: &dyn Fn(usize) -> Option<PythonRunner>,
 ) -> HashSet<String> {
     let mut direct: HashSet<usize> = HashSet::new();
     let mut calls: Vec<(usize, &str)> = Vec::new();
@@ -1074,10 +1230,7 @@ fn python_runner_helpers(
             && open >= 3
             && matches!(&tokens[open - 3], Token::Ident(owner)
                 if owner == "self" || owner == "cls" || class_names.contains_key(owner));
-        let runs = is_subprocess_running_call(tokens, open)
-            || (callee != "subprocess" && PYTHON_RUNNERS.contains(&callee.as_str()))
-            || (!attribute && imported.iter().any(|bound| bound == callee));
-        if runs {
+        if direct_runner(open).is_some() {
             direct.insert(def);
         } else if !attribute || own_method {
             calls.push((def, callee));
@@ -1107,7 +1260,6 @@ fn python_runner_helpers(
 
 fn python_path_literals(source: &str) -> Vec<PathLiteral> {
     let (tokens, token_lines) = python_tokens_with_lines(source);
-    let imported = python_imported_runners(source);
     let scopes = PythonScopes::read(source, &tokens, &token_lines);
     let enclosing = enclosing_brackets(&tokens);
     let line_of = |token: usize| token_lines.get(token).copied().unwrap_or(0);
@@ -1154,23 +1306,11 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
             *scope = Some(def_line);
         }
     }
-    let helpers = python_runner_helpers(
-        &tokens,
-        &scope_of,
-        &def_names,
-        &scopes.class_names,
-        &imported,
-    );
-    let is_runner = |name: &str| {
-        PYTHON_RUNNERS.contains(&name)
-            || helpers.contains(name)
-            || imported.iter().any(|bound| bound == name)
-    };
     let bindings = python_bindings(&tokens, &statements, &token_lines, &scopes);
     // Bindings by (name, scope), in statement order, and class attributes:
     // the last binding of each name directly in each class body. A class
     // attribute is not a bare name to the functions around or inside it.
-    let mut by_key: HashMap<BindingKey<'_>, Vec<(usize, usize)>> = HashMap::new();
+    let mut by_key: HashMap<BindingKey<'_>, Vec<&Binding>> = HashMap::new();
     let mut class_attributes: HashMap<(&str, usize), usize> = HashMap::new();
     for binding in &bindings {
         let line = line_of(binding.from);
@@ -1189,7 +1329,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
             None => by_key
                 .entry((binding.name.as_str(), binding.scope))
                 .or_default()
-                .push((binding.from, binding.to)),
+                .push(binding),
         }
     }
     // The binding statement a read of `name` at `use_at` sees. In its own
@@ -1197,7 +1337,9 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
     // before the read; a function reading a module-level name runs after the
     // whole module body, so it sees the module's last binding. A function
     // that binds the name anywhere shadows every outer binding.
-    let reaching = |name: &str, use_at: usize| -> Option<usize> {
+    // Distinguish an unbound local (which shadows an imported runner) from
+    // a name with no known binding (where the conventional names still apply).
+    let lookup = |name: &str, use_at: usize| -> Option<Option<&Binding>> {
         let chain = scopes.chain_from(scope_of[use_at]);
         let own = chain[0];
         for scope in chain {
@@ -1206,12 +1348,102 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
                 continue;
             };
             if scope.is_none() && own.is_some() {
-                return defs.last().map(|&(from, _)| from);
+                return Some(defs.last().copied());
             }
-            let seen = defs.partition_point(|&(_, to)| to <= use_at);
-            return seen.checked_sub(1).map(|at| defs[at].0);
+            let seen = defs.partition_point(|binding| binding.to <= use_at);
+            return Some(seen.checked_sub(1).map(|at| defs[at]));
         }
         None
+    };
+    let reaching =
+        |name: &str, use_at: usize| lookup(name, use_at).flatten().map(|binding| binding.from);
+    let overrides = executable_overrides(&tokens, &enclosing);
+    let direct_runner = |open: usize| {
+        let Token::Ident(name) = tokens.get(open.checked_sub(1)?)? else {
+            return None;
+        };
+        let attribute = open >= 2 && tokens[open - 2] == Token::Punct('.');
+        let runner = if is_subprocess_running_call(&tokens, open) {
+            Some(PythonRunner::Process)
+        } else if attribute {
+            named_runner(name)
+        } else {
+            match lookup(name, open - 1) {
+                Some(binding) => binding.and_then(|binding| binding.runner),
+                None => named_runner(name),
+            }
+        };
+        runner
+            .filter(|runner| !matches!(runner, PythonRunner::Process) || !overrides.contains(&open))
+    };
+    let helpers = python_runner_helpers(
+        &tokens,
+        &scope_of,
+        &def_names,
+        &scopes.class_names,
+        &direct_runner,
+    );
+    let runner_at = |open: usize| {
+        if let Some(runner) = direct_runner(open) {
+            return Some(runner);
+        }
+        let Token::Ident(name) = tokens.get(open.checked_sub(1)?)? else {
+            return None;
+        };
+        let attribute = open >= 2 && tokens[open - 2] == Token::Punct('.');
+        let helper = helpers.contains(name)
+            && (attribute
+                || lookup(name, open - 1)
+                    .flatten()
+                    .is_some_and(|binding| def_names.get(&line_of(binding.from)) == Some(name)));
+        (helper && !overrides.contains(&open)).then_some(PythonRunner::Process)
+    };
+    // Index writes by name, optional owning class, and the scope where
+    // the write occurs. They do not create Python locals the way `x = …`
+    // does: mutating a module-level list from a test affects that list.
+    let mut mutations: HashMap<MutationKey<'_>, Vec<usize>> = HashMap::new();
+    for &(from, to) in &statements {
+        let Some((name, owner)) = mutation_target(&tokens[from..to]) else {
+            continue;
+        };
+        let line = line_of(from);
+        let class = match owner {
+            Some(owner) => match scopes.class_for_owner(owner, line) {
+                Some(class) => Some(class),
+                None => continue,
+            },
+            None => scopes.class_body_of_line.get(line).copied().flatten(),
+        };
+        mutations
+            .entry((name, class, scope_of[from]))
+            .or_default()
+            .push(from);
+    }
+    let unmodified = |name: &str, class: Option<usize>, binding: usize, use_at: usize| {
+        let own = scope_of[use_at];
+        let binding_scope = scope_of[binding];
+        for scope in scopes.chain_from(own) {
+            count_work(1);
+            if let Some(writes) = mutations.get(&(name, class, scope)) {
+                let from = if scope == binding_scope {
+                    writes.partition_point(|&write| write <= binding)
+                } else {
+                    0
+                };
+                let limit = if scope.is_none() && own.is_some() {
+                    usize::MAX
+                } else {
+                    use_at
+                };
+                if writes.get(from).is_some_and(|&write| write < limit) {
+                    return false;
+                }
+            }
+            if scope == binding_scope {
+                break;
+            }
+        }
+        true
     };
     // Every binding some read executes: a read that sees the binding is what
     // a runner runs or a loader loads. `self.NAME` / `cls.NAME` read a class
@@ -1230,10 +1462,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         // `self.NAME` / `cls.NAME` read the enclosing class's attribute,
         // `ClassName.NAME` that class's.
         let of_class = match (attribute, idx.checked_sub(2).map(|owner| &tokens[owner])) {
-            (true, Some(Token::Ident(owner))) if owner == "self" || owner == "cls" => {
-                scopes.class_of_line.get(line_of(idx)).copied().flatten()
-            }
-            (true, Some(Token::Ident(owner))) => scopes.class_names.get(owner).copied(),
+            (true, Some(Token::Ident(owner))) => scopes.class_for_owner(owner, line_of(idx)),
             _ => None,
         };
         if attribute && of_class.is_none() {
@@ -1252,7 +1481,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         }
         let (from, _) = statement_of(idx);
         if !matches!(
-            reach(&tokens, &enclosing, from, idx, &is_runner),
+            reach(&tokens, &enclosing, from, idx, &runner_at),
             Reach::Runs | Reach::Loads
         ) {
             continue;
@@ -1262,7 +1491,9 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
             Some(class) => class_attributes.get(&(name.as_str(), class)).copied(),
             None => reaching(name, idx),
         };
-        if let Some(binding) = binding {
+        if let Some(binding) = binding
+            && unmodified(name, of_class, binding, idx)
+        {
             running_bindings.insert(binding);
         }
     }
@@ -1312,7 +1543,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
                     if has_dir || preceded_by_join {
                         let (from, to) = statement_of(i);
                         let statement = &tokens[from..to];
-                        let place = reach(&tokens, &enclosing, from, i, &is_runner);
+                        let place = reach(&tokens, &enclosing, from, i, &runner_at);
                         // `NAME = <path>`: the path runs where NAME is read
                         // to run, as long as that read sees this binding.
                         // The path must be in the value, not the target or
@@ -1564,12 +1795,20 @@ fn shell_segments(source: &str) -> Vec<ShellSegment> {
                         chars.next();
                         continue;
                     };
-                    let command: Vec<&str> = line[command_start.min(pos)..pos]
-                        .split_whitespace()
-                        .filter(|word| !word.starts_with('-'))
-                        .collect();
-                    let feeds_shell = matches!(command.as_slice(), [program]
-                        if STDIN_SHELLS.contains(&program.rsplit('/').next().unwrap_or(program)));
+                    let mut command = line[command_start.min(pos)..pos].split_whitespace();
+                    // A shell may read a heredoc merely to check its syntax
+                    // (`bash -n`), or take a command string with `-c` instead.
+                    let feeds_shell = command.next().is_some_and(|program| {
+                        STDIN_SHELLS.contains(&program.rsplit('/').next().unwrap_or(program))
+                            && command.all(|word| {
+                                word.starts_with('-')
+                                    && !stops_execution(program, word)
+                                    && !word.strip_prefix('-').is_some_and(|flags| {
+                                        flags.chars().all(|c| c.is_ascii_alphabetic())
+                                            && flags.contains('c')
+                                    })
+                            })
+                    });
                     heredocs.push_back(PendingHeredoc {
                         delimiter,
                         strip_tabs,
@@ -2297,6 +2536,148 @@ mod tests {
             ),
             Some(CoverageMatchTier::Medium)
         );
+    }
+
+    #[test]
+    fn imported_runner_aliases_respect_the_imported_symbol_and_binding() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            (
+                "from subprocess import CompletedProcess as Popen\ndef test_data():\n    Popen('scripts/deploy.sh', 0)\n",
+                Low,
+            ),
+            (
+                "from subprocess import run as rp\ndef test_data():\n    rp = lambda cmd: None\n    rp(['scripts/deploy.sh'])\n",
+                Low,
+            ),
+            (
+                "from subprocess import run as rp\ndef test_deploy():\n    rp(['scripts/deploy.sh'])\n",
+                Medium,
+            ),
+            (
+                "def helper():\n    from subprocess import run as rp\ndef test_data(rp):\n    rp(['scripts/deploy.sh'])\n",
+                Low,
+            ),
+            (
+                "from subprocess import run as rp\ndef helper(cmd):\n    rp = lambda arg: None\n    return rp(cmd)\ndef test_data():\n    helper(['scripts/deploy.sh'])\n",
+                Low,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn loader_aliases_keep_the_filesystem_argument_signature() {
+        let test = "from importlib.util import spec_from_file_location as load\nload('scripts/deploy.py', 'scripts/driver.py')\n";
+        assert_eq!(
+            pair("scripts/deploy.py", "tests/test_driver.py", test),
+            Some(CoverageMatchTier::Low)
+        );
+        assert_eq!(
+            pair("scripts/driver.py", "tests/test_driver.py", test),
+            Some(CoverageMatchTier::Medium)
+        );
+        let test = "from runpy import run_path as rp\nrp(path_name='scripts/deploy.py')\n";
+        assert_eq!(
+            pair("scripts/deploy.py", "tests/test_driver.py", test),
+            Some(CoverageMatchTier::Medium)
+        );
+    }
+
+    #[test]
+    fn argv_execution_requires_a_known_program_without_an_override() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            (
+                "import subprocess\nsubprocess.run(['bash' if False else 'echo', 'scripts/deploy.sh'])\n",
+                Low,
+            ),
+            (
+                "import subprocess\nsubprocess.run(['bash', 'scripts/deploy.sh'], executable='/bin/echo')\n",
+                Low,
+            ),
+            (
+                "from subprocess import run as rp\nCMD = ['bash', 'scripts/deploy.sh']\nrp(args=CMD, executable='/bin/echo')\n",
+                Low,
+            ),
+            (
+                "import subprocess\nsubprocess.run(['bash', 'scripts/deploy.sh'], executable=None)\n",
+                Medium,
+            ),
+            (
+                "import subprocess\nsubprocess.run(['bash', 'scripts/deploy.sh'])\n",
+                Medium,
+            ),
+            (
+                "import subprocess, sys\nsubprocess.run([sys.executable, 'scripts/deploy.sh'])\n",
+                Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_to_command_items_and_class_attributes_invalidate_older_paths() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            (
+                "import subprocess\nclass TestDeploy:\n    SCRIPT = 'scripts/deploy.sh'\n    def test_other(self):\n        self.SCRIPT = 'fixtures/other.sh'\n        subprocess.run([self.SCRIPT])\n",
+                Low,
+            ),
+            (
+                "import subprocess\nclass TestDeploy:\n    SCRIPT = 'scripts/deploy.sh'\n    def test_deploy(self):\n        subprocess.run([self.SCRIPT])\n        self.SCRIPT = 'fixtures/other.sh'\n",
+                Medium,
+            ),
+            (
+                "import subprocess\nCMD = ['scripts/deploy.sh']\nCMD[0] = 'fixtures/other.sh'\nsubprocess.run(CMD)\n",
+                Low,
+            ),
+            (
+                "import subprocess\nCMD = ['scripts/deploy.sh']\ndef test_other():\n    CMD[0] = 'fixtures/other.sh'\n    subprocess.run(CMD)\n",
+                Low,
+            ),
+            (
+                "import subprocess\nCMD = ['scripts/deploy.sh']\nsubprocess.run(CMD)\nCMD[0] = 'fixtures/other.sh'\n",
+                Medium,
+            ),
+            (
+                "import subprocess\nCMD = ['scripts/deploy.sh']\nsubprocess.run(CMD)\n",
+                Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_heredocs_only_count_when_the_shell_executes_the_body() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            ("bash -n <<'EOF'\nbash scripts/deploy.sh\nEOF\n", Low),
+            ("bash -xn <<'EOF'\nbash scripts/deploy.sh\nEOF\n", Low),
+            ("bash <<'EOF'\nbash scripts/deploy.sh\nEOF\n", Medium),
+            ("bash -x <<'EOF'\nbash scripts/deploy.sh\nEOF\n", Medium),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/deploy.bats", test),
+                Some(tier),
+                "{test}"
+            );
+        }
     }
 
     #[test]
