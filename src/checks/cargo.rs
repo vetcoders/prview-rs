@@ -823,32 +823,31 @@ async fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Resul
     let root = scan_dir.canonicalize()?;
     let mut pending = vec![cwd.to_path_buf()];
     let mut metadata_paths = Vec::new();
+    // These directories' effective workspaces are already accounted for.
+    // Do not replace Cargo's metadata with an ancestor guess.
+    let mut established_dirs = std::collections::HashSet::new();
     let cwd_manifest = cwd.join("Cargo.toml");
     // Process the root manifest before asking Cargo for workspace membership.
     // In particular, do not hand a FIFO or an escaping workspace path to an
     // unbounded local reader, or treat a failed inspection as a plain package.
     match read_snapshot_manifest(&cwd_manifest, &root)? {
         Some(manifest) => {
-            let workspace_dir = enclosing_workspace(cwd, &manifest, &root)?;
-            if let Some(workspace_dir) = workspace_dir {
-                let workspace = crate::checks::scope::read_cargo_workspace(cwd)
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "the workspace members cargo would build in the reviewed snapshot ({}) could \
-                             not be established ({}), so what they compile cannot be held to it",
-                            scan_dir.display(),
-                            error.detail(),
-                        )
-                    })?;
-                if let Some(actual) = workspace.workspace_root() {
-                    ensure_snapshot_path(actual, &root, "workspace root")?;
-                    pending.push(actual.to_path_buf());
+            if enclosing_workspace(cwd, &manifest, &root)?.is_some() {
+                let workspace = snapshot_workspace_metadata(cwd, scan_dir).await?;
+                let actual = metadata_workspace_root(&workspace, scan_dir)?;
+                // The lockfile Cargo uses belongs to the actual workspace,
+                // even when a configured member is the execution directory.
+                contained_in_snapshot(actual.clone(), scan_dir)?;
+                established_dirs.insert(actual.clone());
+                pending.push(actual);
+                for member in workspace.member_dirs() {
+                    let member = ensure_snapshot_path(member, &root, "workspace member")?;
+                    established_dirs.insert(member.clone());
+                    pending.push(member);
                 }
-                pending.push(workspace_dir);
-                pending.extend(workspace.member_dirs().map(Path::to_path_buf));
                 metadata_paths.extend(workspace.local_dependency_dirs().map(Path::to_path_buf));
             }
+            established_dirs.insert(cwd.canonicalize()?);
         }
         None => {
             // Cargo searches parent directories for a manifest. A missing
@@ -875,9 +874,12 @@ async fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Resul
     }
 
     let mut seen = std::collections::HashSet::new();
-    while let Some(manifest_dir) = pending.pop() {
+    // Manifest declarations are handled first, preserving the dependency
+    // name and declaring file in the existing escape diagnostic. Metadata
+    // paths form a second frontier, with the same transitive manifest walk.
+    while let Some(manifest_dir) = pending.pop().or_else(|| metadata_paths.pop()) {
         let canonical = ensure_snapshot_path(&manifest_dir, &root, "manifest directory")?;
-        if !seen.insert(canonical) {
+        if !seen.insert(canonical.clone()) {
             continue;
         }
         let manifest_path = manifest_dir.join("Cargo.toml");
@@ -890,8 +892,22 @@ async fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Resul
                 manifest_path.display()
             );
         };
-        if let Some(workspace) = enclosing_workspace(&manifest_dir, &manifest, &root)? {
-            pending.push(workspace);
+        if !established_dirs.contains(&canonical)
+            && let Some(candidate) = enclosing_workspace(&manifest_dir, &manifest, &root)?
+            && !established_dirs.contains(&candidate)
+        {
+            // A transitive path dependency may itself belong to a different
+            // workspace. Read that root for inherited dependency paths, but
+            // do not add unrelated members of the dependency's workspace.
+            let actual = if candidate == canonical {
+                candidate
+            } else {
+                let workspace = snapshot_workspace_metadata(&manifest_dir, scan_dir).await?;
+                metadata_workspace_root(&workspace, scan_dir)?
+            };
+            established_dirs.insert(canonical);
+            established_dirs.insert(actual.clone());
+            pending.push(actual);
         }
         for (name, declared) in manifest_dependency_paths(&manifest) {
             let path = manifest_dir.join(&declared);
@@ -911,10 +927,34 @@ async fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Resul
             pending.push(resolved);
         }
     }
-    for dependency in metadata_paths {
-        ensure_snapshot_path(&dependency, &root, "workspace dependency")?;
-    }
     Ok(())
+}
+
+async fn snapshot_workspace_metadata(
+    cwd: &Path,
+    scan_dir: &Path,
+) -> Result<crate::checks::scope::CargoWorkspace> {
+    crate::checks::scope::read_cargo_workspace(cwd)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "the workspace members cargo would build in the reviewed snapshot ({}) could \
+             not be established ({}), so what they compile cannot be held to it",
+                scan_dir.display(),
+                error.detail(),
+            )
+        })
+}
+
+fn metadata_workspace_root(
+    workspace: &crate::checks::scope::CargoWorkspace,
+    scan_dir: &Path,
+) -> Result<PathBuf> {
+    let actual = workspace.workspace_root().ok_or_else(|| anyhow::anyhow!(
+        "the workspace root cargo would build in the reviewed snapshot ({}) could not be established from metadata",
+        scan_dir.display()
+    ))?;
+    ensure_snapshot_path(actual, &scan_dir.canonicalize()?, "workspace root")
 }
 
 fn ensure_snapshot_path(path: &Path, root: &Path, description: &str) -> Result<PathBuf> {
@@ -1670,7 +1710,14 @@ fn declared_dependencies(manifest: &toml::Table) -> Vec<(String, Option<String>)
 /// the manifest calls it, which a `package = "..."` rename may override.
 fn dependency_specs(manifest: &toml::Table) -> Vec<(&str, &toml::Value)> {
     /// Normal, dev and build dependencies, wherever they are declared.
-    const SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+    // Cargo still accepts underscore spellings before edition 2024.
+    const SECTIONS: &[&str] = &[
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "dev_dependencies",
+        "build_dependencies",
+    ];
 
     let mut tables: Vec<&toml::Table> = vec![manifest];
     // `[workspace.dependencies]` and `[target.'cfg(...)'.dependencies]` hold the
@@ -1722,7 +1769,7 @@ fn reviewed_substrate_key(config: &Config) -> Option<String> {
 fn reviewed_substrate_key_for(commit: &str, local_root: &Path, repo_root: &Path) -> Option<String> {
     let relative = repo_relative_cargo_root(local_root, repo_root)?;
     Some(format!(
-        "commit-{commit}-root-{}-guard-v2",
+        "commit-{commit}-root-{}-guard-v3",
         cargo_root_token(&relative)
     ))
 }
@@ -5149,6 +5196,106 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
     }
 
     #[tokio::test]
+    async fn an_excluded_legacy_build_dependency_cannot_hide_a_foreign_dependency() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let foreign = format!(
+            "foreign = {{ package = \"substrate-fixture\", path = \"{}\" }}\n",
+            outside.path().display(),
+        );
+        let (scan_dir, _repo_root, config) = snapshot_workspace(
+            &[("app", ""), ("vendor/helper", &foreign)],
+            "[workspace]\nmembers=[\"app\"]\nexclude=[\"vendor/helper\"]\nresolver=\"2\"\n",
+        );
+        std::fs::write(
+            scan_dir.path().join("app/Cargo.toml"),
+            "[package]\nname=\"app\"\nversion=\"0.0.0\"\nedition=\"2021\"\n[build_dependencies]\nhelper={path=\"../vendor/helper\"}\n",
+        ).unwrap();
+        std::fs::write(scan_dir.path().join("app/build.rs"), "fn main() {}\n").unwrap();
+        let Err(error) = plan_cargo_run(&config).await else {
+            panic!("a build dependency outside the member list still contributes source");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("vendor/helper")
+                && error.contains("foreign")
+                && error.contains("outside the reviewed snapshot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_configured_member_cannot_use_an_external_workspace_lockfile() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let foreign_lock = outside.path().join("Cargo.lock");
+        std::fs::write(&foreign_lock, "version = 4\n").unwrap();
+        let (scan_dir, repo_root, mut config) = snapshot_workspace(
+            &[("crates/member", "")],
+            "[workspace]\nmembers=[\"crates/member\"]\nresolver=\"2\"\n",
+        );
+        std::os::unix::fs::symlink(&foreign_lock, scan_dir.path().join("Cargo.lock")).unwrap();
+        config.profile.cargo_root = Some(repo_root.path().join("crates/member"));
+        let Err(error) = plan_cargo_run(&config).await else {
+            panic!("the effective workspace lockfile must be contained too");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("Cargo.lock") && error.contains("outside the reviewed snapshot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_excluded_standalone_cargo_root_does_not_inherit_the_outer_workspace() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let root_manifest = format!(
+            "[workspace]\nmembers=[\"app\"]\nexclude=[\"tools/demo\"]\nresolver=\"2\"\n[workspace.dependencies]\nforeign={{package=\"substrate-fixture\",path=\"{}\"}}\n",
+            outside.path().display(),
+        );
+        let (scan_dir, repo_root, mut config) = snapshot_workspace(
+            &[("app", "foreign.workspace=true\n"), ("tools/demo", "")],
+            &root_manifest,
+        );
+        config.profile.cargo_root = Some(repo_root.path().join("tools/demo"));
+        let run = plan_cargo_run(&config)
+            .await
+            .expect("Cargo reports demo as an independent workspace");
+        assert_eq!(run.cwd, scan_dir.path().join("tools/demo"));
+    }
+
+    #[tokio::test]
+    async fn a_path_dependency_can_inherit_from_its_own_workspace() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let (scan_dir, _repo_root, config) = snapshot_workspace(
+            &[
+                ("app", "member={path=\"../vendor/isolated/member\"}\n"),
+                ("vendor/isolated/member", "foreign.workspace=true\n"),
+            ],
+            "[workspace]\nmembers=[\"app\"]\nexclude=[\"vendor/isolated\",\"vendor/isolated/member\"]\nresolver=\"2\"\n",
+        );
+        std::fs::write(
+            scan_dir.path().join("vendor/isolated/Cargo.toml"),
+            format!(
+                "[workspace]\nmembers=[\"member\"]\nresolver=\"2\"\n[workspace.dependencies]\nforeign={{package=\"substrate-fixture\",path=\"{}\"}}\n",
+                outside.path().display(),
+            ),
+        ).unwrap();
+        let Err(error) = plan_cargo_run(&config).await else {
+            panic!("the path dependency inherits foreign source from its own workspace");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("vendor/isolated/Cargo.toml")
+                && error.contains("foreign")
+                && error.contains("outside the reviewed snapshot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn workspace_metadata_is_shared_only_for_the_same_root_and_run() {
         use crate::checks::scope::{read_cargo_workspace, with_cargo_workspace_cache};
         let (first, _, _) = snapshot_workspace(
@@ -5461,13 +5608,13 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         assert_eq!(
             member_key,
             format!(
-                "commit-{commit}-root-{}-guard-v2",
+                "commit-{commit}-root-{}-guard-v3",
                 cache::key_token("crates/core")
             ),
             "the member key must name exactly its own root",
         );
         assert!(
-            root_key.ends_with("-root-self-guard-v2"),
+            root_key.ends_with("-root-self-guard-v3"),
             "the repo root must be named, not hashed away: {root_key}",
         );
         // Two different roots must never collide onto one key.
@@ -5552,6 +5699,33 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         )
         .unwrap();
         assert_eq!(keys(&config), (None, None));
+    }
+
+    #[test]
+    fn ambient_legacy_dependency_sections_cannot_replay_foreign_source() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let root = tempfile::tempdir().expect("cargo root");
+        write_crate(root.path(), true);
+        let manifest = root.path().join("Cargo.toml");
+        let base = std::fs::read_to_string(&manifest).unwrap();
+        let config = config_with_cargo_root(root.path(), root.path(), true);
+        for section in [
+            "build_dependencies",
+            "dev_dependencies",
+            "target.'cfg(unix)'.dev_dependencies",
+        ] {
+            std::fs::write(
+                &manifest,
+                format!(
+                    "{base}\n[{section}]\nforeign={{package=\"substrate-fixture\",path=\"{}\"}}\n",
+                    outside.path().display()
+                ),
+            )
+            .unwrap();
+            assert_eq!(CargoCheck.cache_key(&config), None, "{section}");
+            assert_eq!(ClippyCheck.cache_key(&config), None, "{section}");
+        }
     }
 
     #[test]
@@ -5666,15 +5840,14 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         let old_key = format!("commit-{first}-root-self-unlocked-{day}-sel-workspace-v1");
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = cache::Cache::with_dir(cache_dir.path().to_path_buf(), true);
-        cache
-            .set(
-                CargoCheck.name(),
-                &old_key,
-                "passed",
-                Some("old verdict"),
-                None,
-            )
-            .unwrap();
+        for key in [
+            old_key,
+            format!("commit-{first}-root-self-guard-v2-unlocked-{day}-sel-workspace-v2"),
+        ] {
+            cache
+                .set(CargoCheck.name(), &key, "passed", Some("old verdict"), None)
+                .unwrap();
+        }
         assert!(super::super::load_cached_result(&CargoCheck, &config, &cache).is_none());
     }
 
