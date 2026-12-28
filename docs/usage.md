@@ -1787,9 +1787,12 @@ public `PerfRegression` struct.
 
 ### Pull request identity and risk
 
-In `report.json`, `meta.pr_display` matches the Markdown PR label and
-`meta.pr_status` distinguishes `resolved`, `provided_url` and `not_queried`.
-A supplied URL does not imply a lookup. The existing `meta.pr` object remains
+In `report.json`, `meta.pr_display` matches the Markdown PR label.
+`meta.pr_status` is `resolved` for a numbered PR with both revision IDs,
+`provided_number` for a number without those IDs, `provided_url` for a URL
+alone and `not_queried` when neither was supplied. The status describes the
+numbered comparison. An explicit `--pr-url` is a display label and can
+override the URL even for a resolved PR. The existing `meta.pr` object is
 available for numbered pull requests.
 
 Use `quality.risk_heatmap.summary` for display and `fully_assessed` to check
@@ -1797,3 +1800,12 @@ completeness. The existing `risk_level` field now returns `not_fully_assessed`
 instead of `low` when analysis was skipped or incomplete. Medium and high
 warnings remain visible with a qualification. The numeric `total_risk_score`
 and zone data still describe the observed changes.
+
+An adverse result by itself does not make the measurement incomplete.
+A missing requested baseline, contradictory check provenance, a manual test
+filter or a skipped applicable check can prevent a full assessment. A check
+outside the project profile or an empty test selection supported by execution
+evidence does not count as a gap. Readers that enumerate risk levels must
+accept the new string value. Treat absent completeness in older packs as
+unknown. On the same commit, `--update` regenerates a pack if its recorded
+PR identity differs or if it lacks the current identity and risk fields.
