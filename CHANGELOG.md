@@ -546,7 +546,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dependency audits now run without advisory exceptions.** The rmcp
   update removes the need to ignore RUSTSEC-2026-0457 and RUSTSEC-2026-0462.
   Updating plist to 1.11.0 brings in quick-xml 0.42.0, so both local and CI
-  audits also check RUSTSEC-2026-0194 and RUSTSEC-2026-0195.
+  audits also check RUSTSEC-2026-0194 and RUSTSEC-2026-0195. CI still
+  verifies that Cargo can use the committed lockfile before scanning it.
 
 - **Compiling Cargo checks get a 900 s default cap.** `cargo check` and Clippy
   were capped at 300 s like linters, and a cold large workspace under the
