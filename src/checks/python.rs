@@ -4614,18 +4614,26 @@ mod tests {
 
     #[tokio::test]
     async fn test_ruff_runs_on_fetched_target_in_remote_mode() {
-        // `uv` alone is not enough: it must also be able to start Ruff.
-        let uv_has_ruff = std::process::Command::new("uv")
-            .args(["run", "--no-project", "ruff", "--version"])
-            .output()
-            .is_ok_and(|output| output.status.success());
-        if which::which("ruff").is_err() && !uv_has_ruff {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_path = tmp.path();
+        // Check PATH first. Only try uv when needed, outside any project
+        // configuration and under the same process control as the check.
+        if which::which("ruff").is_err()
+            && (which::which("uv").is_err()
+                || !run_command_with_timeout_and_env(
+                    "uv",
+                    &["run", "--no-project", "ruff", "--version"],
+                    repo_path,
+                    5,
+                    &[],
+                )
+                .await
+                .is_ok_and(|output| output.status.success()))
+        {
             eprintln!("skipped: Ruff is not available");
             return;
         }
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let repo_path = tmp.path();
         run_git(repo_path, &["init", "-q", "-b", "main"]);
 
         // Write pyproject.toml so Ruff eligibility passes
