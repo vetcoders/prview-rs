@@ -6196,7 +6196,18 @@ fn a_timed_out_check_log_appends_its_partial_output() {
     assert_eq!(result["timed_out_after_secs"], 300);
     assert!(result.get("failed_test_count").is_none());
 
-    // A check that did not time out never gets partial text appended.
+    // A planning layer can translate the typed timeout to its own wording.
+    // Preserve the saved streams without turning them into a test result.
+    let mut translated = timed_out_cargo_check();
+    translated.output = "cargo metadata timed out".to_string();
+    generate_gate_results_with_partial(tmp.path(), &[translated], &|_| Some(partial.to_owned()))
+        .expect("gate results");
+    let log = std::fs::read_to_string(tmp.path().join("cargo.log")).unwrap();
+    assert!(log.ends_with(partial), "{log}");
+    let json = std::fs::read_to_string(tmp.path().join("cargo.result.json")).unwrap();
+    assert!(!json.contains("3 failed"));
+
+    // A successful check never gets partial text appended.
     let mut passed = timed_out_cargo_check();
     passed.status = CheckStatus::Passed;
     passed.output = "clean".to_string();

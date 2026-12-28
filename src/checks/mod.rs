@@ -2181,6 +2181,7 @@ async fn execute_live_check_inner(
         .err()
         .and_then(|e| stopped_command(&name, e));
     let captured = private_log.or_else(|| stopped.as_mut()?.partial.take());
+    let has_partial_log = captured.is_some();
     let mut provisional = false;
     if let Some(ledger) = ledger {
         if let Some(partial) = captured {
@@ -2239,6 +2240,7 @@ async fn execute_live_check_inner(
             let cut_short = crate::governor::current_child_scope_stopped();
             if source_stable
                 && !cut_short
+                && !has_partial_log
                 && ledger.is_none_or(|ledger| ledger.ensure_caller_valid().is_ok())
                 && result.status != CheckStatus::Skipped
                 && timed_out_limit_secs(&result).is_none()
@@ -3212,7 +3214,7 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         .collect::<Vec<_>>()
         .join(" ");
     let not_drained_label = command_line.clone();
-    let output = crate::proc::run_capture_with_timeout_keeping_partial(
+    let result = crate::proc::run_capture_with_timeout_keeping_partial(
         command,
         Duration::from_secs(timeout_secs),
         cmd,
@@ -3235,7 +3237,26 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
             }
             Err(error) => error,
         },
-    )?;
+    );
+    // A caller such as workspace discovery can translate a command error
+    // before it reaches the dispatcher. Preserve its streams here while
+    // passing the original typed error back to that caller.
+    let output = result.inspect_err(|error| {
+        let captured = if let Some(timeout) = error.downcast_ref::<CommandTimedOut>() {
+            Some((&timeout.captured, "the time limit"))
+        } else if let Some(open) = error.downcast_ref::<crate::proc::OutputNotDrained>() {
+            Some((&open.captured, "the output was abandoned"))
+        } else {
+            error
+                .downcast_ref::<crate::proc::CapturedAtCancel>()
+                .map(|stop| (&stop.captured, "the run was stopped"))
+        };
+        if let Some((bytes, reason)) = captured
+            && let Some(partial) = render_captured_before_stop(bytes, reason)
+        {
+            let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
+        }
+    })?;
     // Both readers may have finished by the time the cancellation is
     // observed. A killed tool then returns an ordinary process exit, and a
     // check such as Semgrep can summarize just one diagnostic. Save both
@@ -5444,6 +5465,56 @@ test e::other has been running for over 60 seconds
         assert_eq!(tests_still_running(output, 2), ["c::slower", "d::slowest"]);
         assert_eq!(tests_still_running(output, 5).len(), 3);
         assert!(tests_still_running("test x ... ok\n", 3).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_translated_metadata_timeout_keeps_both_streams_off_the_result() {
+        struct MetadataProbe;
+        #[async_trait::async_trait]
+        impl Check for MetadataProbe {
+            fn name(&self) -> &str {
+                "Cargo check"
+            }
+            fn check_eligibility(&self, _: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, config: &Config) -> Result<CheckResult> {
+                let error = run_command_with_timeout_and_env(
+                    "sh",
+                    &[
+                        "-c",
+                        "echo metadata-out; echo metadata-err >&2; exec sleep 30",
+                    ],
+                    &config.repo_root,
+                    1,
+                    &[],
+                )
+                .await
+                .expect_err("the metadata command times out");
+                assert!(error.is::<CommandTimedOut>());
+                // Workspace discovery translates a command error to a
+                // domain error and drops the underlying command object.
+                anyhow::bail!("{}", scope::WorkspaceError::Timeout.detail())
+            }
+        }
+        let (repo, _) = repo_with_one_commit();
+        let mut config = rust_config(false, false, false);
+        config.repo_root = repo.path().to_owned();
+        let storage = tempfile::tempdir().unwrap();
+        let cache = Cache::with_dir(storage.path().to_owned(), true);
+        let ledger = TaskLedger::new();
+        let result =
+            execute_live_check(Box::new(MetadataProbe), &config, &cache, Some(&ledger)).await;
+        assert_eq!(result.status, CheckStatus::Error);
+        assert_eq!(result.output, "cargo metadata timed out");
+        let log = ledger
+            .partial_output(&result.name)
+            .expect("captured metadata log");
+        assert!(
+            log.contains("metadata-out") && log.contains("metadata-err"),
+            "{log}"
+        );
     }
 
     /// A check whose command hit its limit: the result stays "timed out, no
