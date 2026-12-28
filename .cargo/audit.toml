@@ -2,9 +2,7 @@
 #
 # cargo-audit reads this file from `.cargo/audit.toml` in the project root by
 # default (see rustsec/rustsec cargo-audit audit.toml.example). The quick-xml
-# exceptions below apply locally and in CI. The separate, guarded CI-only rmcp
-# exceptions live in tools/audit_dependencies.py; raw `cargo audit` and PrView's
-# ordinary cargo_audit check still report RUSTSEC-2026-0457/0462.
+# exceptions below apply locally and in CI.
 [advisories]
 ignore = [
     # RUSTSEC-2026-0194 / RUSTSEC-2026-0195: quick-xml advisories.
