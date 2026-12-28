@@ -45,6 +45,11 @@ tokio::task_local! {
     /// struct that does not grow fields. The checks stage polls every check in
     /// one task, so the scope reaches all of them.
     static COMMAND_CAPS: crate::config::CommandCaps;
+
+    /// A check that owns a short-lived scan tree must capture provenance
+    /// inside Check::run. Hand its partial log back to this check's dispatcher
+    /// separately, without adding bytes to the public result or cache.
+    static CHECK_PARTIAL_LOG: std::cell::Cell<Option<String>>;
 }
 
 /// Run `future` with `caps` governing the per-command caps of the check and
@@ -2170,7 +2175,17 @@ async fn execute_live_check_inner(
             provenance: None,
         };
     }
-    let outcome = check.run(config).await;
+    let outcome = CHECK_PARTIAL_LOG
+        .scope(std::cell::Cell::new(None), async {
+            let outcome = check.run(config).await;
+            if let Some(ledger) = ledger
+                && let Some(partial) = CHECK_PARTIAL_LOG.with(std::cell::Cell::take)
+            {
+                ledger.record_partial_output(&name, partial);
+            }
+            outcome
+        })
+        .await;
     if let Some(ledger) = ledger {
         ledger
             .observe_snapshot_async("after-check", Some(&name))
@@ -2216,6 +2231,8 @@ async fn execute_live_check_inner(
                 && !cut_short
                 && ledger.is_none_or(|ledger| ledger.ensure_caller_valid().is_ok())
                 && result.status != CheckStatus::Skipped
+                && timed_out_limit_secs(&result).is_none()
+                && !output_not_drained(&result)
                 && check.replays_cached(result.status)
                 && let Some(key) = cache_key.clone()
             {
@@ -2243,92 +2260,29 @@ async fn execute_live_check_inner(
             result
         }
         Err(e) => {
-            // A timeout is a run with no result: say so, with the command that
-            // was stopped and the limit it hit. It stays an Error — never a
-            // pass, never a skip — so the verdict is exactly as strict as for
-            // any other check that could not finish.
-            if let Some(timeout) = e.downcast_ref::<CommandTimedOut>() {
-                let mut output = timed_out_output(timeout);
-                let top = e.to_string();
-                if top != timeout.to_string() {
-                    output.push_str(&format!("; {top}"));
-                }
-                // What the command printed before the stop goes to its log,
-                // after the timeout statement, and nowhere else: the result
-                // stays "timed out, no result" and nothing parses it.
-                if let Some(rendered) =
-                    render_captured_before_stop(&timeout.captured, "the time limit")
-                {
-                    let still_running = tests_still_running(&rendered, 3);
-                    if !still_running.is_empty() {
-                        eprintln!(
-                            "prview: {name} stopped at its {}s limit; still running when stopped: {}",
-                            timeout.timeout_secs,
-                            still_running.join(", ")
-                        );
-                    }
-                    if let Some(ledger) = ledger {
-                        ledger.record_partial_output(&name, rendered);
-                    }
-                }
-                let provenance = errored_check_provenance(
-                    &name,
-                    config,
-                    cache_key,
-                    &output,
-                    started_at,
-                    Some(&timeout.command),
-                );
-                return CheckResult {
-                    name,
-                    status: CheckStatus::Error,
-                    duration: start.elapsed(),
-                    output,
-                    cached: false,
-                    provenance,
-                };
-            }
-            // The tool exited, but a process outside its tree kept its output
-            // open: the exit status is real, the output possibly truncated.
-            // Never parsed, never cached — an error with the exit code, and
-            // what was captured in the log, labelled as partial.
-            if let Some(not_drained) = e.downcast_ref::<crate::proc::OutputNotDrained>() {
-                let output = output_not_drained_output(not_drained);
-                if let Some(rendered) =
-                    render_captured_before_stop(&not_drained.captured, "the output was abandoned")
-                    && let Some(ledger) = ledger
-                {
-                    ledger.record_partial_output(&name, rendered);
+            if let Some(stop) = stopped_command(&name, &e) {
+                if let (Some(ledger), Some(partial)) = (ledger, stop.partial) {
+                    ledger.record_partial_output(&name, partial);
                 }
                 let mut provenance = errored_check_provenance(
                     &name,
                     config,
                     cache_key,
-                    &output,
+                    &stop.output,
                     started_at,
-                    Some(&not_drained.label),
+                    Some(stop.command),
                 );
                 if let Some(provenance) = provenance.as_mut() {
-                    provenance.exit_code = not_drained.status.code();
+                    provenance.exit_code = stop.exit_code;
                 }
                 return CheckResult {
                     name,
                     status: CheckStatus::Error,
                     duration: start.elapsed(),
-                    output,
+                    output: stop.output,
                     cached: false,
                     provenance,
                 };
-            }
-            // The run's cancel ended a command after it had printed: what it
-            // printed goes to the ledger for the partial log of this
-            // interrupted check, never into its result.
-            if let Some(stopped) = e.downcast_ref::<crate::proc::CapturedAtCancel>()
-                && let Some(rendered) =
-                    render_captured_before_stop(&stopped.captured, "the run was stopped")
-                && let Some(ledger) = ledger
-            {
-                ledger.record_partial_output(&name, rendered);
             }
             let msg = e.to_string();
             // A missing/unlaunchable tool is a setup gap, not a quality failure,
@@ -2353,6 +2307,57 @@ async fn execute_live_check_inner(
             }
         }
     }
+}
+
+/// A stopped command has diagnostic output but no result to parse. The
+/// dispatcher and checks that own private trees use the same classification.
+struct StoppedCommand<'a> {
+    output: String,
+    command: &'a str,
+    exit_code: Option<i32>,
+    partial: Option<String>,
+}
+
+fn stopped_command<'a>(name: &str, error: &'a anyhow::Error) -> Option<StoppedCommand<'a>> {
+    if let Some(timeout) = error.downcast_ref::<CommandTimedOut>() {
+        let mut output = timed_out_output(timeout);
+        let top = error.to_string();
+        if top != timeout.to_string() {
+            output.push_str(&format!("; {top}"));
+        }
+        let partial = render_captured_before_stop(&timeout.captured, "the time limit");
+        if let Some(rendered) = &partial {
+            let running = tests_still_running(rendered, 3);
+            if !running.is_empty() {
+                eprintln!(
+                    "prview: {name} stopped at its {}s limit; still running when stopped: {}",
+                    timeout.timeout_secs,
+                    running.join(", ")
+                );
+            }
+        }
+        return Some(StoppedCommand {
+            output,
+            command: &timeout.command,
+            exit_code: None,
+            partial,
+        });
+    }
+    if let Some(open) = error.downcast_ref::<crate::proc::OutputNotDrained>() {
+        return Some(StoppedCommand {
+            output: output_not_drained_output(open),
+            command: &open.label,
+            exit_code: open.status.code(),
+            partial: render_captured_before_stop(&open.captured, "the output was abandoned"),
+        });
+    }
+    let stopped = error.downcast_ref::<crate::proc::CapturedAtCancel>()?;
+    Some(StoppedCommand {
+        output: error.to_string(),
+        command: &stopped.label,
+        exit_code: None,
+        partial: render_captured_before_stop(&stopped.captured, "the run was stopped"),
+    })
 }
 
 fn format_status(status: CheckStatus) -> String {
