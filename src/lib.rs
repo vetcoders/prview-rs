@@ -1201,10 +1201,10 @@ impl App {
         let sanity_path = std::path::Path::new("00_summary/SANITY.json");
         if !crate::paths::metadata_within(&previous_run, sanity_path)
             .is_ok_and(|metadata| metadata.is_file())
-            || !crate::paths::read_to_string_within(&previous_run, sanity_path)
+            || crate::paths::read_to_string_within(&previous_run, sanity_path)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .is_some_and(|sanity| sanity["valid"].as_bool() == Some(true))
+                .is_none_or(|sanity| sanity["valid"].as_bool() != Some(true))
         {
             return Ok(None);
         }
