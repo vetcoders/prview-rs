@@ -3510,6 +3510,85 @@ mod tests {
         });
     }
 
+    /// Exercise the actual publisher while the evidence writer is stopped
+    /// immediately before the final marker rename. A zero limit would prune
+    /// even the only incomplete run if it were already eligible.
+    #[test]
+    fn a_concurrent_publication_cannot_move_an_active_evidence_writer() {
+        use crate::artifacts::interrupted::{
+            BEFORE_RETENTION_IDENTITY, PendingChecksEvidence, write_now,
+        };
+        use crate::checks::ChecksInterrupted;
+
+        fn publish(out_dir: &Path) {
+            let home = crate::config::prview_home();
+            assert!(out_dir.starts_with(home.join("runs")));
+            let removed = std::thread::spawn(move || {
+                let _scope = crate::config::override_test_prview_home(home.clone());
+                let entry = live_entry(&home, "20261204-100000-abcedef");
+                let dir = entry.path.clone();
+                super::register_and_prune_with_policy(
+                    &dir,
+                    entry,
+                    false,
+                    &RetentionPolicy {
+                        max_runs_per_branch: 0,
+                        ..Default::default()
+                    },
+                    || false,
+                )
+                .expect("concurrent publication")
+            })
+            .join()
+            .unwrap();
+            assert_eq!(removed, 0);
+            assert!(out_dir.join("00_summary/INCOMPLETE.json").is_file());
+        }
+
+        with_prview_home(|home| {
+            let mut config = crate::config::test_config();
+            config.output_dir = None;
+            let pending = PendingChecksEvidence::new(
+                config,
+                "1234567890abcdef".to_owned(),
+                "checks",
+                ChecksInterrupted {
+                    finished: vec![],
+                    interrupted: vec!["Cargo test".to_owned()],
+                    not_started: vec![],
+                    skipped: vec![],
+                    partial_outputs: [("Cargo test".to_owned(), "live writer".to_owned())].into(),
+                    settle_error: None,
+                    caller_drift: None,
+                },
+            );
+            BEFORE_RETENTION_IDENTITY.with(|hook| hook.set(Some(publish)));
+            let kept = write_now(
+                pending,
+                home.to_path_buf(),
+                std::time::Duration::from_secs(8),
+            );
+            BEFORE_RETENTION_IDENTITY.with(|hook| hook.set(None));
+            let dir = kept.unwrap().dir;
+            let index = RunIndex::load();
+            assert_eq!(index.entries().len(), 1, "the publishing thread ran");
+            let eligible = super::incomplete_runs_in_managed_root(&index, &index.entries()[0].path);
+            assert_eq!(eligible.len(), 1);
+            assert_eq!(eligible[0].path, dir);
+            let marker: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("00_summary/INCOMPLETE.json")).unwrap())
+                    .unwrap();
+            let log = marker["checks_interrupted"][0]["partial_log"]
+                .as_str()
+                .unwrap();
+            assert!(
+                fs::read_to_string(dir.join(log))
+                    .unwrap()
+                    .contains("live writer")
+            );
+        });
+    }
+
     /// Incomplete runs used to pile up forever: retention only saw the index,
     /// and they are never indexed. They now get the same rules among
     /// themselves — here one per branch — through the same reversible staging,
