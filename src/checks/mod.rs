@@ -650,6 +650,15 @@ where
     // Even past the settling limit, keep the futures alive until the
     // cancellation worker has finished discovering and stopping children.
     governor.wait_for_child_termination().await;
+    // A caller verification can fail after a command saved its bytes but
+    // before its future could return the named result to the collector.
+    if let Some(ledger) = ledger {
+        for name in lock_board(board).names_where(true) {
+            if let Some(output) = ledger.partial_output(name) {
+                partials.insert(name.to_owned(), output);
+            }
+        }
+    }
     first_error
 }
 
@@ -1025,6 +1034,58 @@ async fn run_all_checks(
     .await
 }
 
+/// The snapshot, test scope and optional venv must describe the same tree
+/// in both dispatchers. Even a cache-only run needs the snapshot for context.
+async fn prepare_checks(
+    config: &mut Config,
+    checks: &[Box<dyn Check>],
+    ledger: &TaskLedger,
+    governor: &Arc<ResourceGovernor>,
+    emit: bool,
+) -> Result<()> {
+    share_target_snapshot(config, checks, ledger)?;
+    install_run_scope(config, checks, ledger).await;
+    if config.profile.runs_python_checks()
+        && checks
+            .iter()
+            .any(|c| matches!(c.name(), "Ruff" | "Mypy" | "Pytest"))
+        && which::which("uv").is_ok()
+    {
+        ledger
+            .verify_caller("before-presync", Some("Python pre-sync"))
+            .await?;
+        let outcome = presync_python_venv_guarded(config, governor, emit, Some(ledger)).await;
+        ledger
+            .verify_caller("after-presync", Some("Python pre-sync"))
+            .await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+/// Before dispatch, cache replays are already finished. After dispatch,
+/// all completed checks still belong to the interrupted run. Preserve a
+/// simultaneous drift so neither group can be mistaken for trusted results.
+fn dispatch_boundary_error(
+    error: anyhow::Error,
+    governor: &ResourceGovernor,
+    pending: &[Box<dyn Check>],
+    finished: Vec<CheckResult>,
+    skipped: Vec<SkippedCheck>,
+) -> anyhow::Error {
+    let cancelled = crate::governor::is_cancellation(&error);
+    if !cancelled && !governor.is_cancelled() {
+        return error;
+    }
+    checks_interrupted_from_board(
+        &RunBoard::new(pending.iter().map(|check| check.name())),
+        finished,
+        skipped,
+        Default::default(),
+        (!cancelled).then_some(error),
+    )
+}
+
 async fn run_all_checks_inner(
     checks: Vec<Box<dyn Check>>,
     cache: Cache,
@@ -1095,84 +1156,16 @@ async fn run_all_checks_inner(
 
     runnable_checks.sort_by_key(|check| schedule_rank(check.as_ref()));
 
-    // Materialise ONE shared target snapshot for the whole run so every
-    // snapshot-backed check reuses it instead of creating (and cleaning up) its
-    // own worktree (thread 1). Snapshot failure is terminal: allowing checks to
-    // resolve their own temporary trees while later artifact stages fall back
-    // to repo_root would mix revisions in one pack. The ledger owns the
-    // snapshot, so the reviewed tree survives this frame and the artifact stage
-    // can still read it.
-    //
-    // OUTSIDE the "anything to run" guard on purpose: a run whose every gate hit
-    // the cache or was ruled out still goes on to read the reviewed tree in the
-    // context stage, and it is `share_target_snapshot` that decides whether a
-    // snapshot is needed at all.
-    //
-    // This must happen BEFORE Python pre-sync. The sync reads the same tree and
-    // uses the same per-commit environment as the gates; doing it against
-    // repo_root in an off-HEAD review mutates the operator's environment and
-    // does not prepare the environment the checks consume.
     let mut config = config.clone();
-    share_target_snapshot(&mut config, &runnable_checks, ledger)?;
-    // The reviewed tree is now known, so the test scope can be — and must be,
-    // because the checks below read it off the config they are handed.
-    install_run_scope(&mut config, &runnable_checks, ledger).await;
-
-    // Pre-sync Python venv if any Python checks will run and uv is available.
-    // This separates venv build time from the per-check timeout budget.
-    let has_python_checks = runnable_checks
-        .iter()
-        .any(|c| matches!(c.name(), "Ruff" | "Mypy" | "Pytest"));
-    if has_python_checks && config.profile.runs_python_checks() && which::which("uv").is_ok() {
-        // Stopped before any gate started: what the cache replayed is still
-        // finished evidence, and every runnable gate never started. A caller
-        // drift found in a run already cancelled decides that evidence's
-        // trust instead of discarding it.
-        let stopped = |results: Vec<CheckResult>,
-                       skipped: Vec<SkippedCheck>,
-                       settle_error: Option<anyhow::Error>| {
-            ChecksInterrupted {
-                finished: results,
-                interrupted: Vec::new(),
-                not_started: runnable_checks
-                    .iter()
-                    .map(|check| check.name().to_string())
-                    .collect(),
-                skipped,
-                partial_outputs: std::collections::BTreeMap::new(),
-                caller_drift: settle_error
-                    .as_ref()
-                    .filter(|error| is_caller_drift(error))
-                    .map(|error| format!("{error:#}")),
-                settle_error,
-            }
-            .into_error()
-        };
-        if let Err(error) = ledger
-            .verify_caller("before-presync", Some("Python pre-sync"))
-            .await
-        {
-            if governor.is_cancelled() {
-                return Err(stopped(results, skipped, Some(error)));
-            }
-            return Err(error);
-        }
-        let outcome = presync_python_venv_guarded(&config, governor, emit, Some(ledger)).await;
-        if let Err(error) = ledger
-            .verify_caller("after-presync", Some("Python pre-sync"))
-            .await
-        {
-            if governor.is_cancelled() {
-                return Err(stopped(results, skipped, Some(error)));
-            }
-            return Err(error);
-        }
-        if let Err(error) = outcome {
-            if crate::governor::is_cancellation(&error) {
-                return Err(stopped(results, skipped, None));
-            }
-            return Err(error);
-        }
+    if let Err(error) = prepare_checks(&mut config, &runnable_checks, ledger, governor, emit).await
+    {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &runnable_checks,
+            results,
+            skipped,
+        ));
     }
 
     if !runnable_checks.is_empty() {
@@ -1413,7 +1406,15 @@ async fn run_all_checks_inner(
         println!();
     }
 
-    ledger.verify_caller("after-checks", None).await?;
+    if let Err(error) = ledger.verify_caller("after-checks", None).await {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &[],
+            results,
+            skipped,
+        ));
+    }
     Ok((results, skipped))
 }
 
@@ -1736,33 +1737,16 @@ where
 
     runnable_checks.sort_by_key(|check| schedule_rank(check.as_ref()));
 
-    // Materialise the reviewed substrate before pre-sync, exactly as headless
-    // does. The TUI must not sync an off-HEAD dependency set into repo_root.
     let mut config = config.clone();
-    share_target_snapshot(&mut config, &runnable_checks, ledger)?;
-    // Same seam as headless, through the same helper: one place decides how
-    // much of a suite has to run, whichever front end asked for the review.
-    install_run_scope(&mut config, &runnable_checks, ledger).await;
-
-    // Pre-sync Python venv before running checks, through the SAME helper the
-    // headless dispatcher uses. It was a bare `run_command_with_timeout` under a
-    // comment claiming to mirror `run_all` — a copy that had stopped mirroring
-    // anything: no child scope, so `cancel` held no pid for the longest command
-    // a run issues, and no gates, so an already-cancelled run still paid for a
-    // cold venv build it would never consume.
-    let has_python_checks = runnable_checks
-        .iter()
-        .any(|c| matches!(c.name(), "Ruff" | "Mypy" | "Pytest"));
-    if has_python_checks && config.profile.runs_python_checks() && which::which("uv").is_ok() {
-        // `emit: false` — the TUI owns the screen; progress reaches it as events.
-        ledger
-            .verify_caller("before-presync", Some("Python pre-sync"))
-            .await?;
-        let outcome = presync_python_venv_guarded(&config, governor, false, Some(ledger)).await;
-        ledger
-            .verify_caller("after-presync", Some("Python pre-sync"))
-            .await?;
-        outcome?;
+    if let Err(error) = prepare_checks(&mut config, &runnable_checks, ledger, governor, false).await
+    {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &runnable_checks,
+            results,
+            skipped,
+        ));
     }
 
     // Second pass: run checks in parallel, fire events as they complete.
@@ -1892,7 +1876,15 @@ where
         }
     }
 
-    ledger.verify_caller("after-checks", None).await?;
+    if let Err(error) = ledger.verify_caller("after-checks", None).await {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &[],
+            results,
+            skipped,
+        ));
+    }
     Ok((results, skipped))
 }
 

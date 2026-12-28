@@ -345,6 +345,8 @@ impl Check for DriftAtTheDeadline {
         }
         std::fs::write(config.repo_root.join("source.txt"), "modified\n")?;
         assert!(self.ledger.verify_caller("drifter", None).await.is_err());
+        self.ledger
+            .record_partial_output(self.name(), "captured before the deadline".into());
         crate::governor::current_child_governor()
             .expect("checks run inside the governor's child scope")
             .cancel_with(crate::governor::CancelReason::Deadline {
@@ -410,6 +412,58 @@ async fn a_drift_coinciding_with_the_deadline_keeps_the_evidence() {
             .map(|check| check.name.as_str())
             .collect();
         assert_eq!(finished, ["Done"], "events={events}");
+        assert_eq!(
+            evidence.partial_outputs.get("Drifter").map(String::as_str),
+            Some("captured before the deadline"),
+            "drift must not erase the interrupted tool's partial log, events={events}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_drift_at_final_verification_keeps_evidence_only_on_cancel() {
+    for cancel in [false, true] {
+        let (root, home, config) = fixture();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let ledger = TaskLedger::new();
+        let governor = Arc::new(ResourceGovernor::with_budget(1, 1));
+        let checks: Vec<Box<dyn Check>> = vec![Box::new(Mock {
+            name: "Done",
+            mutation: None,
+            ran: Arc::new(AtomicUsize::new(0)),
+        })];
+        let error = run_all_checks_with_events(
+            checks,
+            Cache::with_dir(home.path().join("cache"), false),
+            &config,
+            &ledger,
+            &governor,
+            |event| {
+                if matches!(event, CheckEvent::Completed { .. }) {
+                    std::fs::write(root.path().join("source.txt"), "after last check\n").unwrap();
+                    if cancel {
+                        governor.cancel_with(crate::governor::CancelReason::Deadline {
+                            budget: Duration::from_secs(60),
+                        });
+                    }
+                }
+            },
+        )
+        .await
+        .expect_err("the completed event changed the caller checkout");
+        if cancel {
+            let evidence = error
+                .downcast_ref::<ChecksInterrupted>()
+                .expect("the deadline must retain the last completed check");
+            assert!(evidence.caller_drift.is_some());
+            assert_eq!(evidence.finished.len(), 1);
+            assert_eq!(evidence.finished[0].name, "Done");
+            assert!(evidence.interrupted.is_empty());
+            assert!(evidence.not_started.is_empty());
+        } else {
+            assert!(is_caller_drift(&error));
+            assert!(!crate::governor::is_cancellation(&error));
+        }
     }
 }
 
