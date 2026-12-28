@@ -650,11 +650,16 @@ pub(super) fn assess_risk(input: &ReportInput<'_>, score_level: &'static str) ->
     use super::QualityEvaluationStatus;
     use crate::policy::engine::{AnalysisStatus, proved_empty_test_scope};
     let ctx = input.ctx;
+    // Local reviews scan the selected tree only. Remote TUI reviews also
+    // compare a base in standard mode, unlike headless snapshot reviews.
+    let baseline_requested = (input.config.remote_mode || input.config.remote_only)
+        && (input.config.tui_mode || crate::should_compute_snapshot_regression(input.config))
+        && !input.resolved_bases.is_empty();
     let measured = input.config.run_heuristics
         && input.heuristics.is_some_and(|h| {
             h.summary.total_files > 0
                 && h.loctree.as_ref().is_some_and(|l| l.available)
-                && (!crate::should_compute_snapshot_regression(input.config)
+                && (!baseline_requested
                     || h.regression
                         .as_ref()
                         .is_some_and(super::has_measured_baseline))
@@ -663,7 +668,9 @@ pub(super) fn assess_risk(input: &ReportInput<'_>, score_level: &'static str) ->
     // work undone. A preflight skip cannot prove an empty test selection.
     let covered = input.checks.iter().all(|check| {
         if check.status != CheckStatus::Skipped {
-            return true;
+            // Only Cargo test and Vitest apply the manual test filter.
+            return input.config.tests_pattern.is_none()
+                || !crate::checks::scope::owns_test_scope(&check.name);
         }
         let reason = check.output.to_lowercase();
         reason.starts_with("profile") || proved_empty_test_scope(check, &reason)
@@ -675,7 +682,6 @@ pub(super) fn assess_risk(input: &ReportInput<'_>, score_level: &'static str) ->
         && ctx.risk_inputs_complete
         && ctx.analysis_status != AnalysisStatus::Incomplete
         && input.provenance.is_empty()
-        && input.config.tests_pattern.is_none()
         && ctx.has_api_comparison
         && !matches!(
             ctx.effective_quality_status(),
@@ -3205,14 +3211,45 @@ test result: FAILED. 0 passed; 1 failed
             config: &filtered,
             ..trusted
         };
-        assert!(!assess_risk(&filtered_input, "low").fully_assessed);
-        let mut deep = config.clone();
-        deep.execution_mode = crate::cli::ExecutionMode::Deep;
-        let no_baseline = ReportInput {
-            config: &deep,
-            ..trusted
-        };
-        assert!(!assess_risk(&no_baseline, "low").fully_assessed);
+        assert!(assess_risk(&filtered_input, "low").fully_assessed);
+        for (name, expected) in [("Cargo test", false), ("Vitest", false), ("Pytest", true)] {
+            let mut rows = checks.clone();
+            rows[0].name = name.to_string();
+            let scoped = ReportInput {
+                checks: &rows,
+                ..filtered_input
+            };
+            assert_eq!(
+                assess_risk(&scoped, "low").fully_assessed,
+                expected,
+                "{name}"
+            );
+        }
+        use crate::cli::ExecutionMode::{Ci, Deep, Standard};
+        for (mode, remote, remote_only, tui, expected) in [
+            (Deep, false, false, false, true),
+            (Ci, false, false, false, true),
+            (Deep, true, false, false, false),
+            (Ci, false, true, false, false),
+            (Standard, true, false, false, true),
+            (Standard, true, false, true, false),
+            (Standard, false, false, true, true),
+        ] {
+            let mut cfg = config.clone();
+            cfg.execution_mode = mode;
+            cfg.remote_mode = remote;
+            cfg.remote_only = remote_only;
+            cfg.tui_mode = tui;
+            let without_baseline = ReportInput {
+                config: &cfg,
+                ..trusted
+            };
+            assert_eq!(
+                assess_risk(&without_baseline, "low").fully_assessed,
+                expected,
+                "{mode:?} remote={remote} remote_only={remote_only} tui={tui}"
+            );
+        }
 
         let json = serde_json::to_value(build_report(&input)).expect("serialize report");
         let consistency = &json["quality"]["consistency"];
