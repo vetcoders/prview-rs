@@ -1554,9 +1554,15 @@ fn classify_rust_env_call(
                 return RustEnvOutcome::Optional;
             }
             // If bound to a local Result (`let r = std::env::var("FOO");`), check
-            // later lines in the hunk for `.unwrap()` / `.expect(...)`.
+            // the rest of the statement window and later lines in the hunk.
             if let Some(ident) = extract_rust_let_ident(prefix)
-                && rust_local_var_unwrapped(&ident, clean_lines, idx + 1)
+                && rust_local_var_unwrapped(
+                    &ident,
+                    &stmt[call.span_end + tail.len()..],
+                    clean_lines,
+                    stmt_end_idx + 1,
+                    12usize.saturating_sub(stmt_end_idx.saturating_sub(idx)),
+                )
             {
                 return RustEnvOutcome::Required;
             }
@@ -1830,83 +1836,155 @@ fn extract_rust_let_ident(prefix: &str) -> Option<String> {
 /// Whether the `Result` a `let` bound to `ident` is unwrapped (`.unwrap()`,
 /// `.expect(…)`) while that binding is still the one in scope.
 ///
-/// The walk follows the binding, not the name. It stops — not required —
-/// when the block holding the `let` closes (an `ident` in the next function
-/// is another variable), when `ident` is rebound (`let ident`, `ident = …`)
-/// to anything but an unwrap of itself, and when the result is first consumed
-/// another way: a fallback or conversion (`unwrap_or…`, `ok()`, `map_or…`,
-/// `?`), a moving pattern (`match ident`, `if let Err(e) = ident`) or a move
-/// into a call. A check by reference (`is_err()`, `&ident`, `ref` patterns,
-/// a format argument) lets it go on. This is what both the hunk scan and the
-/// base scan read, so an unwrap of an unrelated variable can neither report a
-/// requirement nor, at the base, hide one.
+/// Member and qualified paths do not refer to the local binding. A nested
+/// `let` or closure parameter can shadow it temporarily; a same-scope `let`,
+/// reassignment, fallback, or move ends the search. An initializer still sees
+/// the old binding until its own statement finishes. Leaving the original
+/// block also ends the search, even if the closing brace is on the declaration
+/// line. This walk is shared by the hunk and base scans.
 ///
 /// The lines are read through the shared [`SourceScanner`]: braces and names
 /// inside string or char literals and comments are not code, a literal or
 /// block comment carries across lines, and the text is walked by char.
-fn rust_local_var_unwrapped(ident: &str, clean_lines: &[&str], start_idx: usize) -> bool {
+fn rust_local_var_unwrapped(
+    ident: &str,
+    after_declaration: &str,
+    clean_lines: &[&str],
+    start_idx: usize,
+    remaining_lines: usize,
+) -> bool {
     let mut scanner = SourceScanner::default();
-    // The window read as one text, so a statement rustfmt split over lines
-    // (`let token =` / `token.expect(…)`, `value` / `.expect(…)`) reads as
-    // one statement.
-    let code = clean_lines
-        .iter()
-        .skip(start_idx)
-        .take(12)
-        .map(|line| scanner.code_only(line).into_owned())
+    let code = std::iter::once(after_declaration)
+        .chain(
+            clean_lines
+                .iter()
+                .skip(start_idx)
+                .take(remaining_lines)
+                .copied(),
+        )
+        .map(|line| scanner.code_for_tokens(line).into_owned())
         .collect::<Vec<_>>()
         .join("\n");
-    let mut depth = 0i64;
-    // `let ident = …` / `ident = …` seen: the rest of that statement still
-    // reads the old binding (`let token = token.expect(…)`), and its `;`
-    // ends the walk.
-    let mut rebinding = false;
-    let mut skip_to = 0;
-    for (pos, ch) in code.char_indices() {
-        if pos < skip_to {
-            continue;
+    let tokens = rust_result_tokens(&code);
+    let mut block_depth = 0usize;
+    let mut delimiter_depth = 0usize;
+    let mut pending = Vec::<(usize, ResultUse)>::new();
+    let mut shadowed_block = None;
+    let mut closure_parameters = None::<(usize, bool)>;
+    let mut shadowed_closure = None;
+    let mut statement_let = None;
+    let mut statement_macro = false;
+
+    for (index, &token) in tokens.iter().enumerate() {
+        let previous = index.checked_sub(1).map_or("", |i| tokens[i]);
+        let qualified = matches!(previous, "." | "::");
+        // A closure's expression body ends at an argument/statement boundary
+        // in the enclosing delimiter group, not at a delimiter inside it.
+        if shadowed_closure == Some(delimiter_depth) && matches!(token, "," | ";" | ")" | "]" | "}")
+        {
+            shadowed_closure = None;
         }
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
+
+        if let Some((depth, shadows)) = closure_parameters.as_mut() {
+            if token == "|" && *depth == delimiter_depth {
+                if *shadows {
+                    shadowed_closure = Some(delimiter_depth);
                 }
+                closure_parameters = None;
+            } else if token == ident && !qualified {
+                *shadows = true;
             }
-            ';' if rebinding => return false,
-            _ if is_word_at(&code, pos, ident) => {
-                // The statement so far: what an earlier statement said
-                // does not decide this use.
-                let before = code[..pos]
-                    .rsplit([';', '{', '}'])
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                let after = code[pos + ident.len()..].trim_start();
-                match rust_result_use(before, after) {
+        } else if shadowed_closure.is_none() && shadowed_block.is_none() {
+            if token == "|"
+                && matches!(
+                    previous,
+                    "" | "(" | "[" | "{" | "=" | "," | ";" | "=>" | "move" | "return" | "async"
+                )
+            {
+                closure_parameters = Some((delimiter_depth, false));
+            } else if token == ident && !qualified {
+                match rust_result_use(&tokens, index, statement_let, statement_macro) {
                     ResultUse::Unwrapped => return true,
                     ResultUse::Consumed => return false,
-                    ResultUse::Rebound => rebinding = true,
+                    rebind @ (ResultUse::Shadowed | ResultUse::Reassigned) => {
+                        pending.push((delimiter_depth, rebind));
+                    }
                     ResultUse::Read => {}
                 }
-                skip_to = pos + ident.len();
             }
+        }
+
+        match token {
+            "{" => {
+                block_depth += 1;
+                delimiter_depth += 1;
+                statement_let = None;
+                statement_macro = false;
+            }
+            "(" | "[" => delimiter_depth += 1,
+            ";" | "}" | ")" | "]" => {
+                if let Some(&(depth, rebind)) = pending.last()
+                    && depth == delimiter_depth
+                {
+                    pending.pop();
+                    if rebind == ResultUse::Reassigned || block_depth == 0 {
+                        return false;
+                    }
+                    if token == ";" {
+                        shadowed_block = Some(block_depth);
+                    }
+                }
+                if token == "}" {
+                    if block_depth == 0 {
+                        return false;
+                    }
+                    block_depth -= 1;
+                    if shadowed_block.is_some_and(|depth| depth > block_depth) {
+                        shadowed_block = None;
+                    }
+                }
+                if token != ";" {
+                    delimiter_depth = delimiter_depth.saturating_sub(1);
+                }
+                if matches!(token, ";" | "}") {
+                    statement_let = None;
+                    statement_macro = false;
+                }
+            }
+            "let" => statement_let = Some(index),
+            "!" => statement_macro = true,
             _ => {}
         }
     }
     false
 }
 
-/// Whether `ident` stands as a whole word at byte `pos` of `code`.
-fn is_word_at(code: &str, pos: usize, ident: &str) -> bool {
+/// Split a literal-free window once. Delimiters, field selectors and adjacent
+/// operators stay distinguishable without rescanning a statement for each use.
+fn rust_result_tokens(code: &str) -> Vec<&str> {
     let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
-    code[pos..].starts_with(ident)
-        && !code[..pos].chars().next_back().is_some_and(is_ident_char)
-        && !code[pos + ident.len()..]
-            .chars()
-            .next()
-            .is_some_and(is_ident_char)
+    let mut tokens = Vec::new();
+    let mut chars = code.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if is_ident_char(ch) {
+            while chars.peek().is_some_and(|&(_, next)| is_ident_char(next)) {
+                chars.next();
+            }
+        } else if chars.peek().is_some_and(|&(_, next)| {
+            matches!(
+                (ch, next),
+                (':', ':') | ('=', '=') | ('=', '>') | ('|', '|')
+            )
+        }) {
+            chars.next();
+        }
+        let end = chars.peek().map_or(code.len(), |&(pos, _)| pos);
+        tokens.push(&code[start..end]);
+    }
+    tokens
 }
 
 /// What one use of a bound `Result` does with it.
@@ -1916,59 +1994,60 @@ enum ResultUse {
     Unwrapped,
     /// Moved or converted: a later use of the name is another binding.
     Consumed,
-    /// The name is bound anew; the rest of the statement still reads the
-    /// old binding.
-    Rebound,
+    /// A declaration can shadow the name in the current lexical block.
+    Shadowed,
+    /// An assignment changes the original binding even inside a nested block.
+    Reassigned,
     /// Only looked at; the binding lives on.
     Read,
 }
 
-fn rust_result_use(before: &str, after: &str) -> ResultUse {
-    if let Some(method) = after.strip_prefix('.') {
-        let name: String = method
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        return match name.as_str() {
+fn rust_result_use(
+    tokens: &[&str],
+    index: usize,
+    statement_let: Option<usize>,
+    statement_macro: bool,
+) -> ResultUse {
+    let previous = index.checked_sub(1).map_or("", |i| tokens[i]);
+    let before_previous = index.checked_sub(2).map_or("", |i| tokens[i]);
+    let next = tokens.get(index + 1).copied().unwrap_or("");
+    if next == "." {
+        return match tokens.get(index + 2).copied().unwrap_or("") {
             "unwrap" | "expect" => ResultUse::Unwrapped,
             "is_ok" | "is_err" | "as_ref" | "as_deref" | "clone" | "iter" => ResultUse::Read,
             _ => ResultUse::Consumed,
         };
     }
-    if before.ends_with('&') || before.ends_with("&mut") {
+    if previous == "&" || (previous == "mut" && before_previous == "&") {
         return ResultUse::Read;
     }
-    let preceding_word = before
-        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or("");
-    let at_word = |word: &str| preceding_word == word && before.ends_with(word);
-    if at_word("let") || at_word("mut") || (after.starts_with('=') && !after.starts_with("==")) {
-        return ResultUse::Rebound;
+    if previous == "let" || (previous == "mut" && before_previous == "let") {
+        return ResultUse::Shadowed;
+    }
+    if next == "=" {
+        return ResultUse::Reassigned;
     }
     // `if let Ok(v) = ident`, `let Ok(v) = ident else { … }`, `let x = ident`
     // move it, unless the pattern binds nothing by value (`Err(ref e)`,
     // `Err(_)`).
-    if before.ends_with('=')
-        && !before.ends_with("==")
-        && let Some(let_at) = before.rfind("let ")
+    if previous == "="
+        && let Some(let_at) = statement_let
     {
-        let pattern = &before[let_at + 4..before.len() - 1];
-        let moves_nothing = pattern.contains("ref ")
+        let pattern = &tokens[let_at + 1..index - 1];
+        let moves_nothing = pattern.contains(&"ref")
             || pattern
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .all(|word| matches!(word, "" | "_" | "Ok" | "Err" | "Some" | "None"));
+                .iter()
+                .all(|word| matches!(*word, "_" | "Ok" | "Err" | "Some" | "None" | "(" | ")"));
         return if moves_nothing {
             ResultUse::Read
         } else {
             ResultUse::Consumed
         };
     }
-    // Handed to a function by value: moved, so a later `ident` is another
-    // binding. A macro argument (`println!("{:?}", ident)`) is only read.
-    let moved = (before.ends_with('(') || before.ends_with(',')) && !before.contains('!');
-    if at_word("match") || moved || after.starts_with('?') {
+    // Function arguments can move the result. A format macro's argument is
+    // only read unless the argument itself unwraps or consumes the result.
+    let moved = matches!(previous, "(" | ",") && !statement_macro;
+    if previous == "match" || moved || next == "?" {
         return ResultUse::Consumed;
     }
     ResultUse::Read
@@ -3686,6 +3765,101 @@ mod tests {
 
     fn hunk_lines(body: &str) -> String {
         patch("src/config.rs", &body.lines().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_member_or_shadowed_result_cannot_suppress_a_new_env_requirement() {
+        let target = hunk_lines(
+            "fn token() -> String {\n    std::env::var(\"APP_TOKEN\").expect(\"token needed\")\n}\n",
+        );
+        for (name, body) in [
+            (
+                "member access",
+                "fn optional(cfg: Config) -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = cfg.value.unwrap();\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "qualified associated constant",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = Config::value.unwrap();\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "closure parameter",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = Some(Some(1u8)).map(|value| value.unwrap());\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "typed closure parameter with a block body",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = |value: Option<u8>| {\n        value.unwrap()\n    };\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "shadowed block",
+                "fn optional() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    { let value = Some(1u8); value.unwrap(); }\n    value.unwrap_or_default()\n}\n",
+            ),
+            (
+                "local reassignment in a nested block",
+                "fn optional() -> String {\n    let mut value = std::env::var(\"APP_TOKEN\");\n    { value = Ok(String::new()); }\n    value.unwrap()\n}\n",
+            ),
+            (
+                "scope closes on the declaration line",
+                "fn optional() {\n    let value = std::env::var(\"APP_TOKEN\"); }\nfn other(value: Option<u8>) {\n    value.unwrap();\n}\n",
+            ),
+        ] {
+            let at_base = env_requirements_required_at_base([("src/config.rs", body)]);
+            assert!(!at_base.code.contains("APP_TOKEN"), "{name}: {at_base:?}");
+            assert!(
+                env_vars(&analyze_rust_env_requirements(&[hunk_lines(body)])).is_empty(),
+                "{name}"
+            );
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert_eq!(env_vars(&findings), vec!["APP_TOKEN"], "{name}");
+        }
+    }
+
+    #[test]
+    fn an_outer_env_result_can_still_be_unwrapped_after_an_inner_binding() {
+        let target = hunk_lines(
+            "fn token() -> String {\n    std::env::var(\"APP_TOKEN\").expect(\"token needed\")\n}\n",
+        );
+        for (name, body) in [
+            (
+                "member fallback",
+                "fn required(cfg: Config) -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = cfg.value.unwrap_or_default();\n    value.expect(\"token needed\")\n}\n",
+            ),
+            (
+                "closure fallback",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let _ = Some(Some(1u8)).map(|value| value.unwrap_or_default());\n    value.expect(\"token needed\")\n}\n",
+            ),
+            (
+                "shadowed block",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    { let value = Some(1u8); value.unwrap(); }\n    value.expect(\"token needed\")\n}\n",
+            ),
+            (
+                "outer use in the shadow initializer",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\");\n    let value = { log(); value.expect(\"token needed\") };\n    value\n}\n",
+            ),
+            (
+                "use on the declaration line",
+                "fn required() -> String {\n    let value = std::env::var(\"APP_TOKEN\"); value.expect(\"token needed\")\n}\n",
+            ),
+        ] {
+            assert_eq!(
+                env_vars(&analyze_rust_env_requirements(&[hunk_lines(body)])),
+                vec!["APP_TOKEN"],
+                "{name}"
+            );
+            let at_base = env_requirements_required_at_base([("src/config.rs", body)]);
+            assert!(at_base.code.contains("APP_TOKEN"), "{name}: {at_base:?}");
+            let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&target));
+            drop_env_requirements_required_at_base(
+                &mut findings,
+                std::slice::from_ref(&target),
+                &at_base,
+            );
+            assert!(findings.is_empty(), "{name}");
+        }
     }
 
     /// Ordinary ways to read a required variable through a local `Result`,
