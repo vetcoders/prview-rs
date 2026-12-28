@@ -1208,6 +1208,14 @@ impl App {
             return Ok(None);
         }
 
+        // A matching commit can still have an obsolete source/test pairing
+        // and a different review signal. Recompute once under the new rules.
+        if previous_report["regression"]["tests"]["metric_fingerprint"].as_str()
+            != Some(crate::regression::tests::COVERAGE_METRIC_FINGERPRINT)
+        {
+            return Ok(None);
+        }
+
         // The same commits can be reviewed for a different PR. RUN records the
         // original number and URL separately even when report.meta.pr is absent
         // (for example, --pr-url without --pr). A display label alone can be
@@ -2430,6 +2438,9 @@ mod tests {
     fn modern_update_report() -> serde_json::Value {
         serde_json::json!({
             "meta": {"pr_display": "not queried", "pr_status": "not_queried"},
+            "regression": {"tests": {
+                "metric_fingerprint": crate::regression::tests::COVERAGE_METRIC_FINGERPRINT
+            }},
             "quality": {"risk_heatmap": {
                 "risk_level": "not_fully_assessed", "summary": "not fully assessed",
                 "fully_assessed": false
@@ -2511,6 +2522,8 @@ mod tests {
             "risk-level",
             "summary",
             "fully-assessed",
+            "old-matching-rules",
+            "missing-matching-rules",
         ] {
             let mut run = serde_json::json!({
                 "project_execution": {"allowed": true},
@@ -2542,6 +2555,11 @@ mod tests {
                 "fully-assessed" => {
                     report["quality"]["risk_heatmap"]["fully_assessed"] = serde_json::Value::Null;
                 }
+                "old-matching-rules" => {
+                    report["regression"]["tests"]["metric_fingerprint"] =
+                        serde_json::json!("source_test_change_match/js-hop-v15");
+                }
+                "missing-matching-rules" => report["regression"] = serde_json::Value::Null,
                 _ => {}
             }
             std::fs::write(previous.path().join("00_summary/RUN.json"), run.to_string()).unwrap();

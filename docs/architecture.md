@@ -755,9 +755,12 @@ selection cannot be confused with a check that was skipped by a preset, lost its
 tool, or died before it built a command. Absence of provenance is absence of
 evidence, and buys no exception anywhere.
 
-**Rust workspace resolution.** One `cargo metadata --format-version 1 --no-deps
---frozen` per run, with its own timeout, read from the cargo root **inside the
-reviewed tree**. An exact review detects `profile.cargo_root` in the pinned
+**Rust workspace resolution.** The selector and checks share one
+`cargo metadata --format-version 1 --no-deps --frozen` result per canonical
+Cargo root **inside the reviewed tree**. Each run owns its lookup table,
+including any failed lookups. A dependency that inherits from a separate
+workspace may require a separate lookup. An exact review detects
+`profile.cargo_root` in the pinned
 target tree and expresses it relative to the logical repository root. Profile
 markers and Cargo-root eligibility include gitlinks recursively at each pinned
 commit, using the same offline object-store resolver as snapshot materialization.
@@ -1488,21 +1491,18 @@ ordinary target-less local review is about the working tree as it stands, where
 a path dependency on a sibling checkout is an ordinary setup and no claim is
 made about a commit's contents.
 
-`cargo check --workspace` builds every member, a member declares its own
-dependencies, and a path dependency is compiled too and declares its own. So
-when the cargo root's manifest declares a `[workspace]`, the members are taken
-from the same `cargo metadata --format-version 1 --no-deps --frozen` call the
-test scope makes — globs, `exclude` and automatic path members exactly as cargo
-reads them, never a fixed-depth walk — and each member's manifest is read the
-same way; every manifest a local path dependency, `[patch]` or `[replace]`
-leads to is followed transitively. A manifest that is itself a link out of the
-snapshot is refused with them. When the members cannot be established (cargo
-cannot read the workspace, or times out), the run is refused rather than
-passed. `--no-deps` is not the full resolve: it reads no registry, needs no
-`Cargo.lock` and writes none, so an offline machine or a lockfile-less
-workspace plans exactly as before. What the guard still does not cover is a
-`[patch]` in `.cargo/config.toml` and anything a build script does: it refuses
-what it can prove escapes rather than pretending to be complete.
+Cargo metadata selects the effective workspace root and members, including
+glob matches and automatic path members. A standalone package in `exclude`
+keeps its own root. A configured member uses the effective root's lockfile,
+whose resolved location must also stay in the snapshot. The guard follows
+local dependencies, patches and replacements transitively, including legacy
+`dev_dependencies` and `build_dependencies` sections and local paths reported
+by Cargo outside the member list. An unresolved member list, missing dependency
+or path outside the snapshot prevents the check from certifying the commit.
+The metadata command uses `--no-deps --frozen` so workspace discovery works
+offline without writing a lockfile. The guard covers manifest declarations.
+It cannot establish what a build script does or account for a `[patch]` in
+`.cargo/config.toml`.
 
 Whether cargo applies at all is decided by the **reviewed** commit. The run
 profile now comes from that tree before check selection. Cargo eligibility also
@@ -2970,20 +2970,20 @@ before the deadline reached a real result, and must not be lost because its
 check was still parsing it — whether the run *is* cancelled by the time the
 future is polled decides nothing. One conservative exception: a check whose
 after-run caller verification did not succeed in a cancelled run is not
-vouched for, so it counts as interrupted (`cut_short_by_cancel`). On a cancel
-the dispatcher does not drop the checks still outstanding; it gives them up to
-10 s to settle (`settle_cancelled_checks`) — their processes are already dead
-and their admissions refused — keeps the genuine results, and leaves the rest
-on the board as interrupted or not started. A check that fails with another
+vouched for, so it counts as interrupted (`cut_short_by_cancel`). The
+dispatcher gives outstanding checks up to 10 seconds to settle. Before it
+drops their handles, it also waits for the worker that claimed the live
+children to finish its termination attempt. The governor installs this
+completion signal before taking ownership of any child. Both dispatchers
+honor the handoff even if a caller error arrives before the cancellation
+notification. A check that fails with another
 error while settling stays interrupted, and the first such error is kept typed
 in `ChecksInterrupted::settle_error`. An error that arrives in the same poll as
-the cancel, in either dispatcher, or from the pre-sync caller checks of a run
-already cancelled, is treated the same way instead of failing the stage. If it
+the cancel, during Python pre-sync or at final caller verification follows
+the same rules in both dispatchers. If it
 is a caller drift — or a fresh observation of the caller, bounded to 10 s, finds
 one when a deadline's evidence is parked (Ctrl-C keeps no evidence and does not
-wait for it), or does not finish in time — the finished
-results
-were reached against a checkout that changed, so the evidence follows the
+wait for it), or does not finish in time — the evidence follows the
 caller-drift policy of an artifact-stage pack: `INCOMPLETE.json` says
 `reason: "caller drift"` with the `caller_drift` text and
 `partial_output_dir`, lists those checks under `checks_untrusted`
@@ -2991,7 +2991,14 @@ caller-drift policy of an artifact-stage pack: `INCOMPLETE.json` says
 captured output of a check that timed out or left its output open — no
 `result.json`) with an empty
 `checks_finished`, records no `artifacts_root`, and the terminal says the
-results are not trusted. Any other settle error keeps the finished results. The same `stopped` flag keeps a
+results are not trusted. Any other settle error keeps the finished results.
+
+The ledger holds the captured tail before any post-check observation can
+block. An ordinary result's temporary tail is released on verification.
+Semgrep records its own scan directory before releasing the private checkout.
+It shares timeout, exit-status and pipe-drain classification with the other
+checks. Only the diagnostic log receives the partial stream. The same
+`stopped` flag keeps a
 cut-short result out of the check cache, or the re-run the expired deadline
 asks for would replay it. The TUI dispatcher shares the classification and
 never shows a cut-short check as completed. And the directory carries no
@@ -4732,8 +4739,12 @@ comparable previous run: the previous `report.json` must carry the same
 `regression.tests.metric_fingerprint` (`COVERAGE_METRIC_FINGERPRINT`, the
 definition of the test-file classifier and the matching; bumped when either
 changes, independent of the generator SHA and of the review range). The current
-`source_test_change_match/js-hop-v15` definition (`subprocess-call-v14` plus the final JS/TS hop and resolved-mock rules described above, which replace the earlier `ts-import-v9` reading) extends `script-path-v10`
-with Rust declared test modules: a changed Rust source is paired at `High` with
+`source_test_change_match/runner-binding-v16` definition retains the v15
+JS/TS rules. It accounts for runner aliases, argument reassignment, interpreter
+options and Rust attribute boundaries. Earlier packs can contain different
+matches at the same commit, so `--update` also verifies the fingerprint.
+
+A changed Rust source is paired at `High` with
 a changed test file it declares as one of its own out-of-line modules — `mod
 name;` or `#[path = "file.rs"] mod name;` at the file's top level (not inside an
 inline module, a comment or a string), resolved as rustc resolves them — before
@@ -4744,8 +4755,11 @@ are read on the code the shared `SourceScanner` resolves, literal spans
 included: text inside a string carried across lines, a raw string with any
 number of hashes, a byte string or a char literal (`'{'`) is neither a
 declaration nor a brace, a lifetime stays code, and a `#[path]` that climbs
-above the repository root names no file. It also
-requires run evidence for a `Medium` script pair: the statement spelling the
+above the repository root names no file. Documentation and other attribute
+contents stay outside the declaration matcher. Direct path attributes support
+ordinary and raw string literals. Ambiguous escaped paths stay unresolved.
+
+A `Medium` script pair requires run evidence. The statement spelling the
 path, a statement using the variable it was assigned to, or a helper defined
 in the test must start a process or load a module (`subprocess`, `os.system`,
 `exec*`, `spec_from_file_location`, `run_path`, …); in a shell test the path
@@ -4765,17 +4779,19 @@ reassignment, a parameter, a loop variable or a same-named local stops an
 earlier value, a nested function sees its enclosing function's binding, and a
 function reading a module-level name sees the module's last one. Names
 imported from `subprocess` count only if they start a process
-(`CompletedProcess` does not). In a shell test a heredoc body (`<<EOF`,
-`<<-EOF`, quoted, several on one line) is data, and a shell variable runs only
-through the assignment its read sees. A class attribute read through
+(`CompletedProcess` does not). Aliases retain the original call's argument
+roles. Writes to command list items or class attributes invalidate a prior
+path. A shell variable runs only through the assignment its read sees.
+A class attribute read through
 `self.`/`cls.` (in the enclosing class) or `ClassName.` (in that class), a path method (`resolve()`, `as_posix()`) and the body of a
 one-line function count as reads; a test helper (also a method called on
 `self`/`cls`/a class of the file) is a runner only if its body makes a
 running call, and an interpreter flag that does not run its argument
 (`bash -n`, `python -m`/`-c`) leaves the path data. Shell tests go through one
 pre-scan that carries quotes, command and arithmetic substitutions and
-heredocs across lines; a heredoc body is data unless it feeds a shell
-(`bash <<EOF`), and a shell function reads the assignments made by each
+heredocs across lines. A heredoc body is data unless it feeds a shell
+that executes it (`bash <<EOF` executes it, `bash -n <<EOF` checks syntax).
+A shell function reads the assignments made by each
 caller. Brackets, statements and bindings are indexed once per file, so the
 cost is linear in the file. Since v15 the
 command text written before the path inside that argument counts too: only
@@ -5401,7 +5417,7 @@ impl Cache {
 
 // Key generation
 pub fn rust_hash(root: &Path) -> String {
-    // every Cargo.toml under root + Cargo.lock hash, Rust source hash,
+    // manifest and lockfile digest plus Rust source digest,
     // 16-byte digest segments
 }
 ```
@@ -5410,10 +5426,15 @@ Cargo file fingerprints frame each relative filename and content length before
 hashing its bytes. Moving bytes between manifests or renaming a Rust source
 file therefore invalidates the cache even when concatenated contents match.
 The versioned framing also separates these keys from older unframed entries.
-Every `Cargo.toml` under the cargo root counts, because a `--workspace` build
-reads each member's manifest; a workspace listing a member outside the root (an
-absolute path or one that climbs out), which the fingerprint cannot see, gets
-no ambient key at all, so its results are never replayed.
+The public hash helpers return strings. For persistent reuse, the checked
+reader can decline a key. The `cargo-files-v3` digest covers Cargo manifests,
+lockfiles and Rust sources under the selected root, including the enclosing
+workspace for a configured member. The local cache skips uncertain inputs
+such as unreadable files, FIFOs, files over 16 MiB and dependencies beyond
+the fingerprinted tree. The size cutoff applies only to caching. Snapshot
+checks still inspect large regular manifests and reject a size change during
+the read. The `guard-v3` and `sel-workspace-v2` key components invalidate
+entries from earlier snapshot and selection rules.
 This bounded fix does not claim a complete fingerprint of compiler/tool versions,
 Cargo configuration, environment, external path dependencies, or advisory database
 updates within the existing daily audit window.

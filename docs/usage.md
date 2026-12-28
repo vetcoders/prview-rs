@@ -575,6 +575,13 @@ is ignored on purpose: a member that does not build on the reviewing host fails
 these checks and is reported as a failure. A single-package repository keeps the
 same commands; a narrowed run uses only its `-p` list.
 
+A configured member uses its own package selection. For a pinned review,
+prview checks the effective workspace root, lockfile and local dependency
+paths against the snapshot. If it cannot establish membership or a required
+path leaves the snapshot, the check reports an error. For a local checkout,
+an uncertain set of cache inputs causes a fresh check. In particular, changing
+only a member's features invalidates cached check and Clippy results.
+
 **Blind spots, stated rather than hidden.** Vitest selects by the STATIC import
 graph: dynamic imports with computed paths, files read through `fs`, templates,
 JSON assets and env-driven branches are invisible to it. Cargo selects by package
@@ -699,6 +706,12 @@ and `latest` and the run index are never touched:
   `RUN.json`, `SANITY`, `PR_REVIEW.md`, `AI_INDEX.md`, dashboard or ZIP. The
   terminal names the directory and lists the finished, interrupted and
   not-started checks before the deadline line.
+  If the checkout changed or its final verification timed out, the marker
+  records `reason: "caller drift"` and moves the earlier checks into
+  `checks_untrusted`. Each has a `reported_status` and an `.untrusted.log`.
+  The finished list is empty and no result files are written. A stopped
+  Semgrep scan retains its partial output in the log, along with the scan
+  directory in the provenance of any completed error result.
 - **Stopped during artifact generation**, it removes every success-shaped
   surface and writes `00_summary/INCOMPLETE.json` with
   `reason: "deadline exceeded"`, `deadline_secs`, and the stage it reached.
@@ -983,6 +996,8 @@ Strictness follows the `--ci` you typed, not the preset label the run reports.
 combination CI jobs use.
 
 An `--update` run with no new commits can reuse a matching published pack.
+It recomputes the review if the source/test matching definition is missing
+or has changed, even at the same commit.
 It requires a valid `00_summary/SANITY.json` and an entry in the run index
 with the same run ID and directory. A directory left by an interrupted
 publication is insufficient, even when it contains both JSON reports.
@@ -1810,13 +1825,16 @@ internal `tests.rs` / `tests/*.rs` modules only via `crate::` or `super::`
 imports plus symbol or external `mod tests;` evidence (medium confidence), and
 same-crate integration tests pair only with both `Cargo.toml` crate identifier
 and declared symbol evidence (low confidence). A test module the source declares
-(`#[cfg(test)] #[path = "x_tests.rs"] mod x;`) pairs at high confidence; a
-declaration written inside a string, after a char literal such as `'{'`, or
-pointing above the repository root does not count. A script path a Python or
-shell test spells out pairs at medium confidence only when the test runs or
-loads it — the command argument of a runner, the path argument of a loader,
-or a variable whose reaching assignment is one — never from a heredoc body or
-an expected-data list. Unrelated test names do not cover
+(`#[cfg(test)] #[path = "x_tests.rs"] mod x;`) pairs at high confidence.
+The scanner recognizes ordinary and raw path literals. It ignores
+declarations inside documentation or strings and paths above the repository
+root. A brace in a character literal leaves later declarations visible.
+Python and shell tests pair at medium confidence when the script is the
+command, the program passed to an interpreter, or the path a loader opens.
+The scanner follows the current assignment and checks the runner's argument
+position. A heredoc passed to `bash` can execute a command. A heredoc used
+as data or passed to `bash -n` provides no such evidence.
+Unrelated test names do not cover
 a source file merely by sharing the test directory. PowerShell `.ps1` test files (`*.Tests.ps1` and `test-*.ps1`, case-insensitive)
 count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. JS/TS
 pairing parses each changed test once and pairs with medium confidence only on
@@ -1868,14 +1886,9 @@ indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers
 without a declaring manifest, and `exports` subpath maps (not read) stay
 heuristic. In every language, a same-module stem match wins over an earlier
 cross-module one. This definition uses
-fingerprint `source_test_change_match/js-hop-v15`, which also pairs a
-changed Python or shell script with a changed Python or shell test that spells
-out its path in code (`Medium` only when the test runs or loads it), and a
-changed Rust source with a changed test module it declares (see
-`docs/architecture.md`); previous v2–v13 (`selftest-v6`, `rust-hunk-v6`,
-`rust-hunk-v7`, `pwsh-test-v8`, `ts-import-v9`, `script-path-v10`,
-`rust-mod-v11`, `run-evidence-v12`, `script-argv-v13`, `subprocess-call-v14`)
-metrics retain provenance and are not compared to v15.
+fingerprint `source_test_change_match/runner-binding-v16`. Earlier runs
+retain their original ratios and provenance. Their results are excluded
+from comparisons with v16 because the rules for matching files changed.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

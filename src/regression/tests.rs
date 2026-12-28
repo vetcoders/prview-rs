@@ -115,7 +115,12 @@ const TEST_SUFFIX_MARKERS: &[&str] = &[
 /// and a keyword argument other than `args=` (`cwd=`, …) is never the
 /// command. Neither side's value describes the combination, so
 /// `subprocess-call-v14` and `ts-import-v9` runs are no longer comparable.
-pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/js-hop-v15";
+///
+/// `runner-binding-v16` distinguishes script execution from data passed to
+/// another program, even after imports and reassignment. Rust module links
+/// exclude text inside attributes and honor literal raw paths. A v15 run
+/// can therefore count a different set of matched files for the same diff.
+pub const COVERAGE_METRIC_FINGERPRINT: &str = "source_test_change_match/runner-binding-v16";
 
 // ---------------------------------------------------------------------------
 // Classification helpers
@@ -1010,12 +1015,13 @@ mod tests_unit {
     }
 
     #[test]
-    fn js_hop_v15_rejects_v14_and_older_history() {
+    fn runner_binding_v16_rejects_v15_and_older_history() {
         assert_eq!(
             COVERAGE_METRIC_FINGERPRINT,
-            "source_test_change_match/js-hop-v15"
+            "source_test_change_match/runner-binding-v16"
         );
         for prior in [
+            "source_test_change_match/js-hop-v15",
             "source_test_change_match/subprocess-call-v14",
             "source_test_change_match/script-argv-v13",
             "source_test_change_match/run-evidence-v12",

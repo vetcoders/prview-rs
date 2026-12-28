@@ -37,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failing summary in the hint. A panic location is
   no longer borrowed from another binary: a captured panic belongs to its own
   binary, and a panic printed outside every binary locates a test only when
-  just one binary failed that name. The root-cause hint quotes the summary of
+  just one binary reported that name, including successful tests. The
+  root-cause hint quotes the summary of
   the run's own binary, never one replayed in captured output.
 - **Script pairing reads one rule for what a runner executes.** A list was an
   argv wherever it stood, so `assert run(["git", "ls-files"]) ==
@@ -93,16 +94,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was not read as a runner. The first argument of `subprocess.run`, `call`,
   `check_call`, `check_output`, `Popen`, `getoutput` and `getstatusoutput` is
   now command position (`Medium`); `subprocess.run(["git", "add", path])`
-  stays `Low`. The coverage metric fingerprint moves to
-  `source_test_change_match/subprocess-call-v14`.
+  stays `Low`.
 
-- **Coverage metric fingerprint `source_test_change_match/js-hop-v15`.** The
-  script, Rust module and `subprocess` pairing above (`subprocess-call-v14`)
-  and the final JS/TS pairing rules described under `ts-import-v9` each
-  changed the metric on its own line of work; their combination is a
-  definition neither value described, so it gets a new fingerprint and runs
-  recorded under either are not compared with it. The same definition no
-  longer counts a script handed to another program as data as run:
+- **Coverage metric fingerprint `source_test_change_match/runner-binding-v16`.**
+  Version 16 combines the JS/TS pairing rules with the revised Rust and
+  script checks. It excludes text in documentation attributes, follows raw
+  module paths and accounts for runner aliases and edits to command lists.
+  Earlier runs retain their recorded values. Trend comparisons require the
+  same fingerprint and `--update` recomputes older packs. A program that
+  only reads a script as input provides weak evidence of test coverage.
   `subprocess.run("shellcheck " + str(HOOK), shell=True)`,
   `subprocess.run(f"shellcheck {ROOT}/scripts/deploy.sh", shell=True)` and the
   same under `os.system` are `Low`; text before the path makes it `Medium`
@@ -127,7 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   captured text in its log, labelled as partial, never cached. When the run's
   cancel ends that wait, what was captured goes to the interrupted check's
   partial log instead of being dropped, and a holder of stderr alone no longer
-  makes the cleanup panic. prview's own git
+  makes the cleanup panic. Semgrep also retains the actual scan directory,
+  any available exit status and the captured tail in the appropriate log.
+  prview's own git
   commands also no longer start that maintenance: each one runs with
   `maintenance.auto=false` and `gc.auto=0` for that invocation only; the
   repository's configuration is not changed.
@@ -268,8 +270,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constant. Real runners that were `Low` are read: `from subprocess import
   run`, annotated assignments, and the shell prefixes `run` (bats), `env`,
   `timeout`, `exec` and `uv run`. A path carried by a pytest fixture or
-  parametrize argument stays `Low` (documented). The coverage metric
-  fingerprint moves to `source_test_change_match/script-argv-v13`.
+  parametrize argument stays `Low` (documented).
 
 - **mypy declared only for another tool no longer turns a missing mypy into
   an error.** mypy listed only in pre-commit, tox, a Poetry or Hatch
@@ -300,8 +301,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script — a process or loader call in the statement, through the variable the
   path was assigned to, or through a helper defined in the test, or the
   command/interpreter position in a shell test — and anything else is `Low`.
-  The coverage metric fingerprint moves to
-  `source_test_change_match/run-evidence-v12`.
 
 - **A missing mypy is no longer skipped on a claim wider than what was read.**
   The configured-mypy check read only a few root files and then reported "the
@@ -336,8 +335,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changed test module was ignored. A changed test file the source declares as
   an out-of-line module (`mod name;` or `#[path]`, top level only, resolved as
   rustc does) is now its `High` match, ahead of filename and import guesses.
-  The coverage metric fingerprint moves to
-  `source_test_change_match/rust-mod-v11`.
 
 - **Unknown Rust API findings name their snapshot.** `BREAKING_CHANGES.md`
   listed the same unresolved fact on the base and the target revision as two
@@ -371,11 +368,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `spec_from_file_location`, left the script listed as changed without tests.
   A changed Python or shell test now pairs with a changed script when its code
   (not a comment or docstring) spells out a path resolving to the script from
-  the test's directory, an ancestor or the repository root: a path with a
-  directory component, or a bare file name loaded as a module by path, is
-  `Medium`; a bare file name joined onto an unresolved base is `Low`; a string
-  that only equals a file name is not evidence. The coverage metric
-  fingerprint moves to `source_test_change_match/script-path-v10`.
+  the test's directory, an ancestor or the repository root. A resolved path
+  requires evidence of execution or loading for `Medium` confidence. A bare
+  file name joined onto an unresolved base stays `Low`.
 
 - **A missing mypy is skipped only when the project does not ask for it, and
   tool text no longer breaks review-signal Markdown.** `uv run mypy` in a
@@ -438,7 +433,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   escaping the snapshot now checks every member cargo reports (from
   `cargo metadata --no-deps --frozen`) and the path dependencies they lead to,
   instead of manifests up to three levels deep, and refuses the run when the
-  members cannot be established.
+  members cannot be established. For a configured member, the check validates
+  the effective workspace lockfile and accounts for inherited dependencies.
+  Local cache entries reflect changes to sibling packages. A read that cannot
+  establish the inputs skips cache reuse.
 
 - The review summary links to the full narrative and shows the three largest
   changes. Read `PR_REVIEW.md` for test scope, force-push details and API

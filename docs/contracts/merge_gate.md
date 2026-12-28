@@ -1500,7 +1500,7 @@ base commit.
 
 `regression.tests` additionally carries `metric_fingerprint` (the current
 definition of the test-file classifier and matching,
-`source_test_change_match/js-hop-v15`), `comparison_status` (`comparable`,
+`source_test_change_match/runner-binding-v16`), `comparison_status` (`comparable`,
 `not_comparable`, `unavailable`), `comparison_reason` (present only when the
 status is not `comparable`) and `low_test_match_detected`. A comparison is
 `comparable` only when both runs record the same repository
@@ -1510,7 +1510,13 @@ repositories, and a repository without a GitHub `origin` is `not_comparable`
 because its identity is not recorded), both carry a
 measured ratio in `0..=1` (a count-only or 0/0 record of a run without changed
 source files is provenance, not a measurement) and the previous run carries
-the identical fingerprint. The v9 definition extends v8 (PowerShell `.ps1`
+the identical fingerprint. Version 16 tracks which Python or shell binding
+actually feeds the command, distinguishes loader arguments from data and
+uses source-level Rust test module declarations. It excludes text in
+attributes and rejects paths above the repository root. These rules extend
+the v15 combination of script, Rust and JS/TS matching.
+
+The v9 definition extended v8 (PowerShell `.ps1`
 test classification `*.Tests.ps1` and `test-*.ps1` without adding `.ps1` to
 `CODE_EXTENSIONS`, `.sh` scripts as code, `-selftest`/`_selftest`/`.selftest`
 test stem suffixes, changed Rust inline test hunks for inline `#[cfg(test)]`
@@ -1535,12 +1541,9 @@ spec; Vitest `importOriginal` calls or hand-offs and `{ spy: true }` as partial
 mocks; `__mocks__/`/`__fixtures__/` files excluded as import evidence; strict
 1-hop indirect JS/TS matching at `Low`), and, for every language, stem and
 path-mirrored matching that prefers a later same-module (`High`) test over an
-earlier cross-module (`Low`) one;
-v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
-`pwsh-test-v8`) previous runs retain their source and raw ratio but are not
-comparable to v9. A different review range alone does
-not break
-comparability. `coverage_comparison` repeats the current fingerprint as
+earlier cross-module (`Low`) one. Runs through v15 retain their source and
+raw ratio but cannot supply a v16 delta. A different review range alone
+does not break comparability. `coverage_comparison` repeats the current fingerprint as
 `current_metric_fingerprint`, the status as `comparison_status`, and the
 previous run's `source.metric_fingerprint` and `source.repo_identity` (null
 when that run predates them). `coverage_delta` and
