@@ -11,14 +11,14 @@ For the `prview.toml` and `.prview-policy.yml` configuration files, see `docs/co
 
 ```bash
 cd prview-rs
-cargo build --release
+cargo build --locked --release
 ./target/release/prview --help
 ```
 
 ### Globally (cargo install)
 
 ```bash
-cargo install --path .
+cargo install --locked --path .
 prview --help
 ```
 
@@ -258,11 +258,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: vetcoders/prview-rs@v0.8.0 # current published Action
+      - uses: vetcoders/prview-rs@v0.9.0
         id: prview
         with:
           strict: "true"
-          version: "0.8.0"
+          version: "0.9.0"
       - uses: github/codeql-action/upload-sarif@v3
         if: ${{ steps.prview.outputs['sarif-path'] != '' }}
         with:
@@ -280,17 +280,17 @@ branch auto-detects that branch as its own base and reviews an empty change.
 Pass the pre-push commit through `args`
 (`--base ${{ github.event.before }} --exact-base`, guarded to push events);
 `--exact-base` keeps a force-push reviewed as the range it delivered. Both flags
-require a prview runtime newer than `0.8.0`, so they do not work with the
-`version: "0.8.0"` example above — the Action ref
-itself needs no bump, since it just forwards `args`. The guarded example,
+are available in the 0.9.0 runtime. The Action forwards `args`. The guarded example,
 version requirement, and edge cases are in
 [`docs/gate-playbook.md#choosing-the-base`](gate-playbook.md#choosing-the-base).
 
 The Action prefers `cargo-binstall` when that binary is already available on the
 runner and falls back to `cargo install prview --locked --force`. The base gate
 exists from `0.6.0`; typed warnings-only enforcement and the
-`fail-on-warnings` Action input ship from `0.8.0`. This copy-pasteable example
-uses the currently published `v0.8.0` Action/runtime.
+`fail-on-warnings` Action input ship from `0.8.0`. The example pins both the
+Action and the runtime to 0.9.0. It leaves project commands disabled.
+To authorize project commands for trusted code on a trusted runner, add
+`args: --allow-project-execution` to the Action inputs.
 
 SARIF upload requires `permissions: security-events: write`. prview writes
 `30_context/INLINE_FINDINGS.sarif` only when there are inline findings or

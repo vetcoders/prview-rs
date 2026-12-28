@@ -105,16 +105,17 @@ out the pushed tip. On the default branch, auto-detection then resolves `main`
 to that same commit, so the gate reviews an empty change and passes without
 having looked at what the push delivered. Pass `github.event.before` as the base
 for push events and keep auto-detection for pull requests, where the target
-branch is the right base:
+branch is the right base. The following example authorizes project commands.
+Use it only for trusted code on a trusted runner.
 
 ```yaml
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0 # the pre-push commit must be present locally
-- uses: vetcoders/prview-rs@vX.Y.Z # first release after 0.8.0 (includes gate --base)
+- uses: vetcoders/prview-rs@v0.9.0
   with:
     strict: "true"
-    version: "X.Y.Z"
+    version: "0.9.0"
     args: ${{ github.event_name == 'push' && format('--allow-project-execution --base {0} --exact-base', github.event.before) || '--allow-project-execution' }}
 ```
 
@@ -123,13 +124,9 @@ normalizing the base to its merge-base with the tip; it changes nothing on an
 ordinary push and is what keeps a force-push honest. See
 [Merge-base normalization and `--exact-base`](#merge-base-normalization-and---exact-base).
 
-`gate --base` and `gate --exact-base` ship in the first release after `0.8.0`.
-The Action's `version` input (or whatever runtime is actually installed) must
-name that release or a newer one: with `0.8.0` the gate rejects `--base` as an
-unknown option. The
-Action ref itself needs no bump — it forwards `args` to `prview gate`
-unchanged, so `uses: vetcoders/prview-rs@v0.8.0` works fine as long as
-`version` names a release that has `--base`. Two push shapes need care: a push
+`gate --base` and `gate --exact-base` require prview 0.9.0 or later.
+The Action's `version` input selects the runtime. The Action forwards `args`
+to `prview gate` unchanged. Two push shapes need care. A push
 that creates a branch reports an all-zero `before` (no pre-push commit, so the
 explicit base is unresolvable and the gate exits `3`), and a force push may
 name a `before` commit that is no longer fetched. This repository's own `Gate
@@ -423,14 +420,14 @@ prview gate --strict
 
 ## CI required check
 
-Use the currently published composite Action for the final required stage:
+Pin the composite Action and its runtime for the final required stage.
 
 ```yaml
-- uses: vetcoders/prview-rs@v0.8.0 # current published Action
+- uses: vetcoders/prview-rs@v0.9.0
   id: prview
   with:
     strict: "true"
-    version: "0.8.0"
+    version: "0.9.0"
 ```
 
 This copy-pasteable example uses the strict contract: `strict: "true"`

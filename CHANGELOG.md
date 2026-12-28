@@ -11,12 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Loctree library updated to 0.17.7.** Snapshots are now read through
-  Loctree's own loader, because new Loctree versions store them in SQLite
-  instead of a JSON file.
-
 ### Fixed
 
 - **Lint findings no longer vanish when the snapshot lives under `/tmp`.**
@@ -536,6 +530,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stays on the patched 4.1 line (`~4.1.11`).
 
 ### Changed
+
+- **Loctree and the MCP server now share rmcp 3.17.1.** Loctree 0.15.2
+  keeps JSON snapshots. Structural scans work without the optional `aicx`
+  and `aicx-parser` crates. The dependency audit runs without the two
+  rmcp exceptions for RUSTSEC-2026-0457 and RUSTSEC-2026-0462. The lockfile
+  also replaces the yanked pin-project-lite 0.2.17 with 0.2.19.
 
 - **Compiling Cargo checks get a 900 s default cap.** `cargo check` and Clippy
   were capped at 300 s like linters, and a cold large workspace under the

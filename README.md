@@ -209,11 +209,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: vetcoders/prview-rs@v0.8.0 # current published Action
+      - uses: vetcoders/prview-rs@v0.9.0
         id: prview
         with:
           strict: "true"
-          version: "0.8.0"
+          version: "0.9.0"
       - uses: github/codeql-action/upload-sarif@v3
         if: ${{ steps.prview.outputs['sarif-path'] != '' }}
         with:
@@ -223,9 +223,10 @@ jobs:
 The Action maps pass/fail only from the `prview gate` exit-code contract. JSON
 stdout is used for step-summary details and artifact paths, not for deciding
 whether the check passed. `cargo-binstall` is used when available, with
-`cargo install prview` as the fallback. This copy-pasteable example uses the
-currently published `v0.8.0` Action/runtime, which carries the typed
-warnings-only contract and the Action's `fail-on-warnings` input. Set
+`cargo install prview --locked --force` as the fallback. The example pins
+the Action and runtime to 0.9.0. Project commands stay disabled by default.
+On a trusted runner reviewing trusted code, use
+`args: --allow-project-execution` to authorize project commands. Set
 `fail-on-warnings: "true"` alongside `strict: "true"` to require a
 warning-clean pack as well.
 
@@ -234,10 +235,8 @@ On `push` events the gate auto-detects the base from `develop`, `main`, and
 itself and reviews an empty change unless you pass the pre-push commit with
 `--base`. Add `--exact-base` there: a base is otherwise normalized to its
 merge-base with the target, which is the pre-push commit itself on an ordinary
-push but widens the review past what a force-push delivered. Both flags need a
-prview runtime newer than `0.8.0` — set the Action's `version` input (or
-whatever release you install) accordingly; the Action ref itself can stay
-pinned, since it just forwards `args`. See
+push but widens the review past what a force-push delivered. Both flags are
+available in the 0.9.0 runtime. The Action forwards them through `args`. See
 [`docs/gate-playbook.md#choosing-the-base`](docs/gate-playbook.md#choosing-the-base).
 
 GitHub code scanning accepts SARIF uploads through
