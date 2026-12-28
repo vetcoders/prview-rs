@@ -1739,6 +1739,13 @@ Only production hits affect scoring. For compatibility,
 `skipped_test_hits_count` counts excluded test paths plus inline-test-only
 suspect files across patterns. It never counts skipped test executions.
 
+The same evidence is recorded in `00_summary/RUN.json`. Excerpts come from
+the bounded regression patch, so matches outside a truncated patch are not
+observed. The Markdown rendering shows control characters as visible
+escapes to keep each record on one line. JSON preserves the original
+values. These fields are specific to the pack and do not change Rust's
+public `PerfRegression` struct.
+
 ### Pull request identity and risk
 
 In `report.json`, `meta.pr_display` matches the Markdown PR label and

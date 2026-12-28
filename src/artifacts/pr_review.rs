@@ -1001,7 +1001,7 @@ pub(crate) fn append_api_evidence(dir: &Path, evidence: &BreakingEvidence) -> Re
 
 pub(super) fn append_loop_hits(
     md: &mut String,
-    perf: &crate::regression::perf::PerfRegression,
+    perf: &crate::regression::perf::LoopEvidence,
 ) -> std::fmt::Result {
     use std::fmt::Write;
     if perf.clone_collect_hits.is_empty() {
@@ -1019,14 +1019,45 @@ pub(super) fn append_loop_hits(
         } else {
             "production"
         };
-        // Indented code keeps source backticks and markup literal.
-        writeln!(
-            md,
-            "    [{context}] {}:{}  {}",
-            hit.file, hit.new_line, hit.snippet
-        )?;
+        // Keep each record on one indented line, including paths decoded
+        // from Git quotes and source with embedded carriage returns.
+        write!(md, "    [{context}] ")?;
+        append_literal_line(md, &hit.file);
+        write!(md, ":{}  ", hit.new_line)?;
+        append_literal_line(md, &hit.snippet);
+        md.push('\n');
     }
     Ok(())
+}
+
+fn append_literal_line(md: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            md.extend(ch.escape_debug());
+        } else {
+            md.push(ch);
+        }
+    }
+}
+
+#[test]
+fn loop_hits_render_control_characters_as_text() {
+    use crate::regression::perf::{LoopEvidence, LoopHit};
+    let perf = LoopEvidence {
+        clone_collect_hits: vec![LoopHit {
+            file: "a\nb.rs".into(),
+            new_line: 3,
+            snippet: "value.clone()\r# Example\u{2028}more\u{2029}text".into(),
+            test_context: false,
+        }],
+        production_files_with_clone_collect: 1,
+        ..Default::default()
+    };
+    let mut md = String::new();
+    append_loop_hits(&mut md, &perf).unwrap();
+    assert!(md.contains(r"    [production] a\nb.rs:3  value.clone()\r# Example"));
+    assert!(!md.contains(['\r', '\u{2028}', '\u{2029}']));
+    assert!(perf.clone_collect_hits[0].snippet.contains('\r'));
 }
 
 #[test]
@@ -1044,11 +1075,14 @@ diff --git a/tests/check.rs b/tests/check.rs
 @@ -0,0 +1 @@
 +for x in xs { check(x.clone()); }
 "#;
-    let perf = crate::regression::perf::analyze(&crate::regression::RegressionContext {
+    let mut perf = crate::regression::perf::LoopEvidence::default();
+    let ctx = crate::regression::RegressionContext {
         patch_text: Some(patch.into()),
         ..Default::default()
-    });
-    let json = serde_json::to_value(&perf).unwrap();
+    };
+    let report = crate::regression::compute_regression_with_evidence(&ctx, Some(&mut perf));
+    let artifact = super::regression_artifact(&report, None, &perf);
+    let json = &artifact["perf"];
     let hits = json["clone_collect_hits"].as_array().unwrap();
     assert_eq!(hits.len(), 3);
     assert_eq!(json["production_files_with_clone_collect"], 1);

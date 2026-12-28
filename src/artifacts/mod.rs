@@ -210,7 +210,10 @@ struct RunJsonInput<'a> {
     /// The run's task ledger, serialized as the additive `ledger` view.
     ledger: &'a TaskLedger,
     scope: Option<&'a crate::checks::scope::ScopeDecisions>,
-    regression: Option<&'a regression::RegressionReport>,
+    regression: Option<(
+        &'a regression::RegressionReport,
+        &'a regression::perf::LoopEvidence,
+    )>,
     coverage_history: Option<&'a PreviousCoverage>,
 }
 
@@ -1240,6 +1243,7 @@ fn generate_guarded(
     ensure_generation_active(governor, &out_dir, ArtifactGenerationSeam::PrReview)?;
 
     // Build regression context and compute regression report
+    let mut loop_evidence = regression::perf::LoopEvidence::default();
     let regression_report = {
         let all_files: Vec<_> = diffs.iter().flat_map(|d| &d.files).collect();
         let file_stats: Vec<(String, char, usize, usize)> = all_files
@@ -1347,7 +1351,7 @@ fn generate_guarded(
             patch_text,
         };
 
-        regression::compute_regression(&reg_ctx)
+        regression::compute_regression_with_evidence(&reg_ctx, Some(&mut loop_evidence))
     };
 
     let file_paths: Vec<String> = diffs
@@ -1394,7 +1398,7 @@ fn generate_guarded(
         inline_effective_class,
         run_started_at: &run_started_at,
         heuristics,
-        regression: Some(&regression_report),
+        regression: Some((&regression_report, &loop_evidence)),
         coverage_history: Some(&prev_coverage),
         provenance: &provenance_consistency,
         scope,
@@ -1415,7 +1419,7 @@ fn generate_guarded(
     {
         let path = out_dir.join("PR_REVIEW.md");
         let mut narrative = fs::read_to_string(&path)?;
-        pr_review::append_loop_hits(&mut narrative, &regression_report.perf)?;
+        pr_review::append_loop_hits(&mut narrative, &loop_evidence)?;
         let notice = format!("# PR Review\n\n{}\n", range_notices.join("\n\n"));
         fs::write(path, narrative.replacen("# PR Review\n", &notice, 1))?;
     }
@@ -1483,7 +1487,7 @@ fn generate_guarded(
         context_command_timings: &context_command_timings,
         ledger,
         scope,
-        regression: Some(&regression_report),
+        regression: Some((&regression_report, &loop_evidence)),
         coverage_history: Some(&prev_coverage),
     })?;
     stage_timings.push(finish_timing(emit_human_stdout, "RUN.json", t));
@@ -2768,7 +2772,7 @@ fn generate_run_json(input: RunJsonInput<'_>) -> Result<()> {
             "checks_skipped": check_counts.skipped,
             "checks_total": check_counts.total,
         },
-        "regression": regression.map(|r| regression_with_coverage_history(r, coverage_history)),
+        "regression": regression.map(|(r, loops)| regression_artifact(r, coverage_history, loops)),
         "security_scope": crate::checks::security_scope::recorded(config, checks, skipped_checks),
         "loctree_evidence": loctree_evidence(heuristics),
         "timings": stage_timings.iter().map(|stage| json!({

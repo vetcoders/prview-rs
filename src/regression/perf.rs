@@ -22,6 +22,9 @@
 //! loop from an adjacent test module (or the reverse).
 
 use super::RegressionContext;
+use crate::artifacts::signal::{
+    parse_diff_git_target_path, parse_patch_new_start, parse_plus_header_path,
+};
 use crate::rust_source::SourceScanner;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -191,16 +194,19 @@ pub struct PerfRegression {
     pub ignored_non_code_hits_count: usize,
     #[serde(default)]
     pub skipped_test_hits_count: usize,
-    #[serde(default)]
+}
+
+/// Pack-only details. Adding fields to PerfRegression would break clients
+/// that construct or destructure the public struct exhaustively.
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct LoopEvidence {
     pub clone_collect_hits: Vec<LoopHit>,
-    #[serde(default)]
     pub production_files_with_clone_collect: usize,
-    #[serde(default)]
     pub test_files_with_clone_collect: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoopHit {
+#[derive(Debug, Serialize)]
+pub(crate) struct LoopHit {
     pub file: String,
     pub new_line: usize,
     pub snippet: String,
@@ -258,6 +264,16 @@ pub fn is_test_path(path: &str) -> bool {
 }
 
 pub fn analyze(ctx: &RegressionContext) -> PerfRegression {
+    analyze_with_evidence(ctx, None)
+}
+
+pub(crate) fn analyze_with_evidence(
+    ctx: &RegressionContext,
+    mut evidence: Option<&mut LoopEvidence>,
+) -> PerfRegression {
+    if let Some(details) = evidence.as_deref_mut() {
+        *details = LoopEvidence::default();
+    }
     let Some(ref patch) = ctx.patch_text else {
         return PerfRegression::default();
     };
@@ -271,7 +287,6 @@ pub fn analyze(ctx: &RegressionContext) -> PerfRegression {
     let mut file_reasons: HashMap<String, FilePerfSignals> = HashMap::new();
     let mut query_in_loop = 0usize;
     let mut clone_in_loop = 0usize;
-    let mut clone_collect_hits = Vec::new();
     let mut production_files = HashSet::new();
     let mut test_files = HashSet::new();
     let mut ignored_non_code_files: HashSet<String> = HashSet::new();
@@ -281,9 +296,10 @@ pub fn analyze(ctx: &RegressionContext) -> PerfRegression {
     let mut current_file: Option<String> = None;
 
     for hunk in split_hunks(patch) {
-        // Detect file from diff header
-        if let Some(file) = extract_file_from_hunk(&hunk) {
-            current_file = Some(file);
+        // A source line beginning with ++ is not a new file header. A new
+        // section with no usable path must not inherit the previous file.
+        if !hunk.starts_with("@@ ") {
+            current_file = extract_file_from_hunk(&hunk);
         }
 
         let file = match current_file {
@@ -300,27 +316,22 @@ pub fn analyze(ctx: &RegressionContext) -> PerfRegression {
         let test_file = is_test_path(&file);
         if test_file {
             skipped_test_files.insert(file.clone());
+            if evidence.is_none() {
+                continue;
+            }
         }
 
         // Only context and additions advance the target-side cursor.
         let mut lines = hunk.lines();
-        let Some(mut next) = lines
-            .next()
-            .and_then(|header| header.strip_prefix("@@ -"))
-            .and_then(|ranges| ranges.split_once(" +"))
-            .and_then(|(_, new)| new.split([',', ' ']).next())
-            .and_then(|start| start.parse::<usize>().ok())
-        else {
+        let Some(mut next) = lines.next().and_then(parse_patch_new_start) else {
             continue;
         };
         let mut added_lines = Vec::new();
         let mut numbers = Vec::new();
         for line in lines {
             if let Some(code) = line.strip_prefix('+') {
-                if !line.starts_with("+++") {
-                    added_lines.push(code);
-                    numbers.push(next);
-                }
+                added_lines.push(code);
+                numbers.push(next);
             } else if !line.starts_with(' ') {
                 continue;
             }
@@ -334,6 +345,9 @@ pub fn analyze(ctx: &RegressionContext) -> PerfRegression {
         // Proximity-based detection: patterns must appear within PROXIMITY_WINDOW
         // added lines of each other, not just anywhere in the same hunk.
         let hits = check_proximity(&added_lines, &test_context, |i, offset, inline_test| {
+            let Some(details) = evidence.as_deref_mut() else {
+                return;
+            };
             let test_context = test_file || inline_test;
             if test_context {
                 test_files.insert(file.clone());
@@ -346,7 +360,7 @@ pub fn analyze(ctx: &RegressionContext) -> PerfRegression {
                 .rev()
                 .nth(59)
                 .map_or(0, |(pos, _)| pos);
-            clone_collect_hits.push(LoopHit {
+            details.clone_collect_hits.push(LoopHit {
                 file: file.clone(),
                 new_line: numbers[i],
                 snippet: code[start..].trim().chars().take(140).collect(),
@@ -412,18 +426,18 @@ pub fn analyze(ctx: &RegressionContext) -> PerfRegression {
 
     // Sort for deterministic output
     suspects.sort_by(|a, b| a.file.cmp(&b.file));
-    suspects.truncate(MAX_SUSPECTED_FILES);
-
     let detected = suspects.iter().any(|suspect| !suspect.test_context_only);
+    suspects.truncate(MAX_SUSPECTED_FILES);
+    if let Some(details) = evidence {
+        details.production_files_with_clone_collect = production_files.len();
+        details.test_files_with_clone_collect = test_files.len();
+    }
 
     PerfRegression {
         perf_regression_suspected: detected,
         suspected_files: suspects,
         query_in_loop_count: query_in_loop,
         clone_collect_in_loop_count: clone_in_loop,
-        clone_collect_hits,
-        production_files_with_clone_collect: production_files.len(),
-        test_files_with_clone_collect: test_files.len(),
         ignored_non_code_hits_count: ignored_non_code_files.len(),
         skipped_test_hits_count: skipped_test_files.len() + inline_test_only_hits,
     }
@@ -465,15 +479,10 @@ fn check_proximity(
     // Missing context data means "unknown" — treat it as production.
     let context_of = |i: usize| test_context.get(i).copied().unwrap_or(false);
 
-    let loop_lines: Vec<(usize, bool)> = added_lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| is_loop_line(l))
-        .map(|(i, _)| (i, context_of(i)))
-        .collect();
+    let loop_lines: Vec<bool> = added_lines.iter().map(|line| is_loop_line(line)).collect();
 
     let mut hits = ProximityHits::default();
-    if loop_lines.is_empty() {
+    if !loop_lines.contains(&true) {
         return hits;
     }
 
@@ -487,9 +496,9 @@ fn check_proximity(
 
         let in_test = context_of(i);
 
-        let near_loop = loop_lines
-            .iter()
-            .any(|&(l, loop_in_test)| loop_in_test == in_test && i.abs_diff(l) <= PROXIMITY_WINDOW);
+        let start = i.saturating_sub(PROXIMITY_WINDOW);
+        let end = (i + PROXIMITY_WINDOW + 1).min(loop_lines.len());
+        let near_loop = (start..end).any(|l| loop_lines[l] && context_of(l) == in_test);
         if !near_loop {
             continue;
         }
@@ -518,7 +527,6 @@ fn is_loop_line(line: &str) -> bool {
 fn is_diff_metadata_line(line: &str) -> bool {
     line.starts_with("@@")
         || line.starts_with("diff --git")
-        || line.starts_with("+++")
         || line.starts_with("--- a/")
         || line == "---"
         || line.starts_with("index ")
@@ -548,9 +556,7 @@ fn is_diff_metadata_line(line: &str) -> bool {
 /// and new lines both open a brace would otherwise leave the test scope
 /// permanently open and mute every production hit below it.
 fn added_line_test_context(file: &str, hunk: &str) -> Vec<bool> {
-    let added_lines = hunk
-        .lines()
-        .filter(|l| l.starts_with('+') && !l.starts_with("+++"));
+    let added_lines = hunk.lines().filter(|l| l.starts_with('+'));
 
     if !file.ends_with(".rs") {
         return added_lines.map(|_| false).collect();
@@ -846,22 +852,68 @@ fn split_hunks(patch: &str) -> Vec<String> {
 
 /// Extract filename from a diff --git or +++ header.
 fn extract_file_from_hunk(hunk: &str) -> Option<String> {
-    for line in hunk.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            return Some(rest.to_string());
-        }
-        if let Some(rest) = line.strip_prefix("diff --git a/")
-            && let Some(path) = rest.split(" b/").nth(1)
-        {
-            return Some(path.to_string());
-        }
+    let target = hunk.lines().find_map(parse_diff_git_target_path);
+    if let Some(header) = hunk.lines().find(|line| line.starts_with("+++ ")) {
+        return parse_plus_header_path(header, target.as_deref());
     }
-    None
+    target
 }
 
 #[cfg(test)]
 mod perf_tests {
     use super::*;
+
+    #[test]
+    fn quoted_file_and_plus_prefixed_code_keep_their_own_evidence() {
+        let patch = r#"diff --git a/other.rs b/other.rs
+@@ -1 +1 @@
++unrelated();
+diff --git "a/src/line\nbreak.rs" "b/src/line\nbreak.rs"
+--- "a/src/line\nbreak.rs"
++++ "b/src/line\nbreak.rs"
+@@ -1 +8,5 @@
+ previous();
++for value in values {
++++ b/other.rs
++++value.clone();
++value.clone();
+"#;
+        let mut evidence = LoopEvidence::default();
+        let ctx = RegressionContext {
+            patch_text: Some(patch.into()),
+            ..Default::default()
+        };
+        let perf = analyze_with_evidence(&ctx, Some(&mut evidence));
+        assert_eq!(perf.clone_collect_in_loop_count, 1);
+        assert_eq!(evidence.clone_collect_hits.len(), 2);
+        let hits = &evidence.clone_collect_hits;
+        assert_eq!(hits[0].file, "src/line\nbreak.rs");
+        assert_eq!((hits[0].new_line, hits[1].new_line), (11, 12));
+        assert_eq!(hits[0].snippet, "++value.clone();");
+    }
+
+    #[test]
+    fn production_evidence_survives_the_suspect_display_limit() {
+        let mut patch = String::new();
+        for i in 0..MAX_SUSPECTED_FILES {
+            patch.push_str(&format!(
+                "diff --git a/a{i}.rs b/a{i}.rs\n@@ -0,0 +1,2 @@\n+#[test]\n+fn case() {{ for v in vs {{ use_it(v.clone()); }} }}\n"
+            ));
+        }
+        patch.push_str(
+            "diff --git a/z.rs b/z.rs\n@@ -0,0 +1 @@\n+for v in vs { use_it(v.clone()); }\n",
+        );
+        let mut evidence = LoopEvidence::default();
+        let ctx = RegressionContext {
+            patch_text: Some(patch),
+            ..Default::default()
+        };
+        let perf = analyze_with_evidence(&ctx, Some(&mut evidence));
+        assert!(perf.perf_regression_suspected);
+        assert_eq!(perf.suspected_files.len(), MAX_SUSPECTED_FILES);
+        assert_eq!(evidence.production_files_with_clone_collect, 1);
+        assert_eq!(evidence.test_files_with_clone_collect, MAX_SUSPECTED_FILES);
+    }
 
     #[test]
     fn test_is_non_code_path_docs() {

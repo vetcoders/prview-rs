@@ -60,7 +60,10 @@ pub struct ReportInput<'a> {
     pub inline_effective_class: &'static str,
     pub run_started_at: &'a str,
     pub heuristics: Option<&'a crate::heuristics::HeuristicsResult>,
-    pub regression: Option<&'a crate::regression::RegressionReport>,
+    pub regression: Option<(
+        &'a crate::regression::RegressionReport,
+        &'a crate::regression::perf::LoopEvidence,
+    )>,
     pub coverage_history: Option<&'a super::PreviousCoverage>,
     /// The run's substrate cross-check, resolved ONCE for the whole pack and
     /// handed to every surface that publishes it (see
@@ -1356,7 +1359,7 @@ fn build_report_for_range(
                     })),
                     ratio_or_measured_malformed: false,
                     pct: ctx.coverage.pct,
-                    untested_code_count: input.regression.map(|r| r.tests.untested_code_count),
+                    untested_code_count: input.regression.map(|(r, _)| r.tests.untested_code_count),
                 };
             consistency.merge_coverage_consistency(
                 disk.coverage_delta_disk.as_ref(),
@@ -1461,7 +1464,7 @@ fn build_report_for_range(
         ownership,
         regression: input
             .regression
-            .map(|r| super::regression_with_coverage_history(r, input.coverage_history)),
+            .map(|(r, loops)| super::regression_artifact(r, input.coverage_history, loops)),
         security_scope: crate::checks::security_scope::recorded(
             config,
             checks,

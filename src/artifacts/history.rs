@@ -141,6 +141,22 @@ pub(crate) fn regression_with_coverage_history(
     value
 }
 
+/// Both pack surfaces carry the same extra evidence without changing the
+/// public Rust types used to compute a regression score.
+pub(crate) fn regression_artifact(
+    report: &regression::RegressionReport,
+    history: Option<&PreviousCoverage>,
+    evidence: &regression::perf::LoopEvidence,
+) -> serde_json::Value {
+    let mut value = regression_with_coverage_history(report, history);
+    let perf = &mut value["perf"];
+    perf["clone_collect_hits"] = serde_json::json!(evidence.clone_collect_hits);
+    perf["production_files_with_clone_collect"] =
+        evidence.production_files_with_clone_collect.into();
+    perf["test_files_with_clone_collect"] = evidence.test_files_with_clone_collect.into();
+    value
+}
+
 /// Find and parse report.json from the previous run.
 ///
 /// Strategy:
