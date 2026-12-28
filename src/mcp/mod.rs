@@ -473,7 +473,7 @@ fn require_completed(run_dir: &std::path::Path) -> Result<(), types::ToolError> 
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for PrviewMcp {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
         use rmcp::model::{Implementation, InitializeResult, ServerCapabilities};
         // Report a prview identity rather than the SDK default (which infers
         // "rmcp" from the SDK crate's build env).

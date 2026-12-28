@@ -15,7 +15,7 @@ use std::sync::Arc;
 use loctree::analyzer::twins::detect_exact_twins;
 use loctree::analyzer::{cycles, dead_parrots, twins};
 use loctree::args::ParsedArgs;
-use loctree::snapshot::Snapshot;
+use loctree::snapshot::{Snapshot, project_cache_dir};
 
 pub const LOCTREE_WORKER_ROOT_ENV: &str = "PRVIEW_INTERNAL_LOCTREE_WORKER_ROOT";
 #[doc(hidden)]
@@ -30,7 +30,7 @@ const LOCTREE_WORKER_TIMEOUT_SECS: u64 = 300;
 pub fn run_loctree_worker(root: &Path) -> Result<()> {
     let roots = vec![root.to_path_buf()];
     // Reviewed revisions are deliberate source-only `git archive` directories,
-    // so they have no `.git`. Loctree 0.14 requires explicit non-git scan opt-in.
+    // so they have no `.git`. Loctree requires explicit non-git scan opt-in.
     let parsed = ParsedArgs {
         force_non_git: true,
         ..ParsedArgs::default()
@@ -326,10 +326,14 @@ async fn load_or_create_snapshot(
     create_snapshot(root, governor.clone()).await?;
     ensure_not_cancelled(governor.as_deref())?;
 
-    // Loctree owns the storage format. `load` reads the SQLite store that the
-    // scan has just written before it considers any legacy JSON snapshot.
-    let snapshot = Snapshot::load(root)
-        .with_context(|| format!("Failed to load fresh snapshot for {}", root.display()))?;
+    // Load only the JSON file this scan wrote. Snapshot::load can fall back
+    // to flat or project-local artifacts when the fresh cache entry is absent.
+    let snapshot_path = Snapshot::snapshot_path(root);
+    let cache_root = project_cache_dir(root);
+    let content = crate::paths::read_to_string_within(&cache_root, &snapshot_path)
+        .with_context(|| format!("Failed to read snapshot from {}", snapshot_path.display()))?;
+    let snapshot: Snapshot =
+        serde_json::from_str(&content).context("Failed to parse freshly created snapshot")?;
     ensure_not_cancelled(governor.as_deref())?;
     Ok(snapshot)
 }
