@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.5 seconds. A late result or a missing root after a timeout cannot confirm
   cleanup.
 
+- **Ctrl-C and deadlines keep the process tree visible during cleanup.** A
+  running test that started a separate process group could leave it behind
+  when the review dropped its command handle before cleanup began.
+
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links
   are indexed. A medium-confidence match now needs a sound link that is not
