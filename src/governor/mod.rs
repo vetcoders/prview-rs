@@ -256,24 +256,24 @@ pub enum CancelReason {
     },
 }
 
-/// Which stage of the run is currently in flight.
-///
-/// Recorded so an interrupt can say WHERE the run was stopped. A deadline that
-/// lands in the checks is a run with no pack at all; one that lands in artifact
-/// generation leaves a pack marked incomplete. The operator reading stderr
-/// needs to know which of the two they have.
+/// The three public stages of a run. Diagnostic messages can identify the
+/// structural analysis within the checks stage more precisely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStage {
     /// Everything before the checks: refs, diffs, worktree snapshots.
     Preparing,
-    /// The checks stage.
+    /// Quality checks and structural heuristics.
     Checks,
     /// Artifact generation and publication.
     Artifacts,
 }
 
 impl RunStage {
-    /// The stable label used in operator-facing messages.
+    // Keep finer-grained diagnostics in the same atomic stage slot while
+    // preserving exhaustive matches on the public enum.
+    const HEURISTICS_CODE: u8 = 3;
+
+    /// The stable label of this public stage.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -293,7 +293,7 @@ impl RunStage {
 
     const fn from_code(code: u8) -> Self {
         match code {
-            1 => Self::Checks,
+            1 | Self::HEURISTICS_CODE => Self::Checks,
             2 => Self::Artifacts,
             _ => Self::Preparing,
         }
@@ -415,6 +415,9 @@ impl GovernorPermit {
 struct InflightChild {
     pid: u32,
     external_birth_identity: Option<String>,
+    /// Set when a cancellation takes this child to terminate it, so the task
+    /// that spawned it knows its result was cut short rather than reached.
+    stopped: Option<Arc<AtomicBool>>,
 }
 
 /// The process-tree half of a cancellation after the run has already been
@@ -472,7 +475,7 @@ pub struct ResourceGovernor {
     /// the true one: an operator's second Ctrl-C after a deadline must not
     /// rewrite history into "the operator stopped it".
     cancel_reason: OnceLock<CancelReason>,
-    /// The stage the run believes it is in, as [`RunStage::code`].
+    /// A public stage code or its private structural-analysis substage.
     stage: AtomicU8,
 }
 
@@ -607,9 +610,26 @@ impl ResourceGovernor {
     /// its process group is killed immediately; it must never enter a registry
     /// that the completed cancellation pass has already drained.
     pub fn register_child(&self, key: impl Into<String>, pid: u32) -> bool {
+        self.register_child_observed(key, pid, None)
+    }
+
+    /// [`ResourceGovernor::register_child`], also raising `stopped` if a
+    /// cancellation refuses this child or later takes it to terminate it.
+    fn register_child_observed(
+        &self,
+        key: impl Into<String>,
+        pid: u32,
+        stopped: Option<Arc<AtomicBool>>,
+    ) -> bool {
+        let refuse = |stopped: &Option<Arc<AtomicBool>>| {
+            if let Some(stopped) = stopped {
+                stopped.store(true, Ordering::SeqCst);
+            }
+        };
         let mut inflight = self.lock_inflight();
         if self.cancelled.load(Ordering::SeqCst) {
             drop(inflight);
+            refuse(&stopped);
             let external_birth_identity = crate::proc::report_external_child_group_started(pid);
             if crate::proc::terminate_hardened_process_tree(pid)
                 && let Ok(start) = external_birth_identity
@@ -642,6 +662,7 @@ impl ResourceGovernor {
                     eprintln!(
                         "prview: failed to close exited-before-mirror child group {pid}: {error}"
                     );
+                    refuse(&stopped);
                     self.cancel();
                     let _ = crate::proc::terminate_hardened_process_tree(pid);
                     return false;
@@ -655,6 +676,7 @@ impl ResourceGovernor {
                 eprintln!(
                     "prview: failed to register child group {pid} with its external owner: {error}"
                 );
+                refuse(&stopped);
                 self.cancel();
                 crate::proc::terminate_hardened_process_tree(pid);
                 return false;
@@ -665,6 +687,7 @@ impl ResourceGovernor {
             InflightChild {
                 pid,
                 external_birth_identity,
+                stopped,
             },
         );
         true
@@ -734,10 +757,36 @@ impl ResourceGovernor {
         }
     }
 
+    /// [`Self::cancellation_error`] with `source` beneath it: the same typed
+    /// cancellation on top, so every reader of the cancel and of the deadline
+    /// sees what it always saw, and `source` reachable by downcast for the one
+    /// consumer that wants it.
+    #[must_use]
+    pub fn cancellation_error_over(&self, source: anyhow::Error) -> anyhow::Error {
+        match self.cancel_reason() {
+            Some(CancelReason::Deadline { budget }) => source.context(DeadlineExceeded { budget }),
+            _ => source.context(Cancelled),
+        }
+    }
+
     /// Record which stage of the run is in flight, so an interrupt can say
     /// where it landed.
     pub fn enter_stage(&self, stage: RunStage) {
         self.stage.store(stage.code(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn enter_heuristics(&self) {
+        self.stage
+            .store(RunStage::HEURISTICS_CODE, Ordering::SeqCst);
+    }
+
+    /// The interrupt message and incomplete marker use the same detailed
+    /// mapping. Each lookup reads the stage only once.
+    pub(crate) fn stage_label(&self) -> &'static str {
+        match self.stage.load(Ordering::SeqCst) {
+            RunStage::HEURISTICS_CODE => "heuristics",
+            code => RunStage::from_code(code).label(),
+        }
     }
 
     /// The stage the run last reported entering.
@@ -758,9 +807,15 @@ impl ResourceGovernor {
         // Claim the children and install the completion signal before any of
         // them can wake it. Registration takes this same lock.
         let mut inflight = self.lock_inflight();
+        let lifetime = self.start_termination_handoff();
         let children = std::mem::take(&mut *inflight);
-        let (lifetime, finished) = watch::channel(());
-        let _ = self.termination.set(finished);
+        // A task released by cancellation must already know its child
+        // belongs to the termination batch, even if it exits immediately.
+        for child in children.values() {
+            if let Some(stopped) = &child.stopped {
+                stopped.store(true, Ordering::SeqCst);
+            }
+        }
         // Before the atomic: a reader that has already seen `is_cancelled` must
         // not find the reason missing and fall back to "operator".
         let _ = self.cancel_reason.set(reason);
@@ -787,6 +842,18 @@ impl ResourceGovernor {
         if let Some(mut finished) = self.termination.get().cloned() {
             let _ = finished.changed().await;
         }
+    }
+
+    // Install the completion signal before claiming even the first child.
+    // An error in another task can arrive before cancellation wakes waiters.
+    pub(crate) fn start_termination_handoff(&self) -> watch::Sender<()> {
+        let (worker, finished) = watch::channel(());
+        let _ = self.termination.set(finished);
+        worker
+    }
+
+    pub(crate) fn cancellation_started(&self) -> bool {
+        self.termination.get().is_some()
     }
 
     /// Start cancellation without parking the async interrupt owner in a
@@ -990,6 +1057,9 @@ tokio::task_local! {
 struct ChildScope {
     governor: Arc<ResourceGovernor>,
     label: Arc<str>,
+    /// Raised when a cancellation refused one of this scope's children or
+    /// took one to terminate it: the scope's work did not run to its end.
+    stopped: Arc<AtomicBool>,
 }
 
 /// Distinguishes concurrent children of ONE labelled task.
@@ -1015,15 +1085,53 @@ pub async fn with_child_scope<F>(
 where
     F: std::future::Future,
 {
-    CHILD_SCOPE
+    with_child_scope_observed(governor, label, future).await.0
+}
+
+/// [`with_child_scope`], also answering whether a cancellation cut this
+/// scope's work short: it refused one of the scope's children, or took a live
+/// one to terminate it.
+///
+/// That — not whether the run is cancelled by the time anybody looks — is what
+/// separates an interrupted check from a finished one. A tool that exited on
+/// its own a moment before the deadline reached a real result, and a check
+/// still parsing it when the deadline fires must keep it; a tool the deadline
+/// killed exits exactly like a failing one, and must never be read as one.
+pub async fn with_child_scope_observed<F>(
+    governor: Arc<ResourceGovernor>,
+    label: &str,
+    future: F,
+) -> (F::Output, bool)
+where
+    F: std::future::Future,
+{
+    let stopped = Arc::new(AtomicBool::new(false));
+    let output = CHILD_SCOPE
         .scope(
             ChildScope {
                 governor,
                 label: Arc::from(label),
+                stopped: Arc::clone(&stopped),
             },
             future,
         )
-        .await
+        .await;
+    (output, stopped.load(Ordering::SeqCst))
+}
+
+/// Record that a cancellation cut the current child scope's work short
+/// without a live child to terminate: a command that already exited, whose
+/// output the cancel stopped waiting for. No-op outside a scope.
+pub(crate) fn mark_current_child_scope_stopped() {
+    let _ = CHILD_SCOPE.try_with(|scope| scope.stopped.store(true, Ordering::SeqCst));
+}
+
+/// Whether a cancellation has already cut the current child scope's work
+/// short (see [`with_child_scope_observed`]). `false` outside a scope.
+pub(crate) fn current_child_scope_stopped() -> bool {
+    CHILD_SCOPE
+        .try_with(|scope| scope.stopped.load(Ordering::SeqCst))
+        .unwrap_or(false)
 }
 
 /// The governor attached to the current child scope, when one exists.
@@ -1068,7 +1176,7 @@ pub fn register_active_child(pid: u32) -> Option<ChildRegistration> {
             );
             scope
                 .governor
-                .register_child(key.clone(), pid)
+                .register_child_observed(key.clone(), pid, Some(Arc::clone(&scope.stopped)))
                 .then(|| ChildRegistration {
                     governor: Arc::clone(&scope.governor),
                     key,
@@ -1732,9 +1840,15 @@ mod tests {
         governor.enter_stage(RunStage::Checks);
         assert_eq!(governor.stage(), RunStage::Checks);
         assert_eq!(governor.stage().label(), "checks");
+        assert_eq!(governor.stage_label(), "checks");
+
+        governor.enter_heuristics();
+        assert_eq!(governor.stage(), RunStage::Checks);
+        assert_eq!(governor.stage_label(), "heuristics");
 
         governor.enter_stage(RunStage::Artifacts);
         assert_eq!(governor.stage().label(), "artifact generation");
+        assert_eq!(governor.stage_label(), "artifact generation");
     }
 
     #[test]

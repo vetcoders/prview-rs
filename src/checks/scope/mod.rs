@@ -701,6 +701,8 @@ pub mod reason {
 pub struct CargoWorkspace {
     /// Member directory (absolute, from `manifest_path`) → package name.
     members: BTreeMap<PathBuf, String>,
+    workspace_root: Option<PathBuf>,
+    local_dependency_dirs: BTreeSet<PathBuf>,
     /// Package name → packages that depend on it by path, one hop.
     path_dependents: BTreeMap<String, BTreeSet<String>>,
     /// Packages that build a proc-macro target.
@@ -721,7 +723,7 @@ pub enum WorkspaceError {
 }
 
 impl WorkspaceError {
-    fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         match self {
             Self::UnlocatableRoot => reason::REVIEWED_CARGO_ROOT_UNLOCATABLE.to_string(),
             Self::Spawn(err) => format!("cargo metadata could not run: {err}"),
@@ -746,6 +748,7 @@ impl CargoWorkspace {
 
         let mut members = BTreeMap::new();
         let mut path_dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut local_dependency_dirs = BTreeSet::new();
         let mut proc_macros = BTreeSet::new();
         // Manifest directory of every member, so a path dependency can be
         // resolved to the member it points at rather than to its own spelling.
@@ -821,6 +824,7 @@ impl CargoWorkspace {
                 let Some(path) = dependency.get("path").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
+                local_dependency_dirs.insert(PathBuf::from(path));
                 // Resolve through the directory, not the dependency's declared
                 // name: `dep = { package = "real", path = "…" }` renames it.
                 let Some(target) = dir_of.get(Path::new(path)) else {
@@ -838,6 +842,11 @@ impl CargoWorkspace {
 
         Ok(Self {
             members,
+            workspace_root: value
+                .get("workspace_root")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from),
+            local_dependency_dirs,
             path_dependents,
             proc_macros,
         })
@@ -845,6 +854,19 @@ impl CargoWorkspace {
 
     pub fn member_count(&self) -> usize {
         self.members.len()
+    }
+
+    /// Every member's directory, as cargo reported it.
+    pub(crate) fn member_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.members.keys().map(PathBuf::as_path)
+    }
+
+    pub(crate) fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    pub(crate) fn local_dependency_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.local_dependency_dirs.iter().map(PathBuf::as_path)
     }
 
     pub fn is_proc_macro(&self, package: &str) -> bool {
@@ -883,14 +905,126 @@ impl CargoWorkspace {
     }
 }
 
+/// Scope selection needs a stable escalation reason. A check also needs the
+/// actual command and cap, including when it reuses the selector's read.
+/// Keep the bounded output separately so raw streams never enter the cache.
+#[derive(Debug, Clone)]
+pub(super) enum WorkspaceReadError {
+    Discovery(WorkspaceError),
+    Timeout {
+        program: String,
+        command: String,
+        timeout_secs: u64,
+    },
+}
+
+impl WorkspaceReadError {
+    fn from_command(error: anyhow::Error) -> Self {
+        match error.downcast::<super::CommandTimedOut>() {
+            Ok(timeout) => Self::Timeout {
+                program: timeout.program,
+                command: timeout.command,
+                timeout_secs: timeout.timeout_secs,
+            },
+            Err(error) => Self::Discovery(WorkspaceError::Spawn(error.to_string())),
+        }
+    }
+
+    fn scope_reason(&self) -> &WorkspaceError {
+        match self {
+            Self::Discovery(reason) => reason,
+            Self::Timeout { .. } => &WorkspaceError::Timeout,
+        }
+    }
+
+    pub(super) fn into_check_error(self) -> anyhow::Error {
+        let detail = self.scope_reason().detail();
+        match self {
+            Self::Discovery(_) => anyhow::Error::msg(detail),
+            Self::Timeout {
+                program,
+                command,
+                timeout_secs,
+            } => anyhow::Error::new(super::CommandTimedOut {
+                program,
+                command,
+                timeout_secs,
+                captured: Default::default(),
+            })
+            .context(detail),
+        }
+    }
+}
+
+/// The first reader may be the scope resolver, before any check owns a log.
+/// Keep its bounded diagnostic with the in-memory observation so a later
+/// check reading this same root can report the failure without rerunning it.
+struct WorkspaceRead {
+    result: Result<CargoWorkspace, WorkspaceReadError>,
+    partial: Option<String>,
+}
+
+impl WorkspaceRead {
+    async fn observe(
+        read: impl std::future::Future<Output = Result<CargoWorkspace, WorkspaceReadError>>,
+    ) -> Self {
+        let (result, partial) = super::capture_partial_log(read).await;
+        Self { result, partial }
+    }
+
+    fn replay(&self) -> Result<CargoWorkspace, WorkspaceReadError> {
+        if let Some(partial) = &self.partial {
+            super::save_partial_log(partial.clone());
+        }
+        self.result.clone()
+    }
+}
+
+type WorkspaceReads = std::collections::HashMap<PathBuf, WorkspaceRead>;
+
+tokio::task_local! {
+    static WORKSPACE_READS: std::sync::Arc<tokio::sync::Mutex<WorkspaceReads>>;
+}
+
+/// The check dispatcher polls all checks and the scope resolver inside this
+/// run-local context. Failed observations are shared only within that run.
+pub(crate) async fn with_cargo_workspace_cache<F: std::future::Future>(future: F) -> F::Output {
+    WORKSPACE_READS.scope(Default::default(), future).await
+}
+
 /// Read the workspace once, from the pinned snapshot.
 ///
 /// `--frozen` guarantees no network and no lockfile write; `--no-deps` keeps it
 /// to the members' own manifests. Any failure at all is the caller's signal to
-/// run the full workspace.
-// Keep command-backed discovery behind the Config-authorized scope resolver.
-// A public read-only-looking helper must not bypass review execution consent.
-async fn read_cargo_workspace(cargo_root: &Path) -> Result<CargoWorkspace, WorkspaceError> {
+/// run the full workspace — or, for the cargo checks' snapshot guard, to
+/// refuse the run.
+// Command-backed discovery stays crate-private and behind review execution
+// consent: the scope resolver runs under it, and the cargo checks call this
+// only after their own consent gate. A public read-only-looking helper must
+// not bypass it.
+pub(super) async fn read_cargo_workspace(
+    cargo_root: &Path,
+) -> Result<CargoWorkspace, WorkspaceReadError> {
+    if let (Ok(root), Ok(reads)) = (
+        cargo_root.canonicalize(),
+        WORKSPACE_READS.try_with(Clone::clone),
+    ) {
+        let mut reads = reads.lock().await;
+        use std::collections::hash_map::Entry;
+        return match reads.entry(root) {
+            Entry::Occupied(entry) => entry.get().replay(),
+            Entry::Vacant(entry) => {
+                let read = WorkspaceRead::observe(read_cargo_workspace_uncached(entry.key())).await;
+                entry.insert(read).replay()
+            }
+        };
+    }
+    read_cargo_workspace_uncached(cargo_root).await
+}
+
+async fn read_cargo_workspace_uncached(
+    cargo_root: &Path,
+) -> Result<CargoWorkspace, WorkspaceReadError> {
     let output = crate::checks::run_command_with_timeout_and_env(
         "cargo",
         &["metadata", "--format-version", "1", "--no-deps", "--frozen"],
@@ -899,18 +1033,13 @@ async fn read_cargo_workspace(cargo_root: &Path) -> Result<CargoWorkspace, Works
         &[],
     )
     .await
-    .map_err(|err| {
-        let text = err.to_string();
-        if text.contains("timed out") {
-            WorkspaceError::Timeout
-        } else {
-            WorkspaceError::Spawn(text)
-        }
-    })?;
+    .map_err(WorkspaceReadError::from_command)?;
     if !output.status.success() {
-        return Err(WorkspaceError::ExitStatus(output.status.code()));
+        return Err(WorkspaceReadError::Discovery(WorkspaceError::ExitStatus(
+            output.status.code(),
+        )));
     }
-    CargoWorkspace::from_metadata_json(&output.stdout)
+    CargoWorkspace::from_metadata_json(&output.stdout).map_err(WorkspaceReadError::Discovery)
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,7 +1650,11 @@ pub async fn resolve_run_scope(
     }
     let workspace = match reviewed_cargo_root(config, reviewed_tree.root()) {
         CargoRoot::None => None,
-        CargoRoot::Reviewed(root) => Some(read_cargo_workspace(&root).await),
+        CargoRoot::Reviewed(root) => Some(
+            read_cargo_workspace(&root)
+                .await
+                .map_err(|error| error.scope_reason().clone()),
+        ),
         CargoRoot::Unlocatable => Some(Err(WorkspaceError::UnlocatableRoot)),
     };
     decide(

@@ -18,11 +18,73 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-/// Default timeout for checks (5 minutes — large Rust workspaces need this)
+/// Default timeout for check commands that do not compile the project —
+/// linters and scanners (5 minutes).
 pub const CHECK_TIMEOUT_SECS: u64 = 300;
+
+/// Default timeout for the Cargo checks that compile the project (`cargo
+/// check`, Clippy): 15 minutes, like a test command.
+///
+/// Measured: a large workspace under the default `safe` budget (one Cargo
+/// job) needed 212 s for a cold `cargo check` on one run and was stopped at
+/// 300 s on another, against 39 s warm — the first review of a big repository
+/// failed on the cache, not the code. The run deadline is the safety net; the
+/// compile is serialized on the shared `target/` lock and warms it for the
+/// checks after it, so a longer cap moves that cost rather than adding to it.
+pub const COMPILE_TIMEOUT_SECS: u64 = 900;
 
 /// Timeout for test commands (15 minutes - ML projects with model loading need this)
 pub const TEST_TIMEOUT_SECS: u64 = 900;
+
+tokio::task_local! {
+    /// The run's per-command caps, for the commands its checks spawn.
+    ///
+    /// Task-local for the same reason as the governor's child scope: the caps
+    /// are known where the run starts and needed at the call sites five frames
+    /// below `Check::run(&self, config)`, and `Config` is an exhaustive public
+    /// struct that does not grow fields. The checks stage polls every check in
+    /// one task, so the scope reaches all of them.
+    static COMMAND_CAPS: crate::config::CommandCaps;
+
+    /// Keep a stopped command's streams even when a check shortens its error
+    /// message or captures provenance before a private scan tree disappears.
+    /// Each check or preparation future gets its own slot. Diagnostics stay
+    /// outside the result and the persistent check cache.
+    static CHECK_PARTIAL_LOG: std::cell::Cell<Option<String>>;
+}
+
+async fn capture_partial_log<F: std::future::Future>(future: F) -> (F::Output, Option<String>) {
+    CHECK_PARTIAL_LOG
+        .scope(std::cell::Cell::new(None), async {
+            let result = future.await;
+            (result, CHECK_PARTIAL_LOG.with(std::cell::Cell::take))
+        })
+        .await
+}
+
+fn save_partial_log(partial: String) {
+    let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
+}
+
+/// Run `future` with `caps` governing the per-command caps of the check and
+/// test commands it spawns. Outside such a scope the default caps apply.
+pub async fn with_command_caps<F: std::future::Future>(
+    caps: crate::config::CommandCaps,
+    future: F,
+) -> F::Output {
+    COMMAND_CAPS.scope(caps, future).await
+}
+
+/// The caps in force for the current task.
+fn command_caps() -> crate::config::CommandCaps {
+    COMMAND_CAPS.try_with(|caps| *caps).unwrap_or_default()
+}
+
+/// The cap, in seconds, for a check or test command whose default cap is
+/// `default_secs` — the default unless the operator bought a longer budget.
+pub(crate) fn command_cap_secs(default_secs: u64) -> u64 {
+    command_caps().cap_secs(default_secs)
+}
 
 /// Stable reason shared by check, context and policy projections.
 pub const PROJECT_EXECUTION_NOT_AUTHORIZED: &str =
@@ -426,6 +488,194 @@ pub struct SkippedCheck {
     pub reason: String,
 }
 
+/// What the checks stage had done when a cancellation stopped it.
+///
+/// Travels as the context of the [`Cancelled`] the stage returns, so every
+/// existing cancellation reader still sees a cancellation, while the run that
+/// owns the stage can take the evidence out and keep it. Only `finished` holds
+/// results: a check that was running when the run was stopped — including one
+/// whose process the cancel itself killed — is `interrupted`, never finished,
+/// failed or passed.
+#[derive(Debug)]
+pub struct ChecksInterrupted {
+    /// Checks that finished before the cancel, cache replays included, with
+    /// the result each one actually reached.
+    pub finished: Vec<CheckResult>,
+    /// Checks that were running when the run was stopped.
+    pub interrupted: Vec<String>,
+    /// Checks that were still waiting to start.
+    pub not_started: Vec<String>,
+    /// Checks ruled out before the stage dispatched anything.
+    pub skipped: Vec<SkippedCheck>,
+    /// For a check stopped before it finished, what it had printed by then,
+    /// rendered for a log (labelled partial, tail-bounded). Keyed by check
+    /// name; shown only, never parsed or cached.
+    pub partial_outputs: std::collections::BTreeMap<String, String>,
+    /// The first error other than the cancellation that a check still
+    /// settling returned, kept as it was raised (typed). Such a check stays
+    /// interrupted; the finished ones are kept unless the error is a caller
+    /// drift.
+    pub settle_error: Option<anyhow::Error>,
+    /// Set when the reviewed checkout changed under the run (a caller drift
+    /// seen while settling or by the run's caller guard afterwards): the
+    /// finished results were produced against a tree that moved, so they are
+    /// kept only as untrusted diagnostics, never as finished results.
+    pub caller_drift: Option<String>,
+}
+
+/// Whether `error` is the caller guard's drift error anywhere in its chain.
+pub(crate) fn is_caller_drift(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<caller_integrity::CallerDriftError>()
+            .is_some()
+    })
+}
+
+impl ChecksInterrupted {
+    /// The stage's error: a cancellation, carrying this evidence as context.
+    #[must_use]
+    pub fn into_error(self) -> anyhow::Error {
+        anyhow::Error::new(Cancelled).context(self)
+    }
+}
+
+impl std::fmt::Display for ChecksInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "checks stopped: {} finished, {} interrupted, {} not started",
+            self.finished.len(),
+            self.interrupted.len(),
+            self.not_started.len()
+        )
+    }
+}
+
+/// The stage's cancellation error, built from what the board still holds:
+/// admitted rows are the checks the cancel cut short, the rest never started.
+fn checks_interrupted_from_board(
+    board: &RunBoard,
+    finished: Vec<CheckResult>,
+    skipped: Vec<SkippedCheck>,
+    partial_outputs: std::collections::BTreeMap<String, String>,
+    settle_error: Option<anyhow::Error>,
+) -> anyhow::Error {
+    let caller_drift = settle_error
+        .as_ref()
+        .filter(|error| is_caller_drift(error))
+        .map(|error| format!("{error:#}"));
+    let names = |running: bool| {
+        board
+            .names_where(running)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+    ChecksInterrupted {
+        finished,
+        interrupted: names(true),
+        not_started: names(false),
+        skipped,
+        partial_outputs,
+        settle_error,
+        caller_drift,
+    }
+    .into_error()
+}
+
+/// What a check the cancel cut short had printed, for its partial log: the
+/// output its command captured before the cancel ended it, kept on the ledger
+/// outside the result, or else whatever text the check itself returned.
+fn keep_cut_short_output(
+    partials: &mut std::collections::BTreeMap<String, String>,
+    name: String,
+    result: &CheckResult,
+    ledger: Option<&TaskLedger>,
+) {
+    let rendered = ledger
+        .and_then(|ledger| ledger.partial_output(&name))
+        .or_else(|| render_partial_text(&result.output, "the run was stopped"));
+    if let Some(rendered) = rendered {
+        partials.insert(name, rendered);
+    }
+}
+
+/// Whether a check's result was cut short by the run's cancellation.
+///
+/// Decided by what the cancel did to THIS check, not by whether the run is
+/// cancelled by the time its future returns: `stopped` says the cancel took one
+/// of its processes to kill it or refused one of its commands. A check that
+/// finished all its commands before the cancel keeps its result, even if its
+/// own post-processing ran past the deadline. One exception is conservative:
+/// a check whose after-run caller verification did not succeed in a cancelled
+/// run is not vouched for — the cancel may be what stopped the verification —
+/// so it counts as interrupted rather than finished.
+fn cut_short_by_cancel(stopped: bool, caller_verified: bool, run_cancelled: bool) -> bool {
+    stopped || (run_cancelled && !caller_verified)
+}
+
+/// How long a cancelled checks stage waits for checks that were still
+/// outstanding. Their processes have just been killed and their admissions
+/// refused, so they settle in moments; the limit only bounds a check that
+/// does long in-process work with no process to kill.
+const CANCEL_SETTLE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Let the checks still outstanding at a cancel finish settling, keeping the
+/// ones that genuinely finished and leaving the rest on the board.
+async fn settle_cancelled_checks<S>(
+    governor: &ResourceGovernor,
+    futs: &mut S,
+    board: &std::sync::Mutex<RunBoard>,
+    results: &mut Vec<CheckResult>,
+    partials: &mut std::collections::BTreeMap<String, String>,
+    ledger: Option<&TaskLedger>,
+    mut on_finished: impl FnMut(&CheckResult),
+) -> Option<anyhow::Error>
+where
+    S: futures::Stream<Item = Result<(String, CheckResult, bool)>> + Unpin,
+{
+    use futures::StreamExt;
+    let limit = tokio::time::Instant::now() + CANCEL_SETTLE_LIMIT;
+    let mut first_error = None;
+    loop {
+        match tokio::time::timeout_at(limit, futs.next()).await {
+            Err(_) | Ok(None) => break,
+            Ok(Some(Ok((queued_name, result, false)))) => {
+                lock_board(board).finish(&queued_name);
+                on_finished(&result);
+                results.push(result);
+            }
+            // Cut short: stays on the board, and keeps what it printed.
+            Ok(Some(Ok((queued_name, result, true)))) => {
+                keep_cut_short_output(partials, queued_name, &result, ledger);
+            }
+            Ok(Some(Err(error))) if crate::governor::is_cancellation(&error) => {}
+            // A check that failed while settling did not finish: it stays on
+            // the board and is recorded as interrupted. The first such error
+            // is handed back, typed, for the stage's evidence: a caller drift
+            // must void the finished results, anything else keeps them.
+            Ok(Some(Err(error))) => {
+                eprintln!("prview: a check failed while the cancelled run settled: {error:#}");
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    // Even past the settling limit, keep the futures alive until the
+    // cancellation worker has finished discovering and stopping children.
+    governor.wait_for_child_termination().await;
+    // A caller verification can fail after a command saved its bytes but
+    // before its future could return the named result to the collector.
+    if let Some(ledger) = ledger {
+        for name in lock_board(board).names_where(true) {
+            if let Some(output) = ledger.partial_output(name) {
+                partials.insert(name.to_owned(), output);
+            }
+        }
+    }
+    first_error
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckEligibility {
     Run,
@@ -791,9 +1041,138 @@ async fn run_all_checks(
 ) -> Result<(Vec<CheckResult>, Vec<SkippedCheck>)> {
     crate::review_workspace::with_caller_scratch_protection(
         ledger.execution_roots().map(|(caller, _)| caller),
-        run_all_checks_inner(checks, cache, config, ledger, governor),
+        scope::with_cargo_workspace_cache(run_all_checks_inner(
+            checks, cache, config, ledger, governor,
+        )),
     )
     .await
+}
+
+/// A tool stopped before dispatch owns its diagnostic. None of the checks
+/// waiting for this tool has started yet.
+#[derive(Debug)]
+struct InterruptedPreparation {
+    name: &'static str,
+    started_at: std::time::Instant,
+    partial: Option<String>,
+}
+
+impl std::fmt::Display for InterruptedPreparation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} interrupted before dispatch", self.name)
+    }
+}
+
+fn run_preparation<F: std::future::Future>(
+    governor: &Arc<ResourceGovernor>,
+    name: &'static str,
+    future: F,
+) -> impl std::future::Future<Output = Result<F::Output>> {
+    // Both dispatchers wrap this future in several task-local scopes. Box
+    // it before those wrappers store copies of the large metadata future.
+    let future = Box::pin(future);
+    async move {
+        let started_at = std::time::Instant::now();
+        let ((result, partial), stopped) = crate::governor::with_child_scope_observed(
+            Arc::clone(governor),
+            name,
+            capture_partial_log(future),
+        )
+        .await;
+        if stopped {
+            governor.wait_for_child_termination().await;
+            return Err(
+                anyhow::Error::new(Cancelled).context(InterruptedPreparation {
+                    name,
+                    started_at,
+                    partial,
+                }),
+            );
+        }
+        Ok(result)
+    }
+}
+
+/// A failed caller check still takes precedence, but must not erase the
+/// already captured diagnostics of a preparation stopped by the deadline.
+fn verified_preparation(outcome: Result<()>, verification: Result<()>) -> Result<()> {
+    let Err(error) = verification else {
+        return outcome;
+    };
+    if let Err(stopped) = outcome
+        && let Ok(step) = stopped.downcast::<InterruptedPreparation>()
+    {
+        return Err(error.context(step));
+    }
+    Err(error)
+}
+
+/// The snapshot, test scope and optional venv must describe the same tree
+/// in both dispatchers. Even a cache-only run needs the snapshot for context.
+async fn prepare_checks(
+    config: &mut Config,
+    checks: &[Box<dyn Check>],
+    ledger: &TaskLedger,
+    governor: &Arc<ResourceGovernor>,
+    emit: bool,
+) -> Result<()> {
+    share_target_snapshot(config, checks, ledger)?;
+    run_preparation(
+        governor,
+        "Cargo metadata",
+        install_run_scope(config, checks, ledger),
+    )
+    .await?;
+    if config.profile.runs_python_checks()
+        && checks
+            .iter()
+            .any(|c| matches!(c.name(), "Ruff" | "Mypy" | "Pytest"))
+        && which::which("uv").is_ok()
+    {
+        ledger
+            .verify_caller("before-presync", Some("Python pre-sync"))
+            .await?;
+        let outcome = presync_python_venv_guarded(config, governor, emit, Some(ledger)).await;
+        let verification = ledger
+            .verify_caller("after-presync", Some("Python pre-sync"))
+            .await;
+        verified_preparation(outcome, verification)?;
+    }
+    Ok(())
+}
+
+/// Before dispatch, cache replays are already finished. After dispatch,
+/// all completed checks still belong to the interrupted run. Preserve a
+/// simultaneous drift so neither group can be mistaken for trusted results.
+fn dispatch_boundary_error(
+    error: anyhow::Error,
+    governor: &ResourceGovernor,
+    pending: &[Box<dyn Check>],
+    finished: Vec<CheckResult>,
+    skipped: Vec<SkippedCheck>,
+) -> anyhow::Error {
+    let cancelled = crate::governor::is_cancellation(&error);
+    if !cancelled && !governor.is_cancelled() {
+        return error;
+    }
+    let mut board = RunBoard::new(pending.iter().map(|check| check.name()));
+    let mut partials = std::collections::BTreeMap::new();
+    if let Some(step) = error.downcast_ref::<InterruptedPreparation>() {
+        board.entries.push(BoardEntry {
+            name: step.name.to_owned(),
+            started_at: Some(step.started_at),
+        });
+        if let Some(partial) = &step.partial {
+            partials.insert(step.name.to_owned(), partial.clone());
+        }
+    }
+    checks_interrupted_from_board(
+        &board,
+        finished,
+        skipped,
+        partials,
+        (!cancelled).then_some(error),
+    )
 }
 
 async fn run_all_checks_inner(
@@ -866,43 +1245,16 @@ async fn run_all_checks_inner(
 
     runnable_checks.sort_by_key(|check| schedule_rank(check.as_ref()));
 
-    // Materialise ONE shared target snapshot for the whole run so every
-    // snapshot-backed check reuses it instead of creating (and cleaning up) its
-    // own worktree (thread 1). Snapshot failure is terminal: allowing checks to
-    // resolve their own temporary trees while later artifact stages fall back
-    // to repo_root would mix revisions in one pack. The ledger owns the
-    // snapshot, so the reviewed tree survives this frame and the artifact stage
-    // can still read it.
-    //
-    // OUTSIDE the "anything to run" guard on purpose: a run whose every gate hit
-    // the cache or was ruled out still goes on to read the reviewed tree in the
-    // context stage, and it is `share_target_snapshot` that decides whether a
-    // snapshot is needed at all.
-    //
-    // This must happen BEFORE Python pre-sync. The sync reads the same tree and
-    // uses the same per-commit environment as the gates; doing it against
-    // repo_root in an off-HEAD review mutates the operator's environment and
-    // does not prepare the environment the checks consume.
     let mut config = config.clone();
-    share_target_snapshot(&mut config, &runnable_checks, ledger)?;
-    // The reviewed tree is now known, so the test scope can be — and must be,
-    // because the checks below read it off the config they are handed.
-    install_run_scope(&mut config, &runnable_checks, ledger).await;
-
-    // Pre-sync Python venv if any Python checks will run and uv is available.
-    // This separates venv build time from the per-check timeout budget.
-    let has_python_checks = runnable_checks
-        .iter()
-        .any(|c| matches!(c.name(), "Ruff" | "Mypy" | "Pytest"));
-    if has_python_checks && config.profile.runs_python_checks() && which::which("uv").is_ok() {
-        ledger
-            .verify_caller("before-presync", Some("Python pre-sync"))
-            .await?;
-        let outcome = presync_python_venv_guarded(&config, governor, emit, Some(ledger)).await;
-        ledger
-            .verify_caller("after-presync", Some("Python pre-sync"))
-            .await?;
-        outcome?;
+    if let Err(error) = prepare_checks(&mut config, &runnable_checks, ledger, governor, emit).await
+    {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &runnable_checks,
+            results,
+            skipped,
+        ));
     }
 
     if !runnable_checks.is_empty() {
@@ -947,15 +1299,25 @@ async fn run_all_checks_inner(
                     ledger
                         .verify_caller("before-check", Some(&queued_name))
                         .await?;
-                    let result = crate::governor::with_child_scope(
-                        governor,
-                        &queued_name,
-                        execute_live_check(check, config.as_ref(), cache.as_ref(), Some(ledger)),
-                    )
-                    .await;
+                    let ((result, caller_verified), stopped) =
+                        crate::governor::with_child_scope_observed(
+                            Arc::clone(&governor),
+                            &queued_name,
+                            execute_live_check_verified(
+                                check,
+                                config.as_ref(),
+                                cache.as_ref(),
+                                Some(ledger),
+                            ),
+                        )
+                        .await;
+                    let interrupted =
+                        cut_short_by_cancel(stopped, caller_verified, governor.is_cancelled());
                     ledger.ensure_caller_valid()?;
-                    record_completed_check(&result, ledger, queued_at, started_at);
-                    Ok::<_, anyhow::Error>((queued_name, result))
+                    if !interrupted {
+                        record_completed_check(&result, ledger, queued_at, started_at);
+                    }
+                    Ok::<_, anyhow::Error>((queued_name, result, interrupted))
                 }
             })
             .collect();
@@ -965,12 +1327,60 @@ async fn run_all_checks_inner(
         let mut timer = tokio::time::interval(tokio::time::Duration::from_secs(1));
         timer.tick().await; // consume immediate first tick
 
-        // PV-18: soft thresholds at which we print a one-time "still running"
-        // notice, so a slow run informs the user instead of hanging silently.
-        // We never abort the run here — each check self-terminates at its own
-        // timeout (PV-16); this only keeps the operator informed.
+        // PV-18: soft thresholds at which we print a "still running" notice, so
+        // a slow run informs the user instead of hanging silently. We never
+        // abort the run here — each check self-terminates at its own timeout
+        // (PV-16); this only keeps the operator informed. Past the last
+        // threshold the notice repeats at that interval, which matters once an
+        // explicit budget has lifted the per-command caps: with `--no-deadline`
+        // nothing else would ever stop a hung command, so it must at least
+        // never go quiet. That one case speaks on stderr even when stdout is
+        // reserved (`--json`, `--quiet`).
         const SLOW_NOTICE_THRESHOLDS_SECS: [u64; 3] = [60, 300, 900];
         let mut next_slow_notice = 0usize;
+        let caps = command_caps();
+        let heartbeat_on_stderr = !emit && caps.is_unbounded();
+
+        // How the stage ends when the run is cancelled — by Ctrl-C or by its
+        // deadline. Checks still outstanding are settled first
+        // (`settle_cancelled_checks`): one whose tool exited on its own just
+        // before the cancel keeps its result. Then the board knows which were
+        // cut short and which never started, and `results` holds every check
+        // that finished. The caller decides whether that becomes evidence.
+        let print_finished = |result: &CheckResult| {
+            if emit {
+                print!("\r\x1b[2K");
+                println!(
+                    "  {} {} ({:.1}s)",
+                    format_status(result.status),
+                    result.name,
+                    result.duration.as_secs_f32(),
+                );
+            }
+        };
+        let interrupted_stage = |results: Vec<CheckResult>,
+                                 skipped: Vec<SkippedCheck>,
+                                 partials: std::collections::BTreeMap<String, String>,
+                                 settle_error: Option<anyhow::Error>|
+         -> anyhow::Error {
+            let board = lock_board(&board);
+            if emit {
+                print!("\r\x1b[2K");
+                println!(
+                    "  {} Cancelled — {} check(s) stopped, {} never started.",
+                    "✗".red(),
+                    board.names_where(true).len(),
+                    board.names_where(false).len(),
+                );
+            }
+            if emit && let Some(error) = settle_error.as_ref().filter(|e| is_caller_drift(e)) {
+                println!(
+                    "  {} Caller drift while stopping — finished results are not trusted: {error:#}",
+                    "✗".red(),
+                );
+            }
+            checks_interrupted_from_board(&board, results, skipped, partials, settle_error)
+        };
 
         loop {
             tokio::select! {
@@ -986,12 +1396,34 @@ async fn run_all_checks_inner(
                         }
                         break;
                     };
-                    // Closing the budget can reject an admission before this
-                    // loop observes the cancellation signal.
-                    if outcome.is_err() {
-                        governor.wait_for_child_termination().await;
-                    }
-                    let (queued_name, result) = outcome?;
+                    // A queued check refused its budget by the cancel, or a
+                    // running one that returned after it: both mean the stage
+                    // is over, and neither is a finished check. The refused one
+                    // stays "not started" on the board, the late one "running".
+                    let (queued_name, result) = match outcome {
+                        Ok((queued_name, result, false)) => (queued_name, result),
+                        Ok((queued_name, result, true)) => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            keep_cut_short_output(&mut partials, queued_name, &result, Some(ledger));
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                            return Err(interrupted_stage(results, skipped, partials, settle_error));
+                        }
+                        Err(error) if crate::governor::is_cancellation(&error) => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                            return Err(interrupted_stage(results, skipped, partials, settle_error));
+                        }
+                        // An error (a caller drift, typically) in the same poll
+                        // as the run's cancel: the stage ends as the cancel
+                        // would, with this error as the one that decides
+                        // whether the finished results can be trusted.
+                        Err(error) if governor.cancellation_started() => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            let _ = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                            return Err(interrupted_stage(results, skipped, partials, Some(error)));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     lock_board(&board).finish(&queued_name);
 
                     if emit {
@@ -1025,39 +1457,32 @@ async fn run_all_checks_inner(
                 // The worker needs the live wrapper to discover detached
                 // descendants. Dropping futs now would kill just the wrapper.
                 _ = governor.cancelled() => {
-                    governor.wait_for_child_termination().await;
-                    if emit {
-                        let board = lock_board(&board);
-                        print!("\r\x1b[2K");
-                        println!(
-                            "  {} Cancelled — {} check(s) stopped, {} never started.",
-                            "✗".red(),
-                            board.names_where(true).len(),
-                            board.names_where(false).len(),
-                        );
-                    }
-                    return Err(Cancelled.into());
+                    let mut partials = std::collections::BTreeMap::new();
+                    let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                    return Err(interrupted_stage(results, skipped, partials, settle_error));
                 }
 
-                _ = timer.tick(), if emit && !lock_board(&board).is_empty() => {
+                _ = timer.tick(), if (emit || heartbeat_on_stderr) && !lock_board(&board).is_empty() => {
                     let now = std::time::Instant::now();
                     let board = lock_board(&board);
                     // PV-18: when a check has been RUNNING past a soft threshold,
-                    // print a one-time note naming it and how to bail. Measured
-                    // from admission, not from enqueue: a check still waiting for
-                    // the budget is not slow, and saying so would blame the tool
-                    // for the queue. We inform, we do not abort — the checks own
+                    // print a note naming it and how to bail. Measured from
+                    // admission, not from enqueue: a check still waiting for the
+                    // budget is not slow, and saying so would blame the tool for
+                    // the queue. We inform, we do not abort — the checks own
                     // their timeouts.
                     let running_secs = board.longest_running_secs(now).unwrap_or(0);
-                    if next_slow_notice < SLOW_NOTICE_THRESHOLDS_SECS.len()
-                        && running_secs >= SLOW_NOTICE_THRESHOLDS_SECS[next_slow_notice]
-                    {
+                    if running_secs >= slow_notice_threshold(next_slow_notice, &SLOW_NOTICE_THRESHOLDS_SECS) {
                         next_slow_notice += 1;
-                        println!("\r\x1b[2K  {} {}", "ℹ".cyan(),
-                            slow_check_notice(running_secs, &board.names_where(true)));
+                        let notice = slow_check_notice(running_secs, &board.names_where(true), caps);
+                        if emit {
+                            println!("\r\x1b[2K  {} {}", "ℹ".cyan(), notice);
+                        } else {
+                            eprintln!("prview: {notice}");
+                        }
                     }
                     // Refresh each running check's own elapsed time.
-                    if let Some(line) = board.progress_line(now) {
+                    if emit && let Some(line) = board.progress_line(now) {
                         print!("\r\x1b[2K  {} {}", "●".blue(), line);
                         let _ = std::io::stdout().flush();
                     }
@@ -1070,7 +1495,15 @@ async fn run_all_checks_inner(
         println!();
     }
 
-    ledger.verify_caller("after-checks", None).await?;
+    if let Err(error) = ledger.verify_caller("after-checks", None).await {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &[],
+            results,
+            skipped,
+        ));
+    }
     Ok((results, skipped))
 }
 
@@ -1143,18 +1576,18 @@ async fn presync_python_venv_guarded(
     if governor.is_cancelled() {
         return Err(Cancelled.into());
     }
-    let outcome = crate::governor::with_child_scope(
-        Arc::clone(governor),
+    let outcome = run_preparation(
+        governor,
         "uv sync",
         run_command_with_timeout_and_env(
             "uv",
             &["sync", "--quiet"],
             &plan.cwd,
-            CHECK_TIMEOUT_SECS,
+            command_cap_secs(CHECK_TIMEOUT_SECS),
             &plan.env,
         ),
     )
-    .await;
+    .await?;
 
     match outcome {
         Ok(output) => {
@@ -1324,7 +1757,9 @@ where
 {
     crate::review_workspace::with_caller_scratch_protection(
         ledger.execution_roots().map(|(caller, _)| caller),
-        run_all_checks_with_events_inner(checks, cache, config, ledger, governor, on_event),
+        scope::with_cargo_workspace_cache(run_all_checks_with_events_inner(
+            checks, cache, config, ledger, governor, on_event,
+        )),
     )
     .await
 }
@@ -1391,33 +1826,16 @@ where
 
     runnable_checks.sort_by_key(|check| schedule_rank(check.as_ref()));
 
-    // Materialise the reviewed substrate before pre-sync, exactly as headless
-    // does. The TUI must not sync an off-HEAD dependency set into repo_root.
     let mut config = config.clone();
-    share_target_snapshot(&mut config, &runnable_checks, ledger)?;
-    // Same seam as headless, through the same helper: one place decides how
-    // much of a suite has to run, whichever front end asked for the review.
-    install_run_scope(&mut config, &runnable_checks, ledger).await;
-
-    // Pre-sync Python venv before running checks, through the SAME helper the
-    // headless dispatcher uses. It was a bare `run_command_with_timeout` under a
-    // comment claiming to mirror `run_all` — a copy that had stopped mirroring
-    // anything: no child scope, so `cancel` held no pid for the longest command
-    // a run issues, and no gates, so an already-cancelled run still paid for a
-    // cold venv build it would never consume.
-    let has_python_checks = runnable_checks
-        .iter()
-        .any(|c| matches!(c.name(), "Ruff" | "Mypy" | "Pytest"));
-    if has_python_checks && config.profile.runs_python_checks() && which::which("uv").is_ok() {
-        // `emit: false` — the TUI owns the screen; progress reaches it as events.
-        ledger
-            .verify_caller("before-presync", Some("Python pre-sync"))
-            .await?;
-        let outcome = presync_python_venv_guarded(&config, governor, false, Some(ledger)).await;
-        ledger
-            .verify_caller("after-presync", Some("Python pre-sync"))
-            .await?;
-        outcome?;
+    if let Err(error) = prepare_checks(&mut config, &runnable_checks, ledger, governor, false).await
+    {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &runnable_checks,
+            results,
+            skipped,
+        ));
     }
 
     // Second pass: run checks in parallel, fire events as they complete.
@@ -1441,6 +1859,11 @@ where
             runnable_checks.iter().map(|c| c.name()),
         )));
         let on_event = &on_event;
+        let completed = |result: &CheckResult| {
+            on_event(CheckEvent::Completed {
+                result: Box::new(result.clone()),
+            });
+        };
         let mut futs: FuturesUnordered<_> = runnable_checks
             .into_iter()
             .map(|check| {
@@ -1463,15 +1886,27 @@ where
                     on_event(CheckEvent::Running {
                         name: queued_name.clone(),
                     });
-                    let result = crate::governor::with_child_scope(
-                        governor,
-                        &queued_name,
-                        execute_live_check(check, config.as_ref(), cache.as_ref(), Some(ledger)),
-                    )
-                    .await;
+                    let ((result, caller_verified), stopped) =
+                        crate::governor::with_child_scope_observed(
+                            Arc::clone(&governor),
+                            &queued_name,
+                            execute_live_check_verified(
+                                check,
+                                config.as_ref(),
+                                cache.as_ref(),
+                                Some(ledger),
+                            ),
+                        )
+                        .await;
+                    // The same classification as the headless dispatcher: a
+                    // check the cancel cut short is never shown as completed.
+                    let interrupted =
+                        cut_short_by_cancel(stopped, caller_verified, governor.is_cancelled());
                     ledger.ensure_caller_valid()?;
-                    record_completed_check(&result, ledger, queued_at, started_at);
-                    Ok::<_, anyhow::Error>((queued_name, result))
+                    if !interrupted {
+                        record_completed_check(&result, ledger, queued_at, started_at);
+                    }
+                    Ok::<_, anyhow::Error>((queued_name, result, interrupted))
                 }
             })
             .collect();
@@ -1494,26 +1929,51 @@ where
                         }
                         break;
                     };
-                    if outcome.is_err() {
-                        governor.wait_for_child_termination().await;
-                    }
-                    let (queued_name, result) = outcome?;
+                    let (queued_name, result) = match outcome {
+                        Ok((queued_name, result, false)) => (queued_name, result),
+                        Ok((queued_name, result, true)) => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            keep_cut_short_output(&mut partials, queued_name, &result, Some(ledger));
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
+                        }
+                        Err(error) if crate::governor::is_cancellation(&error) => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
+                        }
+                        // As in the headless loop: an error in the same poll
+                        // as the cancel decides the evidence's trust.
+                        Err(error) if governor.cancellation_started() => {
+                            let mut partials = std::collections::BTreeMap::new();
+                            let _ = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                            return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, Some(error)));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     lock_board(&board).finish(&queued_name);
-                    on_event(CheckEvent::Completed {
-                        result: Box::new(result.clone()),
-                    });
+                    completed(&result);
                     results.push(result);
                 }
 
                 _ = governor.cancelled() => {
-                    governor.wait_for_child_termination().await;
-                    return Err(Cancelled.into());
+                    let mut partials = std::collections::BTreeMap::new();
+                    let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                    return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                 }
             }
         }
     }
 
-    ledger.verify_caller("after-checks", None).await?;
+    if let Err(error) = ledger.verify_caller("after-checks", None).await {
+        return Err(dispatch_boundary_error(
+            error,
+            governor,
+            &[],
+            results,
+            skipped,
+        ));
+    }
     Ok((results, skipped))
 }
 
@@ -1663,17 +2123,22 @@ fn errored_check_scan_dir(name: &str, config: &Config) -> Option<std::path::Path
 /// A timeout or a crash produces exactly the rows a reviewer most needs to place
 /// — "which tree produced this error" — and those were the rows the manifest
 /// left entirely null.
+///
+/// `command` is the command line when the error itself carries it — a
+/// [`CommandTimedOut`] knows exactly what was running when it was stopped.
+/// Any other error keeps the explicit [`NO_COMMAND_RECORDED`].
 fn errored_check_provenance(
     name: &str,
     config: &Config,
     cache_key: Option<String>,
     output: &str,
     started_at: String,
+    command: Option<&str>,
 ) -> Option<CheckProvenance> {
     let scan_dir = errored_check_scan_dir(name, config)?;
     Some(
         CheckProvenance {
-            command: NO_COMMAND_RECORDED.to_string(),
+            command: command.unwrap_or(NO_COMMAND_RECORDED).to_string(),
             tool_version: None,
             cwd: scan_dir.display().to_string(),
             exit_code: None,
@@ -1731,11 +2196,38 @@ fn record_completed_check(
     });
 }
 
-async fn execute_live_check(
+#[cfg(test)]
+pub(crate) async fn execute_live_check(
     check: Box<dyn Check>,
     config: &Config,
     cache: &Cache,
     ledger: Option<&TaskLedger>,
+) -> CheckResult {
+    execute_live_check_verified(check, config, cache, ledger)
+        .await
+        .0
+}
+
+/// [`execute_live_check`], also saying whether the caller was verified after
+/// the check ran. A run cancelled while that verification was still owed
+/// cannot vouch for the result, so the dispatcher treats it as interrupted.
+async fn execute_live_check_verified(
+    check: Box<dyn Check>,
+    config: &Config,
+    cache: &Cache,
+    ledger: Option<&TaskLedger>,
+) -> (CheckResult, bool) {
+    let mut caller_verified = false;
+    let result = execute_live_check_inner(check, config, cache, ledger, &mut caller_verified).await;
+    (result, caller_verified)
+}
+
+async fn execute_live_check_inner(
+    check: Box<dyn Check>,
+    config: &Config,
+    cache: &Cache,
+    ledger: Option<&TaskLedger>,
+    caller_verified: &mut bool,
 ) -> CheckResult {
     let start = std::time::Instant::now();
     let started_at = chrono::Local::now().to_rfc3339();
@@ -1764,8 +2256,26 @@ async fn execute_live_check(
             provenance: None,
         };
     }
-    let outcome = check.run(config).await;
+    let (outcome, private_log) = capture_partial_log(check.run(config)).await;
+    // The following observations may outlast the remaining settling time.
+    // Save captured bytes before yielding. For a tool that already returned
+    // a result, keep its bounded tail only until verification succeeds.
+    let mut stopped = outcome
+        .as_ref()
+        .err()
+        .and_then(|e| stopped_command(&name, e));
+    let captured = private_log.or_else(|| stopped.as_mut()?.partial.take());
+    let has_partial_log = captured.is_some();
+    let mut provisional = false;
     if let Some(ledger) = ledger {
+        if let Some(partial) = captured {
+            ledger.record_partial_output(&name, partial);
+        } else if let Ok(result) = &outcome
+            && let Some(tail) = render_partial_text(&result.output, "the run was stopped")
+        {
+            ledger.record_partial_output(&name, tail);
+            provisional = true;
+        }
         ledger
             .observe_snapshot_async("after-check", Some(&name))
             .await;
@@ -1781,6 +2291,13 @@ async fn execute_live_check(
     } else {
         true
     };
+    *caller_verified = caller_stable;
+    if provisional
+        && caller_stable
+        && let Some(ledger) = ledger
+    {
+        ledger.clear_partial_output(&name);
+    }
     let source_stable =
         caller_stable && initial_epoch == ledger.map(TaskLedger::snapshot_integrity_epoch);
     match outcome {
@@ -1798,9 +2315,20 @@ async fn execute_live_check(
             // the source-hash key (e.g. `mypy-<python_hash>`) would pin the
             // transient miss for the whole hash lifetime, so a later run with
             // the tool present still reports Skipped (PR #12 review #14).
+            // Nor a result the cancellation cut short: a tool the cancel
+            // killed exits like a real failure, and a check whose next command
+            // the cancel refused never finished. Cached, either would be
+            // replayed as a result by the very re-run an expired deadline asks
+            // for. A tool that exited on its own before the cancel is genuine
+            // and caches like any other.
+            let cut_short = crate::governor::current_child_scope_stopped();
             if source_stable
+                && !cut_short
+                && !has_partial_log
                 && ledger.is_none_or(|ledger| ledger.ensure_caller_valid().is_ok())
                 && result.status != CheckStatus::Skipped
+                && timed_out_limit_secs(&result).is_none()
+                && !output_not_drained(&result)
                 && check.replays_cached(result.status)
                 && let Some(key) = cache_key.clone()
             {
@@ -1827,7 +2355,28 @@ async fn execute_live_check(
 
             result
         }
-        Err(e) => {
+        Err(ref e) => {
+            if let Some(stop) = stopped {
+                let mut provenance = errored_check_provenance(
+                    &name,
+                    config,
+                    cache_key,
+                    &stop.output,
+                    started_at,
+                    Some(stop.command),
+                );
+                if let Some(provenance) = provenance.as_mut() {
+                    provenance.exit_code = stop.exit_code;
+                }
+                return CheckResult {
+                    name,
+                    status: CheckStatus::Error,
+                    duration: start.elapsed(),
+                    output: stop.output,
+                    cached: false,
+                    provenance,
+                };
+            }
             let msg = e.to_string();
             // A missing/unlaunchable tool is a setup gap, not a quality failure,
             // so downgrade to Skipped to avoid poisoning the gate. EXCEPTION:
@@ -1839,7 +2388,8 @@ async fn execute_live_check(
             } else {
                 CheckStatus::Error
             };
-            let provenance = errored_check_provenance(&name, config, cache_key, &msg, started_at);
+            let provenance =
+                errored_check_provenance(&name, config, cache_key, &msg, started_at, None);
             CheckResult {
                 name,
                 status,
@@ -1850,6 +2400,57 @@ async fn execute_live_check(
             }
         }
     }
+}
+
+/// A stopped command has diagnostic output but no result to parse. The
+/// dispatcher and checks that own private trees use the same classification.
+struct StoppedCommand<'a> {
+    output: String,
+    command: &'a str,
+    exit_code: Option<i32>,
+    partial: Option<String>,
+}
+
+fn stopped_command<'a>(name: &str, error: &'a anyhow::Error) -> Option<StoppedCommand<'a>> {
+    if let Some(timeout) = error.downcast_ref::<CommandTimedOut>() {
+        let mut output = timed_out_output(timeout);
+        let top = error.to_string();
+        if top != timeout.to_string() {
+            output.push_str(&format!("; {top}"));
+        }
+        let partial = render_captured_before_stop(&timeout.captured, "the time limit");
+        if let Some(rendered) = &partial {
+            let running = tests_still_running(rendered, 3);
+            if !running.is_empty() {
+                eprintln!(
+                    "prview: {name} stopped at its {}s limit; still running when stopped: {}",
+                    timeout.timeout_secs,
+                    running.join(", ")
+                );
+            }
+        }
+        return Some(StoppedCommand {
+            output,
+            command: &timeout.command,
+            exit_code: None,
+            partial,
+        });
+    }
+    if let Some(open) = error.downcast_ref::<crate::proc::OutputNotDrained>() {
+        return Some(StoppedCommand {
+            output: output_not_drained_output(open),
+            command: &open.label,
+            exit_code: open.status.code(),
+            partial: render_captured_before_stop(&open.captured, "the output was abandoned"),
+        });
+    }
+    let stopped = error.downcast_ref::<crate::proc::CapturedAtCancel>()?;
+    Some(StoppedCommand {
+        output: error.to_string(),
+        command: &stopped.label,
+        exit_code: None,
+        partial: render_captured_before_stop(&stopped.captured, "the run was stopped"),
+    })
 }
 
 fn format_status(status: CheckStatus) -> String {
@@ -2236,17 +2837,94 @@ pub(crate) fn is_security_check(name: &str) -> bool {
     matches!(name, "Semgrep scan" | "Cargo audit" | "Cargo geiger")
 }
 
-fn slow_check_notice(running_secs: u64, active_names: &[&str]) -> String {
+fn slow_check_notice(
+    running_secs: u64,
+    active_names: &[&str],
+    caps: crate::config::CommandCaps,
+) -> String {
+    let limit = if caps.is_unbounded() {
+        "No per-command time limit applies (--no-deadline)."
+    } else {
+        "Each check has its own timeout."
+    };
     format!(
-        "Still running after {running_secs}s: {}. Each check has its own timeout. Press Ctrl-C to abort.",
+        "Still running after {running_secs}s: {}. {limit} Press Ctrl-C to abort.",
         active_names.join(", ")
     )
 }
 
-/// Find all matching hard failure signatures in output
+/// The running time at which notice number `index` is due: the fixed
+/// thresholds first, then one more every last-threshold interval for as long
+/// as something is still running.
+fn slow_notice_threshold(index: usize, thresholds: &[u64]) -> u64 {
+    match thresholds.get(index) {
+        Some(&threshold) => threshold,
+        None => {
+            let last = thresholds.last().copied().unwrap_or(900);
+            let beyond = (index + 1 - thresholds.len()) as u64;
+            last.saturating_add(last.saturating_mul(beyond))
+        }
+    }
+}
+
+/// The lines of `output` that are not part of a complete JSON document.
+///
+/// Tools such as `cargo audit --json` and `semgrep --json` print their RESULT as
+/// JSON on stdout. Advisory titles, rule messages and scanned code inside that
+/// document are data about the reviewed project — "Stack overflow in
+/// `Url::origin()`" is a vulnerability title, not a crash of the auditor. A real
+/// crash is never inside a well-formed document: the runtime prints it as plain
+/// text (usually on stderr), and a document cut short by one ends in a syntax
+/// error at the point the crash text begins, so that text stays visible here.
+///
+/// A document is recognised only where a line starts with `{` or `[` and the
+/// whole value parses, with nothing but whitespace after it on its last line —
+/// `[1] thread 'main' panicked` is text, not data. A value that runs to the end
+/// of the output without closing is truncated data and is skipped too: crash
+/// text after it would have made the parse fail before the end instead.
+fn lines_outside_json_documents(output: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    while offset < output.len() {
+        let rest = &output[offset..];
+        let line_len = rest.find('\n').map_or(rest.len(), |idx| idx + 1);
+        let line = &rest[..line_len];
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let body = &line[indent..];
+        if body.starts_with('{') || body.starts_with('[') {
+            let start = offset + indent;
+            let mut stream = serde_json::Deserializer::from_str(&output[start..])
+                .into_iter::<serde::de::IgnoredAny>();
+            match stream.next() {
+                Some(Ok(_)) => {
+                    let end = start + stream.byte_offset();
+                    let tail = &output[end..];
+                    let tail_line = &tail[..tail.find('\n').unwrap_or(tail.len())];
+                    if tail_line.trim().is_empty() {
+                        offset = end + tail_line.len();
+                        if output[offset..].starts_with('\n') {
+                            offset += 1;
+                        }
+                        continue;
+                    }
+                }
+                Some(Err(err)) if err.is_eof() => break,
+                _ => {}
+            }
+        }
+        lines.push(line.trim_end_matches(['\n', '\r']));
+        offset += line_len;
+    }
+    lines
+}
+
+/// Find all matching hard failure signatures in output.
+///
+/// Only text outside the tool's structured JSON output is searched: see
+/// [`lines_outside_json_documents`].
 pub fn find_hard_fail_signatures(output: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for line in output.lines() {
+    for line in lines_outside_json_documents(output) {
         let trimmed = line.trim_start();
         if trimmed.starts_with("test ") {
             continue;
@@ -2356,14 +3034,196 @@ impl ProvenanceBuilder<'_> {
 /// truth instead of coupling to free text that a reword could silently break.
 const TIMEOUT_MARKER: &str = "timed out after";
 
-/// Build the error for a command that exceeded its timeout.
+/// Build the error for a command that exceeded its timeout. Production
+/// timeouts are a [`CommandTimedOut`] carrying the full command line; this is
+/// the same message for tests that only know the program.
+#[cfg(test)]
 fn timeout_error(cmd: &str, timeout_secs: u64) -> anyhow::Error {
-    anyhow::anyhow!("{} {} {}s", cmd, TIMEOUT_MARKER, timeout_secs)
+    anyhow::Error::new(CommandTimedOut {
+        program: cmd.to_string(),
+        command: cmd.to_string(),
+        timeout_secs,
+        captured: crate::proc::CapturedBeforeStop::default(),
+    })
+}
+
+/// How much of a stopped command's output a log keeps: the tail, because the
+/// end is where a stuck command says what it was doing.
+pub(crate) const PARTIAL_OUTPUT_LIMIT_BYTES: usize = 256 * 1024;
+
+/// The tail of `bytes` as text: at most `limit` bytes, starting on a UTF-8
+/// character boundary, invalid sequences replaced, and the number of bytes
+/// left out stated rather than hidden.
+fn partial_tail(bytes: &[u8], limit: usize) -> String {
+    if bytes.len() <= limit {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut start = bytes.len() - limit;
+    // Never start inside a multi-byte character: skip its continuation bytes.
+    let boundary = bytes[start..]
+        .iter()
+        .take(3)
+        .take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000)
+        .count();
+    start += boundary;
+    format!(
+        "[... {start} earlier bytes omitted ...]\n{}",
+        String::from_utf8_lossy(&bytes[start..])
+    )
+}
+
+/// A stopped command's output for its log, or `None` when it printed nothing.
+///
+/// Each stream gets half the budget and keeps its tail. The heading says what
+/// this is — output captured before the stop, partial, not a result — so no
+/// reader mistakes it for the outcome of a finished command.
+pub(crate) fn render_captured_before_stop(
+    captured: &crate::proc::CapturedBeforeStop,
+    stopped_by: &str,
+) -> Option<String> {
+    render_partial_streams(&captured.stdout, &captured.stderr, stopped_by)
+}
+
+fn render_partial_streams(stdout: &[u8], stderr: &[u8], stopped_by: &str) -> Option<String> {
+    if stdout.is_empty() && stderr.is_empty() {
+        return None;
+    }
+    let half = PARTIAL_OUTPUT_LIMIT_BYTES / 2;
+    let mut rendered = String::new();
+    for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+        if bytes.is_empty() {
+            continue;
+        }
+        rendered.push_str(&format!(
+            "--- {stream} captured before {stopped_by} (partial output, not a result) ---\n"
+        ));
+        rendered.push_str(&partial_tail(bytes, half));
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+    }
+    Some(rendered)
+}
+
+/// [`render_captured_before_stop`] for output a check already holds as text —
+/// the output of a tool the run's cancellation killed.
+pub(crate) fn render_partial_text(text: &str, stopped_by: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut rendered =
+        format!("--- output captured before {stopped_by} (partial output, not a result) ---\n");
+    rendered.push_str(&partial_tail(text.as_bytes(), PARTIAL_OUTPUT_LIMIT_BYTES));
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Some(rendered)
+}
+
+/// Rust tests the libtest harness reported as running for over 60 seconds that
+/// had not reported a result by the time the output stops: still running when
+/// the command was stopped. At most `max` names, in the order reported.
+///
+/// "Still running when stopped", never "hung": libtest only says a test is
+/// slow, and a slow test is not a stuck one.
+pub(crate) fn tests_still_running(output: &str, max: usize) -> Vec<String> {
+    let mut running: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("test ") else {
+            continue;
+        };
+        if let Some(name) = rest.strip_suffix(" has been running for over 60 seconds") {
+            if !running.iter().any(|known| known == name) {
+                running.push(name.to_string());
+            }
+        } else if let Some((name, _)) = rest.split_once(" ... ") {
+            running.retain(|known| known != name);
+        }
+    }
+    running.truncate(max);
+    running
 }
 
 /// Whether an error is a command timeout produced by [`timeout_error`].
 pub fn is_timeout_error(err: &anyhow::Error) -> bool {
     err.to_string().contains(TIMEOUT_MARKER)
+}
+
+/// A check command stopped at its time limit.
+///
+/// Typed so the error path can still name the command that was running and
+/// the limit it hit: a timeout is a run that produced no result, and a row
+/// reading `<no command recorded>` with no exit code looked like a check that
+/// never started.
+#[derive(Debug)]
+pub struct CommandTimedOut {
+    /// The program, as in [`timeout_error`]'s message.
+    pub program: String,
+    /// The full command line, rendered like [`ProvenanceBuilder`] renders it.
+    pub command: String,
+    pub timeout_secs: u64,
+    /// What the command printed before it was stopped. Shown in the check's
+    /// log, labelled as partial; never parsed and never part of the result.
+    pub captured: crate::proc::CapturedBeforeStop,
+}
+
+impl std::fmt::Display for CommandTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} {}s",
+            self.program, TIMEOUT_MARKER, self.timeout_secs
+        )
+    }
+}
+
+impl std::error::Error for CommandTimedOut {}
+
+/// The words a timed-out check's output starts with, after the limit.
+const NO_RESULT: &str = "no result";
+
+/// The output recorded for a check whose command hit its time limit.
+fn timed_out_output(timeout: &CommandTimedOut) -> String {
+    format!(
+        "{TIMEOUT_MARKER} {}s, {NO_RESULT}: `{}`",
+        timeout.timeout_secs, timeout.command
+    )
+}
+
+/// The time limit a check hit, when its command timed out and it has no
+/// result. Read from the output [`execute_live_check`] records, so every
+/// consumer (policy reason, root cause, result.json) agrees on one fact.
+pub fn timed_out_limit_secs(result: &CheckResult) -> Option<u64> {
+    if result.status != CheckStatus::Error {
+        return None;
+    }
+    let rest = result
+        .output
+        .strip_prefix(TIMEOUT_MARKER)?
+        .strip_prefix(' ')?;
+    let (secs, tail) = rest.split_once("s, ")?;
+    tail.starts_with(NO_RESULT).then_some(())?;
+    secs.parse().ok()
+}
+
+/// The words a check's output starts with when its tool exited but its output
+/// stayed open (see [`crate::proc::OutputNotDrained`]).
+const OUTPUT_NOT_DRAINED_MARKER: &str = "exited but its output stayed open";
+
+/// The output recorded for a check whose tool exited with its output still
+/// held open by an escaped process.
+fn output_not_drained_output(not_drained: &crate::proc::OutputNotDrained) -> String {
+    format!(
+        "{OUTPUT_NOT_DRAINED_MARKER} ({}; held by a process outside its tree), {NO_RESULT}: `{}`",
+        not_drained.status, not_drained.label
+    )
+}
+
+/// Whether `result` is a check whose tool exited with its output still held
+/// open, so its log carries the partial output like a timeout's.
+pub fn output_not_drained(result: &CheckResult) -> bool {
+    result.status == CheckStatus::Error && result.output.starts_with(OUTPUT_NOT_DRAINED_MARKER)
 }
 
 /// Helper to run a command with timeout
@@ -2428,10 +3288,70 @@ pub async fn run_command_with_timeout_and_env(
 async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -> Result<Output> {
     // Shared rails (stdin-null, kill_on_drop, own process group) + concurrent
     // output drain + group-SIGKILL on timeout live in crate::proc.
-    crate::proc::run_capture_with_timeout(command, Duration::from_secs(timeout_secs), cmd, || {
-        timeout_error(cmd, timeout_secs)
-    })
+    let command_line = std::iter::once(cmd.to_string())
+        .chain(
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
+    let not_drained_label = command_line.clone();
+    let result = crate::proc::run_capture_with_timeout_keeping_partial(
+        command,
+        Duration::from_secs(timeout_secs),
+        cmd,
+        |captured| {
+            anyhow::Error::new(CommandTimedOut {
+                program: cmd.to_string(),
+                command: command_line,
+                timeout_secs,
+                captured,
+            })
+        },
+    )
     .await
+    .map_err(
+        |error| match error.downcast::<crate::proc::OutputNotDrained>() {
+            // Name the full command line, as a timeout does.
+            Ok(mut not_drained) => {
+                not_drained.label = not_drained_label;
+                anyhow::Error::new(not_drained)
+            }
+            Err(error) => error,
+        },
+    );
+    // A caller such as workspace discovery can translate a command error
+    // before it reaches the dispatcher. Preserve its streams here while
+    // passing the original typed error back to that caller.
+    let output = result.inspect_err(|error| {
+        let captured = if let Some(timeout) = error.downcast_ref::<CommandTimedOut>() {
+            Some((&timeout.captured, "the time limit"))
+        } else if let Some(open) = error.downcast_ref::<crate::proc::OutputNotDrained>() {
+            Some((&open.captured, "the output was abandoned"))
+        } else {
+            error
+                .downcast_ref::<crate::proc::CapturedAtCancel>()
+                .map(|stop| (&stop.captured, "the run was stopped"))
+        };
+        if let Some((bytes, reason)) = captured
+            && let Some(partial) = render_captured_before_stop(bytes, reason)
+        {
+            save_partial_log(partial);
+        }
+    })?;
+    // Both readers may have finished by the time the cancellation is
+    // observed. A killed tool then returns an ordinary process exit, and a
+    // check such as Semgrep can summarize just one diagnostic. Save both
+    // streams before the check gets a chance to discard either one.
+    if crate::governor::current_child_scope_stopped()
+        && let Some(partial) =
+            render_partial_streams(&output.stdout, &output.stderr, "the run was stopped")
+    {
+        save_partial_log(partial);
+    }
+    Ok(output)
 }
 
 /// One JS tool run, carrying the binary that was actually spawned.
@@ -2712,13 +3632,30 @@ mod tests {
             vec!["Cargo test"],
             vec!["Pytest", "Cargo check"],
         ] {
-            let notice = slow_check_notice(60, &names);
+            let notice = slow_check_notice(60, &names, crate::config::CommandCaps::Default);
             assert!(notice.contains("Still running after 60s"));
             assert!(notice.contains(&names.join(", ")));
             assert!(notice.contains("own timeout"));
             assert!(!notice.contains("compile"));
             assert!(!notice.contains("whole workspace"));
         }
+    }
+
+    /// With `--no-deadline` nothing stops a hung command, so the notice must
+    /// neither claim a timeout that no longer exists nor go quiet after its
+    /// last fixed threshold.
+    #[test]
+    fn an_unbounded_run_keeps_announcing_a_long_check() {
+        let notice =
+            slow_check_notice(1800, &["Cargo test"], crate::config::CommandCaps::Unbounded);
+        assert!(notice.contains("No per-command time limit"), "{notice}");
+        assert!(!notice.contains("own timeout"), "{notice}");
+
+        let thresholds = [60, 300, 900];
+        let due: Vec<u64> = (0..6)
+            .map(|index| slow_notice_threshold(index, &thresholds))
+            .collect();
+        assert_eq!(due, [60, 300, 900, 1800, 2700, 3600]);
     }
 
     #[test]
@@ -4432,6 +5369,83 @@ test result: ok. 2 passed; 0 failed
         assert!(!has_tool_crash(output));
     }
 
+    /// `cargo audit --json` stdout naming an advisory whose title reads like a
+    /// crash. Neutral fixture: the shape is the real report's, the text is not.
+    fn audit_json_with_crash_words() -> String {
+        serde_json::json!({
+            "vulnerabilities": {"found": true, "count": 2, "list": [
+                {"advisory": {"id": "RUSTSEC-0000-0001", "package": "demo-url",
+                    "title": "Stack overflow in `Url::origin()` on nested URLs",
+                    "description": "thread 'main' panicked on input; Segmentation fault; SIGSEGV"}},
+                {"advisory": {"id": "RUSTSEC-0000-0002", "package": "demo-json",
+                    "title": "fatal runtime error: stack overflow when parsing deep input"}}
+            ]}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn data_inside_structured_tool_output_is_not_a_crash() {
+        // Single-line JSON (cargo audit, semgrep) and a pretty-printed document.
+        let compact = audit_json_with_crash_words();
+        assert!(find_hard_fail_signatures(&compact).is_empty());
+        assert!(find_hard_fail_signatures(&format!("{compact}\n\n")).is_empty());
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+        )
+        .unwrap();
+        assert!(find_hard_fail_signatures(&pretty).is_empty());
+
+        // Semgrep reports scanned code; Python source naming a traceback is data.
+        let semgrep = serde_json::json!({"results": [{"check_id": "demo.rule",
+            "extra": {"lines": "print('Traceback (most recent call last):')",
+                "message": "AddressSanitizer finding text"}}], "errors": []})
+        .to_string();
+        assert!(find_hard_fail_signatures(&format!("{semgrep}\nscanned 3 files\n")).is_empty());
+
+        // Stderr noise beside the document is still read, and stays clean.
+        let with_stderr = format!("{compact}\n    Fetching advisory database\n");
+        assert!(!has_tool_crash(&with_stderr));
+    }
+
+    #[test]
+    fn a_real_crash_beside_structured_output_is_still_detected() {
+        // The same tool crashing: the runtime prints plain text on stderr.
+        let crashed = format!(
+            "{}\nthread 'main' has overflowed its stack\nfatal runtime error: stack overflow\n",
+            audit_json_with_crash_words()
+        );
+        let found = find_hard_fail_signatures(&crashed);
+        assert!(
+            found.contains(&"Fatal runtime error".to_string()),
+            "{found:?}"
+        );
+        assert!(found.contains(&"Stack overflow".to_string()), "{found:?}");
+
+        // A document cut short by the crash: the crash text is not inside it.
+        let cut =
+            "{\"vulnerabilities\": {\"list\": [\nthread 'main' panicked at src/main.rs:1:1:\n";
+        assert_eq!(
+            find_hard_fail_signatures(cut),
+            vec!["Rust panic".to_string()]
+        );
+
+        // A bracketed prefix that happens to parse is not a document line.
+        assert_eq!(
+            find_hard_fail_signatures("[1] thread 'main' panicked at src/lib.rs:2:3:\n"),
+            vec!["Rust panic".to_string()]
+        );
+        assert!(has_tool_crash(
+            "[2026-01-01T00:00:00Z] Segmentation fault (core dumped)"
+        ));
+    }
+
+    #[test]
+    fn a_document_that_never_closes_is_data_not_crash_text() {
+        let truncated = "{\"advisory\": {\"title\": \"Stack overflow in parser\", \"id\": ";
+        assert!(find_hard_fail_signatures(truncated).is_empty());
+    }
+
     // ── PV-16: process-tree kill on timeout ─────────────────────────
     // The grandchild process-group kill is proven canonically in
     // crate::proc::tests; here we only guard that the checks public fn routes a
@@ -4445,6 +5459,209 @@ test result: ok. 2 passed; 0 failed
         let result = run_command_with_timeout("sleep", &["30"], tmp.path(), 1).await;
         let err = result.expect_err("sleep 30 with 1s timeout must error");
         assert!(is_timeout_error(&err), "error should be a timeout: {err}");
+    }
+
+    /// An explicit budget raises the cap a check command runs under, and a
+    /// command that still hits it is reported with the limit that was actually
+    /// applied, not the default it replaced.
+    #[tokio::test]
+    async fn an_explicit_budget_widens_a_command_cap_and_the_timeout_names_it() {
+        use crate::config::CommandCaps;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Outside a run's scope, and inside one on the defaults, a command
+        // keeps its default cap.
+        assert_eq!(command_cap_secs(TEST_TIMEOUT_SECS), TEST_TIMEOUT_SECS);
+        assert_eq!(
+            with_command_caps(CommandCaps::Default, async {
+                command_cap_secs(TEST_TIMEOUT_SECS)
+            })
+            .await,
+            TEST_TIMEOUT_SECS
+        );
+
+        // A 1 s default cap would stop `sleep 2`; inside a 4 s budget the call
+        // site's cap is the budget and the command finishes.
+        let output = with_command_caps(CommandCaps::Budget(Duration::from_secs(4)), async {
+            run_command_with_timeout("sleep", &["2"], tmp.path(), command_cap_secs(1)).await
+        })
+        .await
+        .expect("the widened cap lets the command finish");
+        assert!(output.status.success());
+
+        // A command that still outruns the widened cap reports the limit that
+        // was actually applied, not the default it replaced.
+        let err = with_command_caps(CommandCaps::Budget(Duration::from_secs(2)), async {
+            run_command_with_timeout("sleep", &["30"], tmp.path(), command_cap_secs(1)).await
+        })
+        .await
+        .expect_err("a command past the widened cap still times out");
+        let timeout = err
+            .downcast_ref::<CommandTimedOut>()
+            .expect("a typed timeout");
+        assert_eq!(timeout.timeout_secs, 2);
+        assert!(
+            timed_out_output(timeout).starts_with(&format!("{TIMEOUT_MARKER} 2s, {NO_RESULT}")),
+            "{}",
+            timed_out_output(timeout)
+        );
+    }
+
+    /// What a stopped command printed is labelled, tail-bounded, starts on a
+    /// character boundary, survives invalid UTF-8, and says what was left out.
+    #[test]
+    fn captured_output_is_rendered_as_a_bounded_labelled_tail() {
+        let mut stdout = "é".repeat(PARTIAL_OUTPUT_LIMIT_BYTES); // 2 bytes each
+        stdout.push_str("END");
+        let captured = crate::proc::CapturedBeforeStop {
+            stdout: stdout.into_bytes(),
+            stderr: b"bad \xff\xfe bytes".to_vec(),
+        };
+        let rendered = render_captured_before_stop(&captured, "the time limit").unwrap();
+        assert!(rendered.starts_with(
+            "--- stdout captured before the time limit (partial output, not a result) ---"
+        ));
+        assert!(rendered.contains("earlier bytes omitted"));
+        assert!(rendered.contains("END\n--- stderr captured before the time limit"));
+        assert!(rendered.contains("bad \u{fffd}\u{fffd} bytes"));
+        let stdout_section = rendered.split("--- stderr").next().unwrap();
+        assert!(
+            !stdout_section.contains('\u{fffd}'),
+            "the stdout tail starts on a character boundary"
+        );
+        assert!(rendered.len() < PARTIAL_OUTPUT_LIMIT_BYTES + 1024);
+        assert!(render_captured_before_stop(&Default::default(), "x").is_none());
+    }
+
+    /// libtest names the slow tests; the ones without a later result were
+    /// still running when the command was stopped.
+    #[test]
+    fn slow_tests_without_a_result_are_still_running() {
+        let output = "\
+running 4 tests
+test a::quick ... ok
+test b::slow has been running for over 60 seconds
+test c::slower has been running for over 60 seconds
+test b::slow ... ok
+test d::slowest has been running for over 60 seconds
+test e::other has been running for over 60 seconds
+";
+        assert_eq!(tests_still_running(output, 2), ["c::slower", "d::slowest"]);
+        assert_eq!(tests_still_running(output, 5).len(), 3);
+        assert!(tests_still_running("test x ... ok\n", 3).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_translated_metadata_timeout_keeps_both_streams_off_the_result() {
+        struct MetadataProbe;
+        #[async_trait::async_trait]
+        impl Check for MetadataProbe {
+            fn name(&self) -> &str {
+                "Cargo check"
+            }
+            fn check_eligibility(&self, _: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, config: &Config) -> Result<CheckResult> {
+                let error = run_command_with_timeout_and_env(
+                    "sh",
+                    &[
+                        "-c",
+                        "echo metadata-out; echo metadata-err >&2; exec sleep 30",
+                    ],
+                    &config.repo_root,
+                    1,
+                    &[],
+                )
+                .await
+                .expect_err("the metadata command times out");
+                assert!(error.is::<CommandTimedOut>());
+                // Workspace discovery translates a command error to a
+                // domain error and drops the underlying command object.
+                anyhow::bail!("{}", scope::WorkspaceError::Timeout.detail())
+            }
+        }
+        let (repo, _) = repo_with_one_commit();
+        let mut config = rust_config(false, false, false);
+        config.repo_root = repo.path().to_owned();
+        let storage = tempfile::tempdir().unwrap();
+        let cache = Cache::with_dir(storage.path().to_owned(), true);
+        let ledger = TaskLedger::new();
+        let result =
+            execute_live_check(Box::new(MetadataProbe), &config, &cache, Some(&ledger)).await;
+        assert_eq!(result.status, CheckStatus::Error);
+        assert_eq!(result.output, "cargo metadata timed out");
+        let log = ledger
+            .partial_output(&result.name)
+            .expect("captured metadata log");
+        assert!(
+            log.contains("metadata-out") && log.contains("metadata-err"),
+            "{log}"
+        );
+    }
+
+    /// A check whose command hit its limit: the result stays "timed out, no
+    /// result" (status, output, reason unchanged), the captured output reaches
+    /// only the ledger — for the log — and nothing is cached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_check_keeps_its_partial_output_for_the_log_only() {
+        struct Chatty(std::path::PathBuf);
+        #[async_trait::async_trait]
+        impl Check for Chatty {
+            fn name(&self) -> &str {
+                "Cargo test"
+            }
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            fn cache_key(&self, _config: &Config) -> Option<String> {
+                Some("chatty-key".to_string())
+            }
+            async fn run(&self, _config: &Config) -> Result<CheckResult> {
+                run_command_with_timeout(
+                    "sh",
+                    &[
+                        "-c",
+                        "echo 'test slow::one has been running for over 60 seconds'; \
+                         echo 'test result: FAILED. 0 passed; 9 failed' >&2; sleep 30",
+                    ],
+                    &self.0,
+                    1,
+                )
+                .await?;
+                unreachable!("the command must time out")
+            }
+        }
+        let (repo, _head) = repo_with_one_commit();
+        let config = rust_config(false, false, false);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+        let ledger = TaskLedger::new();
+        let result = execute_live_check(
+            Box::new(Chatty(repo.path().to_path_buf())),
+            &config,
+            &cache,
+            Some(&ledger),
+        )
+        .await;
+        assert_eq!(result.status, CheckStatus::Error);
+        assert_eq!(
+            result.output,
+            "timed out after 1s, no result: `sh -c echo 'test slow::one has been running for over 60 seconds'; echo 'test result: FAILED. 0 passed; 9 failed' >&2; sleep 30`"
+        );
+        assert!(cache.get("Cargo test", "chatty-key").is_none());
+        let partial = ledger
+            .partial_output("Cargo test")
+            .expect("kept for the log");
+        assert!(
+            partial.contains("partial output, not a result"),
+            "{partial}"
+        );
+        assert!(partial.contains("slow::one has been running"), "{partial}");
+        assert!(partial.contains("9 failed"), "{partial}");
+        assert_eq!(tests_still_running(&partial, 3), ["slow::one"]);
     }
 
     #[tokio::test]
@@ -4592,6 +5809,7 @@ test result: ok. 2 passed; 0 failed
                 None,
                 launcher_error,
                 chrono::Local::now().to_rfc3339(),
+                None,
             ),
         };
         let pre_spawn_key = TaskKey::new(
@@ -4770,7 +5988,13 @@ test result: ok. 2 passed; 0 failed
         std::fs::write(root.join("package.json"), "{\"private\":true}\n")
             .expect("package manifest");
         let tool = bin_dir.join("eslint");
-        std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").expect("target-owned eslint");
+        // One warning under the tool's own cwd, the way ESLint prints it: the
+        // snapshot sits in the temp dir, whose name must not make it "generated".
+        std::fs::write(
+            &tool,
+            b"#!/bin/sh\nprintf '%s/src/app.ts\\n  1:1  warning  w  no-console\\n' \"$(pwd -P)\"\nexit 1\n",
+        )
+        .expect("target-owned eslint");
         let mut permissions = std::fs::metadata(&tool).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&tool, permissions).expect("executable tool");
@@ -4808,6 +6032,7 @@ test result: ok. 2 passed; 0 failed
         }
         let result = result.expect("exact ESLint run within the ETXTBSY retry budget");
 
+        assert_eq!(result.status, CheckStatus::Warnings, "{}", result.output);
         let provenance = result.provenance.expect("ESLint provenance");
         let executed = format!("{}/node_modules/.bin/eslint", provenance.cwd);
         assert!(
@@ -6477,6 +7702,483 @@ fi
         );
     }
 
+    /// A check that returns `status` at once, under `weight`.
+    struct InstantMock {
+        name: &'static str,
+        status: CheckStatus,
+        weight: crate::governor::Weight,
+    }
+
+    #[async_trait::async_trait]
+    impl Check for InstantMock {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+            CheckEligibility::Run
+        }
+        fn resource_weight(&self) -> crate::governor::Weight {
+            self.weight
+        }
+        async fn run(&self, _config: &Config) -> Result<CheckResult> {
+            Ok(CheckResult {
+                name: self.name.to_string(),
+                status: self.status,
+                duration: Duration::from_millis(5),
+                output: format!("{} output\n", self.name),
+                cached: false,
+                provenance: None,
+            })
+        }
+    }
+
+    /// The deadline lands while one check's real child process is still
+    /// running: the checks that finished keep their results (the failed one
+    /// as failed), the running one is interrupted, the queued one never
+    /// started, and the cancellation is still a cancellation to every reader.
+    #[tokio::test]
+    async fn a_deadline_in_the_checks_keeps_what_finished() {
+        struct SleepingChild(std::path::PathBuf);
+
+        #[async_trait::async_trait]
+        impl Check for SleepingChild {
+            fn name(&self) -> &str {
+                "Sleeper"
+            }
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            fn resource_weight(&self) -> crate::governor::Weight {
+                crate::governor::Weight::Light
+            }
+            async fn run(&self, _config: &Config) -> Result<CheckResult> {
+                let output = run_command_with_timeout("sleep", &["30"], &self.0, 60).await?;
+                Ok(CheckResult {
+                    name: "Sleeper".to_string(),
+                    status: if output.status.success() {
+                        CheckStatus::Passed
+                    } else {
+                        CheckStatus::Failed
+                    },
+                    duration: Duration::from_secs(1),
+                    output: String::new(),
+                    cached: false,
+                    provenance: None,
+                })
+            }
+        }
+
+        let (repo, _head) = repo_with_one_commit();
+        let mut config = rust_config(false, false, false);
+        config.repo_root = repo.path().to_path_buf();
+        config.quiet = true;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(cache_dir.path().to_path_buf(), false);
+        let ledger = TaskLedger::new();
+        let governor = Arc::new(ResourceGovernor::with_budget(4, 2));
+        let budget = Duration::from_secs(1);
+
+        let canceller = {
+            let governor = Arc::clone(&governor);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                governor.cancel_with(crate::governor::CancelReason::Deadline { budget });
+            })
+        };
+
+        let checks: Vec<Box<dyn Check>> = vec![
+            Box::new(InstantMock {
+                name: "Fast",
+                status: CheckStatus::Passed,
+                weight: crate::governor::Weight::Light,
+            }),
+            Box::new(InstantMock {
+                name: "Failing",
+                status: CheckStatus::Failed,
+                weight: crate::governor::Weight::Light,
+            }),
+            Box::new(SleepingChild(repo.path().to_path_buf())),
+            // Needs the whole budget while the sleeper holds part of it.
+            Box::new(InstantMock {
+                name: "Waiting",
+                status: CheckStatus::Passed,
+                weight: crate::governor::Weight::Exclusive,
+            }),
+        ];
+        let started = std::time::Instant::now();
+        let err = run_all_checks(checks, cache, &config, &ledger, &governor)
+            .await
+            .expect_err("a run stopped by its deadline does not produce results");
+        canceller.await.expect("canceller must not panic");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the stage ends at the cancel, not when the sleeper would have"
+        );
+
+        assert!(crate::governor::is_cancellation(&err), "{err:#}");
+        let evidence = err
+            .downcast_ref::<ChecksInterrupted>()
+            .expect("the stage carries what it had done");
+        let finished: Vec<(&str, CheckStatus)> = evidence
+            .finished
+            .iter()
+            .map(|check| (check.name.as_str(), check.status))
+            .collect();
+        assert_eq!(
+            finished,
+            [
+                ("Fast", CheckStatus::Passed),
+                ("Failing", CheckStatus::Failed)
+            ]
+        );
+        assert_eq!(evidence.interrupted, ["Sleeper"]);
+        assert_eq!(evidence.not_started, ["Waiting"]);
+    }
+
+    /// A check whose commands follow `script` against a cancel that arrives
+    /// at a chosen moment. `CacheKey` makes every result cacheable, so a test
+    /// can see which ones were (wrongly) stored.
+    #[derive(Clone, Copy)]
+    enum CancelScript {
+        /// The tool exits FAILED on its own, then the deadline fires while the
+        /// check is still post-processing.
+        ExitsThenDeadline,
+        /// The tool is still running when the deadline kills it.
+        KilledWhileRunning,
+        /// The first command finishes, the deadline fires, and the check's
+        /// next command is refused.
+        NextCommandRefused,
+        /// The tool reports progress, then the deadline kills it.
+        PrintsThenKilled,
+        /// The tool reports progress and exits, but a process that escaped
+        /// its tree keeps its output open, so the deadline ends the wait for
+        /// that output.
+        #[cfg(unix)]
+        PrintsThenOutputHeld,
+    }
+
+    struct ScriptedCheck(CancelScript, std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl Check for ScriptedCheck {
+        fn name(&self) -> &str {
+            "Scripted"
+        }
+        fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+            CheckEligibility::Run
+        }
+        fn resource_weight(&self) -> crate::governor::Weight {
+            crate::governor::Weight::Light
+        }
+        fn cache_key(&self, _config: &Config) -> Option<String> {
+            Some("scripted-key".to_string())
+        }
+        async fn run(&self, _config: &Config) -> Result<CheckResult> {
+            let deadline = || {
+                crate::governor::current_child_governor()
+                    .expect("checks run inside the governor's child scope")
+                    .cancel_with(crate::governor::CancelReason::Deadline {
+                        budget: Duration::from_secs(1),
+                    });
+            };
+            let output = match self.0 {
+                CancelScript::ExitsThenDeadline => {
+                    let output =
+                        run_command_with_timeout("sh", &["-c", "exit 1"], &self.1, 30).await?;
+                    deadline();
+                    // Parsing, snapshot observation — work after the tool
+                    // exited that runs past the deadline.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    output
+                }
+                CancelScript::NextCommandRefused => {
+                    run_command_with_timeout("true", &[], &self.1, 30).await?;
+                    deadline();
+                    run_command_with_timeout("true", &[], &self.1, 30).await?
+                }
+                running_script => {
+                    // The tool says when it is running (after printing, if it
+                    // prints), and only then does the deadline fire: a cancel
+                    // on a timer could land before the spawn on a loaded
+                    // machine and test a refused command instead.
+                    let marks = tempfile::tempdir().expect("tempdir");
+                    let running = marks.path().join("running");
+                    let holder = marks.path().join("holder.pid");
+                    let script = match running_script {
+                        CancelScript::PrintsThenKilled => "echo 'stdout before the kill'; \
+                             echo 'test api::slow has been running for over 60 seconds' >&2; \
+                             : > \"$1\"; sleep 30"
+                            .to_owned(),
+                        #[cfg(unix)]
+                        CancelScript::PrintsThenOutputHeld => {
+                            let launch = crate::proc::test_pipe_holder(
+                                &holder,
+                                "kill(\"STOP\", $$); sleep 60",
+                            );
+                            format!(
+                                "echo 'test api::slow has been running for over 60 seconds' >&2; \
+                                     {launch}; : > \"$1\"; exit 0"
+                            )
+                        }
+                        _ => ": > \"$1\"; sleep 30".to_owned(),
+                    };
+                    let governor = crate::governor::current_child_governor()
+                        .expect("checks run inside the governor's child scope");
+                    let seen = running.clone();
+                    let killer = tokio::spawn(async move {
+                        let ready = tokio::time::timeout(Duration::from_secs(8), async {
+                            while !seen.exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await;
+                        governor.cancel_with(crate::governor::CancelReason::Deadline {
+                            budget: Duration::from_secs(1),
+                        });
+                        ready.expect("scripted check failed to start");
+                    });
+                    let args = [
+                        "-c",
+                        &script,
+                        "sh",
+                        running.to_str().expect("utf-8 temp path"),
+                        holder.to_str().expect("utf-8 temp path"),
+                    ];
+                    let output = run_command_with_timeout("sh", &args, &self.1, 60).await;
+                    #[cfg(unix)]
+                    if let Some(pid) = std::fs::read_to_string(&holder)
+                        .ok()
+                        .and_then(|pid| pid.trim().parse::<i32>().ok())
+                    {
+                        // SAFETY: the pid was published by the holder this
+                        // script spawned; nothing else would stop it.
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                    killer.await.expect("killer task");
+                    output?
+                }
+            };
+            Ok(CheckResult {
+                name: "Scripted".to_string(),
+                status: if output.status.success() {
+                    CheckStatus::Passed
+                } else {
+                    CheckStatus::Failed
+                },
+                duration: Duration::from_millis(5),
+                output: String::from_utf8_lossy(&output.stderr).into_owned(),
+                cached: false,
+                provenance: None,
+            })
+        }
+    }
+
+    /// Run one scripted check through the headless dispatcher and return its
+    /// classification plus whether it reached the cache.
+    async fn run_scripted(script: CancelScript) -> (ChecksInterrupted, bool) {
+        let (repo, _head) = repo_with_one_commit();
+        let mut config = rust_config(false, false, false);
+        config.repo_root = repo.path().to_path_buf();
+        config.quiet = true;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(cache_dir.path().to_path_buf(), true);
+        let ledger = TaskLedger::new();
+        let governor = Arc::new(ResourceGovernor::with_budget(4, 2));
+        let checks: Vec<Box<dyn Check>> =
+            vec![Box::new(ScriptedCheck(script, repo.path().to_path_buf()))];
+        let err = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_all_checks(checks, cache, &config, &ledger, &governor),
+        )
+        .await
+        .expect("the stage ends after the cancel")
+        .expect_err("a cancelled run does not produce results");
+        assert!(crate::governor::is_cancellation(&err), "{err:#}");
+        let cached = Cache::with_dir(cache_dir.path().to_path_buf(), true)
+            .get("Scripted", "scripted-key")
+            .is_some();
+        let evidence = err
+            .downcast::<ChecksInterrupted>()
+            .expect("the stage carries what it had done");
+        (evidence, cached)
+    }
+
+    /// A tool that really exited FAILED before the deadline reached a result.
+    /// The deadline firing while the check was still post-processing must not
+    /// erase it: it stays FAILED, is kept as finished, and caches like any
+    /// genuine result.
+    #[tokio::test]
+    async fn a_tool_that_exited_before_the_deadline_keeps_its_result() {
+        let (evidence, cached) = run_scripted(CancelScript::ExitsThenDeadline).await;
+        let finished: Vec<(&str, CheckStatus)> = evidence
+            .finished
+            .iter()
+            .map(|check| (check.name.as_str(), check.status))
+            .collect();
+        assert_eq!(finished, [("Scripted", CheckStatus::Failed)]);
+        assert!(
+            evidence.interrupted.is_empty(),
+            "{:?}",
+            evidence.interrupted
+        );
+        assert!(cached, "a genuine result caches like any other");
+    }
+
+    /// A tool the deadline killed exits like a failing one. It must be
+    /// reported interrupted — never finished, failed or passed — and must not
+    /// be cached, or the re-run the deadline asks for would replay it.
+    #[tokio::test]
+    async fn a_tool_killed_by_the_deadline_is_interrupted_and_never_cached() {
+        let (evidence, cached) = run_scripted(CancelScript::KilledWhileRunning).await;
+        assert!(evidence.finished.is_empty(), "{:?}", evidence.finished);
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        assert!(!cached, "a killed tool's exit must not be cached");
+    }
+
+    /// What a tool printed before the deadline killed it is kept as partial
+    /// output for the interrupted check — never as a result.
+    #[tokio::test]
+    async fn a_killed_tool_keeps_what_it_printed_as_partial_output() {
+        let (evidence, cached) = run_scripted(CancelScript::PrintsThenKilled).await;
+        assert!(evidence.finished.is_empty());
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        let partial = &evidence.partial_outputs["Scripted"];
+        // The check itself returns only stderr. Completion of both pipe
+        // readers before the cancel arm runs must not discard stdout.
+        assert!(partial.contains("stdout before the kill"), "{partial}");
+        assert!(
+            partial.contains("partial output, not a result"),
+            "{partial}"
+        );
+        assert_eq!(tests_still_running(partial, 3), ["api::slow"]);
+        assert!(!cached);
+    }
+
+    /// The deadline ends the wait for a tool's output that an escaped process
+    /// holds open: what the tool printed until then still reaches its partial
+    /// log, instead of only the words of the cancellation.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_whose_output_wait_was_cancelled_keeps_what_it_printed() {
+        let (evidence, cached) = run_scripted(CancelScript::PrintsThenOutputHeld).await;
+        assert!(evidence.finished.is_empty(), "{:?}", evidence.finished);
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        let partial = &evidence.partial_outputs["Scripted"];
+        assert!(
+            partial.contains("captured before the run was stopped (partial output, not a result)"),
+            "{partial}"
+        );
+        assert_eq!(tests_still_running(partial, 3), ["api::slow"], "{partial}");
+        assert!(!cached);
+    }
+
+    /// A check whose later command the cancel refused never finished, even
+    /// though its first command did.
+    #[tokio::test]
+    async fn a_check_whose_next_command_was_refused_is_interrupted() {
+        let (evidence, cached) = run_scripted(CancelScript::NextCommandRefused).await;
+        assert!(evidence.finished.is_empty(), "{:?}", evidence.finished);
+        assert_eq!(evidence.interrupted, ["Scripted"]);
+        assert!(!cached);
+    }
+
+    /// The cache guard on its own, without the dispatcher around it: the
+    /// scope's own record of what the cancel did decides, both ways.
+    #[tokio::test]
+    async fn the_cache_follows_what_the_cancel_did_to_the_check() {
+        let (repo, _head) = repo_with_one_commit();
+        let config = rust_config(false, false, false);
+        for (script, expect_stopped) in [
+            (CancelScript::ExitsThenDeadline, false),
+            (CancelScript::KilledWhileRunning, true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cache = Cache::with_dir(dir.path().to_path_buf(), true);
+            let governor = Arc::new(ResourceGovernor::with_budget(4, 2));
+            let (result, stopped) = crate::governor::with_child_scope_observed(
+                Arc::clone(&governor),
+                "Scripted",
+                execute_live_check(
+                    Box::new(ScriptedCheck(script, repo.path().to_path_buf())),
+                    &config,
+                    &cache,
+                    None,
+                ),
+            )
+            .await;
+            if expect_stopped {
+                // The killed tool has no result. Whether its command hands
+                // back the killed exit or the run's cancellation depends on
+                // whether its pipe readers or the already-fired cancel are
+                // seen first; either way it is no pass and no cached result.
+                assert!(
+                    matches!(result.status, CheckStatus::Failed | CheckStatus::Error),
+                    "{:?}: {}",
+                    result.status,
+                    result.output
+                );
+            } else {
+                assert_eq!(result.status, CheckStatus::Failed, "{}", result.output);
+            }
+            assert_eq!(stopped, expect_stopped);
+            assert_eq!(
+                cache.get("Scripted", "scripted-key").is_some(),
+                !expect_stopped,
+                "only a result the cancel did not cut short is cached"
+            );
+        }
+    }
+
+    /// The TUI dispatcher classifies the same way: a check the deadline killed
+    /// is never shown as completed, and one whose tool exited before it is.
+    #[tokio::test]
+    async fn the_tui_never_shows_a_killed_check_as_completed() {
+        for (script, expect_completed) in [
+            (CancelScript::KilledWhileRunning, false),
+            (CancelScript::ExitsThenDeadline, true),
+        ] {
+            let (repo, _head) = repo_with_one_commit();
+            let mut config = rust_config(false, false, false);
+            config.repo_root = repo.path().to_path_buf();
+            config.quiet = true;
+            let cache_dir = tempfile::tempdir().expect("tempdir");
+            let cache = Cache::with_dir(cache_dir.path().to_path_buf(), true);
+            let ledger = TaskLedger::new();
+            let governor = Arc::new(ResourceGovernor::with_budget(4, 2));
+            let completed = std::sync::Mutex::new(Vec::new());
+            let checks: Vec<Box<dyn Check>> =
+                vec![Box::new(ScriptedCheck(script, repo.path().to_path_buf()))];
+            let err = tokio::time::timeout(
+                Duration::from_secs(20),
+                run_all_checks_with_events(checks, cache, &config, &ledger, &governor, |event| {
+                    if let CheckEvent::Completed { result } = event {
+                        completed.lock().unwrap().push(result.status);
+                    }
+                }),
+            )
+            .await
+            .expect("the stage ends after the cancel")
+            .expect_err("a cancelled TUI run does not produce results");
+            assert!(crate::governor::is_cancellation(&err), "{err:#}");
+            let completed = completed.into_inner().unwrap();
+            if expect_completed {
+                assert_eq!(completed, [CheckStatus::Failed]);
+            } else {
+                assert!(completed.is_empty(), "{completed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unverified_result_in_a_cancelled_run_is_interrupted() {
+        assert!(!cut_short_by_cancel(false, true, true));
+        assert!(cut_short_by_cancel(false, false, true));
+        assert!(!cut_short_by_cancel(false, false, false));
+        assert!(cut_short_by_cancel(true, true, false));
+    }
+
     /// The TUI dispatcher is the same loop behind a different front end, and it
     /// has to end the same way. It was a copy that had drifted: a plain
     /// `while let` over the futures with no arm for the cancel at all, so a gate
@@ -7230,6 +8932,276 @@ fi
             prov.command, NO_COMMAND_RECORDED,
             "the absence of a command must be stated, not invented",
         );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_check_records_its_command_and_limit_and_no_result() {
+        use async_trait::async_trait;
+
+        struct SlowCheck(std::path::PathBuf);
+
+        #[async_trait]
+        impl Check for SlowCheck {
+            fn name(&self) -> &str {
+                "Ruff"
+            }
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, _config: &Config) -> Result<CheckResult> {
+                run_command_with_timeout("sleep", &["30"], &self.0, 1).await?;
+                unreachable!("the command must time out")
+            }
+            fn cache_key(&self, _config: &Config) -> Option<String> {
+                Some("ruff-key".to_string())
+            }
+        }
+
+        let (repo, _head) = repo_with_one_commit();
+        let mut config = rust_config(true, true, true);
+        config.repo_root = repo.path().to_path_buf();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+
+        let result = execute_live_check(
+            Box::new(SlowCheck(repo.path().to_path_buf())),
+            &config,
+            &cache,
+            None,
+        )
+        .await;
+        assert_eq!(
+            result.status,
+            CheckStatus::Error,
+            "a timeout is never green"
+        );
+        assert_eq!(
+            result.output, "timed out after 1s, no result: `sleep 30`",
+            "the output says plainly that there is no result"
+        );
+        assert_eq!(timed_out_limit_secs(&result), Some(1));
+        let prov = result.provenance.expect("substrate kept");
+        assert_eq!(prov.command, "sleep 30", "the command that was stopped");
+        assert_eq!(prov.exit_code, None, "a stopped command has no exit code");
+        assert!(
+            cache.get("Ruff", "ruff-key").is_none(),
+            "a run with no result is never cached"
+        );
+    }
+
+    /// A check that fails while a cancelled run settles does not throw away
+    /// the checks that finished: they are kept, and the failed one stays on
+    /// the board, where it is recorded as interrupted.
+    #[tokio::test]
+    async fn a_check_failing_while_settling_keeps_the_finished_ones() {
+        let names = ["Ruff", "Mypy", "Pytest"];
+        let board = std::sync::Mutex::new(RunBoard::new(names.into_iter()));
+        let at = std::time::Instant::now();
+        for name in names {
+            lock_board(&board).mark_running(name, at);
+        }
+        let finished = |name: &str| CheckResult {
+            name: name.to_string(),
+            status: CheckStatus::Passed,
+            duration: Duration::from_millis(1),
+            output: String::new(),
+            cached: false,
+            provenance: None,
+        };
+        let mut futs = futures::stream::iter(vec![
+            Ok(("Ruff".to_string(), finished("Ruff"), false)),
+            Err(anyhow::anyhow!("mypy cache unreadable")),
+            Ok(("Pytest".to_string(), finished("Pytest"), false)),
+        ]);
+        let mut results = Vec::new();
+        let mut partials = std::collections::BTreeMap::new();
+        let error = settle_cancelled_checks(
+            &ResourceGovernor::with_budget(4, 2),
+            &mut futs,
+            &board,
+            &mut results,
+            &mut partials,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("the error is handed back, typed");
+        assert_eq!(error.to_string(), "mypy cache unreadable");
+        let kept: Vec<_> = results.iter().map(|result| result.name.as_str()).collect();
+        assert_eq!(kept, ["Ruff", "Pytest"]);
+        assert_eq!(lock_board(&board).names_where(true), ["Mypy"]);
+
+        // Not a drift: the finished results stand.
+        let stage = checks_interrupted_from_board(
+            &lock_board(&board),
+            results.clone(),
+            Vec::new(),
+            partials.clone(),
+            Some(error),
+        );
+        let evidence = stage
+            .downcast::<ChecksInterrupted>()
+            .expect("stage evidence");
+        assert!(evidence.caller_drift.is_none());
+        assert_eq!(evidence.finished.len(), 2);
+        assert!(evidence.settle_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_presync_keeps_its_log_even_on_caller_drift() {
+        let governor = Arc::new(ResourceGovernor::new());
+        let outcome = run_preparation(&governor, "uv sync", async {
+            save_partial_log("setup diagnostics".to_owned());
+            governor.cancel();
+            crate::governor::mark_current_child_scope_stopped();
+        })
+        .await;
+        let drift = caller_integrity::CallerDriftError::for_test("HEAD moved");
+        let error = verified_preparation(outcome, Err(drift.into())).unwrap_err();
+        let interrupted =
+            dispatch_boundary_error(error, &governor, &[Box::new(RuffCheck)], vec![], vec![])
+                .downcast::<ChecksInterrupted>()
+                .unwrap();
+        assert!(interrupted.caller_drift.unwrap().contains("HEAD moved"));
+        assert_eq!(interrupted.interrupted, ["uv sync"]);
+        assert_eq!(interrupted.not_started, ["Ruff"]);
+        assert_eq!(interrupted.partial_outputs["uv sync"], "setup diagnostics");
+    }
+
+    /// A caller drift raised while a cancelled run settles is kept typed and
+    /// marks the stage's evidence as drifted, so the finished results are not
+    /// presented as trusted.
+    #[tokio::test]
+    async fn a_caller_drift_while_settling_marks_the_evidence_drifted() {
+        let names = ["Ruff", "Mypy"];
+        let board = std::sync::Mutex::new(RunBoard::new(names.into_iter()));
+        let at = std::time::Instant::now();
+        for name in names {
+            lock_board(&board).mark_running(name, at);
+        }
+        let mut futs = futures::stream::iter(vec![
+            Ok((
+                "Ruff".to_string(),
+                CheckResult {
+                    name: "Ruff".to_string(),
+                    status: CheckStatus::Passed,
+                    duration: Duration::from_millis(1),
+                    output: String::new(),
+                    cached: false,
+                    provenance: None,
+                },
+                false,
+            )),
+            Err(
+                anyhow::Error::new(caller_integrity::CallerDriftError::for_test("HEAD moved"))
+                    .context("before-check verification"),
+            ),
+        ]);
+        let mut results = Vec::new();
+        let mut partials = std::collections::BTreeMap::new();
+        let error = settle_cancelled_checks(
+            &ResourceGovernor::with_budget(4, 2),
+            &mut futs,
+            &board,
+            &mut results,
+            &mut partials,
+            None,
+            |_| {},
+        )
+        .await;
+        let stage = checks_interrupted_from_board(
+            &lock_board(&board),
+            results,
+            Vec::new(),
+            partials,
+            error,
+        );
+        assert!(crate::governor::is_cancellation(&stage));
+        let evidence = stage
+            .downcast::<ChecksInterrupted>()
+            .expect("stage evidence");
+        assert!(
+            evidence
+                .caller_drift
+                .as_deref()
+                .is_some_and(|drift| drift.contains("caller drift: HEAD moved"))
+        );
+        assert!(is_caller_drift(evidence.settle_error.as_ref().unwrap()));
+        assert_eq!(evidence.interrupted, ["Mypy"]);
+    }
+
+    /// A tool that exited while a process it started escaped its tree and kept
+    /// the output open: the check is an error with the real exit code and the
+    /// full command, the captured output goes to the partial log only, and
+    /// nothing is cached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_whose_output_stayed_open_keeps_its_exit_code_and_no_result() {
+        use async_trait::async_trait;
+
+        struct HeldOpenCheck(std::path::PathBuf);
+
+        #[async_trait]
+        impl Check for HeldOpenCheck {
+            fn name(&self) -> &str {
+                "Ruff"
+            }
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, _config: &Config) -> Result<CheckResult> {
+                let pidfile = self.0.join("holder.pid");
+                let launch = crate::proc::test_pipe_holder(&pidfile, "sleep 60");
+                let script = format!("printf 'All checks passed!'; {launch}");
+                let result = run_command_with_timeout(
+                    "sh",
+                    &["-c", &script],
+                    &self.0,
+                    crate::config::UNBOUNDED_COMMAND_CAP_SECS,
+                )
+                .await;
+                if let Some(pid) = crate::proc::read_published_unix_pid(&pidfile) {
+                    // SAFETY: the holder this test's command published.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+                result?;
+                unreachable!("possibly truncated output is never a result")
+            }
+            fn cache_key(&self, _config: &Config) -> Option<String> {
+                Some("ruff-key".to_string())
+            }
+        }
+
+        let (repo, _head) = repo_with_one_commit();
+        let mut config = rust_config(true, true, true);
+        config.repo_root = repo.path().to_path_buf();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+        let holder_dir = tempfile::tempdir().expect("holder dir");
+        let ledger = crate::ledger::TaskLedger::default();
+        let _grace = crate::proc::override_output_drain_grace(Duration::from_secs(2));
+
+        let started = std::time::Instant::now();
+        let result = execute_live_check(
+            Box::new(HeldOpenCheck(holder_dir.path().to_path_buf())),
+            &config,
+            &cache,
+            Some(&ledger),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(20), "no cap wait");
+        assert_eq!(result.status, CheckStatus::Error);
+        assert!(output_not_drained(&result), "{}", result.output);
+        assert_eq!(timed_out_limit_secs(&result), None, "not a timeout");
+        assert!(result.output.contains("no result: `sh -c "));
+        let prov = result.provenance.expect("substrate kept");
+        assert_eq!(prov.exit_code, Some(0), "the tool's real exit code");
+        let partial = ledger.partial_output("Ruff").expect("partial output kept");
+        assert!(partial.contains("All checks passed!"), "{partial}");
+        assert!(partial.contains("partial output, not a result"));
+        assert!(cache.get("Ruff", "ruff-key").is_none(), "never cached");
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ use super::common::{
     contains_token_match, is_non_code_file, parse_diff_git_target_path, parse_plus_header_path,
 };
 use super::coverage_js_ts::{JsTsTestIndex, is_js_ts_file};
+use super::coverage_script_paths::ScriptPathTestCache;
 use crate::git::{Diff, FileChange, Repository};
 use crate::owned_output::fs;
 use crate::paths::normalize_path_display;
@@ -252,6 +253,7 @@ pub fn compute_coverage_signal_with_patches(
     let mut used_js_ts_indirect_recovery = false;
     let mut used_js_ts_unresolved_recovery = false;
     let mut used_rust_integration_recovery = false;
+    let mut used_script_path_recovery = false;
     if repo_root.is_some() || repo.is_some() {
         let mut test_contents: HashMap<String, String> = HashMap::new();
         let mut rust_test_code_only: HashMap<String, String> = HashMap::new();
@@ -275,6 +277,24 @@ pub fn compute_coverage_signal_with_patches(
         //   source or imports a same-named twin module instead; an unresolvable
         //   specifier is never that evidence.
         for (src, matched_test, tier) in filename_covered {
+            // A test module the source itself declares outranks any name or
+            // import guess.
+            if src.path.ends_with(".rs") {
+                if !cached_src_contents.contains_key(&src.path)
+                    && let Some(content) = read_file(&src.path)
+                {
+                    cached_src_contents.insert(src.path.clone(), content);
+                }
+                if let Some(test) = find_declared_test_module(
+                    src,
+                    &test_files,
+                    cached_src_contents.get(&src.path).map(String::as_str),
+                    &rust_test_code_only,
+                ) {
+                    covered.push((src, test, CoverageMatchTier::High));
+                    continue;
+                }
+            }
             if is_js_ts_file(&src.path) && tier == CoverageMatchTier::Low {
                 if let Some(best_test) =
                     js_ts_index.find_direct_or_barrel_test(src, &test_files, &read_file)
@@ -302,6 +322,7 @@ pub fn compute_coverage_signal_with_patches(
         }
 
         let mut cargo_crate_names: HashMap<String, Option<String>> = HashMap::new();
+        let mut script_path_cache = ScriptPathTestCache::new(&test_files, &test_contents);
         let mut import_recovered: Vec<(&FileChange, &FileChange, CoverageMatchTier)> = Vec::new();
         for src in &uncovered {
             if is_js_ts_file(&src.path) {
@@ -323,8 +344,32 @@ pub fn compute_coverage_signal_with_patches(
                 }
                 continue;
             }
+            if src.path.ends_with(".rs") {
+                if !cached_src_contents.contains_key(&src.path)
+                    && let Some(content) = read_file(&src.path)
+                {
+                    cached_src_contents.insert(src.path.clone(), content);
+                }
+                if let Some(test) = find_declared_test_module(
+                    src,
+                    &test_files,
+                    cached_src_contents.get(&src.path).map(String::as_str),
+                    &rust_test_code_only,
+                ) {
+                    import_recovered.push((*src, test, CoverageMatchTier::High));
+                    continue;
+                }
+            }
             if let Some((test, tier)) = find_test_by_import(src, &test_files, &test_contents) {
                 used_import_recovery = true;
+                import_recovered.push((*src, test, tier));
+                continue;
+            }
+            // A changed test that names the script by path drives it even
+            // without importing it (a hook run by a Python test, a hyphenated
+            // module loaded with `spec_from_file_location`).
+            if let Some((test, tier)) = script_path_cache.find(src) {
+                used_script_path_recovery = true;
                 import_recovered.push((*src, test, tier));
                 continue;
             }
@@ -520,9 +565,14 @@ pub fn compute_coverage_signal_with_patches(
             "Rust integration test pairing links crate/symbol references heuristically and does not prove full execution coverage",
         );
     }
+    if used_script_path_recovery {
+        limitations.push(
+            "Script path matching pairs a changed script with a changed test that spells out its path in code; it does not prove the test runs it",
+        );
+    }
     if has_low {
         limitations.push(
-            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, 1-hop indirect JS/TS link, unresolved JS/TS import naming the source, or Rust integration crate/symbol reference; verify manually)",
+            "Some matches are low-confidence heuristics (keyword overlap, cross-module stem, 1-hop indirect JS/TS link, unresolved JS/TS import naming the source, script file name joined onto an unresolved base, or Rust integration crate/symbol reference; verify manually)",
         );
     }
 
@@ -531,6 +581,7 @@ pub fn compute_coverage_signal_with_patches(
         || used_js_ts_import_recovery
         || used_js_ts_indirect_recovery
         || used_js_ts_unresolved_recovery
+        || used_script_path_recovery
         || has_medium
         || has_low
     {
@@ -1331,63 +1382,268 @@ fn parse_cargo_crate_ident(cargo_toml: &str) -> Option<String> {
 
 /// Match an external top-level `mod tests;` declaration (with optional `pub`/`pub(...)`
 /// visibility and attributes, NEVER an inline `mod tests { ... }` block).
-fn rust_source_declares_tests_mod(src_content: &str) -> bool {
-    let code = rust_code_only(src_content);
-    let mut brace_depth = 0usize;
-    let mut attr_depth = 0usize;
-    let mut tokens: Vec<String> = Vec::new();
-    let mut chars = code.chars().peekable();
+static RUST_FILE_MOD_DECL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"((?:#\s*\[\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
+    )
+    .expect("module declaration regex")
+});
 
-    while let Some(ch) = chars.next() {
-        if attr_depth > 0 {
+/// The meaning of an outer attribute, saved at the end of its `#[]` marker
+/// in the declaration text. The attribute's contents never enter that text.
+struct RustModuleAttribute {
+    end: usize,
+    cfg_test: bool,
+    path_value: Option<String>,
+}
+
+/// A directly specified path can be an ordinary or raw Rust string. Only
+/// accept simple, repository-relative values; leave ambiguous expressions and
+/// escaped paths unresolved, never substitute the module's default location.
+fn rust_module_path_value(value: &str) -> Option<&str> {
+    let path = if let Some(raw) = value.strip_prefix('r') {
+        let hashes = raw.bytes().take_while(|&b| b == b'#').count();
+        let delimiter = &raw[..hashes];
+        let body = raw[hashes..]
+            .strip_prefix('"')?
+            .strip_suffix(delimiter)?
+            .strip_suffix('"')?;
+        if body
+            .match_indices('"')
+            .any(|(pos, _)| body[pos + 1..].starts_with(delimiter))
+        {
+            return None;
+        }
+        body
+    } else {
+        let body = value.strip_prefix('"')?.strip_suffix('"')?;
+        if body.contains('"') {
+            return None;
+        }
+        body
+    };
+    (!path.is_empty() && !path.starts_with('/') && !path.contains('\\')).then_some(path)
+}
+
+/// Keep only syntax at the file's top level and the attributes on that syntax.
+/// Module declarations inside delimiter groups, including any of the three
+/// macro token-tree forms, are not evidence of an actual top-level module.
+fn rust_module_declaration_input(src_content: &str) -> (String, Vec<RustModuleAttribute>) {
+    let mut scanner = SourceScanner::default();
+    let mut top_level = String::new();
+    let mut groups = Vec::new();
+    // Retain attribute text separately, so a literal or nested token sequence
+    // in any attribute cannot look like an out-of-line module declaration.
+    let mut attr_depth = 0usize;
+    let mut attr_body = String::new();
+    let mut attributes = Vec::new();
+    let mut prev = '\0';
+    for line in src_content.lines() {
+        // The scanner says which bytes are literal values — strings carried
+        // across lines, raw strings with any number of hashes, byte strings,
+        // char literals — so a brace in `'{'` is not a block and a
+        // declaration inside a multi-line string is not a declaration. A
+        // lifetime (`'a`) stays code.
+        let (code, spans) = scanner.code_with_literal_spans(line);
+        let mut spans = spans.into_iter().peekable();
+        for (pos, ch) in code.char_indices() {
+            while spans.next_if(|span| span.end <= pos).is_some() {}
+            if let Some(span) = spans.peek().filter(|span| span.start <= pos) {
+                if attr_depth > 0 {
+                    attr_body.push(ch);
+                } else if groups.is_empty() && span.start == pos {
+                    top_level.push_str("\"\"");
+                }
+                prev = '"';
+                continue;
+            }
+            if attr_depth > 0 {
+                match ch {
+                    '[' => attr_depth += 1,
+                    ']' => attr_depth -= 1,
+                    _ => {}
+                }
+                if attr_depth == 0 {
+                    top_level.push(']');
+                    attributes.push(RustModuleAttribute {
+                        end: top_level.len(),
+                        cfg_test: is_cfg_test_attribute_body(&rust_code_only(&attr_body)),
+                        path_value: attr_body
+                            .trim_start()
+                            .strip_prefix("path")
+                            .and_then(|rest| rest.trim_start().strip_prefix('='))
+                            .map(|value| value.trim().to_string()),
+                    });
+                    attr_body.clear();
+                    prev = ']';
+                } else {
+                    attr_body.push(ch);
+                }
+                continue;
+            }
             match ch {
-                '[' => attr_depth += 1,
-                ']' => attr_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        if ch == '#' && chars.peek() == Some(&'[') {
-            chars.next();
-            attr_depth = 1;
-            continue;
-        }
-        match ch {
-            '{' => {
-                if brace_depth == 0 {
-                    tokens.push("{".to_string());
+                '[' if groups.is_empty() && prev == '#' => {
+                    attr_depth = 1;
+                    top_level.push(ch);
                 }
-                brace_depth += 1;
-            }
-            '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                if brace_depth == 0 {
-                    tokens.push("}".to_string());
+                '(' | '[' | '{' => {
+                    // Retain an opaque group marker. In particular, `()`
+                    // preserves restricted visibility such as `pub(crate)`.
+                    let (close, marker) = match ch {
+                        '(' => (')', "()"),
+                        '[' => (']', "[]"),
+                        _ => ('}', " {} ;"),
+                    };
+                    if groups.is_empty() {
+                        top_level.push_str(marker);
+                    }
+                    groups.push(close);
                 }
-            }
-            ';' if brace_depth == 0 => tokens.push(";".to_string()),
-            c if brace_depth == 0 && (c.is_ascii_alphanumeric() || c == '_') => {
-                let mut ident = String::new();
-                ident.push(c);
-                while let Some(&next) = chars.peek() {
-                    if next.is_ascii_alphanumeric() || next == '_' {
-                        ident.push(chars.next().unwrap());
-                    } else {
-                        break;
+                ')' | ']' | '}' => {
+                    if groups.last() == Some(&ch) {
+                        groups.pop();
                     }
                 }
-                tokens.push(ident);
+                _ if groups.is_empty() => top_level.push(ch),
+                _ => {}
             }
-            c if brace_depth == 0 && !c.is_whitespace() => {
-                tokens.push(c.to_string());
+            if !ch.is_whitespace() {
+                prev = ch;
             }
-            _ => {}
+        }
+        if attr_depth > 0 {
+            attr_body.push('\n');
+        } else if groups.is_empty() {
+            top_level.push('\n');
         }
     }
 
-    tokens
-        .windows(3)
-        .any(|w| w[0] == "mod" && w[1] == "tests" && w[2] == ";")
+    (top_level, attributes)
+}
+
+/// Files `source_path` declares as its own out-of-line modules
+/// (`mod name;`, `#[path = "file.rs"] mod name;`), resolved the way rustc
+/// resolves them. Only declarations at the file's top level are read: one
+/// inside an inline `mod { … }` resolves against a nested directory, and
+/// guessing it would pair the wrong file.
+///
+/// A declared module is the compiler's own link between two files, so a
+/// changed test file declared here is the test module of this source.
+fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<DeclaredModule> {
+    let (top_level, attributes) = rust_module_declaration_input(src_content);
+
+    let source = Path::new(source_path);
+    let dir = source.parent().and_then(Path::to_str).unwrap_or("");
+    let join = |relative: &str| {
+        if dir.is_empty() {
+            relative.to_string()
+        } else {
+            format!("{dir}/{relative}")
+        }
+    };
+    let is_mod_rs = matches!(
+        source.file_name().and_then(|name| name.to_str()),
+        Some("mod.rs" | "lib.rs" | "main.rs")
+    );
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+
+    let mut files = Vec::new();
+    let mut attributes = attributes.into_iter().peekable();
+    for caps in RUST_FILE_MOD_DECL.captures_iter(&top_level) {
+        let matched_attrs = caps.get(1).expect("attribute capture");
+        let name = &caps[2];
+        let mut cfg_test = false;
+        let mut path_value = None;
+        // Both the markers and the declaration matches are in source order.
+        // Each attribute is visited once, discarding those on other items.
+        while let Some(attr) = attributes.next_if(|attr| attr.end <= matched_attrs.end()) {
+            if attr.end > matched_attrs.start() {
+                cfg_test |= attr.cfg_test;
+                if path_value.is_none() {
+                    path_value = attr.path_value;
+                }
+            }
+        }
+        let mut push = |path: String| files.push(DeclaredModule { path, cfg_test });
+        if let Some(value) = path_value {
+            if let Some(relative) = rust_module_path_value(&value)
+                && let Some(path) = normalize_relative_path(&join(relative))
+            {
+                push(path);
+            }
+            continue;
+        }
+        if is_mod_rs {
+            push(join(&format!("{name}.rs")));
+            push(join(&format!("{name}/mod.rs")));
+        } else {
+            push(join(&format!("{stem}/{name}.rs")));
+            push(join(&format!("{stem}/{name}/mod.rs")));
+        }
+    }
+    files
+}
+
+/// An out-of-line module a source file declares, and whether the declaration
+/// itself is compiled only for tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeclaredModule {
+    path: String,
+    cfg_test: bool,
+}
+
+/// `a/b/../c.rs` → `a/c.rs`; `.` segments are dropped. `None` for a path
+/// that climbs above the repository root (`src/../../x.rs`): it names no file
+/// of this repository.
+fn normalize_relative_path(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// A changed test file that `source` declares as one of its own test modules.
+///
+/// A file name that merely looks like a test (`test_filter.rs`, `ab_test.rs`,
+/// `spec.rs`) is not enough: a production child module can be named that way.
+/// The declaration must be `#[cfg(test)]`, or the declared file must hold a
+/// test of its own.
+fn find_declared_test_module<'a>(
+    source: &FileChange,
+    test_files: &[&'a FileChange],
+    src_content: Option<&str>,
+    rust_test_code_only: &HashMap<String, String>,
+) -> Option<&'a FileChange> {
+    if !source.path.ends_with(".rs") {
+        return None;
+    }
+    let declared = rust_declared_module_files(&source.path, src_content?);
+    test_files.iter().copied().find(|test| {
+        declared.iter().any(|module| {
+            module.path == test.path
+                && (module.cfg_test
+                    || rust_test_code_only
+                        .get(&test.path)
+                        .is_some_and(|code| code.lines().any(is_rust_test_attribute)))
+        })
+    })
+}
+
+fn rust_source_declares_tests_mod(src_content: &str) -> bool {
+    let (top_level, _) = rust_module_declaration_input(src_content);
+    RUST_FILE_MOD_DECL
+        .captures_iter(&top_level)
+        .any(|caps| &caps[2] == "tests")
 }
 
 /// Check if `code` (already stripped of comments/strings) references `prefix_with_colons`
@@ -1866,7 +2122,7 @@ fn extract_shell_source_target(trimmed: &str) -> Option<String> {
     }
 }
 
-fn parse_shell_word(input: &str) -> Option<(String, &str)> {
+pub(super) fn parse_shell_word(input: &str) -> Option<(String, &str)> {
     if input.is_empty() || input.starts_with('#') {
         return None;
     }
@@ -3149,6 +3405,567 @@ mod tests {
                 .limitations
                 .iter()
                 .any(|item| item.contains("Inline #[cfg(test)] modules"))
+        );
+    }
+
+    #[test]
+    fn rust_declared_module_files_follow_rustc_resolution() {
+        let declared = |source: &str, content: &str| -> Vec<(String, bool)> {
+            rust_declared_module_files(source, content)
+                .into_iter()
+                .map(|module| (module.path, module.cfg_test))
+                .collect()
+        };
+        let parser = "pub fn run() {}\n\n#[cfg(test)]\nmod tests {\n    #[path = \"inner_tests.rs\"]\n    mod inner;\n}\n\n// #[path = \"commented_tests.rs\"] mod commented;\n#[cfg(test)]\n#[path = \"parser_limits_tests.rs\"]\nmod limits_tests;\n#[cfg(test)] mod plain_tests;\nconst NOTE: &str = \"mod fake_tests;\";\n";
+        assert_eq!(
+            declared("src/formats/containers/parser.rs", parser),
+            vec![
+                (
+                    "src/formats/containers/parser_limits_tests.rs".to_string(),
+                    true
+                ),
+                (
+                    "src/formats/containers/parser/plain_tests.rs".to_string(),
+                    true
+                ),
+                (
+                    "src/formats/containers/parser/plain_tests/mod.rs".to_string(),
+                    true
+                ),
+            ],
+            "top-level declarations only: not inside an inline module, a comment or a string"
+        );
+        assert_eq!(
+            declared(
+                "src/store/mod.rs",
+                "mod target_tests;\npub(crate) mod io;\n"
+            ),
+            vec![
+                ("src/store/target_tests.rs".to_string(), false),
+                ("src/store/target_tests/mod.rs".to_string(), false),
+                ("src/store/io.rs".to_string(), false),
+                ("src/store/io/mod.rs".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            declared("src/a.rs", "#[path = \"../shared/a_tests.rs\"] mod t;\n"),
+            vec![("shared/a_tests.rs".to_string(), false)]
+        );
+    }
+
+    /// A declaration spelled inside a literal that spans lines is text, and a
+    /// brace inside a char literal opens no block; a lifetime stays code.
+    #[test]
+    fn declared_modules_skip_literal_text_and_char_braces() {
+        let declared = |source: &str, content: &str| -> Vec<String> {
+            rust_declared_module_files(source, content)
+                .into_iter()
+                .map(|module| module.path)
+                .collect()
+        };
+        for fixture in [
+            "const EXAMPLE: &str = r#\"\n#[cfg(test)]\n#[path = \"unrelated_tests.rs\"]\nmod cases;\n\"#;\n",
+            "const EXAMPLE: &str = r##\"\n\"# still inside\n#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod cases;\n\"##;\n",
+            "const EXAMPLE: &[u8] = b\"\n#[cfg(test)] #[path = \\\"unrelated_tests.rs\\\"] mod cases;\n\";\n",
+            "const EXAMPLE: &str = \"first \\\"\n#[cfg(test)] #[path = \\\"unrelated_tests.rs\\\"] mod cases;\n\";\n",
+        ] {
+            assert_eq!(
+                declared("src/lexer.rs", fixture),
+                Vec::<String>::new(),
+                "{fixture}"
+            );
+        }
+        let real = "pub fn next<'a>(s: &'a str) -> &'a str { s }\nconst OPEN: char = '{';\nconst CLOSE: u8 = b'}';\nconst RAW: &str = r#\"a \"quoted\" }\"#;\n#[cfg(test)]\n#[path = \"edge_cases_tests.rs\"]\nmod checks;\n";
+        assert_eq!(
+            declared("src/lexer.rs", real),
+            vec!["src/edge_cases_tests.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn declared_modules_do_not_read_documentation_as_code() {
+        for fixture in [
+            r#"#[doc = "mod unrelated_tests;"] pub struct Foo;"#,
+            r##"#[doc = r#"
+#[cfg(test)] #[path = "unrelated_tests.rs"] mod cases;
+"#] pub struct Foo;"##,
+        ] {
+            assert!(
+                rust_declared_module_files("src/lexer.rs", fixture).is_empty(),
+                "{fixture}"
+            );
+        }
+        let real = r##"#[doc = r#"#[cfg(test)] #[path = "unrelated_tests.rs"]"#]
+#[path = "edge_cases_tests.rs"] mod checks;"##;
+        assert_eq!(
+            rust_declared_module_files("src/lexer.rs", real),
+            vec![DeclaredModule {
+                path: "src/edge_cases_tests.rs".to_string(),
+                cfg_test: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn declared_modules_skip_all_macro_token_tree_delimiters() {
+        let definition = "macro_rules! ignore { ($($t:tt)*) => {} }\n";
+        for invocation in [
+            "ignore!(#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;);",
+            "ignore![#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;];",
+            "ignore!{#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;}",
+            "ignore!(\n [ { \"[\", r#\")\"#, '}' } ]\n #[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;\n);",
+        ] {
+            let macro_only = format!("{definition}{invocation}\n");
+            assert!(
+                rust_declared_module_files("src/lexer.rs", &macro_only).is_empty(),
+                "{macro_only}"
+            );
+            assert!(!rust_source_declares_tests_mod(&macro_only), "{macro_only}");
+
+            let real = format!(
+                "{macro_only}#[cfg(test)] #[path = \"edge_cases_tests.rs\"] pub(in crate::lexer) mod checks;\npub(crate) mod tests;\n"
+            );
+            assert_eq!(
+                rust_declared_module_files("src/lexer.rs", &real),
+                vec![
+                    DeclaredModule {
+                        path: "src/edge_cases_tests.rs".to_string(),
+                        cfg_test: true,
+                    },
+                    DeclaredModule {
+                        path: "src/lexer/tests.rs".to_string(),
+                        cfg_test: false,
+                    },
+                    DeclaredModule {
+                        path: "src/lexer/tests/mod.rs".to_string(),
+                        cfg_test: false,
+                    },
+                ],
+                "{real}"
+            );
+            assert!(rust_source_declares_tests_mod(&real), "{real}");
+        }
+    }
+
+    #[test]
+    fn macro_tokens_do_not_pair_unrelated_test_files() {
+        for invocation in [
+            "ignore!(#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod cases;);",
+            "ignore![#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod cases;];",
+        ] {
+            let target = format!(
+                "pub fn start() {{}}\nmacro_rules! ignore {{ ($($t:tt)*) => {{}} }}\n{invocation}\n"
+            );
+            let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+                ("src/lexer.rs", "pub fn start() {}\n", target.as_str()),
+                (
+                    "src/unrelated_tests.rs",
+                    "#[test]\nfn works() {}\n",
+                    "#[test]\nfn works() { assert_eq!(2 + 2, 4); }\n",
+                ),
+            ]);
+            let diff = make_diff_with_ids(
+                base_id,
+                target_id,
+                vec![
+                    mock_file_change("src/lexer.rs", FileStatus::Modified, 2, 0),
+                    mock_file_change("src/unrelated_tests.rs", FileStatus::Modified, 1, 1),
+                ],
+            );
+            let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+            assert!(signal.covered_files.is_empty(), "{target}: {signal:?}");
+            assert_eq!(signal.uncovered_files, vec!["src/lexer.rs"], "{target}");
+        }
+    }
+
+    #[test]
+    fn raw_path_attributes_do_not_fall_back_to_default_modules() {
+        for fixture in [
+            r#"#[cfg(test)] #[path = r"../../outside_tests.rs"] mod unrelated_tests;"#,
+            r##"#[cfg(test)] #[path = r#"../../outside_tests.rs"#] mod unrelated_tests;"##,
+        ] {
+            assert!(
+                rust_declared_module_files("src/lexer.rs", fixture).is_empty(),
+                "{fixture}"
+            );
+        }
+        for fixture in [
+            r#"#[cfg(test)] #[path = r"../shared_tests.rs"] mod unrelated_tests;"#,
+            r##"#[cfg(test)] #[path = r#"../shared_tests.rs"#] mod unrelated_tests;"##,
+        ] {
+            assert_eq!(
+                rust_declared_module_files("src/lexer.rs", fixture),
+                vec![DeclaredModule {
+                    path: "shared_tests.rs".to_string(),
+                    cfg_test: true,
+                }],
+                "{fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_tests_are_not_paired_by_doc_text_or_an_external_raw_path() {
+        for target in [
+            "#[doc = \"mod unrelated_tests;\"] pub struct Foo;\n",
+            "#[cfg(test)] #[path = r\"../../outside_tests.rs\"] mod unrelated_tests;\n",
+        ] {
+            let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+                ("src/lexer.rs", "pub struct Foo;\n", target),
+                (
+                    "src/lexer/unrelated_tests.rs",
+                    "#[test]\nfn works() {}\n",
+                    "#[test]\nfn works() { assert_eq!(2 + 2, 4); }\n",
+                ),
+            ]);
+            let diff = make_diff_with_ids(
+                base_id,
+                target_id,
+                vec![
+                    mock_file_change("src/lexer.rs", FileStatus::Modified, 1, 1),
+                    mock_file_change("src/lexer/unrelated_tests.rs", FileStatus::Modified, 1, 1),
+                ],
+            );
+            let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+            assert!(signal.covered_files.is_empty(), "{target}: {signal:?}");
+            assert_eq!(signal.uncovered_files, vec!["src/lexer.rs"], "{target}");
+        }
+    }
+
+    /// Every char-boundary prefix of non-ASCII Rust: the declaration reader
+    /// and the scanner under it must not panic, whatever they cut through.
+    #[test]
+    fn declared_modules_survive_every_prefix_of_non_ascii_source() {
+        let sample = "const S: char = '\u{142}'; /* za\u{17c}\u{f3}\u{142}\u{107} \" { */\nconst R: &str = r##\"\u{142}\u{f3}d\u{17a} }\"# \"##;\nconst B: &[u8] = b\"\\\"{\";\nfn f<'a>(x: &'a str) -> char { '\\'' }\n#[cfg(test)]\n#[path = \"g\u{119}\u{15b}_tests.rs\"]\nmod t;\n";
+        for (end, _) in sample.char_indices().chain([(sample.len(), ' ')]) {
+            let _ = rust_declared_module_files("src/lexer.rs", &sample[..end]);
+        }
+        assert_eq!(
+            rust_declared_module_files("src/lexer.rs", sample)
+                .into_iter()
+                .map(|module| module.path)
+                .collect::<Vec<_>>(),
+            vec!["src/g\u{119}\u{15b}_tests.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_declared_path_above_the_repository_root_names_no_file() {
+        let declared = |source: &str, content: &str| -> Vec<String> {
+            rust_declared_module_files(source, content)
+                .into_iter()
+                .map(|module| module.path)
+                .collect()
+        };
+        assert_eq!(
+            declared(
+                "src/lexer.rs",
+                "#[cfg(test)]\n#[path = \"../../outside_tests.rs\"]\nmod t;\n"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            declared(
+                "src/lexer.rs",
+                "#[cfg(test)]\n#[path = \"../shared_tests.rs\"]\nmod t;\n"
+            ),
+            vec!["shared_tests.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_declared_test_module_after_a_char_brace_pairs_at_high() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/lexer.rs",
+                "pub fn start() {}\n",
+                "pub fn start() -> char { OPEN }\nconst OPEN: char = '{';\n\n#[cfg(test)]\n#[path = \"edge_cases_tests.rs\"]\nmod checks;\n",
+            ),
+            (
+                "src/edge_cases_tests.rs",
+                "use super::*;\n",
+                "use super::*;\n\n#[test]\nfn opens() { assert_eq!(start(), '{'); }\n",
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("src/lexer.rs", FileStatus::Modified, 5, 1),
+                mock_file_change("src/edge_cases_tests.rs", FileStatus::Modified, 3, 0),
+            ],
+        );
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                "src/lexer.rs".to_string(),
+                "src/edge_cases_tests.rs".to_string(),
+                CoverageMatchTier::High
+            )]
+        );
+    }
+
+    #[test]
+    fn a_production_module_named_like_a_test_is_not_a_test_module() {
+        for (module, has_test, paired) in [
+            ("pub fn split() -> u8 { 1 }\n", false, false),
+            (
+                "pub fn split() -> u8 { 1 }\n\n#[test]\nfn splits() { assert_eq!(split(), 1); }\n",
+                true,
+                true,
+            ),
+        ] {
+            let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+                (
+                    "src/lib.rs",
+                    "pub fn a() {}\n",
+                    "pub fn a() -> u8 { 2 }\nmod ab_test;\n",
+                ),
+                ("src/ab_test.rs", "pub fn split() {}\n", module),
+            ]);
+            let diff = make_diff_with_ids(
+                base_id,
+                target_id,
+                vec![
+                    mock_file_change("src/lib.rs", FileStatus::Modified, 2, 1),
+                    mock_file_change("src/ab_test.rs", FileStatus::Modified, 2, 1),
+                ],
+            );
+            let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+            let high_pair = signal.covered_files.contains(&(
+                "src/lib.rs".to_string(),
+                "src/ab_test.rs".to_string(),
+                CoverageMatchTier::High,
+            ));
+            assert_eq!(
+                high_pair, paired,
+                "has_test={has_test}: {:?}",
+                signal.covered_files
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_test_module_outranks_an_import_guess() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/formats/containers/parser.rs",
+                "pub fn start() {}\n",
+                "pub fn start() -> u8 { 1 }\n\n#[cfg(test)]\n#[path = \"parser_limits_tests.rs\"]\nmod limits_tests;\n",
+            ),
+            (
+                "src/formats/containers/parser_limits_tests.rs",
+                "use super::*;\n",
+                "use super::*;\n\n#[test]\nfn expires() { assert_eq!(start(), 1); }\n",
+            ),
+            (
+                "src/messages/routing/messages_tests.rs",
+                "use crate::formats::containers::parser;\n",
+                "use crate::formats::containers::parser;\n\n#[test]\nfn uses_parser() {}\n",
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change(
+                    "src/formats/containers/parser.rs",
+                    FileStatus::Modified,
+                    4,
+                    1,
+                ),
+                mock_file_change(
+                    "src/formats/containers/parser_limits_tests.rs",
+                    FileStatus::Modified,
+                    3,
+                    0,
+                ),
+                mock_file_change(
+                    "src/messages/routing/messages_tests.rs",
+                    FileStatus::Modified,
+                    3,
+                    0,
+                ),
+            ],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+
+        assert_eq!(
+            signal.covered_files,
+            vec![(
+                "src/formats/containers/parser.rs".to_string(),
+                "src/formats/containers/parser_limits_tests.rs".to_string(),
+                CoverageMatchTier::High
+            )]
+        );
+    }
+
+    #[test]
+    fn changed_tests_that_spell_out_a_script_path_pair_with_the_script() {
+        let hook_test = "import subprocess\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\nNOTIFY = ROOT / \"hooks\" / \"notify.sh\"\n\ndef test_notify():\n    subprocess.run([NOTIFY], check=True)\n";
+        let loader_test = "import importlib.util\nfrom pathlib import Path\nSPEC = importlib.util.spec_from_file_location(\"router\", Path(__file__).resolve().parents[1] / \"event-router.py\")\n";
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            ("hooks/notify.sh", "echo a\n", "echo b\n"),
+            ("hooks/untested.sh", "echo a\n", "echo b\n"),
+            ("tests/test_hooks.py", "# placeholder\n", hook_test),
+            ("scripts/event-router.py", "A = 1\n", "A = 2\n"),
+            (
+                "scripts/tests/test_router.py",
+                "# placeholder\n",
+                loader_test,
+            ),
+        ]);
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("hooks/notify.sh", FileStatus::Modified, 1, 1),
+                mock_file_change("hooks/untested.sh", FileStatus::Modified, 1, 1),
+                mock_file_change("tests/test_hooks.py", FileStatus::Modified, 5, 1),
+                mock_file_change("scripts/event-router.py", FileStatus::Modified, 1, 1),
+                mock_file_change("scripts/tests/test_router.py", FileStatus::Modified, 3, 1),
+            ],
+        );
+
+        let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+
+        assert_eq!(
+            signal.covered_files,
+            vec![
+                (
+                    "hooks/notify.sh".to_string(),
+                    "tests/test_hooks.py".to_string(),
+                    CoverageMatchTier::Medium
+                ),
+                (
+                    "scripts/event-router.py".to_string(),
+                    "scripts/tests/test_router.py".to_string(),
+                    CoverageMatchTier::Medium
+                ),
+            ]
+        );
+        // A script no changed test names stays uncovered.
+        assert_eq!(signal.uncovered_files, vec!["hooks/untested.sh"]);
+        assert_eq!(signal.confidence, "medium");
+        assert!(
+            signal
+                .limitations
+                .iter()
+                .any(|limitation| limitation.starts_with("Script path matching"))
+        );
+    }
+
+    #[test]
+    fn each_changed_script_test_is_parsed_once_per_coverage_computation() {
+        use super::super::coverage_script_paths::with_script_parse_counts;
+        use CoverageMatchTier::{Low, Medium};
+
+        let tmp = TempDir::new().unwrap();
+        let east_test = "zones/east/tests/test_contract.py";
+        let west_test = "zones/west/tests/runner.bats";
+        let tests = [
+            (
+                east_test,
+                "import subprocess\nsubprocess.run(['bash', '../alpha.sh'])\nsubprocess.run(['bash', '../beta.sh'])\nexpected = '../gamma.sh'\n",
+            ),
+            (
+                "zones/east/tests/test_duplicate.py",
+                "import subprocess\nsubprocess.run(['bash', '../alpha.sh'])\n",
+            ),
+            ("zones/west/tests/test_empty.py", "assert True\n"),
+            (
+                west_test,
+                "run python3 ../delta.py\nrun bash ../epsilon.sh\n",
+            ),
+            ("zones/east/tests/notes.sh", "printf 'hello'\n"),
+            ("zones/east/tests/ignored.rs", "// another language\n"),
+        ];
+        let mut files = Vec::new();
+        for (path, content) in tests {
+            let full = tmp.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+            files.push(mock_file_change(path, FileStatus::Modified, 1, 0));
+        }
+        files.push(mock_file_change(
+            "zones/west/tests/test_missing.py",
+            FileStatus::Modified,
+            1,
+            0,
+        ));
+        let sources = [
+            ("zones/east/alpha.sh", Some((east_test, Medium))),
+            ("zones/east/beta.sh", Some((east_test, Medium))),
+            ("zones/east/gamma.sh", Some((east_test, Low))),
+            ("zones/west/delta.py", Some((west_test, Medium))),
+            ("zones/west/epsilon.sh", Some((west_test, Medium))),
+            // The identical relative filename in another directory is not a match.
+            ("zones/west/alpha.sh", None),
+            ("zones/west/absent.sh", None),
+        ];
+        for &(path, _) in &sources {
+            files.push(mock_file_change(path, FileStatus::Modified, 1, 1));
+        }
+        let diff = mock_diff(files);
+        let (signal, counts) =
+            with_script_parse_counts(|| compute_coverage_signal(&[diff], Some(tmp.path()), None));
+        assert_eq!(counts, [3, 2], "Python and shell analyses");
+        let expected = sources
+            .iter()
+            .filter_map(|&(source, pair)| {
+                pair.map(|(test, tier)| (source.to_string(), test.to_string(), tier))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(signal.covered_files, expected);
+        assert_eq!(
+            signal.uncovered_files,
+            vec!["zones/west/absent.sh", "zones/west/alpha.sh"]
+        );
+    }
+
+    #[test]
+    fn script_test_parse_cache_is_lazy_and_scoped_to_one_computation() {
+        use super::super::coverage_script_paths::with_script_parse_counts;
+        use CoverageMatchTier::{Low, Medium};
+
+        let tmp = TempDir::new().unwrap();
+        let test = "tests/test_contract.py";
+        let test_full = tmp.path().join(test);
+        std::fs::create_dir_all(test_full.parent().unwrap()).unwrap();
+        std::fs::write(
+            &test_full,
+            "import subprocess\nsubprocess.run(['bash', 'scripts/action.sh'])\n",
+        )
+        .unwrap();
+        let compute = |source| {
+            with_script_parse_counts(|| {
+                compute_coverage_signal(
+                    &[mock_diff(vec![
+                        mock_file_change(source, FileStatus::Modified, 1, 1),
+                        mock_file_change(test, FileStatus::Modified, 1, 1),
+                    ])],
+                    Some(tmp.path()),
+                    None,
+                )
+            })
+        };
+        // A non-script source never triggers the script parsers.
+        assert_eq!(compute("src/unrelated.rs").1, [0, 0]);
+        let (first, counts) = compute("scripts/action.sh");
+        assert_eq!(counts, [1, 0]);
+        assert_eq!(
+            first.covered_files,
+            vec![("scripts/action.sh".to_string(), test.to_string(), Medium)]
+        );
+        // New content must be parsed afresh by the next computation.
+        std::fs::write(&test_full, "expected = 'scripts/action.sh'\n").unwrap();
+        let (second, counts) = compute("scripts/action.sh");
+        assert_eq!(counts, [1, 0]);
+        assert_eq!(
+            second.covered_files,
+            vec![("scripts/action.sh".to_string(), test.to_string(), Low)]
         );
     }
 

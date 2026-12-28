@@ -1,5 +1,21 @@
 //! Existing exhaustive struct literals and patterns must keep compiling.
 
+#[test]
+fn public_run_stage_still_matches_exhaustively() {
+    use prview::governor::{ResourceGovernor, RunStage};
+
+    let governor = ResourceGovernor::new();
+    for stage in [RunStage::Preparing, RunStage::Checks, RunStage::Artifacts] {
+        governor.enter_stage(stage);
+        let label = match governor.stage() {
+            RunStage::Preparing => "preparation",
+            RunStage::Checks => "checks",
+            RunStage::Artifacts => "artifact generation",
+        };
+        assert_eq!(label, stage.label());
+    }
+}
+
 pub fn roundtrip_config(value: prview::Config) -> prview::Config {
     let prview::Config {
         repo_root,
@@ -233,6 +249,17 @@ pub fn roundtrip_cli(value: prview::cli::Cli) -> prview::cli::Cli {
 fn exhaustive_public_patterns_and_literals_keep_their_field_sets() {
     let _: fn(prview::Config) -> prview::Config = roundtrip_config;
     let _: fn(prview::Cli) -> prview::Cli = roundtrip_cli;
+    let _: fn(&std::path::Path) -> String = prview::cache::rust_hash;
+    let _: fn(&std::path::Path) -> String = prview::cache::cargo_lock_hash;
+    let _ = prview::heuristics::HeuristicsResult {
+        loctree: None,
+        summary: Default::default(),
+        analysis_root: None,
+        analysis_sha: None,
+        started_at: None,
+        finished_at: None,
+        regression: None,
+    };
     let _ = prview::regression::perf::PerfRegression {
         perf_regression_suspected: false,
         suspected_files: vec![],

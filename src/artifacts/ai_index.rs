@@ -168,7 +168,45 @@ pub(crate) fn generate_ai_index(
                     "- Inline findings: `{status}` (`{class}`; 0 findings, no SARIF artifact emitted)"
                 )?;
             } else {
-                writeln!(md, "- Inline findings: `{status}` (`{class}`)")?;
+                let count = |key: &str| gate["inline_findings"][key].as_u64();
+                let raw_class = if status.eq_ignore_ascii_case("failed") {
+                    Some("FAIL")
+                } else if status.eq_ignore_ascii_case("passed") {
+                    Some("PASS")
+                } else {
+                    None
+                };
+                match (
+                    count("findings_count"),
+                    count("introduced_count"),
+                    count("preexisting_count"),
+                ) {
+                    // The effective class differs from what the raw status
+                    // says only after the pre-existing downgrade; name it, or
+                    // "`failed` (`PASS`)" reads as a contradiction.
+                    (Some(total), Some(introduced), Some(preexisting))
+                        if raw_class.is_some_and(|raw| raw != class) =>
+                    {
+                        let unclassified = total.saturating_sub(introduced + preexisting);
+                        let unclassified = if unclassified > 0 {
+                            format!(", {unclassified} unclassified")
+                        } else {
+                            String::new()
+                        };
+                        // Name the downgrade only when something was
+                        // pre-existing; otherwise state the two values.
+                        let why = if preexisting > 0 {
+                            " after the pre-existing downgrade"
+                        } else {
+                            ""
+                        };
+                        writeln!(
+                            md,
+                            "- Inline findings: {total} ({introduced} introduced, {preexisting} pre-existing{unclassified}) — raw status `{status}`, effective `{class}`{why}"
+                        )?;
+                    }
+                    _ => writeln!(md, "- Inline findings: `{status}` (`{class}`)")?,
+                }
             }
         }
         append_review_signals(

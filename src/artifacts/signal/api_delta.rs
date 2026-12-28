@@ -10411,6 +10411,20 @@ mod tests {
     }
 
     #[test]
+    fn breaking_changes_markdown_names_the_snapshot_of_an_unknown() {
+        let base = snapshot_rust_api(&MemorySource::source("pub fn item() {}", "base"));
+        let target = snapshot_rust_api(&MemorySource::source(
+            "mod donor { pub fn item() {} }\npub use donor::*;",
+            "target",
+        ));
+        let breaking_view = breaking_changes_view(&compare_rust_api(&base, &target));
+        let tmp = tempfile::tempdir().unwrap();
+        write_breaking_changes_with_api(tmp.path(), Some(&breaking_view), &[]).unwrap();
+        let md = std::fs::read_to_string(tmp.path().join("BREAKING_CHANGES.md")).unwrap();
+        assert!(md.contains("(unknown, target snapshot) — "), "{md}");
+    }
+
+    #[test]
     fn production_api_artifacts_serialize_the_same_lossless_delta() {
         let tmp = tempfile::tempdir().unwrap();
         let delta = fixture_delta("move_relocated");

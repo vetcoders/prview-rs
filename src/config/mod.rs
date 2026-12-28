@@ -101,6 +101,73 @@ pub const DEFAULT_RUN_DEADLINE: std::time::Duration = std::time::Duration::from_
 /// ever fires after the runner has already killed the job would be decoration.
 pub const DEFAULT_CI_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// What may stop one check or test command before the run deadline does.
+///
+/// Each long command carries a fixed default cap (`CHECK_TIMEOUT_SECS`,
+/// `TEST_TIMEOUT_SECS`, Cargo geiger's own). Those caps were the only bound a
+/// run had before the run deadline existed, and they stayed even when the
+/// operator deliberately bought more time: `--deadline 2h` still lost `cargo
+/// test` at 900 s. The rule is one sentence: **when the operator sets a run
+/// budget longer than the default for the mode, or removes it with
+/// `--no-deadline`, no check or test command is capped below that budget.**
+/// Without those flags, and with a budget at or below the default, the default
+/// caps apply unchanged — a shorter deadline never loosens anything.
+///
+/// Resolved from the command line ([`resolve_command_caps`],
+/// [`resolve_gate_command_caps`]) and handed to the run by its owner
+/// (`App::with_command_caps`); the checks read it through
+/// `checks::with_command_caps`. The MCP server's own quick budget and the
+/// gate's 60-minute default are budgets of their own and leave the caps at
+/// their defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommandCaps {
+    /// The default per-command caps.
+    #[default]
+    Default,
+    /// An explicit run budget longer than the mode's default: each capped
+    /// command may run for the larger of its default cap and this budget.
+    Budget(std::time::Duration),
+    /// `--no-deadline`: no per-command cap. A command that runs past its
+    /// default cap keeps the run alive, and the checks stage keeps saying so.
+    Unbounded,
+}
+
+/// The cap applied under [`CommandCaps::Unbounded`]: thirty years, the same
+/// "far future" the async runtime itself uses, so the timer arithmetic stays
+/// in range while no real command can ever reach it.
+pub const UNBOUNDED_COMMAND_CAP_SECS: u64 = 30 * 365 * 24 * 60 * 60;
+
+impl CommandCaps {
+    /// The caps for a run with `deadline`, given the mode's default deadline.
+    #[must_use]
+    pub fn for_run(
+        deadline: Option<std::time::Duration>,
+        default_deadline: std::time::Duration,
+    ) -> Self {
+        match deadline {
+            None => Self::Unbounded,
+            Some(budget) if budget > default_deadline => Self::Budget(budget),
+            Some(_) => Self::Default,
+        }
+    }
+
+    /// The cap, in seconds, for a command whose default cap is `default_secs`.
+    #[must_use]
+    pub fn cap_secs(self, default_secs: u64) -> u64 {
+        match self {
+            Self::Default => default_secs,
+            Self::Budget(budget) => default_secs.max(budget.as_secs()),
+            Self::Unbounded => UNBOUNDED_COMMAND_CAP_SECS,
+        }
+    }
+
+    /// Whether no per-command cap applies at all.
+    #[must_use]
+    pub fn is_unbounded(self) -> bool {
+        self == Self::Unbounded
+    }
+}
+
 /// Resolve the whole-run deadline the operator asked for.
 ///
 /// CLI beats preset, and an explicit `--no-deadline` beats both.
@@ -117,15 +184,52 @@ pub fn resolve_gate_deadline(cli: &Cli) -> Option<std::time::Duration> {
     resolve_deadline(cli, true)
 }
 
+/// The per-command caps of a review run started from `cli`.
+///
+/// Resolved from the command line rather than stored on [`Config`]: only the
+/// command line knows whether a budget was asked for or is the mode's default,
+/// and `Config` is an exhaustive public struct that does not grow fields.
+#[must_use]
+pub fn resolve_command_caps(cli: &Cli) -> CommandCaps {
+    CommandCaps::for_run(resolve_run_deadline(cli), default_deadline(cli.ci))
+}
+
+/// The per-command caps of `prview gate`, which runs on the automation budget.
+#[must_use]
+pub fn resolve_gate_command_caps(cli: &Cli) -> CommandCaps {
+    CommandCaps::for_run(resolve_gate_deadline(cli), default_deadline(true))
+}
+
+/// The per-command caps for a front end that only holds a resolved [`Config`]
+/// — the TUI. `--ci` is the only automation mode a TUI can be started in; the
+/// gate never gets here. `--ci` is read from the enforcement mode it leaves on
+/// the config, not from the execution mode, because a mode flag that takes
+/// precedence (`--update --ci`) leaves the run's CI deadline in place.
+#[must_use]
+pub fn command_caps_for_config(config: &Config) -> CommandCaps {
+    CommandCaps::for_run(
+        config.deadline,
+        default_deadline(
+            config.execution_mode == ExecutionMode::Ci || config.enforcement_mode.is_ci(),
+        ),
+    )
+}
+
+fn default_deadline(automation: bool) -> std::time::Duration {
+    if automation {
+        DEFAULT_CI_DEADLINE
+    } else {
+        DEFAULT_RUN_DEADLINE
+    }
+}
+
 fn resolve_deadline(cli: &Cli, automation: bool) -> Option<std::time::Duration> {
     if cli.no_deadline {
         None
     } else if let Some(deadline) = cli.deadline {
         Some(deadline)
-    } else if automation {
-        Some(DEFAULT_CI_DEADLINE)
     } else {
-        Some(DEFAULT_RUN_DEADLINE)
+        Some(default_deadline(automation))
     }
 }
 
@@ -701,8 +805,17 @@ impl TestConfigBuilder {
 /// Priority: `PRVIEW_HOME` env > `~/.prview`
 pub fn prview_home() -> PathBuf {
     #[cfg(test)]
-    if let Some(path) = TEST_PRVIEW_HOME.with(|slot| slot.borrow().clone()) {
-        return path;
+    {
+        if let Some(path) = TEST_PRVIEW_HOME.with(|slot| slot.borrow().clone()) {
+            return path;
+        }
+        // A unit test never reaches the operator's own home: unless the test
+        // names one, every test in the process shares one scratch home, so
+        // neither a real prview run nor another test process can change the
+        // shared index or lock a test is using, and a test never changes theirs.
+        if std::env::var_os("PRVIEW_HOME").is_none() {
+            return test_process_prview_home();
+        }
     }
     std::env::var("PRVIEW_HOME")
         .map(PathBuf::from)
@@ -711,6 +824,21 @@ pub fn prview_home() -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join(".prview")
         })
+}
+
+/// The scratch prview home of this test process, created on first use and
+/// left in the temp directory for inspection after a failure.
+#[cfg(test)]
+fn test_process_prview_home() -> PathBuf {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        tempfile::Builder::new()
+            .prefix("prview-test-home-")
+            .tempdir()
+            .expect("scratch prview home for tests")
+            .keep()
+    })
+    .clone()
 }
 
 #[cfg(test)]
@@ -1433,6 +1561,33 @@ impl Config {
         }
         self.allocate_artifacts_dir_in_home_with_stamp_and_commit(
             &prview_home(),
+            &current_run_stamp(),
+            Some(commit),
+        )
+    }
+
+    /// The explicit `--output-dir`, resolved the way the pack writer resolves
+    /// it, or `None` when the run allocates its own directory.
+    pub fn explicit_output_dir(&self) -> Result<Option<PathBuf>> {
+        self.output_dir
+            .as_deref()
+            .map(absolute_output_dir)
+            .transpose()
+    }
+
+    /// [`Config::allocate_artifacts_dir_for_commit`] under an explicitly given
+    /// prview home, for a writer that runs on a thread of its own and must not
+    /// rediscover the home there.
+    pub(crate) fn allocate_artifacts_dir_for_commit_in_home(
+        &self,
+        prview_home: &Path,
+        commit: &str,
+    ) -> Result<PathBuf> {
+        if let Some(ref dir) = self.output_dir {
+            return absolute_output_dir(dir);
+        }
+        self.allocate_artifacts_dir_in_home_with_stamp_and_commit(
+            prview_home,
             &current_run_stamp(),
             Some(commit),
         )
@@ -2262,6 +2417,137 @@ mod tests {
         let unbounded =
             Cli::try_parse_from(["prview", "--no-deadline", "gate"]).expect("--no-deadline parses");
         assert_eq!(resolve_gate_deadline(&unbounded), None);
+    }
+
+    /// Problem 2 of the keep-finished-checks fix: `--deadline 2h` still lost
+    /// `cargo test` at its fixed 900 s cap. A budget the operator bought must
+    /// govern the per-command caps too — and only a LONGER one, so neither the
+    /// defaults nor a tighter deadline loosen anything.
+    /// Without an override, a unit test's prview home is a scratch directory
+    /// of its own process, never the operator's `~/.prview`.
+    #[test]
+    fn tests_never_use_the_operator_prview_home() {
+        if std::env::var_os("PRVIEW_HOME").is_some() {
+            return;
+        }
+        let home = prview_home();
+        assert_eq!(home, test_process_prview_home());
+        assert!(
+            home.starts_with(
+                std::env::temp_dir()
+                    .canonicalize()
+                    .unwrap_or(std::env::temp_dir())
+            ) || home.starts_with(std::env::temp_dir())
+        );
+        if let Some(operator) = dirs::home_dir() {
+            assert_ne!(home, operator.join(".prview"));
+        }
+    }
+
+    #[test]
+    fn an_explicit_longer_budget_governs_per_command_caps() {
+        let caps = |args: &[&str]| resolve_command_caps(&Cli::parse_from(args));
+
+        let defaults: [&[&str]; 6] = [
+            &["prview"],
+            &["prview", "--deep"],
+            &["prview", "--ci"],
+            &["prview", "--deadline", "10m"],
+            &["prview", "--deadline", "30m"],
+            &["prview", "--ci", "--deadline", "45m"],
+        ];
+        for args in defaults {
+            let caps = caps(args);
+            assert_eq!(caps, CommandCaps::Default, "{args:?}");
+            assert_eq!(
+                caps.cap_secs(900),
+                900,
+                "{args:?} must not loosen the test cap"
+            );
+            assert_eq!(
+                caps.cap_secs(300),
+                300,
+                "{args:?} must not loosen the check cap"
+            );
+        }
+
+        let widened = caps(&["prview", "--deep", "--deadline", "2h"]);
+        assert_eq!(
+            widened,
+            CommandCaps::Budget(std::time::Duration::from_secs(7200))
+        );
+        assert_eq!(widened.cap_secs(900), 7200);
+        assert_eq!(widened.cap_secs(300), 7200);
+        assert_eq!(
+            caps(&["prview", "--ci", "--deadline", "90m"]).cap_secs(900),
+            5400
+        );
+
+        let unbounded = caps(&["prview", "--no-deadline"]);
+        assert!(unbounded.is_unbounded());
+        assert_eq!(unbounded.cap_secs(900), UNBOUNDED_COMMAND_CAP_SECS);
+        // The far-future cap must still be a representable timer deadline.
+        assert!(
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(UNBOUNDED_COMMAND_CAP_SECS))
+                .is_some()
+        );
+
+        // The gate: its own 60-minute default keeps the default caps; a
+        // longer budget typed before the subcommand widens them.
+        let gate = |args: &[&str]| {
+            resolve_gate_command_caps(&Cli::try_parse_from(args).expect("gate parses"))
+        };
+        assert_eq!(gate(&["prview", "gate"]), CommandCaps::Default);
+        assert_eq!(
+            gate(&["prview", "--deadline", "45m", "gate"]),
+            CommandCaps::Default
+        );
+        assert_eq!(
+            gate(&["prview", "--deadline", "2h", "gate"]).cap_secs(900),
+            7200
+        );
+        assert!(gate(&["prview", "--no-deadline", "gate"]).is_unbounded());
+
+        // The TUI holds only a Config, and must reach the same caps from it.
+        let mut config = test_config();
+        config.deadline = Some(std::time::Duration::from_secs(7200));
+        assert_eq!(command_caps_for_config(&config).cap_secs(900), 7200);
+        config.deadline = Some(DEFAULT_RUN_DEADLINE);
+        assert_eq!(command_caps_for_config(&config), CommandCaps::Default);
+        config.deadline = None;
+        assert!(command_caps_for_config(&config).is_unbounded());
+
+        // `--update` takes precedence over `--ci` as the execution mode, but
+        // the run still has the CI deadline by default, and that default is
+        // no extension: the TUI keeps the default caps, as headless does.
+        for (args, deadline) in [
+            (
+                &[
+                    "prview",
+                    "--tui",
+                    "--ci",
+                    "--update",
+                    "--with-tests",
+                    "--allow-project-execution",
+                ][..],
+                DEFAULT_CI_DEADLINE,
+            ),
+            (&["prview", "--tui", "--update"][..], DEFAULT_RUN_DEADLINE),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parses");
+            let mut config = test_config();
+            config.execution_mode = cli.execution_mode();
+            config.enforcement_mode = EnforcementMode::from_ci_flags(cli.ci, cli.fail_on_warnings);
+            config.deadline = resolve_run_deadline(&cli);
+            assert_eq!(config.deadline, Some(deadline), "{args:?}");
+            assert_eq!(
+                command_caps_for_config(&config),
+                CommandCaps::Default,
+                "{args:?}"
+            );
+            assert_eq!(resolve_command_caps(&cli), CommandCaps::Default, "{args:?}");
+        }
     }
 
     #[cfg(unix)]

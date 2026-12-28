@@ -124,7 +124,7 @@ impl Check for SemgrepCheck {
             executable,
             &args_ref,
             cwd,
-            super::CHECK_TIMEOUT_SECS,
+            super::command_cap_secs(super::CHECK_TIMEOUT_SECS),
         )
         .await
         {
@@ -197,7 +197,15 @@ fn semgrep_execution_error_result(
     start: std::time::Instant,
     started_at: &str,
 ) -> CheckResult {
-    let reason = error.to_string();
+    let (reason, exit_code) = match super::stopped_command(SemgrepCheck.name(), &error) {
+        Some(stop) => {
+            if let Some(partial) = stop.partial {
+                let _ = super::CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
+            }
+            (stop.output, stop.exit_code)
+        }
+        None => (error.to_string(), None),
+    };
     let finished_at = Local::now().to_rfc3339();
     let provenance = ProvenanceBuilder {
         check: SemgrepCheck.name(),
@@ -205,7 +213,7 @@ fn semgrep_execution_error_result(
         args,
         cwd,
         repo_root: &config.repo_root,
-        exit_code: None,
+        exit_code,
         combined_output: &reason,
         started_at,
         finished_at: &finished_at,
@@ -1318,6 +1326,95 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn stopped_semgrep_keeps_its_substrate_status_and_partial_log_separate() {
+        use crate::checks::{
+            CommandTimedOut, execute_live_check, output_not_drained, timed_out_limit_secs,
+        };
+        use crate::proc::{CapturedAtCancel, CapturedBeforeStop, OutputNotDrained};
+        use std::{os::unix::process::ExitStatusExt, time::Duration};
+
+        struct ScanError(&'static str, PathBuf);
+        #[async_trait::async_trait]
+        impl Check for ScanError {
+            fn name(&self) -> &str {
+                SemgrepCheck.name()
+            }
+            fn check_eligibility(&self, _: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, config: &Config) -> Result<CheckResult> {
+                let captured = CapturedBeforeStop {
+                    stdout: b"private scan fragment".to_vec(),
+                    stderr: b"private diagnostic".to_vec(),
+                };
+                let command = "semgrep scan".to_owned();
+                let error = match self.0 {
+                    "timeout" => anyhow::Error::new(CommandTimedOut {
+                        program: "semgrep".into(),
+                        command,
+                        timeout_secs: 23,
+                        captured,
+                    }),
+                    "drain" => anyhow::Error::new(OutputNotDrained {
+                        label: command,
+                        status: std::process::ExitStatus::from_raw(7 << 8),
+                        waited: Duration::from_secs(1),
+                        captured,
+                    }),
+                    _ => anyhow::Error::new(CapturedAtCancel {
+                        label: command,
+                        captured,
+                    })
+                    .context(crate::governor::Cancelled),
+                };
+                Ok(semgrep_execution_error_result(
+                    config,
+                    &self.1,
+                    "semgrep",
+                    &["scan"],
+                    error,
+                    std::time::Instant::now(),
+                    &Local::now().to_rfc3339(),
+                ))
+            }
+        }
+
+        let (repo, config, _, target) = issue69_ambient_fixture();
+        let plan = plan_semgrep_scan(&config).expect("owned scan");
+        assert_ne!(plan.scan_dir, repo.path());
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::cache::Cache::with_dir(root.path().to_path_buf(), true);
+        for mode in ["timeout", "drain", "cancel"] {
+            let ledger = crate::ledger::TaskLedger::new();
+            let result = execute_live_check(
+                Box::new(ScanError(mode, plan.scan_dir.clone())),
+                &config,
+                &cache,
+                Some(&ledger),
+            )
+            .await;
+            assert_eq!(result.status, CheckStatus::Error);
+            assert_eq!(
+                timed_out_limit_secs(&result),
+                (mode == "timeout").then_some(23)
+            );
+            assert_eq!(output_not_drained(&result), mode == "drain");
+            let prov = result.provenance.as_ref().unwrap();
+            assert_eq!(Path::new(&prov.cwd), plan.scan_dir);
+            assert_eq!(prov.target_sha.as_deref(), Some(target.as_str()));
+            assert_eq!(prov.exit_code, (mode == "drain").then_some(7));
+            let partial = ledger
+                .partial_output(SemgrepCheck.name())
+                .expect("partial log");
+            for marker in ["private scan fragment", "private diagnostic"] {
+                assert!(partial.contains(marker), "{mode}: {partial}");
+                assert!(!serde_json::to_string(&result).unwrap().contains(marker));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn issue69_ambient_baseline_timeout_preserves_caller() {
         let (tmp, config, base, _) = issue69_ambient_fixture();
         let plan = plan_semgrep_scan(&config).unwrap();
@@ -1345,6 +1442,7 @@ mod tests {
             &Local::now().to_rfc3339(),
         );
         assert_eq!(result.status, CheckStatus::Error);
+        assert_eq!(crate::checks::timed_out_limit_secs(&result), Some(1));
         let provenance = result.provenance.unwrap();
         assert_eq!(Path::new(&provenance.cwd), plan.scan_dir);
         assert_eq!(

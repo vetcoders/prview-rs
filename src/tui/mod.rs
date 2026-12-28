@@ -925,14 +925,26 @@ async fn run_analysis_with_workspace(
         diffs: diffs.clone(),
     });
 
+    // The same early refusal as headless: an --output-dir the pack writer
+    // would refuse fails before the checks run, not after.
+    if let Some(out_dir) = config.explicit_output_dir()? {
+        crate::artifacts::validate_explicit_output_dir(&out_dir)?;
+    }
+
     // Run all checks with event callbacks for real-time updates
     let tx_checks = tx.clone();
-    let (check_results, skipped_checks) =
+    // The TUI honours `--deadline`/`--no-deadline`, so it honours the
+    // per-command caps an explicit budget implies, exactly as headless does.
+    // It does not keep incomplete evidence when its deadline fires: the
+    // checks it finished are on screen until the operator leaves.
+    let (check_results, skipped_checks) = crate::checks::with_command_caps(
+        crate::config::command_caps_for_config(&config),
         crate::checks::run_all_with_events(&config, &ledger, &governor, move |event| {
             let tx = tx_checks.clone();
             let _ = tx.send(map_check_event(event));
-        })
-        .await?;
+        }),
+    )
+    .await?;
     ensure_analysis_active(&governor)?;
 
     // The test scope as the CHECKS saw it, read back from the ledger. Mirrors
@@ -946,7 +958,12 @@ async fn run_analysis_with_workspace(
         let analysis_root = snap.path.clone();
         // `run_all` records analysis-root provenance itself; only this scope
         // knows which commit that root was extracted from.
-        let mut result = crate::heuristics::run_all(&config, Some(analysis_root.as_path())).await?;
+        let mut result = crate::heuristics::run_with_diagnostics(
+            &config,
+            Some(analysis_root.as_path()),
+            Some(&ledger),
+        )
+        .await?;
         result.analysis_sha = Some(snap.sha.clone());
 
         // Base snapshot regression
@@ -966,7 +983,7 @@ async fn run_analysis_with_workspace(
         }
         result
     } else {
-        run_tui_local_heuristics(&config, &target.commit_id).await?
+        run_tui_local_heuristics(&config, &target.commit_id, &ledger).await?
     };
     ensure_analysis_active(&governor)?;
     let _ = tx.send(TuiEvent::HeuristicsReady {
@@ -1022,8 +1039,9 @@ async fn run_analysis_with_workspace(
 async fn run_tui_local_heuristics(
     config: &Config,
     target_commit: &str,
+    ledger: &crate::ledger::TaskLedger,
 ) -> Result<crate::heuristics::HeuristicsResult> {
-    crate::run_local_heuristics(config, target_commit).await
+    crate::run_local_heuristics(config, target_commit, ledger).await
 }
 
 fn ensure_analysis_active(governor: &crate::governor::ResourceGovernor) -> Result<()> {
@@ -1110,7 +1128,7 @@ mod tests {
         config.scan_dir_override = Some(selected.path().to_path_buf());
         config.run_heuristics = false;
 
-        let result = run_tui_local_heuristics(&config, "target-commit")
+        let result = run_tui_local_heuristics(&config, "target-commit", &Default::default())
             .await
             .unwrap();
         assert_eq!(

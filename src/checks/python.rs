@@ -1,8 +1,8 @@
 //! Python checks (ruff, mypy, pytest)
 
 use super::{
-    Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS, exact_target_commit,
-    find_hard_fail_signatures, plan_check_run, run_command_with_env,
+    CHECK_TIMEOUT_SECS, Check, CheckProvenance, CheckResult, CheckStatus, TEST_TIMEOUT_SECS,
+    command_cap_secs, exact_target_commit, find_hard_fail_signatures, plan_check_run,
     run_command_with_timeout_and_env, tool_spawn_failure_in_output,
 };
 use crate::Config;
@@ -10,7 +10,7 @@ use crate::cache;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Local;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1460,9 +1460,23 @@ impl Check for RuffCheck {
         let plan = plan_python_tool_run(config, use_uv)?;
         let run_dir = &plan.cwd;
         let output = if use_uv {
-            run_command_with_env("uv", &["run", "ruff", "check", "."], run_dir, &plan.env).await?
+            run_command_with_timeout_and_env(
+                "uv",
+                &["run", "ruff", "check", "."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await?
         } else {
-            run_command_with_env("ruff", &["check", "."], run_dir, &plan.env).await?
+            run_command_with_timeout_and_env(
+                "ruff",
+                &["check", "."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await?
         };
         let finished_at = Local::now().to_rfc3339();
 
@@ -1507,8 +1521,11 @@ impl Check for RuffCheck {
 ///
 /// A missing tool is a setup gap, not a type error: uv emits
 /// "error: Failed to spawn: `mypy` / No such file or directory" when mypy is
-/// not installed, which would otherwise be misread as a type error -> Skipped.
-fn mypy_status(success: bool, combined: &str) -> CheckStatus {
+/// not installed, which would otherwise be misread as a type error. Whether
+/// that gap is a skip depends on the project: one that does not configure mypy
+/// never asked for it (Skipped), one that does expected it to run, so a mypy
+/// that cannot start is a broken check (Error), not an invisible pass.
+fn mypy_status(success: bool, combined: &str, configured: bool) -> CheckStatus {
     if success {
         CheckStatus::Passed
     } else if tool_spawn_failure_in_output(combined) {
@@ -1516,11 +1533,716 @@ fn mypy_status(success: bool, combined: &str) -> CheckStatus {
         // Match only that unambiguous launcher marker — never a bare "no such
         // file or directory", which mypy itself prints in real diagnostics
         // (matching it would turn a genuine failure into an invisible pass).
-        CheckStatus::Skipped
+        if configured {
+            CheckStatus::Error
+        } else {
+            CheckStatus::Skipped
+        }
     } else if combined.contains("error:") {
         CheckStatus::Failed
     } else {
         CheckStatus::Warnings
+    }
+}
+
+/// What the reviewed project says about mypy, as far as prview reads it,
+/// ordered from weakest to strongest evidence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MypyConfiguration {
+    /// None of the files in [`MYPY_CONFIG_FILES`] mentions mypy.
+    NotFound,
+    /// A file that could mention it could not be read; the string says which.
+    Unchecked(String),
+    /// mypy is declared for another tool or environment (pre-commit, tox, a
+    /// Poetry or Hatch group, a requirements file, an optional extra…) that
+    /// the check's own command does not install.
+    Declared(String),
+    /// A selected dependency has a marker whose truth cannot be established
+    /// from the environment evidence available to prview.
+    Conditional(String),
+    /// A dependency `uv run` installs into the project environment:
+    /// `[project].dependencies` or a selected default dependency group in
+    /// `pyproject.toml` (including legacy uv development dependencies).
+    Installed(String),
+    /// mypy's own configuration: `mypy.ini`, `.mypy.ini`, `[mypy]` in
+    /// `setup.cfg`, `[tool.mypy]` in `pyproject.toml`.
+    Own(String),
+}
+
+impl MypyConfiguration {
+    /// Whether a mypy that cannot be started is a broken check rather than a
+    /// tool the project never installed. A declaration elsewhere only
+    /// explains the skip; it does not make the check's own command install
+    /// mypy.
+    fn expects_mypy_to_start(&self, use_uv: bool) -> bool {
+        match self {
+            MypyConfiguration::Own(_) => true,
+            MypyConfiguration::Installed(_) => use_uv,
+            _ => false,
+        }
+    }
+}
+
+/// Files read for a mypy configuration or dependency.
+const MYPY_CONFIG_FILES: &str = "mypy.ini, .mypy.ini, setup.cfg, pyproject.toml, setup.py, Pipfile, tox.ini, .pre-commit-config.yaml, requirements files";
+
+/// Directories from `run_dir` up to the first one holding `.git` (the
+/// repository root, a file in a worktree), at most a few levels, and whether
+/// that root was found. Without one only the check's own directory is read.
+fn mypy_search_dirs(run_dir: &Path) -> (Vec<PathBuf>, bool) {
+    let mut dirs = Vec::new();
+    let mut dir = Some(run_dir);
+    while let Some(current) = dir {
+        dirs.push(current.to_path_buf());
+        if current.join(".git").exists() || dirs.len() >= 8 {
+            break;
+        }
+        dir = current.parent();
+    }
+    let found_root = dirs.last().is_some_and(|last| last.join(".git").exists());
+    if !found_root {
+        dirs.truncate(1);
+    }
+    (dirs, found_root)
+}
+
+/// The strongest mypy evidence in the directories mypy would read, and
+/// whether they reached the repository root.
+fn mypy_configuration(run_dir: &Path) -> (MypyConfiguration, bool) {
+    let (dirs, found_root) = mypy_search_dirs(run_dir);
+    let best = dirs
+        .iter()
+        .map(|dir| mypy_configuration_in(dir, run_dir))
+        .max()
+        .unwrap_or(MypyConfiguration::NotFound);
+    (best, found_root)
+}
+
+fn mypy_configuration_in(dir: &Path, run_dir: &Path) -> MypyConfiguration {
+    let label = |name: &str| {
+        let path = dir.join(name);
+        path.strip_prefix(run_dir)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| relative.display().to_string())
+            .unwrap_or_else(|| path.display().to_string())
+    };
+    for file in ["mypy.ini", ".mypy.ini"] {
+        if dir.join(file).is_file() {
+            return MypyConfiguration::Own(label(file));
+        }
+    }
+    let mut found = MypyConfiguration::NotFound;
+    let note = |candidate: MypyConfiguration, found: &mut MypyConfiguration| {
+        if candidate > *found {
+            *found = candidate;
+        }
+    };
+    let mut unreadable: Option<String> = None;
+    // Every candidate is read like the other Python configuration readers: a
+    // special file (a FIFO named `requirements-dev.txt`) is refused before
+    // the open and again after it, the open never blocks, and the read stops
+    // at the limit whatever the file claimed its length was.
+    let mut read = |name: &str| -> Option<String> {
+        let path = dir.join(name);
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
+            unreadable.get_or_insert(format!("{} is not a regular file", label(name)));
+            return None;
+        }
+        if metadata.len() > MAX_PYTHON_CONFIG_BYTES {
+            unreadable.get_or_insert(format!("{} is larger than 1 MiB", label(name)));
+            return None;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let text = options
+            .open(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|file| read_bounded_python_config(file, name))
+            .and_then(|bytes| String::from_utf8(bytes).map_err(anyhow::Error::from));
+        match text {
+            Ok(text) => Some(text),
+            Err(_) => {
+                unreadable.get_or_insert(format!("{} could not be read", label(name)));
+                None
+            }
+        }
+    };
+    let code_lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
+            .collect()
+    };
+    let starts_with_mypy_name = |line: &str| line.strip_prefix("mypy").is_some_and(ends_mypy_name);
+    let mypy_key = |line: &str| {
+        line.strip_prefix("mypy")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+
+    if let Some(text) = read("setup.cfg") {
+        for line in code_lines(&text) {
+            if line.starts_with("[mypy") {
+                return MypyConfiguration::Own(format!("{} [mypy]", label("setup.cfg")));
+            }
+            if starts_with_mypy_name(&line) || declares_quoted_mypy(&line) {
+                note(
+                    MypyConfiguration::Declared(format!("{} dependency", label("setup.cfg"))),
+                    &mut found,
+                );
+            }
+        }
+    }
+    if let Some(text) = read("pyproject.toml") {
+        match mypy_pyproject_configuration(&text, &label("pyproject.toml")) {
+            Ok(configuration @ MypyConfiguration::Own(_)) => return configuration,
+            Ok(configuration) => note(configuration, &mut found),
+            Err(error) => note(MypyConfiguration::Unchecked(error.to_string()), &mut found),
+        }
+    }
+    if let Some(text) = read("Pipfile")
+        && code_lines(&text).iter().any(|line| mypy_key(line))
+    {
+        note(MypyConfiguration::Declared(label("Pipfile")), &mut found);
+    }
+    if let Some(text) = read("setup.py")
+        && code_lines(&text)
+            .iter()
+            .any(|line| declares_quoted_mypy(line))
+    {
+        note(MypyConfiguration::Declared(label("setup.py")), &mut found);
+    }
+    if let Some(text) = read("tox.ini")
+        && code_lines(&text).iter().any(|line| {
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .any(|word| word == "mypy")
+        })
+    {
+        note(MypyConfiguration::Declared(label("tox.ini")), &mut found);
+    }
+    if let Some(text) = read(".pre-commit-config.yaml")
+        && code_lines(&text).iter().any(|line| {
+            line.contains("mirrors-mypy")
+                || line
+                    .trim_start_matches("- ")
+                    .strip_prefix("id:")
+                    .is_some_and(|id| id.trim().trim_matches(['"', '\'']) == "mypy")
+        })
+    {
+        note(
+            MypyConfiguration::Declared(label(".pre-commit-config.yaml")),
+            &mut found,
+        );
+    }
+    let mut requirement_files: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| {
+            name.contains("requirements") && (name.ends_with(".txt") || name.ends_with(".in"))
+        })
+        .collect();
+    requirement_files.extend(
+        std::fs::read_dir(dir.join("requirements"))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".txt") || name.ends_with(".in"))
+            .map(|name| format!("requirements/{name}")),
+    );
+    requirement_files.sort();
+    for name in requirement_files {
+        if let Some(text) = read(&name)
+            && code_lines(&text)
+                .iter()
+                .any(|line| starts_with_mypy_name(line))
+        {
+            note(MypyConfiguration::Declared(label(&name)), &mut found);
+        }
+    }
+    if let Some(why) = unreadable {
+        note(MypyConfiguration::Unchecked(why), &mut found);
+    }
+    found
+}
+
+/// Parse actual tables rather than recognizing table-shaped text in comments
+/// or strings. uv's default groups are project metadata from pyproject.toml.
+fn mypy_pyproject_configuration(text: &str, source: &str) -> Result<MypyConfiguration> {
+    let document: toml::Table =
+        toml::from_str(text).with_context(|| format!("{source} could not be parsed as TOML"))?;
+    let tool = document
+        .get("tool")
+        .map(|value| table_at(value, "tool", source))
+        .transpose()?;
+    if tool
+        .and_then(|table| table.get("mypy"))
+        .is_some_and(toml::Value::is_table)
+    {
+        return Ok(MypyConfiguration::Own(format!("{source} [tool.mypy]")));
+    }
+    let uv = tool
+        .and_then(|table| table.get("uv"))
+        .map(|value| table_at(value, "tool.uv", source))
+        .transpose()?;
+    let groups = document
+        .get("dependency-groups")
+        .map(|value| table_at(value, "dependency-groups", source))
+        .transpose()?;
+    let legacy = uv.and_then(|table| table.get("dev-dependencies"));
+    let default_groups = uv.and_then(|table| table.get("default-groups"));
+    let selected = mypy_selected_uv_groups(groups, default_groups, legacy.is_some())
+        .map_err(|error| anyhow::anyhow!("{source}: {error}"))?;
+
+    let mut best = pyproject_mypy_declarations(&document, source, "");
+    if let Some(dependencies) = document
+        .get("project")
+        .and_then(|project| project.get("dependencies"))
+    {
+        best = best.max(mypy_dependency_configuration(
+            dependencies,
+            format!("{source} [project] dependencies"),
+            true,
+        ));
+    }
+    for (name, value) in groups.into_iter().flatten() {
+        best = best.max(mypy_dependency_configuration(
+            value,
+            format!("{source} [dependency-groups] {name}"),
+            selected.contains(&normalized_uv_group(name)),
+        ));
+    }
+    if let Some(value) = legacy {
+        best = best.max(mypy_dependency_configuration(
+            value,
+            format!("{source} [tool.uv] dev-dependencies"),
+            selected.contains("dev"),
+        ));
+    }
+    Ok(best)
+}
+
+/// PEP 735 group names use the Python distribution-name normalization rules.
+fn normalized_uv_group(name: &str) -> String {
+    name.split(['-', '_', '.'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Resolve the default selection and nested group inclusions. In uv, an
+/// implicit `dev` is allowed to be absent but explicitly listed groups must
+/// exist in `[dependency-groups]`. Legacy dev dependencies are merged into dev.
+fn mypy_selected_uv_groups(
+    groups: Option<&toml::Table>,
+    defaults: Option<&toml::Value>,
+    legacy_dev: bool,
+) -> Result<BTreeSet<String>> {
+    let mut includes = BTreeMap::new();
+    for (name, value) in groups.into_iter().flatten() {
+        let entries = value
+            .as_array()
+            .with_context(|| format!("dependency group {name:?} is not an array"))?;
+        let nested = entries
+            .iter()
+            .filter(|entry| !entry.is_str())
+            .map(|entry| {
+                entry
+                    .get("include-group")
+                    .and_then(toml::Value::as_str)
+                    .map(normalized_uv_group)
+                    .with_context(|| format!("invalid include-group in dependency group {name:?}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if includes.insert(normalized_uv_group(name), nested).is_some() {
+            anyhow::bail!("duplicate normalized dependency group {name:?}");
+        }
+    }
+    let mut pending = match defaults {
+        None => vec!["dev".to_string()],
+        Some(toml::Value::String(value)) if value == "all" => {
+            let mut all: Vec<_> = includes.keys().cloned().collect();
+            if legacy_dev {
+                all.push("dev".to_string());
+            }
+            all
+        }
+        Some(toml::Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                let name = value
+                    .as_str()
+                    .context("default-groups must contain only group names")?;
+                let normalized = normalized_uv_group(name);
+                if !includes.contains_key(&normalized) {
+                    anyhow::bail!("default-groups names missing dependency group {name:?}");
+                }
+                Ok(normalized)
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => anyhow::bail!("default-groups must be an array of group names or \"all\""),
+    };
+    let mut selected = BTreeSet::new();
+    while let Some(group) = pending.pop() {
+        if selected.insert(group.clone())
+            && let Some(nested) = includes.get(&group)
+        {
+            for name in nested {
+                if !includes.contains_key(name) {
+                    anyhow::bail!("dependency group {group:?} includes missing group {name:?}");
+                }
+                pending.push(name.clone());
+            }
+        }
+    }
+    Ok(selected)
+}
+
+/// Other tools and optional extras supply weaker declaration evidence only.
+/// The three uv-installation sources are handled separately above.
+fn pyproject_mypy_declarations(table: &toml::Table, source: &str, path: &str) -> MypyConfiguration {
+    let mut best = MypyConfiguration::NotFound;
+    for (key, value) in table {
+        if matches!(
+            (path, key.as_str()),
+            ("", "dependency-groups")
+                | ("project", "dependencies")
+                | ("tool", "mypy")
+                | (
+                    "tool.uv",
+                    "default-groups" | "dev-dependencies" | "dependency-groups"
+                )
+        ) {
+            continue;
+        }
+        if (!path.is_empty() && key == "mypy") || mypy_dependency_array(value) {
+            best = best.max(MypyConfiguration::Declared(format!(
+                "{source} [{path}] {key}"
+            )));
+        }
+        if let Some(subtable) = value.as_table() {
+            let subpath = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            best = best.max(pyproject_mypy_declarations(subtable, source, &subpath));
+        }
+    }
+    best
+}
+
+fn mypy_dependency_array(value: &toml::Value) -> bool {
+    value.as_array().is_some_and(|values| {
+        values
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .any(|value| mypy_requirement_suffix(value).is_some())
+    })
+}
+
+fn mypy_requirement_suffix(requirement: &str) -> Option<&str> {
+    let requirement = requirement.trim();
+    let name = requirement.get(..4)?;
+    let suffix = &requirement[4..];
+    (name.eq_ignore_ascii_case("mypy")
+        && (ends_mypy_name(suffix) || suffix.starts_with(['@', '(', '\t'])))
+    .then_some(suffix)
+}
+
+fn mypy_dependency_configuration(
+    value: &toml::Value,
+    source: String,
+    selected: bool,
+) -> MypyConfiguration {
+    let mut declared = false;
+    let mut conditional = false;
+    for requirement in value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+    {
+        let Some(suffix) = mypy_requirement_suffix(requirement) else {
+            continue;
+        };
+        declared = true;
+        if selected {
+            match mypy_requirement_applies(suffix) {
+                Some(true) => return MypyConfiguration::Installed(source),
+                Some(false) => {}
+                None => conditional = true,
+            }
+        }
+    }
+    if conditional {
+        MypyConfiguration::Conditional(source)
+    } else if declared {
+        MypyConfiguration::Declared(source)
+    } else {
+        MypyConfiguration::NotFound
+    }
+}
+
+/// A PEP 508 marker follows a semicolon. For a direct reference the URI
+/// must end in whitespace before the marker: semicolons can be URI data.
+fn mypy_requirement_applies(suffix: &str) -> Option<bool> {
+    let suffix = suffix.trim_start();
+    let suffix = if let Some(extras) = suffix.strip_prefix('[') {
+        extras.split_once(']')?.1.trim_start()
+    } else {
+        suffix
+    };
+    let marker = if let Some(url) = suffix.strip_prefix('@') {
+        let url = url.trim_start();
+        let Some(end) = url.find([' ', '\t']) else {
+            return Some(true);
+        };
+        let tail = url[end..].trim_start();
+        if tail.is_empty() {
+            return Some(true);
+        }
+        tail.strip_prefix(';')?
+    } else {
+        let Some((_, marker)) = suffix.split_once(';') else {
+            return Some(true);
+        };
+        marker
+    };
+    mypy_environment_marker(marker)
+}
+
+/// Evaluate only marker facts known without invoking an interpreter. The
+/// nesting and length limits bound work on repository-controlled text. None
+/// means either unknown environment evidence or an unsupported expression;
+/// it must never become proof that uv installs the dependency.
+fn mypy_environment_marker(marker: &str) -> Option<bool> {
+    if marker.len() > 4096
+        || !marker.is_ascii()
+        || marker
+            .bytes()
+            .any(|byte| byte.is_ascii_control() && byte != b'\t')
+    {
+        return None;
+    }
+    let mut remaining = marker;
+    let value = mypy_marker_or(&mut remaining, 0)?;
+    if remaining.trim().is_empty() {
+        value
+    } else {
+        None
+    }
+}
+
+// The outer Option is syntax success, and the inner Option is truth:
+// unknown interpreter facts can still combine with a decisive platform fact.
+fn mypy_marker_or(input: &mut &str, depth: u8) -> Option<Option<bool>> {
+    let mut value = mypy_marker_and(input, depth)?;
+    while take_marker_word(input, "or") {
+        value = combine_marker_truth(value, mypy_marker_and(input, depth)?, true);
+    }
+    Some(value)
+}
+
+fn mypy_marker_and(input: &mut &str, depth: u8) -> Option<Option<bool>> {
+    let mut value = mypy_marker_term(input, depth)?;
+    while take_marker_word(input, "and") {
+        value = combine_marker_truth(value, mypy_marker_term(input, depth)?, false);
+    }
+    Some(value)
+}
+
+fn combine_marker_truth(left: Option<bool>, right: Option<bool>, decisive: bool) -> Option<bool> {
+    if left == Some(decisive) || right == Some(decisive) {
+        Some(decisive)
+    } else if left.is_some() && right.is_some() {
+        Some(!decisive)
+    } else {
+        None
+    }
+}
+
+fn mypy_marker_term(input: &mut &str, depth: u8) -> Option<Option<bool>> {
+    *input = (*input).trim_start();
+    if let Some(rest) = (*input).strip_prefix('(') {
+        if depth >= 16 {
+            return None;
+        }
+        *input = rest;
+        let value = mypy_marker_or(input, depth + 1)?;
+        *input = (*input).trim_start().strip_prefix(')')?;
+        return Some(value);
+    }
+    let left = take_marker_operand(input)?;
+    let operator = take_marker_operator(input)?;
+    let right = take_marker_operand(input)?;
+    let (left, right) = match (left, right) {
+        (MarkerOperand::Field(field), MarkerOperand::Literal(literal)) => {
+            (marker_platform_value(field), Some(literal))
+        }
+        (MarkerOperand::Literal(literal), MarkerOperand::Field(field)) => {
+            (Some(literal), marker_platform_value(field))
+        }
+        _ => return Some(None),
+    };
+    Some(match (left, right, operator) {
+        (Some(left), Some(right), "==") => Some(left == right),
+        (Some(left), Some(right), "!=") => Some(left != right),
+        (Some(left), Some(right), "in") => Some(right.contains(left)),
+        (Some(left), Some(right), "not in") => Some(!right.contains(left)),
+        _ => None,
+    })
+}
+
+enum MarkerOperand<'a> {
+    Field(&'a str),
+    Literal(&'a str),
+}
+
+fn take_marker_operand<'a>(input: &mut &'a str) -> Option<MarkerOperand<'a>> {
+    let remaining = (*input).trim_start();
+    if let Some(quote @ ('\'' | '"')) = remaining.chars().next() {
+        let (literal, rest) = remaining[1..].split_once(quote)?;
+        if !literal.is_ascii() || literal.contains(['\\', '\n', '\r']) {
+            return None;
+        }
+        *input = rest;
+        return Some(MarkerOperand::Literal(literal));
+    }
+    let end = remaining
+        .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .unwrap_or(remaining.len());
+    let field = &remaining[..end];
+    // Unknown variable names are invalid marker syntax, not unknown values of
+    // an otherwise valid field.
+    if !matches!(
+        field,
+        "sys_platform"
+            | "os_name"
+            | "platform_system"
+            | "platform_machine"
+            | "platform_release"
+            | "platform_version"
+            | "platform_python_implementation"
+            | "python_version"
+            | "python_full_version"
+            | "implementation_name"
+            | "implementation_version"
+            | "extra"
+    ) {
+        return None;
+    }
+    *input = &remaining[end..];
+    Some(MarkerOperand::Field(field))
+}
+
+fn take_marker_operator(input: &mut &str) -> Option<&'static str> {
+    let remaining = (*input).trim_start();
+    for operator in ["===", "==", "!=", "<=", ">=", "~=", "<", ">"] {
+        if let Some(rest) = remaining.strip_prefix(operator) {
+            *input = rest;
+            return Some(operator);
+        }
+    }
+    if take_marker_word(input, "in") {
+        Some("in")
+    } else if take_marker_word(input, "not") && take_marker_word(input, "in") {
+        Some("not in")
+    } else {
+        None
+    }
+}
+
+fn take_marker_word(input: &mut &str, word: &str) -> bool {
+    let Some(rest) = (*input).trim_start().strip_prefix(word) else {
+        return false;
+    };
+    if rest.starts_with(|character: char| character.is_ascii_alphanumeric() || character == '_') {
+        return false;
+    }
+    *input = rest;
+    true
+}
+
+/// uv runs an interpreter native to the host OS. Python minor versions,
+/// interpreter implementations and machine strings are not derived from
+/// Rust's build target: uv may select a different interpreter or architecture.
+fn marker_platform_value(field: &str) -> Option<&'static str> {
+    let (platform, os_name, system) = match std::env::consts::OS {
+        "linux" => ("linux", "posix", "Linux"),
+        "macos" => ("darwin", "posix", "Darwin"),
+        "windows" => ("win32", "nt", "Windows"),
+        _ => return None,
+    };
+    match field {
+        "sys_platform" => Some(platform),
+        "os_name" => Some(os_name),
+        "platform_system" => Some(system),
+        _ => None,
+    }
+}
+
+/// What may follow a distribution name: a version specifier, extras, a marker,
+/// whitespace, the end of a quoted string, or nothing.
+fn ends_mypy_name(rest: &str) -> bool {
+    rest.chars().next().is_none_or(|c| {
+        matches!(
+            c,
+            '<' | '>' | '=' | '!' | '~' | ';' | '[' | ' ' | '"' | '\''
+        )
+    })
+}
+
+/// Whether a line names the `mypy` distribution itself as a quoted string —
+/// not `mypy-extensions` or `types-mypy`.
+fn declares_quoted_mypy(line: &str) -> bool {
+    ["\"mypy", "'mypy"].iter().any(|needle| {
+        line.match_indices(needle)
+            .any(|(at, _)| ends_mypy_name(&line[at + needle.len()..]))
+    })
+}
+
+/// The command a mypy run records. A run that never started a process records
+/// [`super::NO_COMMAND_RECORDED`], which the task ledger reads as "executed
+/// nothing" — a skip, not a run.
+fn mypy_recorded_command(use_uv: bool, spawned: bool) -> &'static str {
+    match (spawned, use_uv) {
+        (false, _) => super::NO_COMMAND_RECORDED,
+        (true, true) => "uv run mypy .",
+        (true, false) => "mypy .",
+    }
+}
+
+/// The one-line skip reason for a mypy that could not start, worded to claim
+/// only what was read. It is a gate reason and a Markdown list item, not a
+/// log; every variant says "not installed", which the policy reads as an
+/// unavailable tool.
+fn mypy_skip_reason(configuration: &MypyConfiguration, found_root: bool) -> String {
+    let scope = if found_root {
+        "checked from the check directory up to the repository root"
+    } else {
+        "checked in the check directory only: no repository root was found above it"
+    };
+    match configuration {
+        MypyConfiguration::Unchecked(why) => format!(
+            "mypy is not installed in the project environment; whether the project configures it was not checked ({why})"
+        ),
+        MypyConfiguration::Conditional(source) => format!(
+            "mypy is declared in {source}, but its environment marker applicability was not established; mypy is not installed in the project environment"
+        ),
+        MypyConfiguration::Declared(source) | MypyConfiguration::Installed(source) => format!(
+            "mypy is declared in {source}, but not for the environment this check runs it in, where it is not installed"
+        ),
+        MypyConfiguration::NotFound | MypyConfiguration::Own(_) => format!(
+            "mypy is not installed in the project environment, and no mypy configuration or dependency was found in {MYPY_CONFIG_FILES} ({scope})"
+        ),
     }
 }
 
@@ -1562,32 +2284,86 @@ impl Check for MypyCheck {
         let use_uv = which::which("uv").is_ok();
         let plan = plan_python_tool_run(config, use_uv)?;
         let run_dir = &plan.cwd;
-        let output = if use_uv {
-            run_command_with_env("uv", &["run", "mypy", "."], run_dir, &plan.env).await?
+        let run = if use_uv {
+            run_command_with_timeout_and_env(
+                "uv",
+                &["run", "mypy", "."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await
         } else {
-            run_command_with_env("mypy", &["."], run_dir, &plan.env).await?
+            run_command_with_timeout_and_env(
+                "mypy",
+                &["."],
+                run_dir,
+                command_cap_secs(CHECK_TIMEOUT_SECS),
+                &plan.env,
+            )
+            .await
+        };
+        let (configuration, found_root) = mypy_configuration(run_dir);
+        // Whether any process started: uv spawning and then failing to spawn
+        // mypy did run; a bare `mypy` missing from PATH never started at all,
+        // and must be recorded as a check that executed nothing.
+        let mut spawned = true;
+        let (success, exit_code, combined) = match run {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                (
+                    output.status.success(),
+                    output.status.code(),
+                    format!("{}\n{}", stdout, stderr),
+                )
+            }
+            // A bare `mypy` that is not on PATH never spawns at all; that is
+            // the same gap uv reports as "failed to spawn".
+            Err(err) if super::tool_unavailable_signature(&err.to_string()) => {
+                spawned = false;
+                (false, None, format!("failed to spawn: {err}"))
+            }
+            Err(err) => return Err(err),
         };
         let finished_at = Local::now().to_rfc3339();
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{}\n{}", stdout, stderr);
+        let status = mypy_status(
+            success,
+            &combined,
+            configuration.expects_mypy_to_start(use_uv),
+        );
+        // The first line is the reason every surface shows; the tool's own
+        // (often multi-line) text follows for the log.
+        let output = match (status, &configuration) {
+            (CheckStatus::Skipped, _) => format!(
+                "{}\n\n{}",
+                mypy_skip_reason(&configuration, found_root),
+                combined.trim()
+            ),
+            (
+                CheckStatus::Error,
+                MypyConfiguration::Own(source) | MypyConfiguration::Installed(source),
+            ) => format!(
+                "mypy is configured by this project ({source}) but could not be started\n\n{}",
+                combined.trim()
+            ),
+            _ => combined.clone(),
+        };
 
-        let status = mypy_status(output.status.success(), &combined);
-
-        let cmd_str = if use_uv { "uv run mypy ." } else { "mypy ." };
+        let cmd_str = mypy_recorded_command(use_uv, spawned);
         Ok(CheckResult {
             name: self.name().to_string(),
             status,
             duration: start.elapsed(),
-            output: combined.clone(),
+            output,
             cached: false,
             provenance: Some(
                 CheckProvenance {
                     command: cmd_str.to_string(),
                     tool_version: None,
                     cwd: run_dir.display().to_string(),
-                    exit_code: output.status.code(),
+                    exit_code,
                     started_at,
                     finished_at,
                     hard_fail_signatures: find_hard_fail_signatures(&combined),
@@ -1683,7 +2459,7 @@ impl Check for PytestCheck {
                 "uv",
                 &uv_args,
                 run_dir,
-                TEST_TIMEOUT_SECS,
+                command_cap_secs(TEST_TIMEOUT_SECS),
                 &pytest_env,
             )
             .await?
@@ -1692,7 +2468,7 @@ impl Check for PytestCheck {
                 "pytest",
                 &pytest_arg_refs,
                 run_dir,
-                TEST_TIMEOUT_SECS,
+                command_cap_secs(TEST_TIMEOUT_SECS),
                 &pytest_env,
             )
             .await?
@@ -3852,7 +4628,7 @@ mod tests {
         let combined =
             "\nerror: Failed to spawn: `mypy`\n  Caused by: No such file or directory (os error 2)";
         assert_eq!(
-            mypy_status(false, combined),
+            mypy_status(false, combined, false),
             CheckStatus::Skipped,
             "uv spawn-fail must classify as Skipped, not Failed"
         );
@@ -3862,7 +4638,7 @@ mod tests {
     fn test_mypy_status_real_type_error_is_failed() {
         let combined = "src/x.py:3: error: Incompatible return value type\nFound 1 error in 1 file";
         assert_eq!(
-            mypy_status(false, combined),
+            mypy_status(false, combined, false),
             CheckStatus::Failed,
             "a real ': error:' line must classify as Failed"
         );
@@ -3874,16 +4650,542 @@ mod tests {
         // file or directory" must stay Failed, not be misread as a missing tool.
         let combined = "src/a.py:10: error: Cannot find module: No such file or directory\nFound 1 error in 1 file";
         assert_eq!(
-            mypy_status(false, combined),
+            mypy_status(false, combined, false),
             CheckStatus::Failed,
             "a real failure containing 'no such file or directory' must stay Failed"
         );
     }
 
     #[test]
+    fn a_configured_mypy_that_cannot_start_is_an_error_not_a_skip() {
+        let combined =
+            "\nerror: Failed to spawn: `mypy`\n  Caused by: No such file or directory (os error 2)";
+        assert_eq!(mypy_status(false, combined, true), CheckStatus::Error);
+        assert_eq!(mypy_status(false, combined, false), CheckStatus::Skipped);
+        // A configured mypy that ran and found errors is still a failure.
+        assert_eq!(
+            mypy_status(false, "a.py:1: error: bad\nFound 1 error", true),
+            CheckStatus::Failed
+        );
+    }
+
+    fn mypy_config_of(files: &[(&str, &str)]) -> MypyConfiguration {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        for (name, text) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        mypy_configuration(dir.path()).0
+    }
+
+    #[test]
+    fn mypy_configuration_reads_only_what_asks_for_mypy() {
+        use MypyConfiguration::{Declared, Installed, NotFound, Own};
+        assert_eq!(mypy_config_of(&[]), NotFound);
+        assert_eq!(
+            mypy_config_of(&[(
+                "pyproject.toml",
+                "[project]\nname = \"demo\"\ndependencies = [\"mypy-extensions>=1\", \"types-mypy-boto\"]\n# \"mypy\" in a comment\n# mypy = \"^1\"\n",
+            )]),
+            NotFound,
+            "lookalike names and comments are not mypy"
+        );
+        let cases: Vec<(Vec<(&str, &str)>, MypyConfiguration)> = vec![
+            // mypy's own configuration.
+            (vec![("mypy.ini", "[mypy]\n")], Own("mypy.ini".into())),
+            (
+                vec![("pyproject.toml", "[tool.mypy]\nstrict = true\n")],
+                Own("pyproject.toml [tool.mypy]".into()),
+            ),
+            (
+                vec![(
+                    "pyproject.toml",
+                    "[[tool.mypy.overrides]]\nmodule = \"x\"\n",
+                )],
+                Own("pyproject.toml [tool.mypy]".into()),
+            ),
+            (
+                vec![("setup.cfg", "[metadata]\nname = x\n[mypy]\n")],
+                Own("setup.cfg [mypy]".into()),
+            ),
+            // Dependencies `uv run` installs.
+            (
+                vec![(
+                    "pyproject.toml",
+                    "[dependency-groups]\ndev = [\"pytest\", \"mypy>=1.10\"]\n",
+                )],
+                Installed("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                vec![(
+                    "pyproject.toml",
+                    "[project]\nname = \"x\"\ndependencies = [\n  \"click\",\n  \"mypy\",\n]\n",
+                )],
+                Installed("pyproject.toml [project] dependencies".into()),
+            ),
+            // Declared for another tool or environment.
+            (
+                vec![(
+                    "pyproject.toml",
+                    "[project.optional-dependencies]\nlint = [\"mypy\"]\n",
+                )],
+                Declared("pyproject.toml [project.optional-dependencies] lint".into()),
+            ),
+            (
+                vec![("pyproject.toml", "[dependency-groups]\nlint = [\"mypy\"]\n")],
+                Declared("pyproject.toml [dependency-groups] lint".into()),
+            ),
+            (
+                vec![(
+                    "pyproject.toml",
+                    "[tool.poetry.group.dev.dependencies]\nmypy = \"^1.10\"\n",
+                )],
+                Declared("pyproject.toml [tool.poetry.group.dev.dependencies] mypy".into()),
+            ),
+            (
+                vec![(
+                    "pyproject.toml",
+                    "[tool.hatch.envs.types]\ndependencies = [\"mypy\"]\n",
+                )],
+                Declared("pyproject.toml [tool.hatch.envs.types] dependencies".into()),
+            ),
+            (
+                vec![("requirements-dev.txt", "pytest\nmypy==1.5\n")],
+                Declared("requirements-dev.txt".into()),
+            ),
+            (
+                vec![("requirements/lint.txt", "mypy>=1\n")],
+                Declared("requirements/lint.txt".into()),
+            ),
+            (
+                vec![("Pipfile", "[dev-packages]\nmypy = \"*\"\n")],
+                Declared("Pipfile".into()),
+            ),
+            (
+                vec![(
+                    "setup.py",
+                    "setup(extras_require={\"lint\": [\"mypy>=1\"]})\n",
+                )],
+                Declared("setup.py".into()),
+            ),
+            (
+                vec![("tox.ini", "[testenv:type]\ncommands = mypy src\n")],
+                Declared("tox.ini".into()),
+            ),
+            (
+                vec![(
+                    ".pre-commit-config.yaml",
+                    "repos:\n  - repo: https://github.com/pre-commit/mirrors-mypy\n    hooks:\n      - id: mypy\n",
+                )],
+                Declared(".pre-commit-config.yaml".into()),
+            ),
+        ];
+        for (files, expected) in cases {
+            assert_eq!(mypy_config_of(&files), expected, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn mypy_pyproject_uses_the_exact_parsed_table() {
+        use MypyConfiguration::{NotFound, Own};
+        for text in [
+            "[tool.docs]\nexample = \"\"\"\n[tool.mypy]\nstrict = true\n\"\"\"\n",
+            "[tool.mypyc]\nstrict = true\n",
+            "[tool]\nmypy = true\n",
+            "[\"tool.mypy\"]\nstrict = true\n",
+        ] {
+            assert_eq!(
+                mypy_config_of(&[("pyproject.toml", text)]),
+                NotFound,
+                "{text}"
+            );
+        }
+        for text in [
+            "[tool.mypy]\nstrict = true\n",
+            "[tool.\"mypy\"]\nstrict = true\n",
+            "tool.mypy = { strict = true }\n",
+            "[[tool.mypy.overrides]]\nmodule = \"x\"\n",
+        ] {
+            assert_eq!(
+                mypy_config_of(&[("pyproject.toml", text)]),
+                Own("pyproject.toml [tool.mypy]".into()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mypy_pyproject_respects_uv_default_dependency_groups() {
+        use MypyConfiguration::{Declared, Installed, NotFound};
+        let spawn_failure = "error: Failed to spawn: `mypy`";
+        for (text, expected) in [
+            ("[project]\nname = \"demo\"\n", NotFound),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n",
+                Installed("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = []\n",
+                Declared("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"dev\"]\n",
+                Installed("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\nqa = [\"pytest\"]\n[tool.uv]\ndefault-groups = [\"qa\"]\n",
+                Declared("pyproject.toml [dependency-groups] dev".into()),
+            ),
+            (
+                "[dependency-groups]\ntyping = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"typing\"]\n",
+                Installed("pyproject.toml [dependency-groups] typing".into()),
+            ),
+            (
+                "[dependency-groups]\ntyping = [\"mypy\"]\n[tool.uv]\ndefault-groups = \"all\"\n",
+                Installed("pyproject.toml [dependency-groups] typing".into()),
+            ),
+            (
+                "[dependency-groups]\ndev = [{include-group = \"type_check\"}]\nType-Check = [\"Mypy>=1\"]\n",
+                Installed("pyproject.toml [dependency-groups] Type-Check".into()),
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\n",
+                Installed("pyproject.toml [tool.uv] dev-dependencies".into()),
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\ndefault-groups = []\n",
+                Declared("pyproject.toml [tool.uv] dev-dependencies".into()),
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\ndefault-groups = \"all\"\n",
+                Installed("pyproject.toml [tool.uv] dev-dependencies".into()),
+            ),
+            (
+                "[project]\ndependencies = [\"mypy\"]\n[tool.uv]\ndefault-groups = []\n",
+                Installed("pyproject.toml [project] dependencies".into()),
+            ),
+        ] {
+            let actual = mypy_config_of(&[("pyproject.toml", text)]);
+            assert_eq!(actual, expected, "{text}");
+            let expected_status = if matches!(expected, Installed(_)) {
+                CheckStatus::Error
+            } else {
+                CheckStatus::Skipped
+            };
+            assert_eq!(
+                mypy_status(false, spawn_failure, actual.expects_mypy_to_start(true)),
+                expected_status,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mypy_selected_requirements_respect_environment_markers() {
+        use MypyConfiguration::{Declared, Installed};
+        let (platform, other, os_name, system) = match std::env::consts::OS {
+            "linux" => ("linux", "win32", "posix", "Linux"),
+            "macos" => ("darwin", "win32", "posix", "Darwin"),
+            "windows" => ("win32", "linux", "nt", "Windows"),
+            _ => return,
+        };
+        let spawn_failure = "error: Failed to spawn: `mypy`";
+        for (prefix, source) in [
+            (
+                "[project]\ndependencies = ",
+                "pyproject.toml [project] dependencies",
+            ),
+            (
+                "[dependency-groups]\ndev = ",
+                "pyproject.toml [dependency-groups] dev",
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = ",
+                "pyproject.toml [tool.uv] dev-dependencies",
+            ),
+        ] {
+            for (requirement, active) in [
+                ("mypy".to_string(), true),
+                (format!("mypy>=1; sys_platform == '{platform}'"), true),
+                (format!("mypy; sys_platform == '{other}'"), false),
+                (format!("mypy; '{platform}' != sys_platform"), false),
+                (format!("mypy; sys_platform in '{platform}'"), true),
+                (format!("mypy; '{platform}' not in sys_platform"), false),
+                (
+                    format!("mypy; os_name == '{os_name}' and platform_system == '{system}'"),
+                    true,
+                ),
+                (
+                    format!("mypy; sys_platform == '{other}' and python_version < '3.12'"),
+                    false,
+                ),
+                (
+                    format!("mypy; (sys_platform == '{other}' or sys_platform == '{platform}')"),
+                    true,
+                ),
+                (
+                    format!(
+                        "mypy; sys_platform == '{other}' or (sys_platform == '{platform}' and os_name == '{os_name}')"
+                    ),
+                    true,
+                ),
+                (
+                    format!("mypy; sys_platform == '{other}' or sys_platform == 'not;a;platform'"),
+                    false,
+                ),
+                (
+                    format!("mypy@https://example.invalid/a.whl ; sys_platform == '{other}'"),
+                    false,
+                ),
+                ("mypy @ https://example.invalid/a;tag.whl".to_string(), true),
+            ] {
+                let text = format!("{prefix}[\"{requirement}\"]\n");
+                let config = mypy_config_of(&[("pyproject.toml", &text)]);
+                let expected = if active {
+                    Installed(source.into())
+                } else {
+                    Declared(source.into())
+                };
+                assert_eq!(config, expected, "{text}");
+                assert_eq!(
+                    mypy_status(false, spawn_failure, config.expects_mypy_to_start(true)),
+                    if active {
+                        CheckStatus::Error
+                    } else {
+                        CheckStatus::Skipped
+                    },
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mypy_marker_of_unknown_applicability_does_not_assert_installation() {
+        let nested = format!(
+            "{}python_version < '3.12'{}",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        for marker in [
+            "python_version < '3.12'",
+            "platform_machine == 'x86_64'",
+            "sys_platform ==",
+            "sys_platform == 'linux' and",
+            "sys_platform == 'linux' trailing",
+            "unknown_variable == 'value'",
+            &nested,
+        ] {
+            let text = format!("[project]\ndependencies = [\"mypy; {marker}\"]\n");
+            let config = mypy_config_of(&[("pyproject.toml", &text)]);
+            assert!(!config.expects_mypy_to_start(true), "{text}: {config:?}");
+            assert_eq!(
+                mypy_status(
+                    false,
+                    "error: Failed to spawn: `mypy`",
+                    config.expects_mypy_to_start(true)
+                ),
+                CheckStatus::Skipped,
+            );
+            let reason = mypy_skip_reason(&config, true);
+            assert!(
+                reason.contains("marker") && reason.contains("not established"),
+                "{reason}"
+            );
+        }
+        let config = mypy_config_of(&[(
+            "pyproject.toml",
+            "[dependency-groups]\ntyping = [\"mypy; python_version < '3.12'\"]\n",
+        )]);
+        assert_eq!(
+            config,
+            MypyConfiguration::Declared("pyproject.toml [dependency-groups] typing".into())
+        );
+    }
+
+    #[test]
+    fn mypy_marker_uncertainty_does_not_hide_unconditional_or_own_configuration() {
+        use MypyConfiguration::{Installed, Own};
+        for text in [
+            "[project]\ndependencies = [\"mypy; python_version < '3.12'\", \"mypy>=1\"]\n",
+            "[project]\ndependencies = [\"mypy>=1\", \"mypy; python_version < '3.12'\"]\n",
+        ] {
+            assert_eq!(
+                mypy_config_of(&[("pyproject.toml", text)]),
+                Installed("pyproject.toml [project] dependencies".into()),
+            );
+        }
+        let text = "[project]\ndependencies = [\"mypy; python_version < '3.12'\"]\n[tool.mypy]\nstrict = true\n";
+        assert_eq!(
+            mypy_config_of(&[("pyproject.toml", text)]),
+            Own("pyproject.toml [tool.mypy]".into()),
+        );
+    }
+
+    #[test]
+    fn mypy_pyproject_does_not_infer_installation_from_invalid_configuration() {
+        for (text, reason) in [
+            ("[tool.mypy\nstrict = true\n", "parse"),
+            ("[project]\ndependencies = [\"mypy\"\n", "parse"),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = true\n",
+                "default-groups",
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"dev\", 3]\n",
+                "default-groups",
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = \"dev\"\n",
+                "default-groups",
+            ),
+            (
+                "[dependency-groups]\ndev = [\"mypy\"]\n[tool.uv]\ndefault-groups = [\"dev\", \"missing\"]\n",
+                "missing",
+            ),
+            (
+                "[tool.uv]\ndev-dependencies = [\"mypy\"]\ndefault-groups = [\"dev\"]\n",
+                "dev",
+            ),
+        ] {
+            let actual = mypy_config_of(&[("pyproject.toml", text)]);
+            assert!(
+                matches!(&actual, MypyConfiguration::Unchecked(why) if why.contains(reason)),
+                "{text}: {actual:?}"
+            );
+            assert!(!actual.expects_mypy_to_start(true));
+        }
+    }
+
+    #[test]
+    fn only_own_config_or_an_installed_dependency_expects_mypy_to_start() {
+        use MypyConfiguration::{Declared, Installed, NotFound, Own, Unchecked};
+        assert!(Own("mypy.ini".into()).expects_mypy_to_start(true));
+        assert!(Own("mypy.ini".into()).expects_mypy_to_start(false));
+        assert!(Installed("pyproject.toml".into()).expects_mypy_to_start(true));
+        assert!(
+            !Installed("pyproject.toml".into()).expects_mypy_to_start(false),
+            "a bare `mypy .` installs nothing"
+        );
+        for other in [Declared("tox.ini".into()), NotFound, Unchecked("x".into())] {
+            assert!(!other.expects_mypy_to_start(true), "{other:?}");
+        }
+        // pre-commit alone: a skip that says where mypy is declared.
+        let reason = mypy_skip_reason(&Declared(".pre-commit-config.yaml".into()), true);
+        assert!(
+            reason.contains("declared in .pre-commit-config.yaml"),
+            "{reason}"
+        );
+        assert!(reason.contains("not installed"), "{reason}");
+    }
+
+    #[test]
+    fn mypy_configuration_reads_up_to_the_repository_root() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join("mypy.ini"), "[mypy]\n").unwrap();
+        let sub = repo.path().join("services/api");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (configuration, found_root) = mypy_configuration(&sub);
+        assert!(matches!(configuration, MypyConfiguration::Own(_)));
+        assert!(found_root);
+    }
+
+    #[test]
+    fn without_a_repository_root_the_reason_claims_only_the_check_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (configuration, found_root) = mypy_configuration(dir.path());
+        assert_eq!(configuration, MypyConfiguration::NotFound);
+        assert!(!found_root);
+        let reason = mypy_skip_reason(&configuration, found_root);
+        assert!(reason.contains("check directory only"), "{reason}");
+        assert!(!reason.contains("up to the repository root"), "{reason}");
+    }
+
+    #[test]
+    fn an_unreadable_config_is_not_reported_as_no_configuration() {
+        let big = "#".repeat(MAX_PYTHON_CONFIG_BYTES as usize + 1);
+        assert_eq!(
+            mypy_config_of(&[("pyproject.toml", &big)]),
+            MypyConfiguration::Unchecked("pyproject.toml is larger than 1 MiB".to_string())
+        );
+    }
+
+    /// A FIFO named like a requirements file reports length zero, and a
+    /// blocking read of it waits for a writer forever. The inspection must
+    /// return, reporting the file as unchecked.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_among_the_mypy_candidates_never_blocks_the_inspection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let fifo = dir.path().join("requirements-dev.txt");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path in a directory this test owns.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let root = dir.path().to_path_buf();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(mypy_configuration(&root).0);
+        });
+        let configuration = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the inspection returns instead of waiting for a FIFO writer");
+        assert_eq!(
+            configuration,
+            MypyConfiguration::Unchecked("requirements-dev.txt is not a regular file".to_string())
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_missing_mypy_reads_as_unavailable_in_one_line() {
+        let config = crate::config::test_config();
+        for configuration in [
+            MypyConfiguration::NotFound,
+            MypyConfiguration::Declared("tox.ini".into()),
+            MypyConfiguration::Unchecked("pyproject.toml is larger than 1 MiB".into()),
+        ] {
+            let reason = mypy_skip_reason(&configuration, true);
+            assert!(!reason.contains('\n'));
+            let skipped = CheckResult {
+                name: "Mypy".to_string(),
+                status: CheckStatus::Skipped,
+                duration: Duration::from_millis(80),
+                output: format!(
+                    "{reason}\n\nerror: Failed to spawn: `mypy`\n  Caused by: No such file or directory (os error 2)"
+                ),
+                cached: false,
+                provenance: None,
+            };
+            let eval = crate::policy::engine::PolicyEngine::new(&config).evaluate_run(&skipped);
+            assert_eq!(
+                eval.execution_state,
+                crate::policy::engine::CheckExecutionState::Unavailable,
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mypy_that_never_started_records_no_command() {
+        assert_eq!(
+            mypy_recorded_command(false, false),
+            super::super::NO_COMMAND_RECORDED
+        );
+        assert_eq!(
+            mypy_recorded_command(true, false),
+            super::super::NO_COMMAND_RECORDED
+        );
+        assert_eq!(mypy_recorded_command(true, true), "uv run mypy .");
+        assert_eq!(mypy_recorded_command(false, true), "mypy .");
+    }
+
+    #[test]
     fn test_mypy_status_success_is_passed() {
         assert_eq!(
-            mypy_status(true, "Success: no issues found"),
+            mypy_status(true, "Success: no issues found", false),
             CheckStatus::Passed
         );
     }

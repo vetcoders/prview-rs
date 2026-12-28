@@ -356,6 +356,20 @@ The progress line reports this directly:
   `cargo geiger` a `cargo metadata` call). Printing the two as a ratio would
   show impossible values such as `931s/900s` for a check whose command is still
   inside its limit;
+- a check that reaches its limit (a fixed default per command, raised by an
+  explicit longer `--deadline` or lifted by `--no-deadline`, see *Run
+  deadline*) is stopped and reported as **timed out, no result**: the row keeps the command that was stopped and its limit
+  (`timed_out_after_secs` in `20_quality/<id>.result.json`, `exit_code: null`),
+  and `MERGE_GATE.json` gives `timed out after <N>s, no result` as the check's
+  `reason`. It stays `status: error` / `class: FAIL` and is never classified
+  as pre-existing, so a timeout can never make the verdict greener. Its
+  `20_quality/<id>.log` starts with that statement and then holds what the
+  command printed before the stop, under a heading that says it is partial
+  output and not a result (the last 256 KiB, split between stdout and stderr,
+  invalid UTF-8 replaced). Nothing parses it into findings, counts, a pass or a
+  failure, and nothing caches it. For `cargo test`, tests libtest reported as
+  running for over 60 seconds without a later result are named on stderr as
+  still running when stopped;
 - under `balanced` several checks can be running at once and each carries its
   own counter;
 - queued checks have not started, so they have no elapsed time of their own,
@@ -420,6 +434,38 @@ resolver. When uv is unavailable, direct Ruff, Mypy, and Pytest invocations do
 not parse `uv.toml`, `uv.lock`, `[tool.uv]`, or uv-only environment selectors;
 those inputs cannot affect a process that will not consume them. Generic Python
 metadata and the run's `CARGO_BUILD_JOBS` descendant cap remain in force.
+Mypy that cannot be started is judged against what the check's own command
+would provide. It is an `error`, not a skip, only when mypy's own
+configuration exists (`mypy.ini`, `.mypy.ini`, `[mypy]` in `setup.cfg`,
+`[tool.mypy]` or `[[tool.mypy.overrides]]` in `pyproject.toml`), or when
+`uv run` selects it from `[project].dependencies` or a default dependency
+group. The default group is `dev`, including legacy
+`[tool.uv].dev-dependencies`. The project setting
+[`[tool.uv].default-groups`](https://docs.astral.sh/uv/concepts/projects/dependencies/#default-groups)
+can select a list, `"all"` or `[]`. Included groups are followed.
+For a selected mypy dependency, prview also checks
+[environment markers](https://packaging.python.org/en/latest/specifications/dependency-specifiers/#environment-markers).
+For example, `mypy; sys_platform == 'win32'` only requires mypy on Windows.
+On Linux, macOS and Windows the check evaluates `sys_platform`, `os_name`
+and `platform_system` with `==`, `!=`, `in`, `not in`, `and`, `or` and
+parentheses. It does not launch a Python interpreter to infer its version or
+architecture. If applicability remains uncertain, a missing mypy is skipped
+with an explanation unless another applicable declaration or mypy's own
+configuration requires it. Broken TOML
+or an invalid group selection leaves that configuration unchecked. This
+project-level inspection does not reproduce environment overrides for uv
+group selection. A bare `mypy .` installs nothing, so a dependency alone
+never makes it an error. mypy declared only for
+another tool or environment — pre-commit, tox, a Poetry or Hatch environment,
+an unselected dependency group, an optional extra, `setup.py`, a `Pipfile` or a
+requirements file (`*requirements*.txt`/`.in`, `requirements/*.txt`) — keeps
+the check skipped as unavailable, with a one-line reason naming where it is
+declared. With nothing found the reason names the files read and how far: up
+to the repository root, or the check directory only when no `.git` is found
+above it (a target snapshot). A file that could not be read (larger than
+1 MiB, unreadable) makes the reason say the configuration was not checked. A
+bare `mypy` that never started records no command, so the task ledger counts
+it as a skip. The launcher's own message stays in `20_quality/mypy.log`.
 Pytest also receives `PYTEST_XDIST_AUTO_NUM_WORKERS`; when project or inherited addopts request
 xdist (`-n auto`, `logical`, or explicit `-n N`), prview caps only a dynamic or
 too-large pool. An explicit smaller count and `-n 0` remain unchanged. A short,
@@ -535,6 +581,21 @@ config, a deletion or rename, a file under `tools/` or `fixtures/`, more than on
 diff base, a file type neither selector can see — any of these runs everything
 and says which fact widened it. A narrowing is never a guess.
 
+**A full Cargo run is the whole workspace.** When the manifest at the cargo root
+declares `[workspace]`, `Cargo check`, `Clippy` and a full `Cargo test` run with
+`--workspace`, so a changed member that the root package does not depend on is
+compiled, linted and tested — not skipped behind a green row. `default-members`
+is ignored on purpose: a member that does not build on the reviewing host fails
+these checks and is reported as a failure. A single-package repository keeps the
+same commands; a narrowed run uses only its `-p` list.
+
+A configured member uses its own package selection. For a pinned review,
+prview checks the effective workspace root, lockfile and local dependency
+paths against the snapshot. If it cannot establish membership or a required
+path leaves the snapshot, the check reports an error. For a local checkout,
+an uncertain set of cache inputs causes a fresh check. In particular, changing
+only a member's features invalidates cached check and Clippy results.
+
 **Blind spots, stated rather than hidden.** Vitest selects by the STATIC import
 graph: dynamic imports with computed paths, files read through `fs`, templates,
 JSON assets and env-driven branches are invisible to it. Cargo selects by package
@@ -630,11 +691,104 @@ not fit. It never turns a partial run into a partial `PASS`.
 **What an expired run leaves behind.** The governor stops granting budget and
 kills the process groups the run started, then the run unwinds through its own
 error path — the same path Ctrl-C uses, which is what removes the temporary
-worktrees a killed process would leave on disk. Stopped during its checks, the
-run publishes no pack at all. Stopped during artifact generation, it removes
-every success-shaped surface and writes `00_summary/INCOMPLETE.json` with
-`reason: "deadline exceeded"`, `deadline_secs`, and the stage it reached;
-`latest` and the run index are untouched.
+worktrees a killed process would leave on disk. Nothing it leaves is a verdict,
+and `latest` and the run index are never touched:
+
+- **Stopped during its checks or the heuristics after them**, it keeps what the
+  checks finished as an *incomplete evidence* directory, written once every
+  child process is gone, in the run directory a pack would have used (or the
+  `--output-dir`). `00_summary/INCOMPLETE.json` carries `status: "incomplete"`,
+  `reason: "deadline exceeded"`, `deadline_secs`, `stage` (`checks` or
+  `heuristics`) and four lists: `checks_finished` (each with its `status`,
+  `duration_secs` and the paths of its result and log), `checks_interrupted`
+  (running when the deadline fired), `checks_not_started` and
+  `checks_skipped`. Each finished check also has its
+  `20_quality/<id>.result.json` and `<id>.log`, exactly as a full pack writes
+  them, so a check that finished FAILED reads failed. What counts is what the
+  deadline did to each check: one whose tool it killed, or whose next command
+  it refused, is *interrupted* — never reported as finished, failed or passed,
+  and never cached, because a killed tool exits like a failing one. A check
+  whose tool exited on its own before the deadline keeps its result, even if
+  the check was still processing it when the deadline fired; that result is
+  genuine and caches like any other. A check whose after-run caller
+  verification did not succeed once the run was cancelled is not vouched for
+  and counts as interrupted. Checks still settling when the deadline fires get
+  up to 10 seconds to do so. What an interrupted check had printed goes to
+  `20_quality/<id>.partial.log`, referenced as `partial_log` in its
+  `checks_interrupted` entry, with `still_running` naming any slow `cargo test`
+  tests that had not reported a result. It has no `result.json`.
+  If the deadline interrupts test selection (`cargo_metadata`) or Python
+  setup (`uv_sync`), that step gets its own entry and any captured output.
+  Checks waiting for setup remain in `checks_not_started`.
+  There is no `MERGE_GATE`, `report.json`,
+  `RUN.json`, `SANITY`, `PR_REVIEW.md`, `AI_INDEX.md`, dashboard or ZIP. The
+  terminal names the directory and lists the finished, interrupted and
+  not-started checks before the deadline line.
+  If the checkout changed or its final verification timed out, the marker
+  records `reason: "caller drift"` and moves the earlier checks into
+  `checks_untrusted`. Each has a `reported_status` and an `.untrusted.log`.
+  The finished list is empty and no result files are written. A stopped
+  Semgrep scan retains its partial output in the log, along with the scan
+  directory in the provenance of any completed error result.
+- **Stopped during artifact generation**, it removes every success-shaped
+  surface and writes `00_summary/INCOMPLETE.json` with
+  `reason: "deadline exceeded"`, `deadline_secs`, and the stage it reached.
+- **Stopped before the checks began**, it leaves nothing.
+
+Writing the evidence is bounded (20 s) and best effort: if it fails or the
+filesystem stalls, stderr says so and the run still exits 3. A Ctrl-C while it
+is being written exits 130 at once. Every reader treats
+such a directory as what it is — `--update` never reuses it, `prview runs
+--rebuild` registers only directories that carry a `report.json`, so neither
+evidence nor a directory left without any marker comes back as a run, the MCP `verdict` tool reports it as a run that did
+not complete, and `findings` / `read_artifact` refuse it like any unfinished
+run. A Ctrl-C during the checks still leaves nothing: the operator is present,
+has watched each finished check print its own line, and may press Ctrl-C again
+to exit at once (the MCP server also stops a quick review with Ctrl-C when its
+own budget runs out). The TUI honours `--deadline` and the per-command limits
+below, but keeps no incomplete evidence when its deadline fires.
+
+**An explicit `--output-dir` is single-use.** It must name a new directory (or
+the one an MCP reservation prepared), and that is now checked before any check
+starts, with the same message the pack writer gives. A deadline that keeps
+evidence in it, or stops artifact generation there, leaves it occupied, so the
+terminal says a rerun needs a new `--output-dir`; rerunning with the same one
+fails at once instead of after the checks.
+
+**Retention of incomplete runs.** When a later review publishes, prview
+can remove the oldest managed incomplete runs, including their logs.
+The default limits are 20 per branch, 200 per repository and 5 GiB in
+total, counted separately from completed reviews. Keep an explicit
+`--output-dir` if you need to retain diagnostics beyond those limits.
+A directory is eligible only if its own `INCOMPLETE.json`
+names it as its `artifacts_root`, which evidence records only once it is fully
+written. That covers evidence and packs cancelled
+during artifact generation in directories prview allocated, including the run
+directories MCP reviews use. Evidence in an explicit `--output-dir` never
+records one and is never removed, and neither is a pack kept after a caller
+drift.
+
+**An explicit budget also governs per-command limits.** Long commands have
+fixed default caps — 900 s for the Cargo checks that compile the project
+(`cargo check`, Clippy), 300 s for other check commands (TypeScript, ESLint,
+Stylelint, Ruff, Mypy, Semgrep, `cargo audit`, `cargo fmt`, `uv sync`…), 900 s
+for a test command (`cargo test`, Vitest, Pytest), 600 s for `cargo geiger`.
+The compile cap is 900 s because a cold large workspace under the default
+`safe` budget (one Cargo job) measured 212 s on one run and was stopped at
+300 s on another, against 39 s warm. The rule is: **when
+you set a budget longer than the mode's default (`--deadline` above 30 minutes
+locally, above 60 minutes for `--ci` and `prview gate`), no check or test
+command is capped below that budget, and with `--no-deadline` none is capped at
+all.** Without those flags, and with a budget at or below the default, the
+default caps apply unchanged, so a tighter deadline never loosens anything. A
+command that does hit its cap still reports the limit it actually ran under
+(`timed out after <N>s, no result`). Under `--no-deadline` nothing but you stops
+a hung command, so the "still running" notice repeats every 15 minutes for as
+long as a check runs — on stderr when stdout is reserved for `--json` or
+silenced by `--quiet`. Short bounded probes (tool version checks, `cargo
+metadata`) and the loctree heuristics keep their own limits. The MCP server's
+120-second quick budget is a budget of its own and leaves the caps at their
+defaults.
 
 **Exit 3, not 130.** An expired run exits `3`, prview's existing "could not
 reach a trustworthy verdict" code, and prints the budget it spent plus how to
@@ -861,6 +1015,8 @@ Strictness follows the `--ci` you typed, not the preset label the run reports.
 combination CI jobs use.
 
 An `--update` run with no new commits can reuse a matching published pack.
+It recomputes the review if the source/test matching definition is missing
+or has changed, even at the same commit.
 It requires a valid `00_summary/SANITY.json` and an entry in the run index
 with the same run ID and directory. A directory left by an interrupted
 publication is insufficient, even when it contains both JSON reports.
@@ -979,7 +1135,9 @@ classifier, matching, security analysis, or the reviewed code is correct.
 A cancellation observed before the durable publication commit writes
 `00_summary/INCOMPLETE.json` and does not update `latest` or the run index. The
 marker names its cause: `reason: "cancelled"` for the operator's Ctrl-C, and
-`reason: "deadline exceeded"` plus `deadline_secs` for an expired run. If
+`reason: "deadline exceeded"` plus `deadline_secs` for an expired run. A
+deadline that lands earlier, during the checks or the heuristics, leaves the
+same marker with the finished checks' results (see *Run deadline*). If
 cancellation is observed after `latest` has
 already been retargeted, the previous completed run is restored. A cancel
 during index registration rolls the index file back and does not prune older
@@ -1685,7 +1843,17 @@ rather than pre-existing untouched test modules; Rust module roots pair with
 internal `tests.rs` / `tests/*.rs` modules only via `crate::` or `super::`
 imports plus symbol or external `mod tests;` evidence (medium confidence), and
 same-crate integration tests pair only with both `Cargo.toml` crate identifier
-and declared symbol evidence (low confidence). Unrelated test names do not cover
+and declared symbol evidence (low confidence). A test module the source declares
+(`#[cfg(test)] #[path = "x_tests.rs"] mod x;`) pairs at high confidence.
+The scanner recognizes ordinary and raw path literals. It ignores
+declarations inside documentation or strings and paths above the repository
+root. A brace in a character literal leaves later declarations visible.
+Python and shell tests pair at medium confidence when the script is the
+command, the program passed to an interpreter, or the path a loader opens.
+The scanner follows the current assignment and checks the runner's argument
+position. A heredoc passed to `bash` can execute a command. A heredoc used
+as data or passed to `bash -n` provides no such evidence.
+Unrelated test names do not cover
 a source file merely by sharing the test directory. PowerShell `.ps1` test files (`*.Tests.ps1` and `test-*.ps1`, case-insensitive)
 count as test files while keeping `.ps1` outside `CODE_EXTENSIONS`. JS/TS
 pairing parses each changed test once and pairs with medium confidence only on
@@ -1737,9 +1905,9 @@ indirect link. Alias suffix matching, `@name/` or `baseUrl`-style specifiers
 without a declaring manifest, and `exports` subpath maps (not read) stay
 heuristic. In every language, a same-module stem match wins over an earlier
 cross-module one. This definition uses
-fingerprint `source_test_change_match/ts-import-v9`; previous
-v2/v3/v4/v5/v6/v7/v8 (`selftest-v6`, `rust-hunk-v6`, `rust-hunk-v7`,
-`pwsh-test-v8`) metrics retain provenance and are not compared to v9.
+fingerprint `source_test_change_match/runner-binding-v16`. Earlier runs
+retain their original ratios and provenance. Their results are excluded
+from comparisons with v16 because the rules for matching files changed.
 Slow-check messages
 name active checks without assuming that their delay is Cargo compilation.
 

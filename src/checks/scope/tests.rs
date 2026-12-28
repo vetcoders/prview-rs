@@ -8,6 +8,54 @@
 use super::*;
 use crate::config::{DetectedProfile, ProfileKind};
 
+#[tokio::test]
+async fn metadata_diagnostics_follow_the_observation_across_check_scopes() {
+    use crate::checks::{capture_partial_log, save_partial_log};
+
+    let read = WorkspaceRead::observe(async {
+        save_partial_log("metadata stderr and stdout".to_owned());
+        Err(WorkspaceReadError::from_command(anyhow::Error::new(
+            crate::checks::CommandTimedOut {
+                program: "cargo".into(),
+                command: "cargo metadata --no-deps --frozen".into(),
+                timeout_secs: 17,
+                captured: crate::proc::CapturedBeforeStop {
+                    stdout: b"raw output".to_vec(),
+                    ..Default::default()
+                },
+            },
+        )))
+    })
+    .await;
+    for _ in 0..2 {
+        let (result, log) = capture_partial_log(async { read.replay() }).await;
+        let failure = result.unwrap_err();
+        assert_eq!(failure.scope_reason(), &WorkspaceError::Timeout);
+        assert_eq!(log.as_deref(), Some("metadata stderr and stdout"));
+        let error = failure.into_check_error().context("workspace validation");
+        let stop = crate::checks::stopped_command("Cargo check", &error).unwrap();
+        assert_eq!(stop.command, "cargo metadata --no-deps --frozen");
+        assert!(stop.output.starts_with("timed out after 17s, no result"));
+        assert!(stop.output.contains("workspace validation"));
+        assert!(stop.partial.is_none());
+        assert!(!stop.output.contains("stderr") && !stop.output.contains("raw output"));
+    }
+    let other = WorkspaceRead::observe(async {
+        Err(WorkspaceReadError::Discovery(WorkspaceError::NoMembers))
+    })
+    .await;
+    let (_, log) = capture_partial_log(async { other.replay() }).await;
+    assert!(log.is_none());
+}
+
+#[test]
+fn metadata_timeout_words_cannot_fabricate_a_stopped_command() {
+    let error = WorkspaceReadError::from_command(anyhow::anyhow!("launcher timed out"));
+    assert!(matches!(error.scope_reason(), WorkspaceError::Spawn(_)));
+    let error = error.into_check_error();
+    assert!(crate::checks::stopped_command("Cargo check", &error).is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------

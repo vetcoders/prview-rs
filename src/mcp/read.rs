@@ -1993,6 +1993,35 @@ mod tests {
         assert_eq!(run_status(dir.path()), RunStatus::Failed);
     }
 
+    /// Incomplete evidence from a deadline-stopped run carries per-check
+    /// result.json files and an INCOMPLETE marker, but no SANITY and no
+    /// publication. `verdict`, `findings` and `read_artifact` all gate on
+    /// `Completed`, so it must never be one — not even with a stray index row
+    /// for it, which an index rebuild once produced.
+    #[test]
+    fn incomplete_checks_evidence_is_never_a_completed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("00_summary")).unwrap();
+        std::fs::create_dir_all(dir.path().join("20_quality")).unwrap();
+        std::fs::write(
+            dir.path().join("00_summary/INCOMPLETE.json"),
+            r#"{"schema_version":"1.0","status":"incomplete","reason":"deadline exceeded","stage":"checks"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("20_quality/cargo_check.result.json"),
+            r#"{"gate":"cargo_check","status":"passed","class":"PASS"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(run_status(dir.path()), RunStatus::Failed);
+        assert_eq!(
+            run_status_with_publication_probe(dir.path(), |_, _| true),
+            RunStatus::Failed,
+            "an index row alone never completes a run without SANITY"
+        );
+    }
+
     /// mcp-5 delivery-verifier (b): a `RUNNING.json` with pid 0 (the unknown-pid
     /// sentinel) must never read as an immortal `Running`. `kill(0, 0)` targets
     /// the caller's whole process group and always succeeds, so pid 0 has to be

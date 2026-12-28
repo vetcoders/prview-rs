@@ -181,12 +181,27 @@ pub struct TaskLedger {
     snapshot_observations: Mutex<Vec<crate::checks::snapshot_integrity::SnapshotObservation>>,
     // One blocking diff at a time per run; waiting never parks an async worker.
     snapshot_observation_gate: Arc<tokio::sync::Mutex<()>>,
+    /// What a check's command had printed before its time limit stopped it,
+    /// rendered for its log. Kept beside the result rather than in it, so no
+    /// parser of check output can ever read it as findings or a verdict.
+    partial_outputs: Mutex<std::collections::BTreeMap<String, String>>,
+    /// One target scan per run. Keep diagnostics off the public result so
+    /// library users can continue constructing it with the original fields.
+    heuristics_failure: std::sync::OnceLock<String>,
 }
 
 impl TaskLedger {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn record_heuristics_failure(&self, cause: String) {
+        let _ = self.heuristics_failure.set(cause);
+    }
+
+    pub(crate) fn heuristics_failure(&self) -> Option<&str> {
+        self.heuristics_failure.get().map(String::as_str)
     }
 
     /// Record explicit versus automatic base selection before starting the run.
@@ -198,6 +213,30 @@ impl TaskLedger {
 
     pub(crate) fn explicit_bases(&self) -> bool {
         self.explicit_bases
+    }
+
+    /// Keep the rendered partial output of a check whose command was stopped.
+    pub(crate) fn record_partial_output(&self, check: &str, rendered: String) {
+        self.partial_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(check.to_string(), rendered);
+    }
+
+    pub(crate) fn clear_partial_output(&self, check: &str) {
+        self.partial_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(check);
+    }
+
+    /// The rendered partial output kept for `check`, if its command was stopped.
+    pub(crate) fn partial_output(&self, check: &str) -> Option<String> {
+        self.partial_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(check)
+            .cloned()
     }
 
     pub(crate) fn output_scope(
@@ -1179,6 +1218,67 @@ mod tests {
         let ledger = TaskLedger::new();
         ledger.set_shared_snapshot(Some(snapshot));
         (root, ledger)
+    }
+
+    /// Once the command has returned, its captured bytes must survive even
+    /// if the dispatcher runs out of settling time at the next observation.
+    #[tokio::test]
+    async fn partial_log_precedes_the_post_check_snapshot_observation() {
+        use crate::checks::{
+            Check, CheckEligibility, CheckResult, CommandTimedOut, execute_live_check,
+        };
+        struct Interrupted {
+            gate: Arc<tokio::sync::Mutex<()>>,
+            sender: tokio::sync::mpsc::UnboundedSender<tokio::sync::OwnedMutexGuard<()>>,
+        }
+        #[async_trait::async_trait]
+        impl Check for Interrupted {
+            fn name(&self) -> &str {
+                "Blocked observation"
+            }
+            fn check_eligibility(&self, _: &crate::Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, _: &crate::Config) -> anyhow::Result<CheckResult> {
+                self.sender
+                    .send(self.gate.clone().lock_owned().await)
+                    .unwrap();
+                Err(CommandTimedOut {
+                    program: "sample".into(),
+                    command: "sample test".into(),
+                    timeout_secs: 1,
+                    captured: crate::proc::CapturedBeforeStop {
+                        stdout: b"marker from the stopped command".to_vec(),
+                        stderr: vec![],
+                    },
+                }
+                .into())
+            }
+        }
+        let (_repo, ledger) = ledger_with_snapshot();
+        let temp = tempfile::tempdir().unwrap();
+        let cache = crate::cache::Cache::with_dir(temp.path().to_owned(), false);
+        let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = crate::config::test_config();
+        let check = Interrupted {
+            gate: ledger.snapshot_observation_gate.clone(),
+            sender,
+        };
+        let held = {
+            let run = execute_live_check(Box::new(check), &config, &cache, Some(&ledger));
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => panic!("observation was not blocked: {result:?}"),
+                held = tokio::time::timeout(Duration::from_secs(5), rx.recv()) => held.unwrap().unwrap(),
+            }
+        };
+        let log = ledger.partial_output("Blocked observation");
+        drop(held);
+        ledger.cleanup_shared_snapshot().unwrap();
+        assert!(
+            log.as_deref()
+                .is_some_and(|text| text.contains("marker from the stopped command"))
+        );
     }
 
     async fn assert_snapshot_observation_does_not_block_dispatcher() {

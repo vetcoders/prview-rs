@@ -11,6 +11,7 @@ mod common;
 pub mod consistency;
 mod coverage;
 mod coverage_js_ts;
+mod coverage_script_paths;
 mod deps;
 mod diffs;
 mod env_requirements;

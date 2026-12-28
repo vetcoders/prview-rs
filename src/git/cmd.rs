@@ -78,5 +78,114 @@ pub fn git_cmd() -> Command {
     // this codebase feeds stdin to git.
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.stdin(std::process::Stdio::null());
+    for (key, value) in no_auto_maintenance_env(std::env::var("GIT_CONFIG_COUNT").ok().as_deref()) {
+        cmd.env(key, value);
+    }
     cmd
+}
+
+/// Configuration every git prview runs carries, for that invocation only.
+///
+/// A writing command (`commit`, `fetch`, `merge`, …) ends with
+/// `git maintenance run --auto` (older git: `git gc --auto`), which by default
+/// detaches into the background. The detached process leaves prview's process
+/// group, outlives the command and can keep its stdout/stderr open, so the
+/// reader waits on a process prview does not own. prview must not do
+/// housekeeping on the repository it reviews either. `maintenance.auto=false`
+/// stops the maintenance run, and `gc.auto=0` the direct `gc --auto` of older
+/// git and the gc task of a maintenance run.
+const NO_AUTO_MAINTENANCE: &[(&str, &str)] = &[("maintenance.auto", "false"), ("gc.auto", "0")];
+
+/// Environment entries that add [`NO_AUTO_MAINTENANCE`] through git's
+/// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
+/// (git 2.31+), after any entries the caller's environment already declares,
+/// so those keep their meaning. The repository's own config files are never
+/// touched. A declared count git itself would reject is left alone, so git
+/// still reports it.
+pub(crate) fn no_auto_maintenance_env(existing_count: Option<&str>) -> Vec<(String, String)> {
+    let first = match existing_count {
+        None => 0,
+        Some(count) => match count.trim().parse::<usize>() {
+            Ok(count) => count,
+            Err(_) => return Vec::new(),
+        },
+    };
+    let mut env = Vec::with_capacity(NO_AUTO_MAINTENANCE.len() * 2 + 1);
+    for (offset, (key, value)) in NO_AUTO_MAINTENANCE.iter().enumerate() {
+        env.push((
+            format!("GIT_CONFIG_KEY_{}", first + offset),
+            (*key).to_string(),
+        ));
+        env.push((
+            format!("GIT_CONFIG_VALUE_{}", first + offset),
+            (*value).to_string(),
+        ));
+    }
+    env.push((
+        "GIT_CONFIG_COUNT".to_string(),
+        (first + NO_AUTO_MAINTENANCE.len()).to_string(),
+    ));
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_auto_maintenance_follows_the_callers_own_config_entries() {
+        assert_eq!(
+            no_auto_maintenance_env(None),
+            vec![
+                (
+                    "GIT_CONFIG_KEY_0".to_string(),
+                    "maintenance.auto".to_string()
+                ),
+                ("GIT_CONFIG_VALUE_0".to_string(), "false".to_string()),
+                ("GIT_CONFIG_KEY_1".to_string(), "gc.auto".to_string()),
+                ("GIT_CONFIG_VALUE_1".to_string(), "0".to_string()),
+                ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
+            ]
+        );
+        let after_two = no_auto_maintenance_env(Some("2"));
+        assert_eq!(after_two[0].0, "GIT_CONFIG_KEY_2");
+        assert_eq!(after_two.last().unwrap().1, "4");
+        assert!(no_auto_maintenance_env(Some("bogus")).is_empty());
+    }
+
+    /// The real git sees the configuration for prview's invocation, while the
+    /// repository's config file stays as it was.
+    #[test]
+    fn git_cmd_disables_auto_maintenance_without_touching_the_repository() {
+        let repo = tempfile::tempdir().expect("repo");
+        let status = git_cmd()
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let config_before = std::fs::read(repo.path().join(".git/config")).expect("config");
+        for (key, expected) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+            let output = git_cmd()
+                .args(["config", "--get", key])
+                .current_dir(repo.path())
+                .output()
+                .expect("git config --get");
+            assert!(output.status.success(), "{key} is not set for prview's git");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+            let file_only = git_cmd()
+                .args(["config", "--file", ".git/config", "--get", key])
+                .current_dir(repo.path())
+                .output()
+                .expect("git config --file");
+            assert!(
+                !file_only.status.success(),
+                "{key} written to the repository"
+            );
+        }
+        assert_eq!(
+            std::fs::read(repo.path().join(".git/config")).expect("config"),
+            config_before
+        );
+    }
 }

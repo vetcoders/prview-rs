@@ -123,6 +123,13 @@ fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
 /// CONTAINS `println!(`, so raw substring matching reported it while also
 /// reporting `myprintln!(`. Bounding the needle ends both, and the family it
 /// was catching for real is named here instead.
+///
+/// One hit is kept per line, first match wins. `expect` is the same panic site
+/// as `unwrap` with a message attached, but it was added after the other
+/// patterns, so it is LAST and has no priority over a `panic!` on the line:
+/// a line that already reported something keeps reporting it. It is matched in
+/// Rust files only: `.expect(` is how chai, supertest and pexpect spell
+/// assertions in JS/TS and Python.
 const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unwrap", &[".unwrap()"]),
     (
@@ -144,6 +151,7 @@ const SCAN_PATTERNS: &[(&str, &[&str])] = &[
     ("unsafe", &["unsafe {", "unsafe fn"]),
     ("allow-lint", &["#[allow(", "#![allow("]),
     ("type-cast", &["as unknown as", "as any"]),
+    ("expect", &[".expect("]),
 ];
 
 /// Find the 1-indexed line of the macro name, even if `!` or the delimiter
@@ -218,10 +226,7 @@ fn strip_keyword<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
     Some(rest.trim_start())
 }
 
-/// Whether `code` begins a `#[cfg(test)]` item whose boundary is `;`, rather
-/// than a body-opening `{`. Braces in grouped imports and const expressions
-/// are syntax inside that item, not the start of a test block.
-fn is_cfg_test_semicolon_item(code: &str) -> bool {
+fn strip_cfg_item_visibility(code: &str) -> &str {
     let mut item = strip_leading_attrs(code);
     if let Some(after_pub) = item.strip_prefix("pub")
         && after_pub
@@ -235,7 +240,14 @@ fn is_cfg_test_semicolon_item(code: &str) -> bool {
             item = after_visibility.1.trim_start();
         }
     }
+    item
+}
 
+/// Whether `code` begins a `#[cfg(test)]` item whose boundary is `;`, rather
+/// than a body-opening `{`. Braces in grouped imports and const expressions
+/// are syntax inside that item, not the start of a test block.
+fn is_cfg_test_semicolon_item(code: &str) -> bool {
+    let item = strip_cfg_item_visibility(code);
     strip_keyword(item, "use").is_some()
         || strip_keyword(item, "static").is_some()
         || strip_keyword(item, "type").is_some()
@@ -251,41 +263,254 @@ struct CfgTestSemicolonItem {
     bracket_depth: u32,
 }
 
+/// A guarded declaration may end before it ever opens a body. Track the
+/// delimiters in its own header, field type or variant so only an outer `;`,
+/// a field's `,`, or the enclosing close delimiter can end it.
+struct PendingCfgDeclaration {
+    start_line: usize,
+    comma_terminated: bool,
+    module: bool,
+    groups: Vec<char>,
+    expression: bool,
+}
+
+enum CfgDeclarationStep {
+    Continue,
+    OpenBody,
+    End(bool), // true when the delimiter belongs to the enclosing scope
+}
+
+impl PendingCfgDeclaration {
+    fn new(code: &str, start_line: usize) -> Self {
+        let item = strip_cfg_item_visibility(code);
+        let first = item
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .next()
+            .unwrap_or("");
+        let comma_terminated = !matches!(
+            first,
+            "fn" | "struct"
+                | "enum"
+                | "union"
+                | "trait"
+                | "impl"
+                | "mod"
+                | "extern"
+                | "async"
+                | "unsafe"
+                | "const"
+                | "static"
+                | "type"
+                | "use"
+                | "macro"
+                | "macro_rules"
+                | "let"
+        );
+        Self {
+            start_line,
+            comma_terminated,
+            module: first == "mod",
+            groups: Vec::new(),
+            expression: false,
+        }
+    }
+
+    fn step(&mut self, ch: char, previous: char) -> CfgDeclarationStep {
+        match ch {
+            '(' => self.groups.push(')'),
+            '[' => self.groups.push(']'),
+            '{' if self.groups.is_empty() => return CfgDeclarationStep::OpenBody,
+            '{' => self.groups.push('}'),
+            '<' if (!self.expression || previous == ':')
+                && self.groups.last().is_none_or(|close| *close == '>') =>
+            {
+                self.groups.push('>');
+            }
+            '>' if self.groups.last() == Some(&'>') && !matches!(previous, '-' | '=') => {
+                self.groups.pop();
+            }
+            ')' | ']' | '}' if self.groups.last() == Some(&ch) => {
+                self.groups.pop();
+            }
+            ')' | ']' | '}' if self.groups.is_empty() => return CfgDeclarationStep::End(true),
+            ';' if self.groups.is_empty() => return CfgDeclarationStep::End(false),
+            ',' if self.groups.is_empty() && self.comma_terminated => {
+                return CfgDeclarationStep::End(false);
+            }
+            '=' if self.groups.is_empty() => self.expression = true,
+            _ => {}
+        }
+        CfgDeclarationStep::Continue
+    }
+}
+
+/// Prove that a `cfg` attribute cannot hold when the Rust `test` flag is off.
+/// Other flags and values remain unknown. In particular `any(test, unix)`
+/// can hold in production, whereas `all(unix, test)` cannot.
+fn cfg_attribute_requires_test(attribute: &str) -> bool {
+    use syn::Meta;
+    use syn::parse::Parser as _;
+    use syn::punctuated::Punctuated;
+
+    type Operands = Punctuated<Meta, syn::Token![,]>;
+
+    fn evaluate(meta: &Meta, depth: usize) -> Option<bool> {
+        if depth == 0 {
+            return None;
+        }
+        let Meta::List(list) = meta else {
+            return matches!(meta, Meta::Path(path) if path.is_ident("test")).then_some(false);
+        };
+        let operands = Operands::parse_terminated
+            .parse2(list.tokens.clone())
+            .ok()?;
+        if list.path.is_ident("not") {
+            return if operands.len() == 1 {
+                evaluate(operands.first()?, depth - 1).map(|value| !value)
+            } else {
+                None
+            };
+        }
+        let any = list.path.is_ident("any");
+        if !any && !list.path.is_ident("all") {
+            return None;
+        }
+        // `any` short-circuits on true, `all` on false. Otherwise an unknown
+        // operand keeps the result unknown, including nested predicates.
+        let mut result = Some(!any);
+        for operand in &operands {
+            let value = evaluate(operand, depth - 1);
+            if value == Some(any) {
+                return value;
+            }
+            if value.is_none() {
+                result = None;
+            }
+        }
+        result
+    }
+
+    // SourceScanner replaces every literal fragment with a quote marker.
+    // Restore it as an opaque, syntactically valid string value so syn can
+    // parse the predicate without treating literal contents as cfg operands.
+    // Adjacent markers can be fragments of one multiline raw string.
+    let mut parseable = String::with_capacity(attribute.len());
+    let mut in_literal = false;
+    for ch in attribute.chars() {
+        if ch == '"' {
+            if !in_literal {
+                parseable.push_str("\"\"");
+            }
+            in_literal = true;
+        } else {
+            parseable.push(ch);
+            if !ch.is_whitespace() {
+                in_literal = false;
+            }
+        }
+    }
+    let Ok(Meta::List(cfg)) = syn::parse_str::<Meta>(&parseable) else {
+        return false;
+    };
+    if !cfg.path.is_ident("cfg") {
+        return false;
+    }
+    Operands::parse_terminated
+        .parse2(cfg.tokens)
+        .is_ok_and(|operands| {
+            operands.len() == 1
+                && operands
+                    .first()
+                    .is_some_and(|meta| evaluate(meta, 64) == Some(false))
+        })
+}
+
 /// Build a set of 1-indexed line numbers that fall inside Rust test items.
 ///
 /// Used by `generate_pattern_scan` to correctly classify additions inside
 /// pre-existing test modules, even when the `#[cfg(test)]` annotation is
 /// outside the patch hunk.
-fn build_test_line_set(content: &str) -> HashSet<usize> {
+pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
+    fn attribute_flags(attribute: &str) -> (bool, bool) {
+        let compact: String = attribute.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let path = compact.split(['(', '=']).next().unwrap_or("");
+        let is_test = path == "should_panic"
+            || (path.rsplit("::").next() == Some("test")
+                && path.split("::").all(|segment| !segment.is_empty()));
+        let cfg_test = attribute.trim() == "cfg(test)"
+            || (path == "cfg"
+                && compact.contains("test")
+                && cfg_attribute_requires_test(attribute));
+        (cfg_test, is_test)
+    }
+
     let mut scanner = SourceScanner::default();
     let mut test_lines = HashSet::new();
     let mut in_test_block = false;
     let mut in_test_fn = false;
     let mut pending_cfg_test = false;
+    let mut pending_cfg_declaration = None::<PendingCfgDeclaration>;
     let mut pending_cfg_test_semicolon: Option<CfgTestSemicolonItem> = None;
     let mut pending_test_fn = false;
     let mut brace_depth: i32 = 0;
     let mut test_block_start: i32 = 0;
     let mut test_fn_start: i32 = 0;
+    let mut attribute_depth = 0usize;
+    let mut attribute = String::new();
+    let mut item_code = String::new();
 
     for (idx, line) in content.lines().enumerate() {
         let code = scanner.code_for_tokens(line);
-        let trimmed = code.trim();
         let mut is_test_line = in_test_block || in_test_fn || pending_cfg_test_semicolon.is_some();
 
-        if !is_test_line && trimmed.contains("#[cfg(test)]") {
-            pending_cfg_test = true;
-        }
-
-        if !is_test_line
-            && (trimmed.starts_with("#[test]")
-                || trimmed.contains("::test]")
-                || trimmed.starts_with("#[should_panic]")
-                || trimmed.starts_with("#[should_panic(")
-                || trimmed.starts_with("#[should_panic ="))
-        {
-            pending_test_fn = true;
-        }
+        // Read outer attributes as a token group. The path names the attribute;
+        // nested tokens are arguments, and their braces cannot open an item.
+        // Carry the group across lines just as the source scanner carries raw
+        // strings and block comments. Most lines contain no attribute at all.
+        let trimmed = if attribute_depth == 0 && !code.contains('#') {
+            code.trim()
+        } else {
+            item_code.clear();
+            let mut chars = code.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if attribute_depth > 0 {
+                    match ch {
+                        '[' => attribute_depth += 1,
+                        ']' => {
+                            attribute_depth -= 1;
+                            if attribute_depth == 0 {
+                                if !is_test_line {
+                                    let (cfg_test, test_fn) = attribute_flags(&attribute);
+                                    pending_cfg_test |= cfg_test;
+                                    pending_test_fn |= test_fn;
+                                }
+                                attribute.clear();
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    attribute.push(ch);
+                } else if ch == '#' {
+                    while chars.peek().is_some_and(|next| next.is_whitespace()) {
+                        chars.next();
+                    }
+                    if chars.peek() == Some(&'[') {
+                        chars.next();
+                        attribute_depth = 1;
+                        item_code.push(' ');
+                    } else {
+                        item_code.push('#');
+                    }
+                } else {
+                    item_code.push(ch);
+                }
+            }
+            if attribute_depth > 0 {
+                attribute.push(' ');
+            }
+            item_code.trim()
+        };
 
         if pending_cfg_test
             && pending_cfg_test_semicolon.is_none()
@@ -300,18 +525,43 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
                 bracket_depth: 0,
             });
             pending_cfg_test = false;
+            pending_cfg_declaration = None;
             is_test_line = true;
         }
 
-        for ch in trimmed.chars() {
+        if pending_cfg_test && pending_cfg_declaration.is_none() && !trimmed.is_empty() {
+            pending_cfg_declaration = Some(PendingCfgDeclaration::new(trimmed, idx + 1));
+        }
+
+        let mut previous = ' ';
+        for (offset, ch) in trimmed.char_indices() {
+            let step = pending_cfg_declaration
+                .as_mut()
+                .map_or(CfgDeclarationStep::Continue, |item| item.step(ch, previous));
+            previous = ch;
+            if let CfgDeclarationStep::End(enclosing) = step {
+                if let Some(item) = pending_cfg_declaration.take()
+                    && !item.module
+                {
+                    // The preceding lines belong to the declaration. Keep
+                    // a mixed line with following code or an enclosing close
+                    // in production unless the declaration occupies it.
+                    let include_current = trimmed[offset + ch.len_utf8()..].trim().is_empty()
+                        && (!enclosing || !trimmed[..offset].trim().is_empty());
+                    test_lines.extend(item.start_line..=idx + usize::from(include_current));
+                }
+                pending_cfg_test = false;
+                pending_test_fn = false;
+            }
             match ch {
                 '{' => {
                     brace_depth += 1;
                     if pending_cfg_test_semicolon.is_none() {
-                        if pending_cfg_test {
+                        if pending_cfg_test && matches!(step, CfgDeclarationStep::OpenBody) {
                             in_test_block = true;
                             test_block_start = brace_depth;
                             pending_cfg_test = false;
+                            pending_cfg_declaration = None;
                         }
                         if pending_test_fn {
                             in_test_fn = true;
@@ -363,10 +613,6 @@ fn build_test_line_set(content: &str) -> HashSet<usize> {
             }
         }
 
-        // A bodyless module declaration must not mark the next item as a test.
-        if pending_cfg_test && trimmed.ends_with(';') && trimmed.contains("mod ") {
-            pending_cfg_test = false;
-        }
         if is_test_line {
             test_lines.insert(idx + 1); // 1-indexed to match hunk header line numbers
         }
@@ -606,6 +852,7 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
                     let matched = match (name, &bare_catch_lines, &rust_type_cast_lines) {
+                        ("expect", _, _) if !is_rs => false,
                         ("bare-catch", Some(bare_lines), _) => bare_lines.contains(&line_no),
                         ("type-cast", _, Some(cast_lines)) => cast_lines.contains(&line_no),
                         _ => needles
@@ -785,6 +1032,83 @@ mod tests {
             "println! outside entry point must still count as prod"
         );
         assert_eq!(parsed["cli_intended_hits"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn pattern_scan_reports_rust_expect_like_unwrap_but_not_js_assertions() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+            (
+                "src/lib.rs",
+                "pub fn f() {}\n",
+                "pub fn f(x: Option<u8>) -> u8 {\n    x.expect(\"x is set\")\n}\n",
+            ),
+            (
+                "web/api.ts",
+                "export {};\n",
+                "export const check = () => request(app).get('/').expect(200);\n",
+            ),
+        ]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![
+                mock_file_change("src/lib.rs", FileStatus::Modified, 3, 1),
+                mock_file_change("web/api.ts", FileStatus::Modified, 1, 1),
+            ],
+        );
+
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+
+        let scan = fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap();
+        let expect = parsed["by_pattern"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pattern"] == "expect")
+            .expect("Rust .expect( is reported");
+        assert_eq!(expect["count"], 1, "{parsed}");
+        assert!(
+            !scan.contains("web/api.ts"),
+            "a JS assertion is not a panic site: {parsed}"
+        );
+    }
+
+    #[test]
+    fn expect_never_masks_a_pattern_the_line_already_reported() {
+        let (_tmp, repo, base_id, target_id) = make_test_repo(&[(
+            "src/lib.rs",
+            "pub fn f() {}\n",
+            "pub fn f(p: *const u8) -> u8 {\n    let v = unsafe { p.as_ref() }.expect(\"non-null\");\n    dbg!(v).checked_add(1).expect(\"fits\");\n    None::<u8>.expect(\"x\"); panic!(\"stop\");\n    v.checked_mul(2).expect(\"fits\")\n}\n",
+        )]);
+        let out = TempDir::new().unwrap();
+        let diff = make_diff_with_ids(
+            base_id,
+            target_id,
+            vec![mock_file_change("src/lib.rs", FileStatus::Modified, 6, 1)],
+        );
+        generate_pattern_scan(out.path(), &[diff], &repo).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out.path().join("PATTERN_SCAN.json")).unwrap(),
+        )
+        .unwrap();
+        let count = |name: &str| {
+            parsed["by_pattern"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["pattern"] == name)
+                .map_or(0, |p| p["count"].as_u64().unwrap())
+        };
+        assert_eq!(count("unsafe"), 1, "{parsed}");
+        assert_eq!(count("dbg"), 1, "{parsed}");
+        assert_eq!(count("panic"), 1, "{parsed}");
+        assert_eq!(
+            count("expect"),
+            1,
+            "only the line with nothing else: {parsed}"
+        );
     }
 
     #[test]
@@ -1481,6 +1805,151 @@ fn also_prod() {}
         assert!(!set.contains(&1), "prod fn");
         assert!(set.contains(&5), "unwrap inside #[tokio::test] fn");
         assert!(!set.contains(&8), "fn after async test should be prod");
+    }
+
+    #[test]
+    fn build_test_line_set_parameterized_test_attributes() {
+        for attribute in [
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"current_thread\")]",
+            "#[tokio :: test(\n    flavor = \"multi_thread\",\n    worker_threads = 2,\n)]",
+            "#[ignore] #[tokio::test(flavor = \"current_thread\")]",
+            "#[custom::test(with = { let _ = 1; })]",
+        ] {
+            let content = format!(
+                "fn before() {{}}\n{attribute}\nasync fn example() {{\n    let x = foo.unwrap();\n}}\nfn after() {{}}\n"
+            );
+            let body = attribute.lines().count() + 2;
+            let set = build_test_line_set(&content);
+            assert_eq!(
+                set,
+                HashSet::from([body, body + 1, body + 2]),
+                "{attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_test_line_set_ignores_test_attribute_lookalikes() {
+        let content = r##"/*
+#[tokio::test(flavor = "current_thread")]
+*/
+const EXAMPLE: &str = r#"
+#[tokio::test(flavor = "current_thread")]
+"#;
+#[custom::test_helper]
+fn prod() {}
+#[custom::test_helper(mode = "current_thread")]
+fn also_prod() {}
+"##;
+        assert!(build_test_line_set(content).is_empty());
+    }
+
+    #[test]
+    fn build_test_line_set_requires_test_in_compound_cfg_predicates() {
+        for (attribute, test_only) in [
+            ("#[cfg(test)]", true),
+            ("#[cfg(all(test, unix))]", true),
+            ("#[cfg(all(unix, test))]", true),
+            ("#[cfg(all(not(windows), test))]", true),
+            ("#[cfg(all(unix, all(test, feature = \"x\")))]", true),
+            ("#[cfg(any(all(test, unix), all(windows, test)))]", true),
+            ("#[cfg(not(not(test)))]", true),
+            (
+                "#[cfg(unix)] #[cfg(all(\n    test,\n    feature = \"all(not(test), unix)\",\n))]",
+                true,
+            ),
+            (
+                "#[cfg(all(test, feature = r#\"example\n(not(test), unix)\"#))]",
+                true,
+            ),
+            ("#[cfg(any(test, unix))]", false),
+            ("#[cfg(all(unix, any(test, feature = \"bench\")))]", false),
+            ("#[cfg(not(test))]", false),
+            ("#[cfg(all(not(test), unix))]", false),
+            ("#[cfg(not(all(test, unix)))]", false),
+            ("#[cfg(feature = \"test\")]", false),
+            (
+                "#[cfg(all(unix, feature = r#\"all(test, windows)\"#))]",
+                false,
+            ),
+            ("#[cfg_attr(test, cfg(unix))]", false),
+        ] {
+            let content = format!(
+                "fn before() {{}}\n{attribute}\nfn guarded() {{\n    let x = foo.unwrap();\n}}\nfn after() {{}}\n"
+            );
+            let body = attribute.lines().count() + 2;
+            let expected = if test_only {
+                HashSet::from([body, body + 1, body + 2])
+            } else {
+                HashSet::new()
+            };
+            assert_eq!(build_test_line_set(&content), expected, "{attribute}");
+        }
+    }
+
+    #[test]
+    fn compound_cfg_test_semicolon_item_does_not_mark_the_following_production_body() {
+        let content = "#[cfg(all(unix, test))]\nconst FIXTURE: &str = {\n    test_data()\n};\nfn live() { real_data() }\n";
+        assert_eq!(build_test_line_set(content), HashSet::from([2, 3, 4]));
+    }
+
+    #[test]
+    fn cfg_test_unit_and_tuple_structs_end_at_their_semicolon() {
+        for attribute in ["#[cfg(test)]", "#[cfg(all(test, unix))]"] {
+            for declaration in [
+                "struct Fixture;",
+                "pub(crate) struct Fixture(u8);",
+                "struct Fixture<T, U>(T, U);",
+                "struct Fixture(\n    [u8; { 1 }],\n    bool,\n);",
+            ] {
+                let content = format!(
+                    "{attribute}\n{declaration}\nfn live() {{\n    real_data().unwrap();\n}}\n"
+                );
+                let expected: HashSet<_> = (2..2 + declaration.lines().count()).collect();
+                assert_eq!(build_test_line_set(&content), expected, "{content}");
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_test_fields_variants_and_declarations_do_not_reach_the_next_item() {
+        for attribute in ["#[cfg(test)]", "#[cfg(all(test, unix))]"] {
+            for (prefix, field, suffix) in [
+                (
+                    "struct Config {",
+                    "    fixture: bool,",
+                    "    live: bool,\n}",
+                ),
+                (
+                    "struct Config {",
+                    "    pub fixture: bool,",
+                    "    live: bool,\n}",
+                ),
+                ("struct Config {", "    fixture: bool", "}"),
+                (
+                    "struct Config {",
+                    "    fixture: Result<\n        u8,\n        u8,\n    >,",
+                    "    live: bool,\n}",
+                ),
+                ("struct Config(", "    bool,", "    bool,\n);"),
+                ("struct Config(", "    bool", ");"),
+                ("enum Config {", "    Fixture,", "    Live,\n}"),
+                ("enum Config {", "    Fixture(u8, bool),", "    Live,\n}"),
+                ("trait Config {", "    fn fixture();", "    fn live();\n}"),
+                (
+                    "fn config(",
+                    "    fixture: bool,",
+                    "    live: bool,\n) { real_data().unwrap(); }",
+                ),
+            ] {
+                let content = format!(
+                    "{prefix}\n    {attribute}\n{field}\n{suffix}\nfn live() {{\n    real_data().unwrap();\n}}\n"
+                );
+                let expected: HashSet<_> = (3..3 + field.lines().count()).collect();
+                assert_eq!(build_test_line_set(&content), expected, "{content}");
+            }
+        }
     }
 
     #[test]
