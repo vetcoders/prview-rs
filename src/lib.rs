@@ -272,7 +272,7 @@ impl App {
             Some(artifacts::interrupted::PendingChecksEvidence::new(
                 run_config.clone(),
                 target.commit_id.clone(),
-                self.governor.stage().label(),
+                self.governor.stage_label(),
                 evidence,
             ));
         error
@@ -558,7 +558,7 @@ impl App {
         // dispatcher's `select!` loop at all — must not lose them either.
         let heuristics_outcome = async {
             self.ensure_not_cancelled()?;
-            self.governor.enter_stage(governor::RunStage::Heuristics);
+            self.governor.enter_heuristics();
             let heuristics_result = if self.config.remote_mode || self.config.remote_only {
                 self.run_heuristics_with_snapshots(&run_config, &target, &diff_bases, &ledger)
                     .await?
@@ -2973,6 +2973,7 @@ mod tests {
             "exited but its output stayed open (exit status: 1; held by a process outside its tree), no result: `mypy`",
         );
         assert!(crate::checks::output_not_drained(&check));
+        app.governor().enter_heuristics();
         app.governor()
             .cancel_with(crate::governor::CancelReason::Deadline {
                 budget: std::time::Duration::from_secs(60),
@@ -2993,6 +2994,11 @@ mod tests {
             std::time::Duration::from_secs(60),
         )
         .expect("evidence is written");
+        let marker: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(kept.dir.join("00_summary/INCOMPLETE.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker["stage"], "heuristics");
         let gate = crate::check_id::check_id_from_name("Mypy");
         let log = std::fs::read_to_string(kept.dir.join(format!("20_quality/{gate}.log"))).unwrap();
         assert!(log.contains("found 3 errors"), "{log}");

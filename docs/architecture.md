@@ -3071,6 +3071,10 @@ bytes. Checks keep it in
 the ledger, and only the log writer reads it back, appending it after the
 timeout statement. A check the run's cancel killed keeps its output in
 `ChecksInterrupted::partial_outputs`, written as `<id>.partial.log`.
+The public Rust `RunStage` enum keeps its three variants. Structural
+heuristics remain part of `RunStage::Checks` for library callers. The
+interrupt message and the incomplete marker report `heuristics` separately.
+
 Both dispatchers also register the commands used to select Cargo tests and
 prepare the Python environment. A deadline that stops one of these commands
 records `cargo_metadata` or `uv_sync` as interrupted. Cache replays stay
