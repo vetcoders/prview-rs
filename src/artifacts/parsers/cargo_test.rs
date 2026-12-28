@@ -810,7 +810,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     fn a_failure_after_a_nested_uncaptured_run_is_counted_once() {
         let output = "\
 running 3 tests
-test spawns_a_child ... 
+test spawns_a_child ...\x20
 running 1 test
 test child ... ok
 
