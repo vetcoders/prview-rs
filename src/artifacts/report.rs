@@ -1703,6 +1703,7 @@ test result: FAILED. 0 passed; 1 failed
 
         let ctx = DashboardContext {
             has_api_comparison: true,
+            risk_inputs_complete: true,
             verdict: "BLOCK",
             analysis_status: crate::policy::engine::AnalysisStatus::Complete,
             merge_recommendation: crate::policy::engine::MergeRecommendation::Block,
