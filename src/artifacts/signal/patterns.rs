@@ -265,6 +265,15 @@ struct CfgTestSemicolonItem {
 /// pre-existing test modules, even when the `#[cfg(test)]` annotation is
 /// outside the patch hunk.
 pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
+    fn attribute_flags(attribute: &str) -> (bool, bool) {
+        let compact: String = attribute.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let path = compact.split(['(', '=']).next().unwrap_or("");
+        let is_test = path == "should_panic"
+            || (path.rsplit("::").next() == Some("test")
+                && path.split("::").all(|segment| !segment.is_empty()));
+        (compact == "cfg(test)", is_test)
+    }
+
     let mut scanner = SourceScanner::default();
     let mut test_lines = HashSet::new();
     let mut in_test_block = false;
@@ -275,25 +284,59 @@ pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
     let mut brace_depth: i32 = 0;
     let mut test_block_start: i32 = 0;
     let mut test_fn_start: i32 = 0;
+    let mut attribute_depth = 0usize;
+    let mut attribute = String::new();
+    let mut item_code = String::new();
 
     for (idx, line) in content.lines().enumerate() {
         let code = scanner.code_for_tokens(line);
-        let trimmed = code.trim();
         let mut is_test_line = in_test_block || in_test_fn || pending_cfg_test_semicolon.is_some();
 
-        if !is_test_line && trimmed.contains("#[cfg(test)]") {
-            pending_cfg_test = true;
-        }
-
-        if !is_test_line
-            && (trimmed.starts_with("#[test]")
-                || trimmed.contains("::test]")
-                || trimmed.starts_with("#[should_panic]")
-                || trimmed.starts_with("#[should_panic(")
-                || trimmed.starts_with("#[should_panic ="))
-        {
-            pending_test_fn = true;
-        }
+        // Read outer attributes as a token group. The path names the attribute;
+        // nested tokens are arguments, and their braces cannot open an item.
+        // Carry the group across lines just as the source scanner carries raw
+        // strings and block comments. Most lines contain no attribute at all.
+        let trimmed = if attribute_depth == 0 && !code.contains('#') {
+            code.trim()
+        } else {
+            item_code.clear();
+            let mut chars = code.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if attribute_depth > 0 {
+                    match ch {
+                        '[' => attribute_depth += 1,
+                        ']' => {
+                            attribute_depth -= 1;
+                            if attribute_depth == 0 {
+                                if !is_test_line {
+                                    let (cfg_test, test_fn) = attribute_flags(&attribute);
+                                    pending_cfg_test |= cfg_test;
+                                    pending_test_fn |= test_fn;
+                                }
+                                attribute.clear();
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    attribute.push(ch);
+                } else if ch == '#' {
+                    while chars.peek().is_some_and(|next| next.is_whitespace()) {
+                        chars.next();
+                    }
+                    if chars.peek() == Some(&'[') {
+                        chars.next();
+                        attribute_depth = 1;
+                        item_code.push(' ');
+                    } else {
+                        item_code.push('#');
+                    }
+                } else {
+                    item_code.push(ch);
+                }
+            }
+            item_code.trim()
+        };
 
         if pending_cfg_test
             && pending_cfg_test_semicolon.is_none()
@@ -1567,6 +1610,44 @@ fn also_prod() {}
         assert!(!set.contains(&1), "prod fn");
         assert!(set.contains(&5), "unwrap inside #[tokio::test] fn");
         assert!(!set.contains(&8), "fn after async test should be prod");
+    }
+
+    #[test]
+    fn build_test_line_set_parameterized_test_attributes() {
+        for attribute in [
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"current_thread\")]",
+            "#[tokio :: test(\n    flavor = \"multi_thread\",\n    worker_threads = 2,\n)]",
+            "#[ignore] #[tokio::test(flavor = \"current_thread\")]",
+            "#[custom::test(with = { let _ = 1; })]",
+        ] {
+            let content = format!(
+                "fn before() {{}}\n{attribute}\nasync fn example() {{\n    let x = foo.unwrap();\n}}\nfn after() {{}}\n"
+            );
+            let body = attribute.lines().count() + 2;
+            let set = build_test_line_set(&content);
+            assert_eq!(
+                set,
+                HashSet::from([body, body + 1, body + 2]),
+                "{attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_test_line_set_ignores_test_attribute_lookalikes() {
+        let content = r##"/*
+#[tokio::test(flavor = "current_thread")]
+*/
+const EXAMPLE: &str = r#"
+#[tokio::test(flavor = "current_thread")]
+"#;
+#[custom::test_helper]
+fn prod() {}
+#[custom::test_helper(mode = "current_thread")]
+fn also_prod() {}
+"##;
+        assert!(build_test_line_set(content).is_empty());
     }
 
     #[test]

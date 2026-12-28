@@ -2472,8 +2472,7 @@ fn generate_gate_results_with_partial(
         )?;
 
         let mut log = check.output.clone();
-        if (crate::checks::timed_out_limit_secs(check).is_some()
-            || crate::checks::output_not_drained(check))
+        if check.status == crate::checks::CheckStatus::Error
             && let Some(partial) = partial(&check.name)
         {
             log.push_str("\n\n");

@@ -92,6 +92,41 @@ struct BinaryBlock {
     panics: HashMap<String, (String, u32, u32)>,
 }
 
+/// One replayed libtest run can itself print captured failure sections. A
+/// name can also belong to a different failing test of the outer binary, so
+/// a child can claim a section only while it is printing its own failures.
+#[derive(Default)]
+struct ReplayedRun<'a> {
+    failed_names: HashSet<&'a str>,
+    captured_sections: HashSet<&'a str>,
+    capturing_failures: bool,
+}
+
+impl ReplayedRun<'_> {
+    fn expects_section(&self, name: &str) -> bool {
+        self.capturing_failures
+            && !self.captured_sections.contains(name)
+            && (self.failed_names.is_empty() || self.failed_names.contains(name))
+    }
+}
+
+fn captured_section_name(trimmed: &str) -> Option<&str> {
+    trimmed.strip_prefix("---- ")?.strip_suffix(" stdout ----")
+}
+
+fn record_pending_panic(
+    block: &mut BinaryBlock,
+    nested_names: &HashSet<&str>,
+    pending: Option<(&str, (String, u32, u32))>,
+) {
+    if let Some((name, location)) = pending
+        && !nested_names.is_empty()
+        && !nested_names.contains(name)
+    {
+        block.panics.entry(name.to_string()).or_insert(location);
+    }
+}
+
 /// A named libtest progress line and whether that test failed. The clean
 /// `failures:` list prints names without libtest's progress decorations.
 fn test_progress(trimmed: &str) -> Option<(&str, bool)> {
@@ -297,10 +332,11 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
     // Libtest runs replayed inside the captured span that have not printed
     // their own `test result:` yet. Everything they print — their clean list
     // and their panics included — is theirs, whatever names it carries.
-    let mut nested_depth = 0usize;
-    // The test whose `---- <name> stdout ----` section the span is in, while
-    // no replayed run has opened a section of its own.
-    let mut outer_section: Option<String> = None;
+    let mut replayed_runs = Vec::<ReplayedRun<'_>>::new();
+    // The current outer test's section and the sections already visited in
+    // this binary. A child's captured sections have their own ownership.
+    let mut outer_section: Option<&str> = None;
+    let mut outer_sections_seen = HashSet::new();
     let mut saw_replayed_run = false;
     // A panic matching the outer section while a child run is unfinished is
     // only a candidate: the child may report the same name later in the log.
@@ -329,14 +365,14 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
                     // result being recognised: the binary stays unfinished,
                     // so its count is a floor, and the next binary is read.
                     in_captured_output = false;
-                    nested_depth = 0;
+                    replayed_runs.clear();
                 } else {
-                    if nested_depth == 0 {
+                    if replayed_runs.is_empty() {
                         nested_names.clear();
                         pending_panic = None;
                     }
                     saw_replayed_run = true;
-                    nested_depth += 1;
+                    replayed_runs.push(ReplayedRun::default());
                     continue;
                 }
             } else if trimmed.starts_with("test result:") {
@@ -351,7 +387,7 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
                         .iter()
                         .all(|name| !nested_names.contains(name.as_str()));
                 if is_own_result(trimmed, block)
-                    && (nested_depth == 0 || own_list)
+                    && (replayed_runs.is_empty() || own_list)
                     && !later_own_result(
                         &lines,
                         idx,
@@ -360,47 +396,60 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
                         !(own_list && names_distinct),
                     )
                 {
-                    if let Some((name, location)) = pending_panic.take()
-                        && !nested_names.is_empty()
-                        && !nested_names.contains(name)
-                    {
-                        block.panics.entry(name.to_string()).or_insert(location);
-                    }
+                    record_pending_panic(block, &nested_names, pending_panic.take());
                     in_captured_output = false;
-                    nested_depth = 0;
+                    replayed_runs.clear();
                 } else {
                     // A summary in an identified captured section cannot be
                     // used even as an unattributed hint. The bare failures
                     // header in some nocapture logs has no such section.
-                    if nested_depth == 0 && !saw_replayed_run && outer_section.is_none() {
+                    if replayed_runs.is_empty() && !saw_replayed_run && outer_section.is_none() {
                         unattributed_summary_lines.push(trimmed.to_string());
                     }
-                    nested_depth = nested_depth.saturating_sub(1);
-                    if nested_depth == 0 {
+                    replayed_runs.pop();
+                    if replayed_runs.is_empty() {
                         pending_panic = None;
                     }
                     continue;
                 }
             } else {
-                if let Some(name) = trimmed
-                    .strip_prefix("---- ")
-                    .and_then(|rest| rest.strip_suffix(" stdout ----"))
+                if let Some(name) = captured_section_name(trimmed) {
+                    let block = current_block(&mut blocks);
+                    let child = replayed_runs
+                        .iter()
+                        .rposition(|run| run.expects_section(name));
+                    let starts_outer_section = replayed_runs.is_empty()
+                        || (block.progress_names.contains(name)
+                            && !outer_sections_seen.contains(name)
+                            && child.is_none());
+                    if starts_outer_section {
+                        // A killed child need not have printed a result. The
+                        // next outer test's section still begins a new span.
+                        record_pending_panic(block, &nested_names, pending_panic.take());
+                        replayed_runs.clear();
+                        nested_names.clear();
+                        outer_sections_seen.insert(name);
+                        outer_section = Some(name);
+                    } else {
+                        // A child can fail a test with an outer test's name;
+                        // its section and panic are still the child's.
+                        let child = child.unwrap_or(replayed_runs.len() - 1);
+                        replayed_runs[child].captured_sections.insert(name);
+                        nested_names.insert(name);
+                    }
+                } else if let Some(run) = replayed_runs.last_mut()
+                    && let Some((name, failed)) = test_progress(trimmed)
                 {
-                    // The section a panic of this binary's test can sit in:
-                    // a replayed run's own section hands it to the child.
-                    outer_section = (nested_depth == 0).then(|| name.to_string());
-                } else if nested_depth > 0
-                    && let Some((name, _)) = test_progress(trimmed)
-                {
+                    if failed {
+                        run.failed_names.insert(name);
+                    }
                     nested_names.insert(name);
                 } else if let Some(caps) = PANIC_RE.captures(line) {
-                    if nested_depth == 0 {
+                    if replayed_runs.is_empty() {
                         current_block(&mut blocks)
                             .panics
                             .insert(caps[1].to_string(), panic_location(&caps));
-                    } else if let Some(name) = outer_section.as_deref()
-                        && name == &caps[1]
-                    {
+                    } else if outer_section == Some(&caps[1]) {
                         pending_panic =
                             Some((caps.get(1).unwrap().as_str(), panic_location(&caps)));
                     }
@@ -459,10 +508,6 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             continue;
         }
         if trimmed == "failures:" {
-            if in_captured_output && nested_depth > 0 {
-                // A header of a replayed run that has not finished yet.
-                continue;
-            }
             // The clean list is a `failures:` header followed by indented bare
             // names; the other `failures:` header opens `---- <name> stdout ----`
             // sections whose captured output must not be read as names.
@@ -470,18 +515,30 @@ pub fn parse_cargo_test_failures(output: &str) -> CargoTestFailures {
             while probe < lines.len() && lines[probe].trim().is_empty() {
                 probe += 1;
             }
+            if in_captured_output && let Some(run) = replayed_runs.last_mut() {
+                // A child's failures heading announces its own stdout
+                // sections, even if they reuse an outer failure's name.
+                if lines
+                    .get(probe)
+                    .is_some_and(|line| captured_section_name(line.trim()).is_some())
+                {
+                    run.capturing_failures = true;
+                }
+                continue;
+            }
             let is_clean_list = lines.get(probe).is_some_and(|next| {
                 next.starts_with("    ") && !next.trim_start().starts_with("----")
             });
             if !is_clean_list {
                 if !in_captured_output {
                     outer_section = None;
+                    outer_sections_seen.clear();
                     saw_replayed_run = false;
                     pending_panic = None;
                     nested_names.clear();
                 }
                 in_captured_output = true;
-                nested_depth = 0;
+                replayed_runs.clear();
                 continue;
             }
             idx = probe;
@@ -1392,6 +1449,75 @@ error: 2 targets failed:
             assert_eq!(failures.tests[0].name, "runs_fixture");
             assert_eq!(failures.tests[0].file, None);
             assert_eq!(failures.tests[0].line, None);
+        }
+    }
+
+    /// The outer harness prints each failed test's captured section in turn.
+    fn two_outer_sections(first: &str, second: &str) -> String {
+        format!(
+            "\
+running 2 tests
+test a ... FAILED
+test b ... FAILED
+
+failures:
+
+---- a stdout ----
+{first}
+---- b stdout ----
+{second}
+failures:
+    a
+    b
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+"
+        )
+    }
+
+    #[test]
+    fn an_unfinished_replay_does_not_hide_the_next_outer_section() {
+        let a_panic = "thread 'a' panicked at tests/a.rs:4:5:\nchild died\n";
+        let child = "running 1 test\ntest inner ... FAILED\n";
+        let b_panic = "thread 'b' panicked at tests/b.rs:8:5:\nother failure\n";
+        for first in [format!("{a_panic}{child}"), format!("{child}{a_panic}")] {
+            let failures = parse_cargo_test_failures(&two_outer_sections(&first, b_panic));
+            assert_eq!(failures.count, 2, "{failures:?}");
+            assert_eq!(failures.failed_binaries, 1);
+            assert!(!failures.is_lower_bound());
+            assert_eq!(failures.summary_lines.len(), 1);
+            assert_eq!(failures.tests[0].file.as_deref(), Some("tests/a.rs"));
+            assert_eq!(failures.tests[0].line, Some(4));
+            assert_eq!(failures.tests[1].file.as_deref(), Some("tests/b.rs"));
+            assert_eq!(failures.tests[1].line, Some(8));
+        }
+    }
+
+    #[test]
+    fn an_unfinished_replay_does_not_claim_an_outer_section_by_name_alone() {
+        let b_panic = "thread 'b' panicked at tests/b.rs:8:5:\nother failure\n";
+        for child_name in ["a", "b"] {
+            let first = format!(
+                "thread 'a' panicked at tests/a.rs:4:5:\nchild died\n\
+                 running 1 test\ntest {child_name} ... FAILED\n\nfailures:\n\n\
+                 ---- {child_name} stdout ----\n\
+                 thread '{child_name}' panicked at tests/child.rs:9:5:\nchild failure\n"
+            );
+            for second in [b_panic, "note: test did not panic as expected\n"] {
+                let failures = parse_cargo_test_failures(&two_outer_sections(&first, second));
+                assert_eq!(failures.count, 2, "{failures:?}");
+                assert_eq!(failures.failed_binaries, 1);
+                assert!(!failures.is_lower_bound());
+                assert_eq!(failures.tests[0].file.as_deref(), Some("tests/a.rs"));
+                assert_eq!(failures.tests[0].line, Some(4));
+                if second == b_panic {
+                    assert_eq!(failures.tests[1].file.as_deref(), Some("tests/b.rs"));
+                    assert_eq!(failures.tests[1].line, Some(8));
+                } else {
+                    assert_eq!(failures.tests[1].file, None, "{failures:?}");
+                    assert_eq!(failures.tests[1].line, None);
+                }
+            }
         }
     }
 

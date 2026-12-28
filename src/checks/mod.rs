@@ -48,8 +48,22 @@ tokio::task_local! {
 
     /// Keep a stopped command's streams even when a check shortens its error
     /// message or captures provenance before a private scan tree disappears.
-    /// This slot belongs to one check future, outside the result and cache.
+    /// Each check or preparation future gets its own slot. Diagnostics stay
+    /// outside the result and the persistent check cache.
     static CHECK_PARTIAL_LOG: std::cell::Cell<Option<String>>;
+}
+
+async fn capture_partial_log<F: std::future::Future>(future: F) -> (F::Output, Option<String>) {
+    CHECK_PARTIAL_LOG
+        .scope(std::cell::Cell::new(None), async {
+            let result = future.await;
+            (result, CHECK_PARTIAL_LOG.with(std::cell::Cell::take))
+        })
+        .await
+}
+
+fn save_partial_log(partial: String) {
+    let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
 }
 
 /// Run `future` with `caps` governing the per-command caps of the check and
@@ -1034,6 +1048,65 @@ async fn run_all_checks(
     .await
 }
 
+/// A tool stopped before dispatch owns its diagnostic. None of the checks
+/// waiting for this tool has started yet.
+#[derive(Debug)]
+struct InterruptedPreparation {
+    name: &'static str,
+    started_at: std::time::Instant,
+    partial: Option<String>,
+}
+
+impl std::fmt::Display for InterruptedPreparation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} interrupted before dispatch", self.name)
+    }
+}
+
+fn run_preparation<F: std::future::Future>(
+    governor: &Arc<ResourceGovernor>,
+    name: &'static str,
+    future: F,
+) -> impl std::future::Future<Output = Result<F::Output>> {
+    // Both dispatchers wrap this future in several task-local scopes. Box
+    // it before those wrappers store copies of the large metadata future.
+    let future = Box::pin(future);
+    async move {
+        let started_at = std::time::Instant::now();
+        let ((result, partial), stopped) = crate::governor::with_child_scope_observed(
+            Arc::clone(governor),
+            name,
+            capture_partial_log(future),
+        )
+        .await;
+        if stopped {
+            governor.wait_for_child_termination().await;
+            return Err(
+                anyhow::Error::new(Cancelled).context(InterruptedPreparation {
+                    name,
+                    started_at,
+                    partial,
+                }),
+            );
+        }
+        Ok(result)
+    }
+}
+
+/// A failed caller check still takes precedence, but must not erase the
+/// already captured diagnostics of a preparation stopped by the deadline.
+fn verified_preparation(outcome: Result<()>, verification: Result<()>) -> Result<()> {
+    let Err(error) = verification else {
+        return outcome;
+    };
+    if let Err(stopped) = outcome
+        && let Ok(step) = stopped.downcast::<InterruptedPreparation>()
+    {
+        return Err(error.context(step));
+    }
+    Err(error)
+}
+
 /// The snapshot, test scope and optional venv must describe the same tree
 /// in both dispatchers. Even a cache-only run needs the snapshot for context.
 async fn prepare_checks(
@@ -1044,7 +1117,12 @@ async fn prepare_checks(
     emit: bool,
 ) -> Result<()> {
     share_target_snapshot(config, checks, ledger)?;
-    install_run_scope(config, checks, ledger).await;
+    run_preparation(
+        governor,
+        "Cargo metadata",
+        install_run_scope(config, checks, ledger),
+    )
+    .await?;
     if config.profile.runs_python_checks()
         && checks
             .iter()
@@ -1055,10 +1133,10 @@ async fn prepare_checks(
             .verify_caller("before-presync", Some("Python pre-sync"))
             .await?;
         let outcome = presync_python_venv_guarded(config, governor, emit, Some(ledger)).await;
-        ledger
+        let verification = ledger
             .verify_caller("after-presync", Some("Python pre-sync"))
-            .await?;
-        outcome?;
+            .await;
+        verified_preparation(outcome, verification)?;
     }
     Ok(())
 }
@@ -1077,11 +1155,22 @@ fn dispatch_boundary_error(
     if !cancelled && !governor.is_cancelled() {
         return error;
     }
+    let mut board = RunBoard::new(pending.iter().map(|check| check.name()));
+    let mut partials = std::collections::BTreeMap::new();
+    if let Some(step) = error.downcast_ref::<InterruptedPreparation>() {
+        board.entries.push(BoardEntry {
+            name: step.name.to_owned(),
+            started_at: Some(step.started_at),
+        });
+        if let Some(partial) = &step.partial {
+            partials.insert(step.name.to_owned(), partial.clone());
+        }
+    }
     checks_interrupted_from_board(
-        &RunBoard::new(pending.iter().map(|check| check.name())),
+        &board,
         finished,
         skipped,
-        Default::default(),
+        partials,
         (!cancelled).then_some(error),
     )
 }
@@ -1487,8 +1576,8 @@ async fn presync_python_venv_guarded(
     if governor.is_cancelled() {
         return Err(Cancelled.into());
     }
-    let outcome = crate::governor::with_child_scope(
-        Arc::clone(governor),
+    let outcome = run_preparation(
+        governor,
         "uv sync",
         run_command_with_timeout_and_env(
             "uv",
@@ -1498,7 +1587,7 @@ async fn presync_python_venv_guarded(
             &plan.env,
         ),
     )
-    .await;
+    .await?;
 
     match outcome {
         Ok(output) => {
@@ -2167,12 +2256,7 @@ async fn execute_live_check_inner(
             provenance: None,
         };
     }
-    let (outcome, private_log) = CHECK_PARTIAL_LOG
-        .scope(std::cell::Cell::new(None), async {
-            let outcome = check.run(config).await;
-            (outcome, CHECK_PARTIAL_LOG.with(std::cell::Cell::take))
-        })
-        .await;
+    let (outcome, private_log) = capture_partial_log(check.run(config)).await;
     // The following observations may outlast the remaining settling time.
     // Save captured bytes before yielding. For a tool that already returned
     // a result, keep its bounded tail only until verification succeeds.
@@ -2181,6 +2265,7 @@ async fn execute_live_check_inner(
         .err()
         .and_then(|e| stopped_command(&name, e));
     let captured = private_log.or_else(|| stopped.as_mut()?.partial.take());
+    let has_partial_log = captured.is_some();
     let mut provisional = false;
     if let Some(ledger) = ledger {
         if let Some(partial) = captured {
@@ -2239,6 +2324,7 @@ async fn execute_live_check_inner(
             let cut_short = crate::governor::current_child_scope_stopped();
             if source_stable
                 && !cut_short
+                && !has_partial_log
                 && ledger.is_none_or(|ledger| ledger.ensure_caller_valid().is_ok())
                 && result.status != CheckStatus::Skipped
                 && timed_out_limit_secs(&result).is_none()
@@ -3212,7 +3298,7 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         .collect::<Vec<_>>()
         .join(" ");
     let not_drained_label = command_line.clone();
-    let output = crate::proc::run_capture_with_timeout_keeping_partial(
+    let result = crate::proc::run_capture_with_timeout_keeping_partial(
         command,
         Duration::from_secs(timeout_secs),
         cmd,
@@ -3235,7 +3321,26 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
             }
             Err(error) => error,
         },
-    )?;
+    );
+    // A caller such as workspace discovery can translate a command error
+    // before it reaches the dispatcher. Preserve its streams here while
+    // passing the original typed error back to that caller.
+    let output = result.inspect_err(|error| {
+        let captured = if let Some(timeout) = error.downcast_ref::<CommandTimedOut>() {
+            Some((&timeout.captured, "the time limit"))
+        } else if let Some(open) = error.downcast_ref::<crate::proc::OutputNotDrained>() {
+            Some((&open.captured, "the output was abandoned"))
+        } else {
+            error
+                .downcast_ref::<crate::proc::CapturedAtCancel>()
+                .map(|stop| (&stop.captured, "the run was stopped"))
+        };
+        if let Some((bytes, reason)) = captured
+            && let Some(partial) = render_captured_before_stop(bytes, reason)
+        {
+            save_partial_log(partial);
+        }
+    })?;
     // Both readers may have finished by the time the cancellation is
     // observed. A killed tool then returns an ordinary process exit, and a
     // check such as Semgrep can summarize just one diagnostic. Save both
@@ -3244,7 +3349,7 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         && let Some(partial) =
             render_partial_streams(&output.stdout, &output.stderr, "the run was stopped")
     {
-        let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
+        save_partial_log(partial);
     }
     Ok(output)
 }
@@ -5444,6 +5549,56 @@ test e::other has been running for over 60 seconds
         assert_eq!(tests_still_running(output, 2), ["c::slower", "d::slowest"]);
         assert_eq!(tests_still_running(output, 5).len(), 3);
         assert!(tests_still_running("test x ... ok\n", 3).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_translated_metadata_timeout_keeps_both_streams_off_the_result() {
+        struct MetadataProbe;
+        #[async_trait::async_trait]
+        impl Check for MetadataProbe {
+            fn name(&self) -> &str {
+                "Cargo check"
+            }
+            fn check_eligibility(&self, _: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+            async fn run(&self, config: &Config) -> Result<CheckResult> {
+                let error = run_command_with_timeout_and_env(
+                    "sh",
+                    &[
+                        "-c",
+                        "echo metadata-out; echo metadata-err >&2; exec sleep 30",
+                    ],
+                    &config.repo_root,
+                    1,
+                    &[],
+                )
+                .await
+                .expect_err("the metadata command times out");
+                assert!(error.is::<CommandTimedOut>());
+                // Workspace discovery translates a command error to a
+                // domain error and drops the underlying command object.
+                anyhow::bail!("{}", scope::WorkspaceError::Timeout.detail())
+            }
+        }
+        let (repo, _) = repo_with_one_commit();
+        let mut config = rust_config(false, false, false);
+        config.repo_root = repo.path().to_owned();
+        let storage = tempfile::tempdir().unwrap();
+        let cache = Cache::with_dir(storage.path().to_owned(), true);
+        let ledger = TaskLedger::new();
+        let result =
+            execute_live_check(Box::new(MetadataProbe), &config, &cache, Some(&ledger)).await;
+        assert_eq!(result.status, CheckStatus::Error);
+        assert_eq!(result.output, "cargo metadata timed out");
+        let log = ledger
+            .partial_output(&result.name)
+            .expect("captured metadata log");
+        assert!(
+            log.contains("metadata-out") && log.contains("metadata-err"),
+            "{log}"
+        );
     }
 
     /// A check whose command hit its limit: the result stays "timed out, no
@@ -7698,6 +7853,7 @@ fi
         /// The tool reports progress and exits, but a process that escaped
         /// its tree keeps its output open, so the deadline ends the wait for
         /// that output.
+        #[cfg(unix)]
         PrintsThenOutputHeld,
     }
 
@@ -7735,45 +7891,55 @@ fi
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     output
                 }
-                CancelScript::KilledWhileRunning
-                | CancelScript::PrintsThenKilled
-                | CancelScript::PrintsThenOutputHeld => {
+                CancelScript::NextCommandRefused => {
+                    run_command_with_timeout("true", &[], &self.1, 30).await?;
+                    deadline();
+                    run_command_with_timeout("true", &[], &self.1, 30).await?
+                }
+                running_script => {
                     // The tool says when it is running (after printing, if it
                     // prints), and only then does the deadline fire: a cancel
                     // on a timer could land before the spawn on a loaded
                     // machine and test a refused command instead.
-                    let script = match self.0 {
-                        CancelScript::PrintsThenKilled => {
-                            "echo 'stdout before the kill'; \
-                             echo 'test api::slow has been running for over 60 seconds' >&2; \
-                             : > \"$1\"; sleep 30"
-                        }
-                        CancelScript::PrintsThenOutputHeld => {
-                            "echo 'test api::slow has been running for over 60 seconds' >&2; \
-                             perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
-                             open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; close $f; \
-                             kill(\"STOP\", $$); sleep 60' \"$2\"; \
-                             while [ ! -s \"$2\" ]; do sleep 0.01; done; : > \"$1\"; exit 0"
-                        }
-                        _ => ": > \"$1\"; sleep 30",
-                    };
                     let marks = tempfile::tempdir().expect("tempdir");
                     let running = marks.path().join("running");
                     let holder = marks.path().join("holder.pid");
+                    let script = match running_script {
+                        CancelScript::PrintsThenKilled => "echo 'stdout before the kill'; \
+                             echo 'test api::slow has been running for over 60 seconds' >&2; \
+                             : > \"$1\"; sleep 30"
+                            .to_owned(),
+                        #[cfg(unix)]
+                        CancelScript::PrintsThenOutputHeld => {
+                            let launch = crate::proc::test_pipe_holder(
+                                &holder,
+                                "kill(\"STOP\", $$); sleep 60",
+                            );
+                            format!(
+                                "echo 'test api::slow has been running for over 60 seconds' >&2; \
+                                     {launch}; : > \"$1\"; exit 0"
+                            )
+                        }
+                        _ => ": > \"$1\"; sleep 30".to_owned(),
+                    };
                     let governor = crate::governor::current_child_governor()
                         .expect("checks run inside the governor's child scope");
                     let seen = running.clone();
                     let killer = tokio::spawn(async move {
-                        while !seen.exists() {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
+                        let ready = tokio::time::timeout(Duration::from_secs(8), async {
+                            while !seen.exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await;
                         governor.cancel_with(crate::governor::CancelReason::Deadline {
                             budget: Duration::from_secs(1),
                         });
+                        ready.expect("scripted check failed to start");
                     });
                     let args = [
                         "-c",
-                        script,
+                        &script,
                         "sh",
                         running.to_str().expect("utf-8 temp path"),
                         holder.to_str().expect("utf-8 temp path"),
@@ -7792,11 +7958,6 @@ fi
                     }
                     killer.await.expect("killer task");
                     output?
-                }
-                CancelScript::NextCommandRefused => {
-                    run_command_with_timeout("true", &[], &self.1, 30).await?;
-                    deadline();
-                    run_command_with_timeout("true", &[], &self.1, 30).await?
                 }
             };
             Ok(CheckResult {
@@ -8886,6 +9047,27 @@ fi
         assert!(evidence.settle_error.is_some());
     }
 
+    #[tokio::test]
+    async fn an_interrupted_presync_keeps_its_log_even_on_caller_drift() {
+        let governor = Arc::new(ResourceGovernor::new());
+        let outcome = run_preparation(&governor, "uv sync", async {
+            save_partial_log("setup diagnostics".to_owned());
+            governor.cancel();
+            crate::governor::mark_current_child_scope_stopped();
+        })
+        .await;
+        let drift = caller_integrity::CallerDriftError::for_test("HEAD moved");
+        let error = verified_preparation(outcome, Err(drift.into())).unwrap_err();
+        let interrupted =
+            dispatch_boundary_error(error, &governor, &[Box::new(RuffCheck)], vec![], vec![])
+                .downcast::<ChecksInterrupted>()
+                .unwrap();
+        assert!(interrupted.caller_drift.unwrap().contains("HEAD moved"));
+        assert_eq!(interrupted.interrupted, ["uv sync"]);
+        assert_eq!(interrupted.not_started, ["Ruff"]);
+        assert_eq!(interrupted.partial_outputs["uv sync"], "setup diagnostics");
+    }
+
     /// A caller drift raised while a cancelled run settles is kept typed and
     /// marks the stage's evidence as drifted, so the finished results are not
     /// presented as trusted.
@@ -8969,12 +9151,8 @@ fi
             }
             async fn run(&self, _config: &Config) -> Result<CheckResult> {
                 let pidfile = self.0.join("holder.pid");
-                let script = format!(
-                    "printf 'All checks passed!'; perl -e 'use POSIX qw(setsid); exit 0 if fork; \
-                     setsid(); open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; \
-                     close $f; sleep 60' '{0}'; while [ ! -s '{0}' ]; do sleep 0.01; done",
-                    pidfile.display()
-                );
+                let launch = crate::proc::test_pipe_holder(&pidfile, "sleep 60");
+                let script = format!("printf 'All checks passed!'; {launch}");
                 let result = run_command_with_timeout(
                     "sh",
                     &["-c", &script],

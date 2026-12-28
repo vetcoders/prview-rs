@@ -253,11 +253,10 @@ impl App {
             };
             evidence.caller_drift = drift;
         }
-        // A finished check whose command hit its own limit, or exited with
-        // its output still held open, has its captured output on the ledger,
-        // for its log.
+        // A planning layer may have translated a command timeout into a
+        // workspace error. Use the captured log independently of its wording.
         for check in &evidence.finished {
-            if (checks::timed_out_limit_secs(check).is_some() || checks::output_not_drained(check))
+            if check.status == checks::CheckStatus::Error
                 && let Some(partial) = ledger.partial_output(&check.name)
             {
                 evidence

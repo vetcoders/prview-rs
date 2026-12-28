@@ -257,8 +257,7 @@ fn write(
                 check.status.as_str(),
                 check.output
             );
-            if (crate::checks::timed_out_limit_secs(check).is_some()
-                || crate::checks::output_not_drained(check))
+            if check.status == CheckStatus::Error
                 && let Some(partial) = checks.partial_outputs.get(&check.name)
             {
                 log.push_str("\n\n");

@@ -108,9 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Coverage metric fingerprint `source_test_change_match/runner-binding-v16`.**
   Version 16 combines the JS/TS pairing rules with the revised Rust and
   script checks. It excludes text in documentation attributes, follows raw
-  module paths and accounts for runner aliases and edits to command lists.
+  module paths and accounts for runner aliases and edits to command lists,
+  including edits inside Python helpers before they invoke a runner.
   Earlier runs retain their recorded values. Trend comparisons require the
-  same fingerprint and `--update` recomputes older packs. A program that
+  same fingerprint. When a previous pack uses different rules, `--update`
+  creates a new review. The previous pack keeps its original fingerprint.
+  A program that
   only reads a script as input provides weak evidence of test coverage.
   `subprocess.run("shellcheck " + str(HOOK), shell=True)`,
   `subprocess.run(f"shellcheck {ROOT}/scripts/deploy.sh", shell=True)` and the
@@ -206,6 +209,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output is never parsed or cached, and successful output is byte for byte the
   same. A finished check that timed out or left its output open keeps that
   output in the evidence too, also in its untrusted log after a caller drift.
+  The run deadline also stops `cargo metadata` during test selection.
+  Interrupted setup commands (`cargo_metadata` and `uv_sync`) keep their own
+  logs while the checks waiting for them remain listed as pending.
 
 - **Incomplete runs no longer pile up.** Evidence directories prview allocated
   under `runs/` follow the same count and size retention as published runs,
@@ -283,11 +289,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **mypy declared only for another tool no longer turns a missing mypy into
   an error.** mypy listed only in pre-commit, tox, a Poetry or Hatch
-  environment, another dependency group, an optional extra or a requirements
-  file made the check an `error`, a new false alarm. Only mypy's own
-  configuration, or a dependency `uv run` installs (`[project].dependencies`,
-  the default `dev` group, `[tool.uv].dev-dependencies`), does that now;
-  other declarations only change the skip reason. Without a `.git` above the
+  environment, an unselected group, an optional extra or a requirements
+  file could cause a false alarm. Missing mypy is an error when it has its
+  own configuration or the project lists it for the active `uv run`
+  environment. The check parses TOML and follows `[tool.uv].default-groups`,
+  including nested groups and an empty selection. Other declarations only
+  change the skip reason. Without a `.git` above the
   check directory (a target snapshot), the reason no longer claims to have
   read up to the repository root.
 
@@ -357,7 +364,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted toward "breaking API change detected". The changed files are now
   also read whole at every base with the same analyzer, and a variable
   required at all of them is dropped; a variable that is new, or that was only
-  read optionally before, is still reported.
+  read optionally before, is still reported. In Rust, the scanner tracks
+  comments and multiline strings even when they start before a diff hunk.
 
 - **Smaller misleading signals.** A check's own review signal
   (`<check> returned <status>…`) is now the message of its `CHECK_FAIL` /
@@ -387,9 +395,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so the gate row read `outcome: unknown` and the multi-line text (leading
   newline, `Caused by:` line, trailing blank) split the `Review signals` list
   in `MERGE_GATE.md` and `AI_INDEX.md`. It is now skipped as unavailable with
-  a one-line reason, while a project that configures mypy (config file,
-  `[tool.mypy]`, `[mypy]` in `setup.cfg`, or a `mypy` dependency) gets an
-  `error` when mypy cannot start. The skip caveat uses the same one-line
+  a one-line reason. A missing executable is an `error` for mypy's own
+  configuration or a main or selected dependency installed by `uv run`.
+  A requirements file, optional extra or Poetry group alone leaves it
+  skipped. The skip caveat uses the same one-line
   reason as the check row, and every review signal is rendered as a single
   Markdown list item without blank lines, whichever check produced it.
 
