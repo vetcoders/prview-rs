@@ -758,7 +758,10 @@ evidence, and buys no exception anywhere.
 **Rust workspace resolution.** The selector and checks share one
 `cargo metadata --format-version 1 --no-deps --frozen` result per canonical
 Cargo root **inside the reviewed tree**. Each run owns its lookup table,
-including any failed lookups. A dependency that inherits from a separate
+including any failed lookups. A stopped metadata command keeps its bounded
+output alongside the lookup for that root. Each check that encounters the
+failure can include the diagnostic in its log without another invocation.
+A dependency that inherits from a separate
 workspace may require a separate lookup. An exact review detects
 `profile.cargo_root` in the pinned
 target tree and expresses it relative to the logical repository root. Profile
@@ -3064,7 +3067,11 @@ bytes. Checks keep it in
 (`render_captured_before_stop`: tail-bounded, UTF-8 safe, labelled partial) onto
 the ledger, and only the log writer reads it back, appending it after the
 timeout statement. A check the run's cancel killed keeps its output in
-`ChecksInterrupted::partial_outputs`, written as `<id>.partial.log`. The
+`ChecksInterrupted::partial_outputs`, written as `<id>.partial.log`.
+Both dispatchers also register the commands used to select Cargo tests and
+prepare the Python environment. A deadline that stops one of these commands
+records `cargo_metadata` or `uv_sync` as interrupted. Cache replays stay
+finished and checks waiting for preparation stay queued. The
 result, its output field and every parser stay untouched, so partial text never
 becomes findings, counts or a verdict, and timed-out or cut-short results are
 never cached.
@@ -4180,9 +4187,12 @@ Environment-requirement semantics (`signal/env_requirements.rs`):
   A hunk inside a test can begin after
   its attribute. An example in such a hunk cannot add a runtime requirement,
   and a test at the base cannot suppress a new requirement in production.
-  If the target source is unavailable the scan keeps the patch evidence.
-  Block comments and multiline literals in the base cannot establish a
-  production read. Explicit text markers are tracked separately.
+  The scanner reads from the beginning of each Rust file through the last
+  requested line so a block comment or string that begins outside a hunk
+  still has the right boundaries. It uses this context only when the target
+  lines match the patch. Otherwise the scan keeps the patch evidence.
+  Block comments and multiline literals at either revision cannot establish
+  a production read. Explicit text markers are tracked separately.
   Coverage, API analysis and the exported patch retain the original lines.
 - Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
 - Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
@@ -4796,7 +4806,10 @@ A class attribute read through
 `self.`/`cls.` (in the enclosing class) or `ClassName.` (in that class), a path method (`resolve()`, `as_posix()`) and the body of a
 one-line function count as reads. Calls through module aliases retain their
 original signatures. A helper argument counts only when the corresponding
-parameter reaches a command or loader position. Passing a script to
+parameter reaches a command or loader position without an intervening
+write to the command list. A local helper may name this parameter
+`executable`. Only a process API interprets that keyword as a program
+override. Passing a script to
 `shellcheck` or ignoring the argument gives no execution evidence.
 An interpreter flag that does not run its argument
 (`bash -n`, `python -m`/`-c`) leaves the path data. Shell tests go through one

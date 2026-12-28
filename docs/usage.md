@@ -707,7 +707,11 @@ and `latest` and the run index are never touched:
   up to 10 seconds to do so. What an interrupted check had printed goes to
   `20_quality/<id>.partial.log`, referenced as `partial_log` in its
   `checks_interrupted` entry, with `still_running` naming any slow `cargo test`
-  tests that had not reported a result. It has no `result.json`. There is no `MERGE_GATE`, `report.json`,
+  tests that had not reported a result. It has no `result.json`.
+  If the deadline interrupts test selection (`cargo_metadata`) or Python
+  setup (`uv_sync`), that step gets its own entry and any captured output.
+  Checks waiting for setup remain in `checks_not_started`.
+  There is no `MERGE_GATE`, `report.json`,
   `RUN.json`, `SANITY`, `PR_REVIEW.md`, `AI_INDEX.md`, dashboard or ZIP. The
   terminal names the directory and lists the finished, interrupted and
   not-started checks before the deadline line.

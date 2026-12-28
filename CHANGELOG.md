@@ -102,7 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Coverage metric fingerprint `source_test_change_match/runner-binding-v16`.**
   Version 16 combines the JS/TS pairing rules with the revised Rust and
   script checks. It excludes text in documentation attributes, follows raw
-  module paths and accounts for runner aliases and edits to command lists.
+  module paths and accounts for runner aliases and edits to command lists,
+  including edits inside Python helpers before they invoke a runner.
   Earlier runs retain their recorded values. Trend comparisons require the
   same fingerprint. When a previous pack uses different rules, `--update`
   creates a new review. The previous pack keeps its original fingerprint.
@@ -202,6 +203,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output is never parsed or cached, and successful output is byte for byte the
   same. A finished check that timed out or left its output open keeps that
   output in the evidence too, also in its untrusted log after a caller drift.
+  The run deadline also stops `cargo metadata` during test selection.
+  Interrupted setup commands (`cargo_metadata` and `uv_sync`) keep their own
+  logs while the checks waiting for them remain listed as pending.
 
 - **Incomplete runs no longer pile up.** Evidence directories prview allocated
   under `runs/` follow the same count and size retention as published runs,
@@ -354,7 +358,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted toward "breaking API change detected". The changed files are now
   also read whole at every base with the same analyzer, and a variable
   required at all of them is dropped; a variable that is new, or that was only
-  read optionally before, is still reported.
+  read optionally before, is still reported. In Rust, the scanner tracks
+  comments and multiline strings even when they start before a diff hunk.
 
 - **Smaller misleading signals.** A check's own review signal
   (`<check> returned <status>…`) is now the message of its `CHECK_FAIL` /
