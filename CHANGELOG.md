@@ -104,7 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script checks. It excludes text in documentation attributes, follows raw
   module paths and accounts for runner aliases and edits to command lists.
   Earlier runs retain their recorded values. Trend comparisons require the
-  same fingerprint and `--update` recomputes older packs. A program that
+  same fingerprint. When a previous pack uses different rules, `--update`
+  creates a new review. The previous pack keeps its original fingerprint.
+  A program that
   only reads a script as input provides weak evidence of test coverage.
   `subprocess.run("shellcheck " + str(HOOK), shell=True)`,
   `subprocess.run(f"shellcheck {ROOT}/scripts/deploy.sh", shell=True)` and the
@@ -277,11 +279,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **mypy declared only for another tool no longer turns a missing mypy into
   an error.** mypy listed only in pre-commit, tox, a Poetry or Hatch
-  environment, another dependency group, an optional extra or a requirements
-  file made the check an `error`, a new false alarm. Only mypy's own
-  configuration, or a dependency `uv run` installs (`[project].dependencies`,
-  the default `dev` group, `[tool.uv].dev-dependencies`), does that now;
-  other declarations only change the skip reason. Without a `.git` above the
+  environment, an unselected group, an optional extra or a requirements
+  file could cause a false alarm. Missing mypy is an error when it has its
+  own configuration or the project lists it for the active `uv run`
+  environment. The check parses TOML and follows `[tool.uv].default-groups`,
+  including nested groups and an empty selection. Other declarations only
+  change the skip reason. Without a `.git` above the
   check directory (a target snapshot), the reason no longer claims to have
   read up to the repository root.
 
@@ -381,9 +384,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so the gate row read `outcome: unknown` and the multi-line text (leading
   newline, `Caused by:` line, trailing blank) split the `Review signals` list
   in `MERGE_GATE.md` and `AI_INDEX.md`. It is now skipped as unavailable with
-  a one-line reason, while a project that configures mypy (config file,
-  `[tool.mypy]`, `[mypy]` in `setup.cfg`, or a `mypy` dependency) gets an
-  `error` when mypy cannot start. The skip caveat uses the same one-line
+  a one-line reason. A missing executable is an `error` for mypy's own
+  configuration or a main or selected dependency installed by `uv run`.
+  A requirements file, optional extra or Poetry group alone leaves it
+  skipped. The skip caveat uses the same one-line
   reason as the check row, and every review signal is rendered as a single
   Markdown list item without blank lines, whichever check produced it.
 

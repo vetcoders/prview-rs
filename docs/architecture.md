@@ -4176,10 +4176,13 @@ separate non-API environment-requirement signal across code and shell scripts:
 
 Environment-requirement semantics (`signal/env_requirements.rs`):
 - A review uses the pinned target and each base revision to identify inline
-  Rust tests with the pattern scanner. A hunk inside a test can begin after
+  Rust tests with the pattern scanner, including parameterized test attributes.
+  A hunk inside a test can begin after
   its attribute. An example in such a hunk cannot add a runtime requirement,
   and a test at the base cannot suppress a new requirement in production.
   If the target source is unavailable the scan keeps the patch evidence.
+  Block comments and multiline literals in the base cannot establish a
+  production read. Explicit text markers are tracked separately.
   Coverage, API analysis and the exported patch retain the original lines.
 - Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
 - Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
@@ -4762,7 +4765,8 @@ included: text inside a string carried across lines, a raw string with any
 number of hashes, a byte string or a char literal (`'{'`) is neither a
 declaration nor a brace, a lifetime stays code, and a `#[path]` that climbs
 above the repository root names no file. Documentation and other attribute
-contents stay outside the declaration matcher. Direct path attributes support
+contents and macro invocation arguments stay outside the declaration matcher.
+Direct path attributes support
 ordinary and raw string literals. Ambiguous escaped paths stay unresolved.
 
 A `Medium` script pair requires run evidence. The statement spelling the
@@ -4790,9 +4794,11 @@ roles. Writes to command list items or class attributes invalidate a prior
 path. A shell variable runs only through the assignment its read sees.
 A class attribute read through
 `self.`/`cls.` (in the enclosing class) or `ClassName.` (in that class), a path method (`resolve()`, `as_posix()`) and the body of a
-one-line function count as reads; a test helper (also a method called on
-`self`/`cls`/a class of the file) is a runner only if its body makes a
-running call, and an interpreter flag that does not run its argument
+one-line function count as reads. Calls through module aliases retain their
+original signatures. A helper argument counts only when the corresponding
+parameter reaches a command or loader position. Passing a script to
+`shellcheck` or ignoring the argument gives no execution evidence.
+An interpreter flag that does not run its argument
 (`bash -n`, `python -m`/`-c`) leaves the path data. Shell tests go through one
 pre-scan that carries quotes, command and arithmetic substitutions and
 heredocs across lines. A heredoc body is data unless it feeds a shell
@@ -4805,13 +4811,13 @@ nothing or a known interpreter with flags (`"bash " + str(HOOK)`,
 `f"bash {ROOT}/x.sh"`) runs it, while `"shellcheck " + str(HOOK)` and
 `f"shellcheck {ROOT}/x.sh"` (also under `os.system`) hand it to another
 program as data, and a keyword argument other than `args=` (`cwd=`, …) is
-never the command; a variable
-counts only in the function that assigns it, or anywhere for a module- or
-class-level constant. Runners imported from `subprocess`/`os`/`runpy`,
+never the command. A nested function can use a binding from an enclosing
+scope unless it shadows that binding. Runners imported from `subprocess`/`os`/`runpy`,
 annotated assignments and the shell prefixes `run` (bats), `env`, `timeout`,
-`exec` and `uv run` are read. Not followed, so those pairs stay `Low`: a
-pytest fixture or parametrize argument that carries the path, and a path
-passed through more than one helper parameter. A test that reaches a sibling module only through `use super::*` is not
+`exec` and `uv run` are read. The matcher can follow explicit forwarding
+between helper parameters. Dynamic dispatch, argument unpacking and
+pytest fixture injection can leave a pair at `Low`.
+A test that reaches a sibling module only through `use super::*` is not
 paired this way. The `script-path-v10` definition extends `ts-import-v9`
 with script pairing through explicit paths: a changed Python or shell script is
 paired with a changed Python or shell test whose code (not a comment or
