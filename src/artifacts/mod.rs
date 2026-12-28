@@ -3358,8 +3358,8 @@ fn portable_zip_projection(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 
 /// Redact only metadata representations which describe this host. The live pack
 /// remains the operational record used by history and storage; this projection
-/// exists solely for a copied ZIP and deliberately never touches source/diff
-/// evidence.
+/// exists solely for a copied ZIP. Raw patches remain byte-identical.
+/// Excerpts in the report are display copies and can contain host locators.
 fn redact_portable_zip_entries(entries: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
     let mut replacements = BTreeMap::new();
 
@@ -3425,19 +3425,29 @@ fn redact_portable_zip_entries(entries: &mut BTreeMap<String, Vec<u8>>) -> Resul
     }
 
     // These are projections of the metadata above. Restrict exact substitutions
-    // to renderer-owned handoff surfaces; patches and user-provided evidence are
-    // intentionally outside this boundary.
+    // to renderer-owned handoff surfaces. Keep the original patch unchanged.
     let mut ordered_replacements: Vec<_> = replacements.iter().collect();
     ordered_replacements.sort_by_key(|(absolute, _)| std::cmp::Reverse(absolute.len()));
 
     let json_variants = build_json_redaction_variants(&ordered_replacements);
+    let mut projected_report = None;
     if !json_variants.is_empty() {
         for (name, bytes) in entries.iter_mut() {
             if name != "00_summary/MANIFEST.json"
                 && name.ends_with(".json")
                 && let Ok(text) = std::str::from_utf8(bytes)
             {
-                let portable = apply_redaction_variants(text, &json_variants);
+                let mut portable = apply_redaction_variants(text, &json_variants);
+                if matches!(name.as_str(), "report.json" | "00_summary/RUN.json")
+                    && portable != text
+                    && text.contains("\"clone_collect_hits\"")
+                    && let Some(marked) = mark_projected_loop_excerpts(text, &portable)?
+                {
+                    if name == "report.json" {
+                        projected_report = Some(dashboard::escape_embedded_json(&marked));
+                    }
+                    portable = marked;
+                }
                 *bytes = portable.into_bytes();
             }
         }
@@ -3461,12 +3471,47 @@ fn redact_portable_zip_entries(entries: &mut BTreeMap<String, Vec<u8>>) -> Resul
             let mut portable = apply_redaction_variants(text, &html_variants);
             if name == "dashboard.html" {
                 portable = redact_dashboard_coverage_summary(&portable);
+                // Keep the embedded copy in sync with the standalone report.
+                if let Some(report) = &projected_report
+                    && let Some((before, body)) = portable.split_once(dashboard::REPORT_DATA_OPEN)
+                    && let Some((_, rest)) = body.split_once("</script>")
+                {
+                    portable = format!(
+                        "{before}{}{report}</script>{rest}",
+                        dashboard::REPORT_DATA_OPEN
+                    );
+                }
             }
             *bytes = portable.into_bytes();
         }
     }
 
     rewrite_portable_manifest(entries)
+}
+
+/// Mark only excerpts actually changed by the portable path substitutions.
+fn mark_projected_loop_excerpts(original: &str, portable: &str) -> Result<Option<String>> {
+    let hits = "/regression/perf/clone_collect_hits";
+    let before: serde_json::Value = serde_json::from_str(original)?;
+    let mut after: serde_json::Value = serde_json::from_str(portable)?;
+    let mut changed = false;
+    if let Some(old) = before.pointer(hits).and_then(serde_json::Value::as_array)
+        && let Some(new) = after
+            .pointer_mut(hits)
+            .and_then(serde_json::Value::as_array_mut)
+    {
+        for (src, dst) in old.iter().zip(new) {
+            if src.get("snippet") != dst.get("snippet") && dst.is_object() {
+                dst["snippet_redacted"] = serde_json::Value::Bool(true);
+                changed = true;
+            }
+        }
+    }
+    Ok(if changed {
+        Some(serde_json::to_string_pretty(&after)?)
+    } else {
+        None
+    })
 }
 
 const COVERAGE_SUMMARY_MARKERS: [&str; 2] = [

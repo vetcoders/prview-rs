@@ -89,6 +89,8 @@ fn escape_html(s: &str) -> String {
     out
 }
 
+pub(super) const REPORT_DATA_OPEN: &str = r#"<script id="report-data" type="application/json">"#;
+
 /// Escape serialized JSON for embedding in an HTML script element.
 pub(super) fn escape_embedded_json(json: &str) -> String {
     let mut escaped = String::with_capacity(json.len());
@@ -1096,10 +1098,7 @@ fn build_html(input: BuildHtmlInput<'_>) -> String {
         String::new()
     } else {
         let safe_json = escape_embedded_json(report_json);
-        format!(
-            r#"<script id="report-data" type="application/json">{}</script>"#,
-            safe_json
-        )
+        format!("{REPORT_DATA_OPEN}{safe_json}</script>")
     };
 
     format!(

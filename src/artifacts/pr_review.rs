@@ -1010,6 +1010,10 @@ pub(super) fn append_loop_hits(
     writeln!(md, "\n## Clone or collect near a loop\n")?;
     writeln!(
         md,
+        "Both the call and a nearby loop marker must be on added lines. Portable ZIP excerpts may replace local paths. See the [original patch](10_diff/full.patch).\n"
+    )?;
+    writeln!(
+        md,
         "Files with production hits: {}. Files with test hits: {}.\n",
         perf.production_files_with_clone_collect, perf.test_files_with_clone_collect
     )?;

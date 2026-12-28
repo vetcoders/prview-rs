@@ -1695,6 +1695,56 @@ fn rewrite_portable_manifest_normalizes_windows_backslash_paths() {
 }
 
 #[test]
+fn portable_loop_excerpts_disclose_local_path_replacements() {
+    let root = "/tmp/local-review-fixture";
+    let source = format!("for item in items {{ use_at(item.clone(), \"{root}\"); }}");
+    let patch = format!("+{source}\n");
+    let report = serde_json::json!({
+        "regression": {"perf": {"clone_collect_hits": [
+            {"file": "src/lib.rs", "new_line": 1, "snippet": source},
+            {"file": "src/lib.rs", "new_line": 2, "snippet": "item.clone()"}
+        ]}}
+    });
+    let mut run = report.clone();
+    run["repo"] = serde_json::json!({"root": root});
+    let embedded = dashboard::escape_embedded_json(&report.to_string());
+    let html = format!(r#"<script id="report-data" type="application/json">{embedded}</script>"#);
+    let mut entries = std::collections::BTreeMap::from([
+        (
+            "report.json".to_string(),
+            serde_json::to_vec(&report).unwrap(),
+        ),
+        (
+            "00_summary/RUN.json".to_string(),
+            serde_json::to_vec(&run).unwrap(),
+        ),
+        ("10_diff/full.patch".to_string(), patch.as_bytes().to_vec()),
+        ("dashboard.html".to_string(), html.into_bytes()),
+    ]);
+    redact_portable_zip_entries(&mut entries).unwrap();
+    assert_eq!(entries["10_diff/full.patch"], patch.as_bytes());
+    for name in ["report.json", "00_summary/RUN.json", "dashboard.html"] {
+        let text = std::str::from_utf8(&entries[name]).unwrap();
+        assert!(!text.contains(root), "{name}");
+        let json = if name.ends_with(".html") {
+            text.split_once('>')
+                .unwrap()
+                .1
+                .split_once("</script>")
+                .unwrap()
+                .0
+        } else {
+            text
+        };
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let hits = &value["regression"]["perf"]["clone_collect_hits"];
+        assert_eq!(hits[0]["snippet_redacted"], true, "{name}");
+        assert!(hits[1].get("snippet_redacted").is_none());
+        assert_eq!(hits[1]["snippet"], "item.clone()");
+    }
+}
+
+#[test]
 fn portable_zip_redacts_html_and_json_escaped_host_paths() {
     use std::collections::BTreeMap;
 
