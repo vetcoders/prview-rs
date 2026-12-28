@@ -1191,7 +1191,38 @@ impl App {
 
         entries.sort_by_key(|e| std::cmp::Reverse(e.path()));
 
-        Ok(entries.first().map(|e| e.path()))
+        let Some(previous_run) = entries.first().map(|e| e.path()) else {
+            return Ok(None);
+        };
+        // RUN and report are written before finalization. A crash can leave
+        // both files behind without SANITY or a committed publication row.
+        // Match the durable completion boundary used by the MCP readers;
+        // neither the newest directory nor a latest alias proves publication.
+        let sanity_path = std::path::Path::new("00_summary/SANITY.json");
+        if !crate::paths::metadata_within(&previous_run, sanity_path)
+            .is_ok_and(|metadata| metadata.is_file())
+            || !crate::paths::read_to_string_within(&previous_run, sanity_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_some_and(|sanity| sanity["valid"].as_bool() == Some(true))
+        {
+            return Ok(None);
+        }
+        let (Some(run_id), Ok(canonical_path)) = (
+            previous_run.file_name().and_then(|name| name.to_str()),
+            previous_run.canonicalize(),
+        ) else {
+            return Ok(None);
+        };
+        let index = crate::storage::RunIndex::load_strict()?;
+        let published = index.entries().iter().any(|entry| {
+            entry.id == run_id
+                && entry
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|path| path == canonical_path)
+        });
+        Ok(published.then_some(previous_run))
     }
 
     fn read_previous_head(&self, prev_run: &std::path::Path) -> Result<String> {

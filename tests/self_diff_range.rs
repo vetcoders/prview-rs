@@ -466,6 +466,118 @@ fn update_regenerates_a_legacy_pr_and_risk_report_on_the_same_sha() {
 }
 
 #[test]
+fn update_rejects_a_pack_without_durable_publication() {
+    let args = [
+        "HEAD",
+        "main",
+        "--update",
+        "--quick",
+        "--skip-security",
+        "--json",
+        "--no-fetch",
+        "--no-zip",
+    ];
+    for finalized in [false, true] {
+        let repo = fixture();
+        let env = support::ContractEnvironment::new();
+        let (first, gate, _) = run(&env, repo.path(), &args, 0);
+        let pack = Path::new(first["output_dir"].as_str().unwrap());
+        let home = pack.ancestors().nth(4).unwrap();
+        // Model a hard exit before the durable index commit. Both RUN and
+        // report exist, even if the remaining finalization steps never ran.
+        fs::write(home.join("index.jsonl"), "").unwrap();
+        if !finalized {
+            fs::remove_file(pack.join("00_summary/MANIFEST.json")).unwrap();
+            fs::remove_file(pack.join("00_summary/SANITY.json")).unwrap();
+        }
+        let (regenerated, new_gate, _) = run(&env, repo.path(), &args, 0);
+        assert_ne!(
+            first["output_dir"], regenerated["output_dir"],
+            "unpublished pack reused (finalized={finalized})"
+        );
+        assert_eq!(gate["review_range"], new_gate["review_range"]);
+    }
+}
+
+#[test]
+fn update_rejects_an_indexed_pack_without_valid_sanity() {
+    let args = [
+        "HEAD",
+        "main",
+        "--update",
+        "--quick",
+        "--skip-security",
+        "--json",
+        "--no-fetch",
+        "--no-zip",
+    ];
+    for sanity_exists in [false, true] {
+        let repo = fixture();
+        let env = support::ContractEnvironment::new();
+        let (first, _, _) = run(&env, repo.path(), &args, 0);
+        let pack = Path::new(first["output_dir"].as_str().unwrap());
+        let sanity = pack.join("00_summary/SANITY.json");
+        if sanity_exists {
+            let mut invalid: Value = serde_json::from_slice(&fs::read(&sanity).unwrap()).unwrap();
+            invalid["valid"] = Value::Bool(false);
+            fs::write(sanity, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        } else {
+            fs::remove_file(sanity).unwrap();
+        }
+        let (regenerated, _, _) = run(&env, repo.path(), &args, 0);
+        assert_ne!(
+            first["output_dir"], regenerated["output_dir"],
+            "indexed pack reused without valid SANITY (sanity_exists={sanity_exists})"
+        );
+    }
+}
+
+#[test]
+fn update_reuses_durably_published_packs_without_zip_in_managed_paths() {
+    let repo = fixture();
+    let env = support::ContractEnvironment::new();
+    let args = [
+        "HEAD",
+        "main",
+        "--update",
+        "--quick",
+        "--skip-security",
+        "--json",
+        "--no-fetch",
+        "--no-zip",
+    ];
+    let (first, _, _) = run(&env, repo.path(), &args, 0);
+    let (unchanged, _, _) = run(&env, repo.path(), &args, 0);
+    assert_eq!(first["output_dir"], unchanged["output_dir"]);
+    let first_pack = Path::new(first["output_dir"].as_str().unwrap());
+    assert!(!first_pack.join("artifacts.zip").exists());
+
+    // A caller-selected name inside the managed branch directory is also a
+    // legitimate published candidate and does not have to look timestamped.
+    let custom = first_pack.parent().unwrap().join("zz-custom-pack");
+    let (_, gate, _) = run(
+        &env,
+        repo.path(),
+        &[
+            "HEAD",
+            "main",
+            "--quick",
+            "--skip-security",
+            "--json",
+            "--no-fetch",
+            "--no-zip",
+            "--output-dir",
+            custom.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert!(!custom.join("artifacts.zip").exists());
+    let (unchanged, reused_gate, _) = run(&env, repo.path(), &args, 0);
+    assert_eq!(unchanged["output_dir"], custom.to_str().unwrap());
+    assert_eq!(gate, reused_gate);
+}
+
+#[test]
 fn update_rejects_a_self_pack_with_a_conflicting_canonical_pass() {
     let repo = fixture();
     git(repo.path(), &["checkout", "main"]);
