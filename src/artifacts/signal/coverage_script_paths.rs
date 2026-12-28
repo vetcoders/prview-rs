@@ -30,9 +30,11 @@
 //! nothing but an interpreter written before the path; inside an argv list or
 //! tuple that argument holds, the first item or the script after an
 //! interpreter; for a loader, its file-path argument only
-//! (`run_path(path, run_name=…)` loads `path`). A list that is no runner's
-//! argument (`assert … == ["scripts/deploy.sh"]`) runs nothing, and
-//! `subprocess.run(["git", "add", path])` runs git.
+//! (`run_path(path, run_name=…)` loads `path`). Module signatures are tied
+//! to their receivers and imports. A local helper supplies evidence only for
+//! the parameters that reach a runner, directly or through other helpers.
+//! A list that is no runner's argument (`assert … == ["scripts/deploy.sh"]`)
+//! runs nothing, and `subprocess.run(["git", "add", path])` runs git.
 //!
 //! A variable counts where a read that sees its binding is what a runner
 //! executes: in the binding's own function the latest binding before the
@@ -41,8 +43,8 @@
 //! parameter, a loop variable or a local of the same name stops the earlier
 //! value. A shell variable likewise runs only through the assignment its read
 //! sees. Not followed, so those pairs stay `Low`: a pytest fixture or
-//! parametrize argument that carries the path, and a variable passed through
-//! more than one helper parameter.
+//! parametrize argument that carries the path, and dynamic forwarding through
+//! arbitrary object attributes or computed parameter values.
 //!
 //! A string that is merely equal to a file name, with no path join at all, is
 //! no evidence: tests assert on file names in output all the time.
@@ -431,39 +433,86 @@ fn imported_runner(module: &str, name: &str) -> Option<PythonRunner> {
     }
 }
 
-/// Bind each name in `from module import name [as alias], ...` with its
-/// original symbol's execution signature. Read tokens so comments and
-/// strings cannot manufacture imports.
-fn from_imports(statement: &[Token]) -> Vec<(&str, Option<PythonRunner>)> {
-    if !matches!(statement.first(), Some(Token::Ident(word)) if word == "from") {
-        return Vec::new();
-    }
-    let Some(import_at) = statement
-        .iter()
-        .position(|token| matches!(token, Token::Ident(word) if word == "import"))
-    else {
-        return Vec::new();
-    };
-    let module: String = statement[1..import_at]
+/// Import identities are retained for both callable aliases and module
+/// receivers. An unknown import still binds its local name.
+struct ImportedName<'a> {
+    name: &'a str,
+    runner: Option<PythonRunner>,
+    module: Option<String>,
+}
+
+fn known_module(name: &str) -> bool {
+    matches!(
+        name,
+        "subprocess"
+            | "os"
+            | "asyncio"
+            | "runpy"
+            | "importlib"
+            | "importlib.util"
+            | "importlib.machinery"
+            | "imp"
+    )
+}
+
+fn dotted_name(tokens: &[Token]) -> String {
+    tokens
         .iter()
         .filter_map(|token| match token {
             Token::Ident(name) => Some(name.as_str()),
             Token::Punct('.') => Some("."),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn python_imports(statement: &[Token]) -> Vec<ImportedName<'_>> {
+    let (module, import_at) = match statement.first() {
+        Some(Token::Ident(word)) if word == "import" => (None, 0),
+        Some(Token::Ident(word)) if word == "from" => {
+            let Some(import_at) = statement
+                .iter()
+                .position(|token| matches!(token, Token::Ident(word) if word == "import"))
+            else {
+                return Vec::new();
+            };
+            (Some(dotted_name(&statement[1..import_at])), import_at)
+        }
+        _ => return Vec::new(),
+    };
     let mut names = Vec::new();
     for item in statement[import_at + 1..].split(|token| *token == Token::Punct(',')) {
-        let mut words = item.iter().filter_map(|token| match token {
-            Token::Ident(word) => Some(word.as_str()),
+        let Some(name) = item.iter().find_map(|token| match token {
+            Token::Ident(name) => Some(name.as_str()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let alias_at = item
+            .iter()
+            .position(|token| matches!(token, Token::Ident(word) if word == "as"));
+        let alias = alias_at.and_then(|at| match item.get(at + 1) {
+            Some(Token::Ident(name)) => Some(name.as_str()),
             _ => None,
         });
-        let Some(name) = words.next() else { continue };
-        let bound = match (words.next(), words.next()) {
-            (Some("as"), Some(alias)) => alias,
-            _ => name,
+        let bound = alias.unwrap_or(name);
+        let (runner, imported_module) = match module.as_deref() {
+            Some(module) => (imported_runner(module, name), format!("{module}.{name}")),
+            None => {
+                let module = if alias.is_some() {
+                    dotted_name(&item[..alias_at.unwrap_or(item.len())])
+                } else {
+                    name.to_owned()
+                };
+                (None, module)
+            }
         };
-        names.push((bound, imported_runner(&module, name)));
+        let module = known_module(&imported_module).then_some(imported_module);
+        names.push(ImportedName {
+            name: bound,
+            runner,
+            module,
+        });
     }
     names
 }
@@ -606,14 +655,6 @@ const SUBPROCESS_RUNNING_CALLS: &[&str] = &[
     "getoutput",
     "getstatusoutput",
 ];
-
-/// Whether the call opened at `open` is `subprocess.<running call>(`.
-fn is_subprocess_running_call(tokens: &[Token], open: usize) -> bool {
-    open >= 3
-        && matches!(&tokens[open - 1], Token::Ident(name) if SUBPROCESS_RUNNING_CALLS.contains(&name.as_str()))
-        && tokens[open - 2] == Token::Punct('.')
-        && matches!(&tokens[open - 3], Token::Ident(module) if module == "subprocess")
-}
 
 /// Programs that run the script handed to them as their first argument.
 const PYTHON_INTERPRETER_WORDS: &[&str] = &["bash", "sh", "zsh", "python", "python3", "python2"];
@@ -800,6 +841,9 @@ enum Reach {
     Runs,
     /// A by-path loader loads it: the loader's file-path argument.
     Loads,
+    /// The argument is passed to this helper parameter. Resolved by the
+    /// parameter-flow graph before classifying script literals.
+    Parameter(usize),
     /// No bracket encloses it: it is (part of) the statement's own value. The
     /// index is where that outermost expression starts.
     Value(usize),
@@ -829,7 +873,7 @@ fn reach(
     enclosing: &[Option<Enclosing>],
     statement_start: usize,
     mut k: usize,
-    runner_at: &dyn Fn(usize) -> Option<PythonRunner>,
+    argument_at: &dyn Fn(usize, usize, usize, usize) -> Option<Reach>,
 ) -> Reach {
     loop {
         count_work(1);
@@ -866,25 +910,16 @@ fn reach(
             );
         let as_argv = match kind {
             '(' => match callee {
-                Some(name) => match runner_at(open) {
-                    Some(PythonRunner::Loader { position, keyword }) => {
-                        return if is_argument(tokens, arg_start, commas, position, keyword) {
-                            Reach::Loads
-                        } else {
-                            Reach::Elsewhere
-                        };
+                Some(name) => {
+                    if let Some(place) = argument_at(open, arg_start, commas, k) {
+                        return place;
                     }
-                    Some(PythonRunner::Process) => {
-                        let runs = is_argument(tokens, arg_start, commas, 0, "args")
-                            && command_text_runs_the_path(tokens, arg_start, k);
-                        return if runs { Reach::Runs } else { Reach::Elsewhere };
-                    }
-                    None if PATH_WRAPPERS.contains(&name) => {
+                    if PATH_WRAPPERS.contains(&name) {
                         k = open - 1;
                         continue;
                     }
-                    None => return Reach::Elsewhere,
-                },
+                    return Reach::Elsewhere;
+                }
                 None if after_value => return Reach::Elsewhere,
                 // `(ROOT / "x.sh")` groups; `("bash", path)` is a tuple.
                 None => commas > 0,
@@ -1070,6 +1105,8 @@ struct Binding {
     from: usize,
     to: usize,
     runner: Option<PythonRunner>,
+    module: Option<String>,
+    parameter: Option<usize>,
 }
 
 /// Every name binding in a test file: assignments, `for` targets, `as`
@@ -1085,24 +1122,28 @@ fn python_bindings(
         let statement = &tokens[from..to];
         let line = token_lines.get(from).copied().unwrap_or(0);
         let scope = scopes.of(line);
-        let imported = from_imports(statement);
+        let imported = python_imports(statement);
         if !imported.is_empty() {
-            bindings.extend(imported.into_iter().map(|(name, runner)| Binding {
-                name: name.to_string(),
+            bindings.extend(imported.into_iter().map(|import| Binding {
+                name: import.name.to_owned(),
                 scope,
                 from,
                 to,
-                runner,
+                runner: import.runner,
+                module: import.module,
+                parameter: None,
             }));
             continue;
         }
-        let mut bind = |name: &str, scope: Option<usize>| {
+        let mut bind = |name: &str, scope: Option<usize>, parameter: Option<usize>, end: usize| {
             bindings.push(Binding {
                 name: name.to_string(),
                 scope,
                 from,
-                to,
+                to: end,
                 runner: None,
+                module: None,
+                parameter,
             });
         };
         let header = match statement {
@@ -1110,27 +1151,12 @@ fn python_bindings(
             _ => statement,
         };
         match header {
-            [Token::Ident(kw), Token::Ident(name), rest @ ..] if kw == "def" || kw == "class" => {
-                bind(name, scope);
+            [Token::Ident(kw), Token::Ident(name), ..] if kw == "def" || kw == "class" => {
+                bind(name, scope, None, to);
                 if kw == "def" {
-                    let mut depth = 0i32;
-                    let mut prev: Option<&Token> = None;
-                    for token in rest {
-                        match token {
-                            Token::Punct('(' | '[' | '{') => depth += 1,
-                            Token::Punct(')' | ']' | '}') => depth -= 1,
-                            Token::Ident(param)
-                                if depth == 1
-                                    && matches!(prev, Some(Token::Punct('(' | ',' | '*'))) =>
-                            {
-                                bind(param, Some(line));
-                            }
-                            _ => {}
-                        }
-                        // A parameter list may be split over lines.
-                        if *token != Token::Newline {
-                            prev = Some(token);
-                        }
+                    let end = def_header_end(statement).map_or(to, |colon| from + colon + 1);
+                    for parameter in python_parameters(statement, from) {
+                        bind(parameter.name, Some(line), Some(parameter.id), end);
                     }
                 }
             }
@@ -1138,7 +1164,7 @@ fn python_bindings(
                 for token in rest {
                     match token {
                         Token::Ident(word) if word == "in" => break,
-                        Token::Ident(name) => bind(name, scope),
+                        Token::Ident(name) => bind(name, scope, None, to),
                         _ => {}
                     }
                 }
@@ -1152,12 +1178,12 @@ fn python_bindings(
                 let walrus = statement.get(pos + 1) == Some(&Token::Punct(':'))
                     && statement.get(pos + 2) == Some(&Token::Punct('='));
                 if after_as || walrus {
-                    bind(name, scope);
+                    bind(name, scope, None, to);
                 }
             }
         }
         for name in assignment_targets(statement) {
-            bind(name, scope);
+            bind(name, scope, None, to);
         }
     }
     bindings
@@ -1198,64 +1224,137 @@ fn def_header_end(statement: &[Token]) -> Option<usize> {
     None
 }
 
+/// A named parameter and the call positions that can supply it. The token
+/// index is its identity, including when another function uses the same name.
+struct Parameter<'a> {
+    name: &'a str,
+    id: usize,
+    position: Option<usize>,
+    keyword: bool,
+}
+
+fn python_parameters(statement: &[Token], from: usize) -> Vec<Parameter<'_>> {
+    let Some(header_end) = def_header_end(statement) else {
+        return Vec::new();
+    };
+    let Some(open) = statement[..header_end]
+        .iter()
+        .position(|token| *token == Token::Punct('('))
+    else {
+        return Vec::new();
+    };
+    let mut params: Vec<Parameter<'_>> = Vec::new();
+    let mut depth = 0;
+    let mut start = open + 1;
+    let mut position = 0;
+    let mut keyword_only = false;
+    for (i, token) in statement.iter().enumerate().take(header_end).skip(start) {
+        if depth == 0 && matches!(token, Token::Punct(',' | ')')) {
+            let item = &statement[start..i];
+            let mut first = item
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| **t != Token::Newline);
+            let variadic = matches!(first.clone().next(), Some((_, Token::Punct('*'))));
+            if variadic {
+                keyword_only = true;
+                first.next();
+                if matches!(first.clone().next(), Some((_, Token::Punct('*')))) {
+                    first.next();
+                }
+            }
+            match first.next() {
+                Some((_, Token::Punct('/'))) => {
+                    for param in &mut params {
+                        param.keyword = false;
+                    }
+                }
+                Some((offset, Token::Ident(name))) => {
+                    let positional = (!keyword_only).then_some(position);
+                    if positional.is_some() {
+                        position += 1;
+                    }
+                    params.push(Parameter {
+                        name,
+                        id: from + start + offset,
+                        position: positional,
+                        keyword: !variadic,
+                    });
+                }
+                _ => {}
+            }
+            if *token == Token::Punct(')') {
+                break;
+            }
+            start = i + 1;
+        } else {
+            match token {
+                Token::Punct('(' | '[' | '{') => depth += 1,
+                Token::Punct(')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    params
+}
+
 /// Methods of a path that return the same file: `SCRIPT.resolve()` still
 /// names the script.
 const PATH_METHODS: &[&str] = &["resolve", "absolute", "as_posix", "expanduser"];
 
-/// Functions defined in the test file that start a process or load a module:
-/// a body that makes a running call (`subprocess.run(…)`, `os.system(…)`, a
-/// loader, an imported runner) or calls another such function. Naming
-/// `subprocess` is not enough: `subprocess.CompletedProcess(…)` only builds a
-/// result. `scope_of` gives each token its innermost function (`def` line).
-fn python_runner_helpers(
-    tokens: &[Token],
-    scope_of: &[Option<usize>],
-    def_names: &HashMap<usize, String>,
-    class_names: &HashMap<String, usize>,
-    direct_runner: &dyn Fn(usize) -> Option<PythonRunner>,
-) -> HashSet<String> {
-    let mut direct: HashSet<usize> = HashSet::new();
-    let mut calls: Vec<(usize, &str)> = Vec::new();
-    for (open, token) in tokens.iter().enumerate() {
-        if *token != Token::Punct('(') || open == 0 {
-            continue;
-        }
-        let (Token::Ident(callee), Some(def)) = (&tokens[open - 1], scope_of[open]) else {
-            continue;
-        };
-        let attribute = open >= 2 && tokens[open - 2] == Token::Punct('.');
-        // `self._invoke(…)`, `cls.run(…)`, `TestDeploy.run(…)` call a
-        // function of this file; another object's method is not one.
-        let own_method = attribute
-            && open >= 3
-            && matches!(&tokens[open - 3], Token::Ident(owner)
-                if owner == "self" || owner == "cls" || class_names.contains_key(owner));
-        if direct_runner(open).is_some() {
-            direct.insert(def);
-        } else if !attribute || own_method {
-            calls.push((def, callee));
+fn reads_path_value(tokens: &[Token], idx: usize) -> bool {
+    let mut next = idx + 1;
+    while tokens.get(next) == Some(&Token::Punct('.'))
+        && matches!(tokens.get(next + 1), Some(Token::Ident(method)) if PATH_METHODS.contains(&method.as_str()))
+        && tokens.get(next + 2) == Some(&Token::Punct('('))
+        && tokens.get(next + 3) == Some(&Token::Punct(')'))
+    {
+        next += 4;
+    }
+    !matches!(tokens.get(next), Some(Token::Punct('.' | '[' | '(' | '=')))
+}
+
+/// Find the start of a bare or dotted callee. A receiver such as `get().os`
+/// is not a module name, even if its final word looks like one.
+fn callee_start(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut start = open.checked_sub(1)?;
+    if !matches!(tokens.get(start), Some(Token::Ident(_))) {
+        return None;
+    }
+    while start >= 2
+        && tokens[start - 1] == Token::Punct('.')
+        && matches!(tokens[start - 2], Token::Ident(_))
+    {
+        start -= 2;
+    }
+    if start > 0 && tokens[start - 1] == Token::Punct('.') {
+        return None;
+    }
+    Some(start)
+}
+
+/// A helper can pass its parameter to a runner or another helper parameter.
+/// Propagate these facts backwards, visiting each edge at most twice (once
+/// for running and once for the stronger by-path loading evidence).
+fn propagate_parameter_execution(
+    mut execution: HashMap<usize, Reach>,
+    dependents: &HashMap<usize, Vec<usize>>,
+) -> HashMap<usize, Reach> {
+    let mut queue: std::collections::VecDeque<usize> = execution.keys().copied().collect();
+    while let Some(parameter) = queue.pop_front() {
+        let evidence = execution[&parameter];
+        for &dependent in dependents.get(&parameter).into_iter().flatten() {
+            count_work(1);
+            if execution
+                .get(&dependent)
+                .is_none_or(|&existing| existing == Reach::Runs && evidence == Reach::Loads)
+            {
+                execution.insert(dependent, evidence);
+                queue.push_back(dependent);
+            }
         }
     }
-    let mut helpers: HashSet<String> = direct
-        .iter()
-        .filter_map(|def| def_names.get(def).cloned())
-        .collect();
-    // A helper that calls a helper: repeat until nothing new is found.
-    loop {
-        count_work(calls.len());
-        let found: Vec<String> = calls
-            .iter()
-            .filter(|(_, callee)| helpers.contains(*callee))
-            .filter_map(|(def, _)| def_names.get(def))
-            .filter(|name| !helpers.contains(*name))
-            .cloned()
-            .collect();
-        if found.is_empty() {
-            break;
-        }
-        helpers.extend(found);
-    }
-    helpers
+    execution
 }
 
 fn python_path_literals(source: &str) -> Vec<PathLiteral> {
@@ -1286,6 +1385,9 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         .collect();
     let mut in_header = vec![false; tokens.len()];
     let mut def_names: HashMap<usize, String> = HashMap::new();
+    let mut positional_params: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut keyword_params: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut first_param: HashMap<usize, &str> = HashMap::new();
     for &(from, to) in &statements {
         let Some(colon) = def_header_end(&tokens[from..to]) else {
             continue;
@@ -1298,6 +1400,17 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         };
         if let Some(Token::Ident(name)) = tokens.get(name_at) {
             def_names.insert(def_line, name.clone());
+        }
+        for parameter in python_parameters(&tokens[from..to], from) {
+            if let Some(position) = parameter.position {
+                positional_params.insert((def_line, position), parameter.id);
+                if position == 0 {
+                    first_param.insert(def_line, parameter.name);
+                }
+            }
+            if parameter.keyword {
+                keyword_params.insert((def_line, parameter.name), parameter.id);
+            }
         }
         for header in &mut in_header[from..=from + colon] {
             *header = true;
@@ -1315,7 +1428,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
     for binding in &bindings {
         let line = line_of(binding.from);
         // A method's parameters belong to the method, not the class.
-        let parameter = binding.scope == Some(line);
+        let parameter = binding.parameter.is_some();
         let class_body = scopes
             .class_body_of_line
             .get(line)
@@ -1358,45 +1471,189 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
     let reaching =
         |name: &str, use_at: usize| lookup(name, use_at).flatten().map(|binding| binding.from);
     let overrides = executable_overrides(&tokens, &enclosing);
-    let direct_runner = |open: usize| {
-        let Token::Ident(name) = tokens.get(open.checked_sub(1)?)? else {
+    // Resolve each call's receiver once. Canonical module names also work in
+    // partial snippets without their import, unless a known binding shadows
+    // that name. A random object's method does not inherit the API signature.
+    let direct_runner = |open: usize, start: usize| {
+        let Token::Ident(name) = &tokens[open - 1] else {
             return None;
         };
-        let attribute = open >= 2 && tokens[open - 2] == Token::Punct('.');
-        let runner = if is_subprocess_running_call(&tokens, open) {
-            Some(PythonRunner::Process)
-        } else if attribute {
-            named_runner(name)
-        } else {
-            match lookup(name, open - 1) {
+        let Token::Ident(root) = &tokens[start] else {
+            return None;
+        };
+        let runner = if start == open - 1 {
+            match lookup(name, start) {
                 Some(binding) => binding.and_then(|binding| binding.runner),
                 None => named_runner(name),
             }
+        } else {
+            let module = match lookup(root, start) {
+                Some(binding) => binding.and_then(|binding| binding.module.as_deref())?,
+                None if known_module(root) => root.as_str(),
+                None => return None,
+            };
+            let module = format!("{module}{}", dotted_name(&tokens[start + 1..open - 2]));
+            imported_runner(&module, name)
         };
         runner
             .filter(|runner| !matches!(runner, PythonRunner::Process) || !overrides.contains(&open))
     };
-    let helpers = python_runner_helpers(
-        &tokens,
-        &scope_of,
-        &def_names,
-        &scopes.class_names,
-        &direct_runner,
-    );
-    let runner_at = |open: usize| {
-        if let Some(runner) = direct_runner(open) {
-            return Some(runner);
+    // Local classes are resolved by the actual reaching definition. Simple
+    // assignments such as `runner = Runner()` identify their instance type.
+    let class_at = |name: &str, at: usize| {
+        let binding = lookup(name, at).flatten()?;
+        let line = line_of(binding.from);
+        scopes
+            .class_names
+            .get(name)
+            .copied()
+            .filter(|&class| class == line)
+    };
+    let mut instances = HashMap::new();
+    for &(from, to) in &statements {
+        let Some((_, value_offset)) = simple_assignment(&tokens[from..to]) else {
+            continue;
+        };
+        let start = from + value_offset;
+        let Some(Token::Ident(name)) = tokens.get(start) else {
+            continue;
+        };
+        if tokens.get(start + 1) == Some(&Token::Punct('('))
+            && tokens.get(to.saturating_sub(1)) == Some(&Token::Punct(')'))
+            && enclosing
+                .get(to.saturating_sub(1))
+                .copied()
+                .flatten()
+                .is_some_and(|bracket| bracket.open == start + 1)
+            && let Some(class) = class_at(name, start)
+        {
+            instances.insert(from, class);
         }
-        let Token::Ident(name) = tokens.get(open.checked_sub(1)?)? else {
+    }
+    // Methods have the identity of their own class's definition, not the
+    // shared spelling of the method name in unrelated classes.
+    let helper_at = |open: usize, start: usize| {
+        let Token::Ident(name) = &tokens[open - 1] else {
             return None;
         };
-        let attribute = open >= 2 && tokens[open - 2] == Token::Punct('.');
-        let helper = helpers.contains(name)
-            && (attribute
-                || lookup(name, open - 1)
-                    .flatten()
-                    .is_some_and(|binding| def_names.get(&line_of(binding.from)) == Some(name)));
-        (helper && !overrides.contains(&open)).then_some(PythonRunner::Process)
+        if start == open - 1 {
+            let binding = lookup(name, start).flatten()?;
+            let def = line_of(binding.from);
+            return (def_names.get(&def) == Some(name)).then_some((def, 0));
+        }
+        if start + 3 != open {
+            return None;
+        }
+        let Token::Ident(owner) = &tokens[start] else {
+            return None;
+        };
+        let receiver = lookup(owner, start).flatten();
+        let (class, bound_instance) = if matches!(owner.as_str(), "self" | "cls")
+            && receiver.is_some_and(|binding| binding.parameter.is_some())
+        {
+            (scopes.class_for_owner(owner, line_of(start))?, true)
+        } else if let Some(class) = class_at(owner, start) {
+            (class, false)
+        } else {
+            (instances.get(&receiver?.from).copied()?, true)
+        };
+        let def = line_of(*class_attributes.get(&(name.as_str(), class))?);
+        if def_names.get(&def) != Some(name) {
+            return None;
+        }
+        let skip = usize::from(
+            first_param
+                .get(&def)
+                .is_some_and(|&first| first == "cls" || (bound_instance && first == "self")),
+        );
+        Some((def, skip))
+    };
+    let mut direct_calls = HashMap::new();
+    let mut helper_calls = HashMap::new();
+    for (open, token) in tokens.iter().enumerate() {
+        if *token != Token::Punct('(') || in_header[open] {
+            continue;
+        }
+        let Some(start) = callee_start(&tokens, open) else {
+            continue;
+        };
+        if let Some(runner) = direct_runner(open, start) {
+            direct_calls.insert(open, runner);
+        } else if !overrides.contains(&open)
+            && let Some(helper) = helper_at(open, start)
+        {
+            helper_calls.insert(open, helper);
+        }
+    }
+    // The same outward walk handles direct runner arguments and a helper's
+    // individual parameters. During the first pass, the latter are graph
+    // edges; after propagation they have proved (or failed to prove) reach.
+    let argument_at = |open, arg_start, commas, k| {
+        if let Some(runner) = direct_calls.get(&open) {
+            let place = match *runner {
+                PythonRunner::Loader { position, keyword }
+                    if is_argument(&tokens, arg_start, commas, position, keyword) =>
+                {
+                    Reach::Loads
+                }
+                PythonRunner::Process
+                    if is_argument(&tokens, arg_start, commas, 0, "args")
+                        && command_text_runs_the_path(&tokens, arg_start, k) =>
+                {
+                    Reach::Runs
+                }
+                _ => Reach::Elsewhere,
+            };
+            return Some(place);
+        }
+        let &(def, skip) = helper_calls.get(&open)?;
+        let parameter = match keyword_of(&tokens, arg_start) {
+            Some(keyword) => keyword_params.get(&(def, keyword)),
+            None => positional_params.get(&(def, commas + skip)),
+        };
+        Some(match parameter {
+            Some(&parameter) if command_text_runs_the_path(&tokens, arg_start, k) => {
+                Reach::Parameter(parameter)
+            }
+            _ => Reach::Elsewhere,
+        })
+    };
+    let mut execution = HashMap::new();
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        let Token::Ident(name) = token else { continue };
+        if in_header[idx]
+            || (idx > 0 && tokens[idx - 1] == Token::Punct('.'))
+            || !reads_path_value(&tokens, idx)
+        {
+            continue;
+        }
+        let Some(binding) = lookup(name, idx).flatten() else {
+            continue;
+        };
+        let Some(parameter) = binding.parameter.filter(|_| binding.scope == scope_of[idx]) else {
+            continue;
+        };
+        let (from, _) = statement_of(idx);
+        match reach(&tokens, &enclosing, from, idx, &argument_at) {
+            evidence @ (Reach::Runs | Reach::Loads) => {
+                if execution.get(&parameter) != Some(&Reach::Loads) {
+                    execution.insert(parameter, evidence);
+                }
+            }
+            Reach::Parameter(target) => dependents.entry(target).or_default().push(parameter),
+            _ => {}
+        }
+    }
+    let execution = propagate_parameter_execution(execution, &dependents);
+    let resolved_argument = |open, arg_start, commas, k| {
+        argument_at(open, arg_start, commas, k).map(|place| match place {
+            Reach::Parameter(parameter) => execution
+                .get(&parameter)
+                .copied()
+                .unwrap_or(Reach::Elsewhere),
+            _ => place,
+        })
     };
     // Index writes by name, optional owning class, and the scope where
     // the write occurs. They do not create Python locals the way `x = …`
@@ -1468,20 +1725,12 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         if attribute && of_class.is_none() {
             continue;
         }
-        let mut next = idx + 1;
-        while tokens.get(next) == Some(&Token::Punct('.'))
-            && matches!(tokens.get(next + 1), Some(Token::Ident(method)) if PATH_METHODS.contains(&method.as_str()))
-            && tokens.get(next + 2) == Some(&Token::Punct('('))
-            && tokens.get(next + 3) == Some(&Token::Punct(')'))
-        {
-            next += 4;
-        }
-        if matches!(tokens.get(next), Some(Token::Punct('.' | '[' | '(' | '='))) {
+        if !reads_path_value(&tokens, idx) {
             continue;
         }
         let (from, _) = statement_of(idx);
         if !matches!(
-            reach(&tokens, &enclosing, from, idx, &runner_at),
+            reach(&tokens, &enclosing, from, idx, &resolved_argument),
             Reach::Runs | Reach::Loads
         ) {
             continue;
@@ -1543,7 +1792,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
                     if has_dir || preceded_by_join {
                         let (from, to) = statement_of(i);
                         let statement = &tokens[from..to];
-                        let place = reach(&tokens, &enclosing, from, i, &runner_at);
+                        let place = reach(&tokens, &enclosing, from, i, &resolved_argument);
                         // `NAME = <path>`: the path runs where NAME is read
                         // to run, as long as that read sees this binding.
                         // The path must be in the value, not the target or
@@ -1559,7 +1808,7 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
                                         && running_bindings.contains(&from)
                                 })
                             }
-                            Reach::Elsewhere => false,
+                            Reach::Elsewhere | Reach::Parameter(_) => false,
                         };
                         literals.push(PathLiteral {
                             path,
@@ -2535,6 +2784,135 @@ mod tests {
                 "from subprocess import run as run_process\n\ndef test_deploy():\n    run_process([\"bash\", \"scripts/deploy.sh\"], check=True)\n"
             ),
             Some(CoverageMatchTier::Medium)
+        );
+    }
+
+    #[test]
+    fn runner_signatures_require_the_actual_module_or_helper_receiver() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            (
+                "class Dummy:\n    def run_path(self, path):\n        return None\ndummy = Dummy()\ndummy.run_path('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess\nsubprocess = Dummy()\nsubprocess.run('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import runpy\ndef test_data(runpy):\n    runpy.run_path('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess as sp\nsp.run(['bash', 'scripts/deploy.sh'])\n",
+                Medium,
+            ),
+            (
+                "import runpy as rp\nrp.run_path(path_name='scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "from importlib import util as u\nu.spec_from_file_location('module', 'scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "import subprocess\nclass Real:\n    def invoke(self, path):\n        subprocess.run([path])\nclass Other:\n    def invoke(self, path):\n        return None\n    def test_data(self):\n        self.invoke('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess\nclass Real:\n    def run_path(self, path):\n        subprocess.run([path])\nreal = Real()\nreal.run_path('scripts/deploy.sh')\n",
+                Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn helpers_only_execute_arguments_reaching_a_command_position() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            (
+                "import subprocess\ndef lint(path):\n    subprocess.run(['shellcheck', path])\nlint('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef ignore(path):\n    subprocess.run(['true'])\nignore('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef launch(label, path):\n    subprocess.run(['bash', path])\nlaunch('scripts/deploy.sh', 'other.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef launch(label, path):\n    subprocess.run(['bash', path])\nlaunch('test', 'scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef launch(label, *, path):\n    subprocess.run(['bash', path])\nlaunch('test', path='scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef launch(path):\n    path = 'other.sh'\n    subprocess.run([path])\nlaunch('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef invoke(path):\n    subprocess.run([path])\ndef launch(label, path):\n    invoke(path)\nlaunch('test', 'scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef invoke(path):\n    subprocess.run([path])\ndef launch(path):\n    invoke('other.sh')\nlaunch('scripts/deploy.sh')\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef launch(path): return subprocess.run(['bash', path])\nlaunch('scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "import runpy\ndef load(name, path):\n    return runpy.run_path(path, run_name=name)\nload('scripts/deploy.sh', 'other.sh')\n",
+                Low,
+            ),
+            (
+                "import runpy\ndef load(name, path):\n    return runpy.run_path(path, run_name=name)\nload('test', 'scripts/deploy.sh')\n",
+                Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_helper_parameter_chains_cost_work_linear_in_their_length() {
+        let measure = |levels: usize| {
+            let mut source =
+                String::from("import subprocess\ndef hop0(path):\n    subprocess.run([path])\n");
+            for level in 1..levels {
+                source.push_str(&format!(
+                    "def hop{level}(path):\n    hop{p}(path)\n    hop{p}(path)\n",
+                    p = level - 1
+                ));
+            }
+            source.push_str(&format!("hop{}('scripts/deploy.sh')\n", levels - 1));
+            work_of(|| {
+                assert_eq!(
+                    pair("scripts/deploy.sh", "tests/test_deploy.py", &source),
+                    Some(CoverageMatchTier::Medium)
+                );
+            })
+        };
+        let short = measure(20);
+        let long = measure(80);
+        assert!(
+            long <= short * 5,
+            "{short} steps for 20 levels, {long} for 80"
         );
     }
 
