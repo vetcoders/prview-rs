@@ -244,25 +244,16 @@ pub(crate) fn extract_cargo_test_root_cause(output: &str) -> Option<RootCause> {
     // `test result:` replayed in a test's captured output belongs to a nested
     // run and must not stand for this one. The first failing summary wins,
     // the last summary is the fallback.
-    let failed_summary = failures
-        .summary_lines
+    let summaries = if failures.summary_lines.is_empty() {
+        &failures.unattributed_summary_lines
+    } else {
+        &failures.summary_lines
+    };
+    let failed_summary = summaries
         .iter()
         .find(|line| line.contains("FAILED"))
         .map(String::as_str);
-    let last_summary = failures.summary_lines.last().map(String::as_str);
-    // When the parser could place no summary (a binary's result it could not
-    // attribute, which makes its count a floor), the log's own last failing
-    // summary is still the best line to quote.
-    let (failed_summary, last_summary) = if failures.summary_lines.is_empty() {
-        let raw = |failing: bool| {
-            output.lines().rev().find(|line| {
-                line.starts_with("test result:") && (!failing || line.contains("FAILED"))
-            })
-        };
-        (raw(true), raw(false))
-    } else {
-        (failed_summary, last_summary)
-    };
+    let last_summary = summaries.last().map(String::as_str);
 
     if failures.count == 0 {
         let error_line = output.lines().find(|line| {
@@ -775,6 +766,48 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             root.hint,
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s"
         );
+    }
+
+    #[test]
+    fn cargo_test_hint_does_not_quote_a_child_summary_when_the_outer_log_is_cut() {
+        let output = "\
+running 1 test
+test runs_fixture ... FAILED
+
+failures:
+
+---- runs_fixture stdout ----
+running 2 tests
+test inner ... FAILED
+test fine ... ok
+
+failures:
+    inner
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let matching_totals = output
+            .replace("running 2 tests", "running 1 test")
+            .replace("test fine ... ok\n", "")
+            .replace("1 passed; 1 failed", "0 passed; 1 failed");
+        for output in [
+            output.to_string(),
+            format!("{output}\nfailures:\n    runs_fixture\n"),
+            matching_totals,
+        ] {
+            let root = extract_cargo_test_root_cause(&output).expect("a named failure");
+            assert_eq!(root.cause, "at least 1 test failed: runs_fixture");
+            assert!(
+                root.hint.starts_with("Run cargo test to reproduce"),
+                "{}",
+                root.hint
+            );
+            assert!(
+                root.hint.contains("stopped before printing its result"),
+                "{}",
+                root.hint
+            );
+        }
     }
 
     /// `--nocapture` output the parser cannot attribute leaves the count a
