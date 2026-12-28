@@ -3615,6 +3615,8 @@ fn build_html_redaction_variants(
         let role_once = json_escape_str(role);
         let json_script = json_once.replace("</", "<\\/");
         let role_script = role_once.replace("</", "<\\/");
+        let embedded = dashboard::escape_embedded_json(&json_once);
+        let embedded_role = dashboard::escape_embedded_json(&role_once);
         let json_twice = json_escape_str(&json_once);
         let role_twice = json_escape_str(&role_once);
 
@@ -3622,6 +3624,7 @@ fn build_html_redaction_variants(
             ((*absolute).clone(), (*role).clone()),
             (json_once, role_once),
             (json_script, role_script),
+            (embedded, embedded_role),
             (json_twice, role_twice),
         ] {
             for apos in ["'", "&#39;", "&#x27;"] {

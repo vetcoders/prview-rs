@@ -1,5 +1,6 @@
 //! Static CSS and JavaScript assets embedded in the HTML dashboard.
 
+use super::escape_embedded_json;
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -2013,10 +2014,6 @@ pub(super) fn js() -> &'static str {
         .as_str()
 }
 
-fn escape_embedded_json(json: &str) -> String {
-    json.replace("</", "<\\/")
-}
-
 const JS_PREFIX: &str = r##"
 document.addEventListener('DOMContentLoaded', function() {
     var I18N = {
@@ -2935,7 +2932,8 @@ mod tests {
         let escaped = escape_embedded_json(locale_json);
         let html = format!("<script>var I18N = {{ pl: {escaped} }};</script>");
 
-        assert!(html.contains(r"safe <\/script> text"));
+        assert!(html.contains(r"safe \u003c/script\u003e text"));
+        assert!(!escaped.contains('<'));
         assert!(!html[..html.len() - "</script>".len()].contains("</script>"));
         assert_eq!(
             locale_map(&escaped)["review.warning"],

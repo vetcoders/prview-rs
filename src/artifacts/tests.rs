@@ -1725,9 +1725,8 @@ fn portable_zip_redacts_html_and_json_escaped_host_paths() {
     let raw_run_text = String::from_utf8(run_json.clone()).unwrap();
     let template_encoded_run =
         escape_html_with_apos(&serde_json::to_string(&raw_run_text).unwrap(), "&#x27;");
-    let embedded_report_script = String::from_utf8(report_json.clone())
-        .unwrap()
-        .replace("</", "<\\/");
+    let embedded_report_script =
+        dashboard::escape_embedded_json(std::str::from_utf8(&report_json).unwrap());
     let dashboard_html = format!(
         concat!(
             "<p>{hex_unix}</p>",
@@ -1769,6 +1768,7 @@ fn portable_zip_redacts_html_and_json_escaped_host_paths() {
 
     let forbidden_tokens = [
         "O'Connor",
+        r"O\u0027Connor",
         "O&#39;Connor",
         "O&#x27;Connor",
         "&amp; Sons",
