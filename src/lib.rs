@@ -1190,18 +1190,50 @@ impl App {
                 .ok()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         };
-        let previous_report = read_json("report.json");
-        if read_json("00_summary/RUN.json")
-            .and_then(|run| run["project_execution"]["allowed"].as_bool())
-            != Some(true)
-        {
+        let (Some(previous_report), Some(previous_run)) =
+            (read_json("report.json"), read_json("00_summary/RUN.json"))
+        else {
+            return Ok(None);
+        };
+        if previous_run["project_execution"]["allowed"].as_bool() != Some(true) {
             // Opting in after an inert run must actually run the requested
             // checks. Legacy packs have no consent evidence either.
             return Ok(None);
         }
-        let previous_range = previous_report
-            .as_ref()
-            .and_then(|report| report.get("review_range"));
+
+        // The same commits can be reviewed for a different PR. RUN records the
+        // original number and URL separately even when report.meta.pr is absent
+        // (for example, --pr-url without --pr). A display label alone can be
+        // ambiguous. Require the modern PR and risk contract before reuse.
+        let expected_url = artifacts::sanitize_pr_url(self.config.pr_url.as_deref());
+        let expected_display =
+            artifacts::pr_display(self.config.pr_number, self.config.pr_url.as_deref());
+        let meta = &previous_report["meta"];
+        let matching_pr = match self.config.pr_number {
+            Some(number) => {
+                meta["pr"]["number"].as_u64() == Some(number)
+                    && meta["pr"]["url"] == serde_json::json!(expected_url)
+            }
+            None => meta["pr"].is_null(),
+        };
+        let risk = &previous_report["quality"]["risk_heatmap"];
+        if !matching_pr
+            || meta["repo"]["full_name"].as_str() != self.config.gh_repo.as_deref()
+            || previous_run["repo"]["gh_repo"].as_str().unwrap_or("")
+                != self.config.gh_repo.as_deref().unwrap_or("")
+            || previous_run["repo"].get("pr_number")
+                != Some(&serde_json::json!(self.config.pr_number))
+            || previous_run["repo"]["pr_url"].as_str() != Some(expected_url.unwrap_or(""))
+            || meta["pr_display"].as_str() != Some(expected_display.as_str())
+            || meta["pr_status"].as_str() != Some(artifacts::pr_identity_status(&self.config))
+            || risk["risk_level"].as_str().is_none()
+            || risk["summary"].as_str().is_none()
+            || risk["fully_assessed"].as_bool().is_none()
+        {
+            return Ok(None);
+        }
+
+        let previous_range = previous_report.get("review_range");
         if let Some(range) = previous_range {
             let same_modes = range["current_only"].as_bool() == Some(self.config.current_only)
                 && range["explicit_bases"].as_bool()
@@ -1267,10 +1299,7 @@ impl App {
             if !matches!(
                 (verdict, disposition),
                 (Some("CONDITIONAL"), Some("review_required")) | (Some("BLOCK"), Some("block"))
-            ) || previous_report
-                .as_ref()
-                .and_then(|report| report["gate"]["status"].as_str())
-                != verdict
+            ) || previous_report["gate"]["status"].as_str() != verdict
                 || gate.get("review_range") != Some(range)
                 || provenance.get("review_range") != Some(range)
                 || decision["allow_merge"].as_bool() != Some(false)
@@ -1329,7 +1358,38 @@ impl App {
 
         entries.sort_by_key(|e| std::cmp::Reverse(e.path()));
 
-        Ok(entries.first().map(|e| e.path()))
+        let Some(previous_run) = entries.first().map(|e| e.path()) else {
+            return Ok(None);
+        };
+        // RUN and report are written before finalization. A crash can leave
+        // both files behind without SANITY or a committed publication row.
+        // Match the durable completion boundary used by the MCP readers;
+        // neither the newest directory nor a latest alias proves publication.
+        let sanity_path = std::path::Path::new("00_summary/SANITY.json");
+        if !crate::paths::metadata_within(&previous_run, sanity_path)
+            .is_ok_and(|metadata| metadata.is_file())
+            || crate::paths::read_to_string_within(&previous_run, sanity_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_none_or(|sanity| sanity["valid"].as_bool() != Some(true))
+        {
+            return Ok(None);
+        }
+        let (Some(run_id), Ok(canonical_path)) = (
+            previous_run.file_name().and_then(|name| name.to_str()),
+            previous_run.canonicalize(),
+        ) else {
+            return Ok(None);
+        };
+        let index = crate::storage::RunIndex::load_strict()?;
+        let published = index.entries().iter().any(|entry| {
+            entry.id == run_id
+                && entry
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|path| path == canonical_path)
+        });
+        Ok(published.then_some(previous_run))
     }
 
     fn read_previous_head(&self, prev_run: &std::path::Path) -> Result<String> {
@@ -1995,6 +2055,36 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    async fn ambient_provenance_follows_the_tree_used_by_context() {
+        for remote_label in [true, false] {
+            let repo = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let mut config = reviewable_repo(repo.path(), out.path());
+            config.target = None;
+            config.allow_project_execution = false;
+            config.pinned_target = Some(crate::git::ResolvedRef {
+                name: "feature".into(),
+                commit_id: rev_parse(repo.path(), "HEAD"),
+                is_remote: remote_label,
+            });
+            if !remote_label {
+                config.scan_dir_override = Some(other.path().to_owned());
+            }
+            let report = crate::App::from_config(config)
+                .unwrap()
+                .run_quick()
+                .await
+                .unwrap();
+            let provenance: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(report.artifacts_dir.join("00_summary/PROVENANCE.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(provenance["operator_worktree"]["used_for_analysis"], true);
+        }
+    }
+
     /// A programmatic Config may supply its own profile through the public
     /// App::from_config entrypoint. Only CLI/opt-in Configs re-detect markers
     /// from the target tree; both paths still review the same exact target.
@@ -2330,6 +2420,16 @@ mod tests {
         );
     }
 
+    fn modern_update_report() -> serde_json::Value {
+        serde_json::json!({
+            "meta": {"pr_display": "not queried", "pr_status": "not_queried"},
+            "quality": {"risk_heatmap": {
+                "risk_level": "not_fully_assessed", "summary": "not fully assessed",
+                "fully_assessed": false
+            }}
+        })
+    }
+
     #[test]
     fn project_execution_update_requires_current_and_previous_consent() {
         let repo = tempfile::tempdir().unwrap();
@@ -2343,16 +2443,21 @@ mod tests {
             format!("HEAD: feature ({head})\n"),
         )
         .unwrap();
+        std::fs::write(
+            previous.path().join("report.json"),
+            modern_update_report().to_string(),
+        )
+        .unwrap();
         let target = resolved(&head);
         for allowed_now in [false, true] {
             for allowed_before in [None, Some(false), Some(true)] {
                 let mut current = config.clone();
                 current.allow_project_execution = allowed_now;
                 let app = crate::App::from_config(current).unwrap();
-                let run = match allowed_before {
-                    Some(allowed) => serde_json::json!({"project_execution":{"allowed":allowed}}),
-                    None => serde_json::json!({}),
-                };
+                let mut run = serde_json::json!({"repo":{"pr_number":null,"pr_url":""}});
+                if let Some(allowed) = allowed_before {
+                    run["project_execution"] = serde_json::json!({"allowed":allowed});
+                }
                 std::fs::write(previous.path().join("00_summary/RUN.json"), run.to_string())
                     .unwrap();
                 let reused = app
@@ -2363,6 +2468,81 @@ mod tests {
                     allowed_now && allowed_before == Some(true)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn update_reuse_requires_consistent_pr_identity_and_modern_risk_contract() {
+        let repo = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut config = reviewable_repo(repo.path(), out.path());
+        let url = "https://example.test/team/repo/pull/42";
+        config.pr_number = Some(42);
+        config.pr_url = Some(format!(" {url} "));
+        config.gh_repo = Some("team/repo".to_owned());
+        let app = crate::App::from_config(config).unwrap();
+        let head = rev_parse(repo.path(), "HEAD");
+        let target = resolved(&head);
+        let previous = tempfile::tempdir().unwrap();
+        std::fs::create_dir(previous.path().join("00_summary")).unwrap();
+        std::fs::write(
+            previous.path().join("00_summary/pr-metadata.txt"),
+            format!("HEAD: feature ({head})\n"),
+        )
+        .unwrap();
+
+        for flaw in [
+            "none",
+            "run-number",
+            "run-url",
+            "run-repo",
+            "report-repo",
+            "report-number",
+            "report-url",
+            "display",
+            "status",
+            "risk-level",
+            "summary",
+            "fully-assessed",
+        ] {
+            let mut run = serde_json::json!({
+                "project_execution": {"allowed": true},
+                "repo": {"pr_number": 42, "pr_url": url, "gh_repo": "team/repo"}
+            });
+            let mut report = modern_update_report();
+            report["meta"] = serde_json::json!({
+                "repo": {"full_name": "team/repo"},
+                "pr": {"number": 42, "url": url},
+                "pr_display": format!("42 ({url})"), "pr_status": "provided_number"
+            });
+            match flaw {
+                "run-repo" => run["repo"]["gh_repo"] = serde_json::json!("another/repo"),
+                "report-repo" => {
+                    report["meta"]["repo"]["full_name"] = serde_json::json!("another/repo");
+                }
+                "run-number" => run["repo"]["pr_number"] = serde_json::json!(43),
+                "run-url" => run["repo"]["pr_url"] = serde_json::json!("other"),
+                "report-number" => report["meta"]["pr"]["number"] = serde_json::json!(43),
+                "report-url" => report["meta"]["pr"]["url"] = serde_json::json!("other"),
+                "display" => report["meta"]["pr_display"] = serde_json::json!("other"),
+                "status" => report["meta"]["pr_status"] = serde_json::json!("not_queried"),
+                "risk-level" => {
+                    report["quality"]["risk_heatmap"]["risk_level"] = serde_json::json!(0);
+                }
+                "summary" => {
+                    report["quality"]["risk_heatmap"]["summary"] = serde_json::Value::Null;
+                }
+                "fully-assessed" => {
+                    report["quality"]["risk_heatmap"]["fully_assessed"] = serde_json::Value::Null;
+                }
+                _ => {}
+            }
+            std::fs::write(previous.path().join("00_summary/RUN.json"), run.to_string()).unwrap();
+            std::fs::write(previous.path().join("report.json"), report.to_string()).unwrap();
+            let reused = app
+                .reuse_unchanged_run(&target, &[], &[], previous.path().to_owned(), false)
+                .unwrap();
+            assert_eq!(reused.is_some(), flaw == "none", "flaw={flaw}");
         }
     }
 
@@ -2384,7 +2564,7 @@ mod tests {
         std::fs::create_dir(prev.path().join("00_summary")).unwrap();
         std::fs::write(
             prev.path().join("00_summary/RUN.json"),
-            r#"{"project_execution":{"allowed":true}}"#,
+            r#"{"project_execution":{"allowed":true},"repo":{"pr_number":null,"pr_url":""}}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2407,7 +2587,8 @@ mod tests {
             ("CONDITIONAL", "allow-merge", false),
             ("CONDITIONAL", "complete", false),
         ] {
-            let mut report = serde_json::json!({"gate": {"status": verdict}});
+            let mut report = modern_update_report();
+            report["gate"] = serde_json::json!({"status": verdict});
             if flaw != "legacy" {
                 report["review_range"] = serde_json::json!({
                     "current_only": false, "explicit_bases": true,
@@ -2483,7 +2664,7 @@ mod tests {
         std::fs::create_dir(prev.path().join("00_summary")).unwrap();
         std::fs::write(
             prev.path().join("00_summary/RUN.json"),
-            r#"{"project_execution":{"allowed":true}}"#,
+            r#"{"project_execution":{"allowed":true},"repo":{"pr_number":null,"pr_url":""}}"#,
         )
         .unwrap();
 
@@ -2502,17 +2683,14 @@ mod tests {
             )
             .unwrap();
             for previous_effective in [different, expected] {
-                std::fs::write(
-                    prev.path().join("report.json"),
-                    serde_json::json!({"review_range": {
-                        "current_only": false, "explicit_bases": true,
-                        "comparisons": [{"base": "other", "requested_base_sha": other,
-                            "effective_base_sha": previous_effective,
-                            "target_sha": target.commit_id}]
-                    }})
-                    .to_string(),
-                )
-                .unwrap();
+                let mut report = modern_update_report();
+                report["review_range"] = serde_json::json!({
+                    "current_only": false, "explicit_bases": true,
+                    "comparisons": [{"base": "other", "requested_base_sha": other,
+                        "effective_base_sha": previous_effective,
+                        "target_sha": target.commit_id}]
+                });
+                std::fs::write(prev.path().join("report.json"), report.to_string()).unwrap();
                 let reused = app
                     .reuse_unchanged_run(
                         &target,
@@ -2555,12 +2733,17 @@ mod tests {
         std::fs::create_dir_all(prev.path().join("00_summary")).unwrap();
         std::fs::write(
             prev.path().join("00_summary/RUN.json"),
-            r#"{"project_execution":{"allowed":true}}"#,
+            r#"{"project_execution":{"allowed":true},"repo":{"pr_number":null,"pr_url":""}}"#,
         )
         .unwrap();
         std::fs::write(
             prev.path().join("00_summary/pr-metadata.txt"),
             format!("HEAD: feature ({head})\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            prev.path().join("report.json"),
+            modern_update_report().to_string(),
         )
         .unwrap();
 

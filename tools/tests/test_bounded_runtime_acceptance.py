@@ -43,7 +43,10 @@ class SuccessfulLiveCheckTests(unittest.TestCase):
 
 class RequiredRunChecksTests(unittest.TestCase):
     def evaluate_with_checks(
-        self, checks: list[dict], resources: dict | None = None
+        self,
+        checks: list[dict],
+        resources: dict | None = None,
+        runner: dict | None = None,
     ) -> list[str]:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -61,6 +64,7 @@ class RequiredRunChecksTests(unittest.TestCase):
                         **(resources or {}),
                     },
                     "checks": checks,
+                    "runner": runner or {},
                 }
             ),
             encoding="utf-8",
@@ -128,6 +132,15 @@ class RequiredRunChecksTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(not violations, valid, violations)
+
+    def test_a_stamped_binary_must_not_carry_an_unavailable_sha_reason(self) -> None:
+        message = "a stamped binary explains an unavailable git_sha"
+        known = {"git_sha": "a" * 40}
+        self.assertNotIn(message, self.evaluate_with_checks([], runner=known))
+        for reason in ("The build had no source commit.", None):
+            with self.subTest(reason=reason):
+                runner = {**known, "git_sha_unavailable_reason": reason}
+                self.assertIn(message, self.evaluate_with_checks([], runner=runner))
 
     def test_clippy_and_rustfmt_are_required_live_checks(self) -> None:
         self.assertEqual(MODULE.REQUIRED_RUN_CHECKS["clippy"], "Clippy")

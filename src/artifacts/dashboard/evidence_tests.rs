@@ -4,6 +4,46 @@ use crate::heuristics::{HeuristicsRegression, HeuristicsResult, LoctreeAnalysis}
 use std::time::Duration;
 
 #[test]
+fn report_data_script_escapes_html_and_round_trips_source_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::config::test_config_builder()
+        .repo_root(dir.path())
+        .build();
+    let ctx = super::tests::mock_ctx();
+    let report = serde_json::json!({
+        "checks": [{
+            "output": [
+                "<!--<script>",
+                "</script><script>source text</script>",
+                "</ScRiPt>",
+                "<tag> & ' \" \\ Zażółć\u{2028}gęślą\u{2029}jaźń",
+                r"literal \u003c and \<",
+            ],
+            "<source>&": "source text",
+        }],
+    });
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    std::fs::write(dir.path().join("report.json"), &json).unwrap();
+
+    generate(dir.path(), &config, &[], &[], None, &ctx, None).unwrap();
+
+    let html = std::fs::read_to_string(dir.path().join("dashboard.html")).unwrap();
+    let (_, after_open) = html
+        .split_once(r#"<script id="report-data" type="application/json">"#)
+        .unwrap();
+    let (embedded, after_close) = after_open.split_once("</script>").unwrap();
+
+    for forbidden in ['<', '>', '&', '\'', '\u{2028}', '\u{2029}'] {
+        assert!(!embedded.contains(forbidden), "unescaped {forbidden:?}");
+    }
+    assert!(after_close.trim_start().starts_with("<script>"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(embedded).unwrap(),
+        report
+    );
+}
+
+#[test]
 fn loctree_details_preserve_locations_escape_html_and_show_baseline_scope() {
     let analysis: LoctreeAnalysis = serde_json::from_value(serde_json::json!({
         "available": true,

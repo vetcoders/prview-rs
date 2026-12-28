@@ -1,4 +1,4 @@
-//! Existing exhaustive Config/Cli clients must keep compiling.
+//! Existing exhaustive struct literals and patterns must keep compiling.
 
 pub fn roundtrip_config(value: prview::Config) -> prview::Config {
     let prview::Config {
@@ -233,6 +233,14 @@ pub fn roundtrip_cli(value: prview::cli::Cli) -> prview::cli::Cli {
 fn exhaustive_public_patterns_and_literals_keep_their_field_sets() {
     let _: fn(prview::Config) -> prview::Config = roundtrip_config;
     let _: fn(prview::Cli) -> prview::Cli = roundtrip_cli;
+    let _ = prview::regression::perf::PerfRegression {
+        perf_regression_suspected: false,
+        suspected_files: vec![],
+        query_in_loop_count: 0,
+        clone_collect_in_loop_count: 0,
+        ignored_non_code_hits_count: 0,
+        skipped_test_hits_count: 0,
+    };
 }
 
 #[test]

@@ -89,6 +89,27 @@ fn escape_html(s: &str) -> String {
     out
 }
 
+pub(super) const REPORT_DATA_OPEN: &str = r#"<script id="report-data" type="application/json">"#;
+
+/// Escape serialized JSON for embedding in an HTML script element.
+pub(super) fn escape_embedded_json(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            // A literal '<' can also change the HTML script-data tokenizer's
+            // state via `<!--` and `<script`, without closing the element.
+            '<' => escaped.push_str(r"\u003c"),
+            '>' => escaped.push_str(r"\u003e"),
+            '&' => escaped.push_str(r"\u0026"),
+            '\'' => escaped.push_str(r"\u0027"),
+            '\u{2028}' => escaped.push_str(r"\u2028"),
+            '\u{2029}' => escaped.push_str(r"\u2029"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 fn format_number(n: usize) -> String {
     if n < 1_000 {
         return n.to_string();
@@ -1072,17 +1093,12 @@ fn build_html(input: BuildHtmlInput<'_>) -> String {
 
     nav.push_str("</nav>");
 
-    // Embedded report.json (for JS consumers and external tooling)
-    // Escape `</` to `<\/` to prevent premature script tag closure (HTML5 standard fix).
-    // `\/` is a valid JSON escape for `/`, so JSON.parse still works correctly.
+    // Embedded report.json (for JS consumers and external tooling).
     let report_script = if report_json.is_empty() {
         String::new()
     } else {
-        let safe_json = report_json.replace("</", "<\\/");
-        format!(
-            r#"<script id="report-data" type="application/json">{}</script>"#,
-            safe_json
-        )
+        let safe_json = escape_embedded_json(report_json);
+        format!("{REPORT_DATA_OPEN}{safe_json}</script>")
     };
 
     format!(

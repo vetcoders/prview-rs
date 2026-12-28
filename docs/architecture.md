@@ -853,7 +853,7 @@ command that produced it without trusting either alone.
 
 **The human artifacts say it too** (contract §7). `PR_REVIEW.md` renders a
 `## Test Scope` section — one sentence per scope-owning check that produced a
-result — and `REVIEW_SUMMARY.md` embeds that file. Both come from
+result. The sentences come from
 `ScopeDecisions::review_sentences`, which renders the same `ScopeReport` the gate
 rows carry: the prose is a view of the report, never a second count, and each
 sentence uses the ecosystem's own unit (packages for Cargo, test files for
@@ -2002,6 +2002,11 @@ The per-check rows answer "what did *this gate* read". `PROVENANCE.json` answers
   starting provenance. With a stable captured non-target checkout, only checks
   known to read a target snapshot remain eligible. A detected checkout change
   disables the downgrade for the run, including these checks;
+- `operator_worktree.used_for_analysis` — `true` when analysis used the operator
+  checkout, `false` for an independent execution repository or a separate
+  target snapshot, and `null` when the source cannot be established.
+  A remote ref name alone does not establish which checkout was used.
+  Cleanliness describes the operator checkout independently of this field.
 - `operator_worktree.status_digest` — `sha256:<hex>` over a canonical rendering of the
   working-tree status, from the *same* read as `clean`. Each line is
   `XY <path>\0<content>`, where `<content>` fingerprints the file the entry
@@ -2778,13 +2783,26 @@ returned guard unregisters on drop, so the success, timeout and error paths all
 leave the registry clean — a pid the governor still believes in is a pid it may
 signal, and pids are reused.
 
+The governor takes the registered children before it announces cancellation.
+Both check dispatchers keep their live command handles until that first
+termination worker finishes, even when a queued check wakes up first because
+its permit was refused. Otherwise dropping a handle can kill a wrapper before
+the worker can discover its descendants. The interrupt supervisor remains
+available for a second Ctrl-C throughout this wait.
+
 On Unix, cancellation and timeout do not assume that inherited PGID membership
 is permanent. The owner first stops the hardened root group, repeatedly takes a
 bounded process-table snapshot, follows the live transitive PPID closure, and
 stops every newly discovered `setsid`/`setpgid` group until the census reaches a
 fixed point. Stability requires every visible member of every owned group to be
 stopped or zombie in two consecutive censuses, including the case where no
-detached group was found. Each detached group is paired with its native
+detached group was found. The first process listings each get up to 250 ms.
+A timeout resets the stability count. Subsequent listings may use the rest
+of the same 1.5-second census budget, leaving time for cleanup within the
+two-second cooperative shutdown window. A late listing or a root missing
+after a timeout cannot establish containment. The owner still terminates
+the groups it has already identified and signals the root group.
+Each detached group is paired with its native
 process-birth identity and killed leaf-first before the root PGID. An unreadable
 or unstable census is unconfirmed containment, never success. This portable
 guarantee ends when a descendant has already double-forked and been reparented
@@ -3188,7 +3206,9 @@ values with a `generator_` prefix. The existing tool name/version and runner
 OS/architecture remain available.
 
 `git_sha` is the embedded `PRVIEW_BUILD_SOURCE_SHA`; an unstamped build reports
-`unknown`. A process-wide identity value hashes the executable with streaming
+`unknown` with `git_sha_unavailable_reason` explaining the missing build input.
+Stamped builds omit the reason. The generator line in `PR_REVIEW.md` shows
+the same SHA and any reason. A process-wide identity value hashes the executable with streaming
 SHA256 once, yielding `binary_build_id: "sha256:<64 lowercase hex digits>"`.
 An unreadable executable produces a null build ID, status `unavailable`, and an
 explicit reason. On Linux, the file is opened through `/proc/self/exe`, so an
@@ -4228,7 +4248,18 @@ the whole line uncut: noise, never a hidden change. JSX text such as a URL's
 `//` is then no comment, and the unit never equals a string literal of the
 same text. A removal pairs with an addition in
 the same file with the same name and namespace, equal forms first. Equal forms
-report nothing; different forms are one `ChangedSignature`. Re-exports without
+report nothing; different forms are checked by `signal::ts_api` using
+`oxc_parser` AST analysis over reconstructed single-line and multi-line export
+headers (including context-started multi-line headers modified inside their
+parameter list) plus same-file/same-patch `interface` and object `type`
+definitions. Backwards-compatible extensions (appended optional/defaulted
+parameters, defaulted or optional destructured component `Props` fields,
+equivalent arrow ↔ async arrow ↔ `export async function` refactors with
+identical `Promise<...>` return contract, and optional-only additions to
+exported object types) are suppressed from `BREAKING_CHANGES`, while real
+breaking changes (required parameters/props, parameter removals/reorderings,
+type/return-type changes, sync↔async without `Promise<...>`, overloads, and
+ambient `declare` signatures) emit `ChangedSignature`. Re-exports without
 a single identity remain additions or removals whether whitespace or comment
 trivia follows the `export` keyword or the list/star follows it directly.
 
@@ -5158,14 +5189,16 @@ analysis receives JS/TS patch sections only.
   plus the embedded Rust view
 - `generate_public_api_diff(dir, patch_texts)` / `write_public_api_diff(...)` —
   write `PUBLIC_API_DIFF.json` and `.md`
-- `analyze_js_ts_public_api_diff(patch_texts)` — scans added and removed
-  export lines, then pairs the two sides of one declaration (`api_pair_key`):
+- `analyze_js_ts_public_api_diff(patch_texts)` — reconstructs single-line and
+  multi-line added/removed export headers via `signal::ts_api`, then pairs the
+  two sides of one declaration (`api_pair_key`):
   same file (the old path for a removed line, the new one for an added line),
   symbol type and name, and for JS/TS the same namespace; an indented JS/TS
-  export never pairs. JS/TS lines compare on `common::js_ts_export`'s
-  comparison form, so a formatter rewriting an unchanged export is no change;
-  equal forms are claimed first and report nothing, and a pair that differs is
-  one signature change.
+  export never pairs. JS/TS declarations compare on `common::js_ts_export`'s
+  comparison form plus `ts_api::js_ts_export_contracts_equivalent` (equating
+  identical-contract arrow ↔ `async function` refactors and local destructuring
+  defaults on an unmodified `Props` type); equal forms are claimed first and
+  report nothing, and a pair that differs is one signature change.
 
 Confirmed Rust facts include namespace, cfg, before/after contracts, source
 paths, provenance, confidence, evidence, and stable IDs. JS/TS remains a bounded
@@ -5539,7 +5572,7 @@ The command label identifies npm or pnpm; the existing `npm-sbom.txt` filename
 remains compatible for both. Other package managers retain the existing fallback
 behavior; this is not a claim of Yarn/Bun support. Failed commands record their exit status in RUN.
 
-`PR_REVIEW.md` (also embedded in `REVIEW_SUMMARY.md`) reports Loctree twins
+`PR_REVIEW.md` reports Loctree twins
 and unused-symbol counts only for an available scan of at least one file.
 Disabled/absent heuristics display `NOT_RUN`; unavailable/empty scans display
 `NOT_MEASURED`. A measured zero remains zero. Machine-readable counters and
@@ -5690,8 +5723,10 @@ as display paths, including on Unix paths containing non-UTF-8 bytes. It
 explicitly reports `host_write_confinement: false`.
 The live pack preserves those local operational locators. The ZIP is a portable
 projection: it replaces them with non-resolvable roles (`path_encoding:
-portable_roles`) and rewrites its own manifest for the projected bytes; source
-and diff evidence are not rewritten.
+portable_roles`) and rewrites its own manifest for the projected bytes. Raw
+patches are unchanged. Display excerpts in the portable report can contain
+path substitutions. The JSON marks affected loop snippets with
+`snippet_redacted: true`.
 This is separation of Git ownership and ordinary execution paths, not OS access
 control: arbitrary tests/plugins may still address absolute host paths. Default
 host home/tool caches and target-owned external links are not made into a sandbox

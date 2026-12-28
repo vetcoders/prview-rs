@@ -495,8 +495,8 @@ impl ScopeDecisions {
     /// One sentence per scope-owning check that produced a result, for the
     /// human-readable artifacts (contract §7).
     ///
-    /// Same source as `report_for_check`, so `PR_REVIEW.md` and
-    /// `REVIEW_SUMMARY.md` state exactly what `MERGE_GATE.json` publishes; the
+    /// Same source as `report_for_check`, so `PR_REVIEW.md` states exactly
+    /// what `MERGE_GATE.json` publishes. The
     /// prose is a rendering of the report, never a second count. A check with no
     /// executed result contributes nothing — there is no run to describe.
     pub fn review_sentences(&self, checks: &[CheckResult]) -> Vec<String> {
@@ -573,7 +573,7 @@ pub struct ScopeReport {
 impl ScopeReport {
     /// One sentence for a human-readable artifact, contract §7.
     ///
-    /// `PR_REVIEW.md` and `REVIEW_SUMMARY.md` owe the reader the same fact the
+    /// `PR_REVIEW.md` gives the reader the same fact the
     /// machine-readable rows carry: how much of this suite ran, and why. Written
     /// from the very report the pack publishes, so the prose cannot claim a
     /// scope the JSON contradicts, and phrased in the ecosystem's own unit,

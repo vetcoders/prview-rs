@@ -605,6 +605,7 @@ const CANCEL_SETTLE_LIMIT: Duration = Duration::from_secs(10);
 /// Let the checks still outstanding at a cancel finish settling, keeping the
 /// ones that genuinely finished and leaving the rest on the board.
 async fn settle_cancelled_checks<S>(
+    governor: &ResourceGovernor,
     futs: &mut S,
     board: &std::sync::Mutex<RunBoard>,
     results: &mut Vec<CheckResult>,
@@ -620,7 +621,7 @@ where
     let mut first_error = None;
     loop {
         match tokio::time::timeout_at(limit, futs.next()).await {
-            Err(_) | Ok(None) => return first_error,
+            Err(_) | Ok(None) => break,
             Ok(Some(Ok((queued_name, result, false)))) => {
                 lock_board(board).finish(&queued_name);
                 on_finished(&result);
@@ -641,6 +642,10 @@ where
             }
         }
     }
+    // Even past the settling limit, keep the futures alive until the
+    // cancellation worker has finished discovering and stopping children.
+    governor.wait_for_child_termination().await;
+    first_error
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1311,12 +1316,12 @@ async fn run_all_checks_inner(
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
                             keep_cut_short_output(&mut partials, queued_name, &result, Some(ledger));
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials, settle_error));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials, settle_error));
                         }
                         // An error (a caller drift, typically) in the same poll
@@ -1325,7 +1330,7 @@ async fn run_all_checks_inner(
                         // whether the finished results can be trusted.
                         Err(error) if governor.is_cancelled() => {
                             let mut partials = std::collections::BTreeMap::new();
-                            let _ = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                            let _ = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                             return Err(interrupted_stage(results, skipped, partials, Some(error)));
                         }
                         Err(error) => return Err(error),
@@ -1360,17 +1365,11 @@ async fn run_all_checks_inner(
                     }
                 }
 
-                // Cancellation, as its own arm rather than as a thing noticed
-                // the next time a check happens to finish: the checks still
-                // running have just had their process groups SIGKILLed, but a
-                // gate with a long timeout and no child yet would otherwise
-                // hold the stage open. Returning here unwinds `App::run`
-                // through its ordinary `?`, which is what lets the ledger's
-                // shared worktree snapshot and the analysis snapshots be
-                // dropped — an aborted process leaves both on disk.
+                // The worker needs the live wrapper to discover detached
+                // descendants. Dropping futs now would kill just the wrapper.
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
+                    let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), print_finished).await;
                     return Err(interrupted_stage(results, skipped, partials, settle_error));
                 }
 
@@ -1830,11 +1829,8 @@ where
             })
             .collect();
 
-        // Same shape as the headless dispatcher's loop, and for the same reason:
-        // cancellation is its own arm, not a thing noticed the next time a check
-        // happens to finish. A gate with a long timeout that has not spawned a
-        // child yet would otherwise hold the stage open after `cancel` has
-        // already SIGKILLed everything that had. The board condition covers the
+        // As in the headless dispatcher, keep live handles until the worker
+        // finishes, including on refused admission. The board covers the
         // empty runnable set — with no futures left, its arm is disabled and a
         // `select!` would have nothing to wait on but the cancel.
         while !lock_board(&board).is_empty() {
@@ -1856,19 +1852,19 @@ where
                         Ok((queued_name, result, true)) => {
                             let mut partials = std::collections::BTreeMap::new();
                             keep_cut_short_output(&mut partials, queued_name, &result, Some(ledger));
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                         }
                         Err(error) if crate::governor::is_cancellation(&error) => {
                             let mut partials = std::collections::BTreeMap::new();
-                            let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                            let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                         }
                         // As in the headless loop: an error in the same poll
                         // as the cancel decides the evidence's trust.
                         Err(error) if governor.is_cancelled() => {
                             let mut partials = std::collections::BTreeMap::new();
-                            let _ = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                            let _ = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                             return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, Some(error)));
                         }
                         Err(error) => return Err(error),
@@ -1880,7 +1876,7 @@ where
 
                 _ = governor.cancelled() => {
                     let mut partials = std::collections::BTreeMap::new();
-                    let settle_error = settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
+                    let settle_error = settle_cancelled_checks(governor, &mut futs, &board, &mut results, &mut partials, Some(ledger), completed).await;
                     return Err(checks_interrupted_from_board(&lock_board(&board), results, skipped, partials, settle_error));
                 }
             }
@@ -7392,6 +7388,79 @@ fi
         assert_eq!(descendants.load(Ordering::SeqCst), 0);
     }
 
+    /// Dropping the child handle before the cancellation worker can inventory
+    /// its descendants destroys the live ancestry needed to find other groups.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_keeps_live_commands_until_the_worker_finishes() {
+        use async_trait::async_trait;
+
+        struct SleepingCheck(&'static str);
+
+        #[async_trait]
+        impl Check for SleepingCheck {
+            fn name(&self) -> &str {
+                self.0
+            }
+
+            fn check_eligibility(&self, _config: &Config) -> CheckEligibility {
+                CheckEligibility::Run
+            }
+
+            async fn run(&self, config: &Config) -> Result<CheckResult> {
+                run_command_with_timeout("/bin/sleep", &["30"], &config.repo_root, 40).await?;
+                Err(Cancelled.into())
+            }
+        }
+
+        let (repo, _) = repo_with_one_commit();
+        let mut config = rust_config(false, false, false);
+        config.repo_root = repo.path().to_path_buf();
+        config.quiet = true;
+        // A refused admission can win the select over the cancellation arm.
+        for (events, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+            let governor = Arc::new(ResourceGovernor::with_budget(1, 1));
+            let cache_dir = tempfile::tempdir().unwrap();
+            let cache = Cache::with_dir(cache_dir.path().to_path_buf(), false);
+            let ledger = TaskLedger::new();
+            let mut checks: Vec<Box<dyn Check>> = vec![Box::new(SleepingCheck("first"))];
+            if queued {
+                checks.push(Box::new(SleepingCheck("second")));
+            }
+            let run = async {
+                if events {
+                    run_all_checks_with_events(checks, cache, &config, &ledger, &governor, |_| {})
+                        .await
+                } else {
+                    run_all_checks(checks, cache, &config, &ledger, &governor).await
+                }
+            };
+            tokio::pin!(run);
+            let registered = async {
+                while governor.inflight_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                result = &mut run => panic!("check exited before cancellation: {result:?}"),
+                ready = tokio::time::timeout(Duration::from_secs(5), registered) => ready.unwrap(),
+            }
+            let terminate = governor.hold_termination_for_test();
+            // A second cancellation has no children and cannot release the first.
+            governor.cancel();
+            let early = tokio::time::timeout(Duration::from_millis(30), &mut run).await;
+            terminate();
+            assert!(
+                early.is_err(),
+                "dropped the child early: events={events}, queued={queued}"
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), run)
+                .await
+                .expect("dispatcher should unwind once the worker finishes");
+            assert!(crate::governor::is_cancellation(&result.unwrap_err()));
+        }
+    }
+
     /// Cancelling must take the dispatcher down through its ordinary error
     /// path, not leave it waiting for checks whose children have just been
     /// killed. Driven by calling `cancel()` directly: sending a real SIGINT from
@@ -8750,10 +8819,17 @@ fi
         ]);
         let mut results = Vec::new();
         let mut partials = std::collections::BTreeMap::new();
-        let error =
-            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, None, |_| {})
-                .await
-                .expect("the error is handed back, typed");
+        let error = settle_cancelled_checks(
+            &ResourceGovernor::with_budget(4, 2),
+            &mut futs,
+            &board,
+            &mut results,
+            &mut partials,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("the error is handed back, typed");
         assert_eq!(error.to_string(), "mypy cache unreadable");
         let kept: Vec<_> = results.iter().map(|result| result.name.as_str()).collect();
         assert_eq!(kept, ["Ruff", "Pytest"]);
@@ -8806,9 +8882,16 @@ fi
         ]);
         let mut results = Vec::new();
         let mut partials = std::collections::BTreeMap::new();
-        let error =
-            settle_cancelled_checks(&mut futs, &board, &mut results, &mut partials, None, |_| {})
-                .await;
+        let error = settle_cancelled_checks(
+            &ResourceGovernor::with_budget(4, 2),
+            &mut futs,
+            &board,
+            &mut results,
+            &mut partials,
+            None,
+            |_| {},
+        )
+        .await;
         let stage = checks_interrupted_from_board(
             &lock_board(&board),
             results,

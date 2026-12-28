@@ -511,6 +511,45 @@ explicit mutating `prview fix` command still invokes formatter/fixer toolchains
 synchronously and is not yet governed by `--resource-budget`; do not treat the
 review envelope as a product-wide cap for that separate command.
 
+### Keep snapshot build output separate from review artifacts
+
+For automated review runs with a dedicated artifacts directory, opt in to a
+separate PrView state directory and pass an explicit pack destination:
+
+```bash
+# Capture the real home before any test harness overrides HOME.
+real_home="$HOME"
+line=field-a  # Use a distinct name for each independent review line.
+run=run-001   # Choose a fresh name for every invocation.
+artifact_root="$real_home/review-artifacts"
+
+export PRVIEW_HOME="$real_home/.cache/cargo-targets/prview-$line"
+prview --pr 123 --output-dir "$artifact_root/$line/$run"
+```
+
+The review pack is written to the explicit output directory. The run index
+(`$PRVIEW_HOME/index.jsonl`), result cache, diagnostics, and other PrView state
+remain in the selected home. Pass your usual review and execution flags when
+using this layout. Use the same `PRVIEW_HOME` for subsequent history
+queries. Existing pack retention rules still apply to explicit output paths.
+
+Snapshot Cargo checks choose their own `CARGO_TARGET_DIR`. With the external
+home above, the usual path is `$PRVIEW_HOME/cargo-target/<repo>`. If that
+location would be visible in the caller's source tree (for example, an
+unignored in-checkout home), PrView can relocate it to
+`prview-managed-scratch/cargo-target/<repo>` under the system temporary
+directory for that run. An inherited `CARGO_TARGET_DIR` alone cannot direct
+snapshot checks.
+
+Leave creation of the target directory to Cargo. Before cleaning, confirm
+the effective target from the Cargo child process's `CARGO_TARGET_DIR`
+during the check or its build output paths. Verify the per-repository
+directory and its Cargo marker, and wait for all users of that cache to
+finish. Run `cargo clean --dry-run --target-dir "$verified_target"` with
+a suitable manifest before cleaning that same target. Preserve the
+surrounding PrView state and other repositories' caches. This setup
+performs no cleanup or migration of existing caches.
+
 ### Change-scoped test runs
 
 prview decides, per ecosystem, how much of a test suite a change actually
@@ -585,9 +624,8 @@ for any other reason — a missing tool, a preset, a crash — reports `full` wi
 **In prose, too.** `PR_REVIEW.md` carries a `## Test Scope` section with one
 sentence per suite that ran — `Cargo test: full run (manifest or lockfile
 changed: Cargo.lock)`, `Vitest: change-scoped — 1 of 12 test files related to the
-diff ran`, `Cargo test: skipped — no tests related to the change` — and
-`REVIEW_SUMMARY.md` embeds it. The sentences are rendered from the very `scope`
-objects above, so the prose and the JSON cannot disagree.
+diff ran`, `Cargo test: skipped — no tests related to the change`.
+The sentences use the `scope` objects above, so the prose and the JSON cannot disagree.
 
 **How prview knows a narrowed Vitest run found nothing.** From Vitest's JSON
 reporter, which the narrowed command carries (`--reporter=default
@@ -944,8 +982,11 @@ Strictness follows the `--ci` you typed, not the preset label the run reports.
 (`!quality_pass` and the warning hardening) silently inert for exactly the
 combination CI jobs use.
 
-An `--update` run that finds no new commits reuses the previous pack, and its
-exit code is derived from that pack like any other run's: a reused `BLOCK` or a
+An `--update` run with no new commits can reuse a matching published pack.
+It requires a valid `00_summary/SANITY.json` and an entry in the run index
+with the same run ID and directory. A directory left by an interrupted
+publication is insufficient, even when it contains both JSON reports.
+The exit code is derived from the reused pack. A reused `BLOCK` or a
 reused warning under `--fail-on-warnings` exits non-zero rather than reporting a
 green second invocation over an artifact nothing re-checked. `--soft-exit`
 remains the one way to ask for `0` regardless.
@@ -1025,6 +1066,12 @@ within a known MAJOR is accepted and reported through the optional `caveats`
 array, which also carries any verdict the reader had to normalize.
 
 ## Output
+
+The **Review** section of `REVIEW_SUMMARY.md` shows the PR label, risk,
+commit and file counts, and up to three files ranked by additions plus
+deletions, in `report.json` order (`regression.diff.top_hotspots`). It links
+to `PR_REVIEW.md` when present for the full narrative and evidence. With
+multiple bases, both Markdown files count commits against the first base.
 
 `REVIEW_SUMMARY.md` and its rendered view in `review.html` include an
 **Available Artifacts** section only when at least one listed context artifact
@@ -1165,10 +1212,10 @@ $HOME/.prview/runs/my-repo/feature-x/20260225-185357/
 ```
 
 With `--no-dashboard`, the root contains `review.html` instead of
-`dashboard.html`. The static export is an explicit fallback, not a second
-default dashboard. `MERGE_GATE.json` follows the selection: its
-`files.dashboard` names `review.html` for such a run, so the canonical decision
-never points at an HTML file the pack does not contain.
+`dashboard.html`. When `PR_REVIEW.md` is present, the static page embeds it
+in a collapsed **Full Review** section immediately after **Review Summary**.
+You can expand it without opening a separate file. In this mode, the
+`files.dashboard` field in `MERGE_GATE.json` points to `review.html`.
 
 ### Identify the generator of a copied pack
 
@@ -1179,8 +1226,9 @@ embedded `git_sha`, `binary_build_id` (SHA256 of the generator executable),
 inspection. They survive ordinary ZIP export and are independent of the
 reviewed repository's base and target SHAs.
 
-An unstamped source build reports `git_sha: "unknown"`; an untagged build has
-`release_tag: null`. If the executable cannot be read, the build ID is null and
+An unstamped source build reports `git_sha: "unknown"` and explains why in
+`git_sha_unavailable_reason` and `PR_REVIEW.md`. A known SHA omits the reason.
+An untagged build has `release_tag: null`. If the executable cannot be read, the build ID is null and
 its status/reason explicitly say why. A package version alone does not prove a
 published release. The tag is build-provided metadata; the release workflow
 verifies its source binding. The executable digest is an identity check, not a
@@ -1304,7 +1352,7 @@ These describe the bounded structural observations, not semantic compatibility.
 `has_breaking: false` means no known compatibility-impact observation was found;
 when `analysis_complete` is false it does not establish absence of changes.
 Unknown observations remain visible alongside known counts in the dashboard,
-`PR_REVIEW.md`, `REVIEW_SUMMARY.md`, and the copied PR comment. Rust additions
+`PR_REVIEW.md`, and the copied PR comment. Rust additions
 remain in the typed API view without becoming breaking observations. Outside
 Rust scope, `rust_status: NOT_APPLICABLE` does not invalidate the JS/TS structural
 scan. The details anchor is available even for a measured zero.
@@ -1577,8 +1625,10 @@ quality, policy, and permission axes beside that explanation.
 - `00_summary/PROVENANCE.json` schema 2.0 answers *what was judged*: `target_sha` and the base commits (`requested_base_sha` vs `effective_base_sha`, mirrored in `RUN.json` and `report.json.meta.range`),
   separately from the pre-check operator checkout (`worktree_head_sha`) and `operator_worktree`
   cleanliness/digest (including dirty content). Unknown operator observations remain `null`.
-  A HEAD change detected between the start and end of capture makes all operator fields
-  `null`; capture is bounded and does not lock files or provide an atomic filesystem snapshot.
+  If HEAD moves during capture, the recorded operator HEAD, cleanliness and
+  status digest are `null`. The independent execution checkout or snapshot
+  can still establish `operator_worktree.used_for_analysis: false`. Capture is
+  bounded and does not lock files or provide an atomic filesystem snapshot.
   A later checkout cannot retroactively make operator-scanned findings target findings.
   The pre-existing downgrade requires captured identity and the same operator HEAD
   through artifact generation. Recorded starting provenance stays unchanged.
@@ -1862,3 +1912,60 @@ for the supported settings and details.
 
 This separation is not a host filesystem sandbox: trusted custom transport
 helpers, project tests and plugins can perform arbitrary external writes.
+
+### Loop performance evidence
+
+`PR_REVIEW.md` lists up to 50 distinct (file, line, snippet) hits, production
+first and tests second, preserving source order within each group. It states
+how many distinct hits were omitted when the limit applies.
+
+`report.json` (`regression.perf.clone_collect_hits`) retains all
+detected clone and collect calls with their file, one-based target line
+(`new_line`), snippet and test context. Both the call and a loop marker must
+be on added lines within eight added lines of each other in the same hunk.
+A call added inside an unchanged loop can go unreported. Proximity alone
+cannot establish loop membership. The distinct file counts `production_files_with_clone_collect`
+and `test_files_with_clone_collect` can both include a file with inline tests.
+Only production hits affect scoring. For compatibility,
+`clone_collect_in_loop_count` still counts production hunks and
+`skipped_test_hits_count` counts excluded test paths plus inline-test-only
+suspect files across patterns. It never counts skipped test executions.
+
+The same evidence is recorded in `00_summary/RUN.json`. Excerpts come from
+the bounded regression patch, so matches outside a truncated patch are not
+observed. The Markdown rendering shows control characters as visible
+escapes to keep each record on one line. Live JSON preserves the original
+values. In a portable ZIP, `snippet_redacted: true` identifies excerpts
+where local paths were replaced. Use `10_diff/full.patch` for the original
+source. These fields are specific to the pack and do not change Rust's
+public `PerfRegression` struct.
+
+### Pull request identity and risk
+
+In `report.json`, `meta.pr_display` matches the Markdown PR label.
+`meta.pr_status` is `resolved` for a numbered PR when both revision IDs are
+40 hexadecimal characters each. It is `provided_number` for a number
+without two such IDs, `provided_url` for a URL alone and `not_queried` when
+neither is available. The URL is trimmed. Blank values or those still
+containing control characters or Unicode line or paragraph separators are
+treated as absent. The status describes the
+numbered comparison. An explicit `--pr-url` is a display label and can
+override the URL even for a resolved PR. The existing `meta.pr` object is
+available for numbered pull requests.
+
+Use `quality.risk_heatmap.summary` for display and `fully_assessed` to check
+completeness. The existing `risk_level` field now returns `not_fully_assessed`
+instead of `low` when analysis was skipped or incomplete. Medium and high
+warnings remain visible with a qualification. The numeric `total_risk_score`
+and zone data still describe the observed changes.
+
+An adverse result by itself does not make the measurement incomplete.
+A missing requested baseline, contradictory check provenance, a manual
+Cargo or Vitest filter or a skipped applicable check can prevent a full
+assessment. Local reviews scan only the selected tree. A check
+outside the project profile or an empty test selection supported by execution
+evidence does not count as a gap. Readers that enumerate risk levels must
+accept the new string value. Treat absent completeness in older packs as
+unknown. On the same commit, `--update` regenerates a pack if its recorded
+repository or PR identity differs or if it lacks the current identity and
+risk fields.

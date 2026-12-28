@@ -77,6 +77,7 @@ fn mock_checks() -> Vec<CheckResult> {
 fn mock_ctx() -> DashboardContext {
     DashboardContext {
         has_api_comparison: true,
+        risk_inputs_complete: true,
         verdict: "PASS",
         analysis_status: crate::policy::engine::AnalysisStatus::Complete,
         merge_recommendation: crate::policy::engine::MergeRecommendation::Approve,
@@ -307,9 +308,10 @@ fn test_trends_nav_conditional() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         !html.contains(r##"href="#section-trends""##),
         "Nav should NOT have Trends link when no history"
@@ -343,9 +345,10 @@ fn test_trends_nav_present_with_history() {
             findings_count: 1,
         },
     ];
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         html.contains(r##"href="#section-trends""##),
         "Nav SHOULD have Trends link when history >= 2"
@@ -607,10 +610,11 @@ fn test_flaky_nav_link_conditional() {
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
     let mut ctx = mock_ctx();
-    let dir = std::env::temp_dir();
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
 
     // No history => no flaky nav link
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         !html.contains(r##"href="#section-flaky""##),
         "Nav should NOT have Flaky link when no history"
@@ -637,7 +641,7 @@ fn test_flaky_nav_link_conditional() {
             findings_count: 0,
         },
     ];
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         html.contains(r##"href="#section-flaky""##),
         "Nav SHOULD have Flaky link when history >= 2"
@@ -885,15 +889,15 @@ fn test_regression_details_use_localized_markers() {
 
 #[test]
 fn test_lint_nav_link_conditional() {
-    let dir = std::env::temp_dir().join("prv205-nav-test");
-    let _ = std::fs::create_dir_all(&dir);
+    let pack = tempfile::tempdir().unwrap();
+    let dir = pack.path();
     let config = mock_config();
     let diffs = vec![mock_diff()];
     let checks = mock_checks();
 
     // Without lint metrics — no nav link
     let ctx = mock_ctx();
-    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", &dir, "", None);
+    let html = build_html_test!(&config, &diffs, &checks, None, &ctx, "", dir, "", None);
     assert!(
         !html.contains(r##"href="#section-lint""##),
         "No lint = no nav link"
@@ -909,7 +913,7 @@ fn test_lint_nav_link_conditional() {
         0,
         vec!["src/main.rs".into()],
     )];
-    let html2 = build_html_test!(&config, &diffs, &checks, None, &ctx2, "", &dir, "", None);
+    let html2 = build_html_test!(&config, &diffs, &checks, None, &ctx2, "", dir, "", None);
     assert!(
         !html2.contains(r##"href="#section-lint""##),
         "Lint should be folded under Statistics in the sidebar"
@@ -918,7 +922,6 @@ fn test_lint_nav_link_conditional() {
         html2.contains(r##"href="#section-statistics""##),
         "Statistics link should remain available"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ── file_category tests ──────────────────────────────────────────

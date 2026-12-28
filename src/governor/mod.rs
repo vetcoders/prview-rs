@@ -433,11 +433,15 @@ struct InflightChild {
 /// move the blocking platform termination calls off their executor thread while
 /// they continue polling for the operator's second interrupt. Synchronous
 /// callers still finish the same batch inline through [`ResourceGovernor::cancel`].
-struct CancellationBatch(Vec<InflightChild>);
+struct CancellationBatch {
+    children: Vec<InflightChild>,
+    /// The only sender. Its drop releases dispatchers even if the worker unwinds.
+    _lifetime: watch::Sender<()>,
+}
 
 impl CancellationBatch {
     fn terminate(self) {
-        for child in self.0 {
+        for child in self.children {
             if crate::proc::terminate_hardened_process_tree(child.pid)
                 && let Some(identity) = child.external_birth_identity.as_deref()
             {
@@ -468,6 +472,9 @@ pub struct ResourceGovernor {
     /// answers the cheap question ("is it over?"); this answers the blocking one
     /// ("tell me when").
     cancel_tx: watch::Sender<bool>,
+    /// The first cancel owns the live children. A second, empty batch must
+    /// never let a dispatcher drop their handles ahead of the first batch.
+    termination: OnceLock<watch::Receiver<()>>,
     /// Why the run was cancelled, written once by whoever cancelled first.
     ///
     /// A `OnceLock` because cancellation is idempotent and the FIRST reason is
@@ -507,6 +514,7 @@ impl ResourceGovernor {
             inflight: Mutex::new(HashMap::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_tx,
+            termination: OnceLock::new(),
             cancel_reason: OnceLock::new(),
             stage: AtomicU8::new(RunStage::Preparing.code()),
         }
@@ -787,10 +795,25 @@ impl ResourceGovernor {
     /// own termination path. Platform process-tree termination is kept in the
     /// returned batch because Windows' `taskkill` fallback is a blocking wait.
     fn begin_cancel_with(&self, reason: CancelReason) -> CancellationBatch {
+        // A dispatcher can wake from the semaphore, watch or atomic flag.
+        // Claim the children and install the completion signal before any of
+        // them can wake it. Registration takes this same lock.
+        let mut inflight = self.lock_inflight();
+        let children = std::mem::take(&mut *inflight);
+        // A task released by cancellation must already know its child
+        // belongs to the termination batch, even if it exits immediately.
+        for child in children.values() {
+            if let Some(stopped) = &child.stopped {
+                stopped.store(true, Ordering::SeqCst);
+            }
+        }
+        let (lifetime, finished) = watch::channel(());
+        let _ = self.termination.set(finished);
         // Before the atomic: a reader that has already seen `is_cancelled` must
         // not find the reason missing and fall back to "operator".
         let _ = self.cancel_reason.set(reason);
         self.cancelled.store(true, Ordering::SeqCst);
+        drop(inflight);
         // Closing wakes every task parked on the budget with an error, so a
         // waiter is refused exactly like a newcomer.
         self.semaphore.close();
@@ -799,13 +822,19 @@ impl ResourceGovernor {
         // subscriber forever despite the atomic already being true.
         self.cancel_tx.send_replace(true);
 
-        let children = std::mem::take(&mut *self.lock_inflight());
-        for child in children.values() {
-            if let Some(stopped) = &child.stopped {
-                stopped.store(true, Ordering::SeqCst);
-            }
+        CancellationBatch {
+            children: children.into_values().collect(),
+            _lifetime: lifetime,
         }
-        CancellationBatch(children.into_values().collect())
+    }
+
+    /// Retain the check futures while the cancellation worker still needs
+    /// their live process trees. No value is sent. Channel closure marks the
+    /// end of the attempt, without claiming that every signal succeeded.
+    pub(crate) async fn wait_for_child_termination(&self) {
+        if let Some(mut finished) = self.termination.get().cloned() {
+            let _ = finished.changed().await;
+        }
     }
 
     /// Start cancellation without parking the async interrupt owner in a
@@ -817,6 +846,13 @@ impl ResourceGovernor {
     /// awaiting ordinary cleanup when the operator does not force an exit.
     pub(crate) fn begin_background_cancel(&self) -> tokio::task::JoinHandle<()> {
         self.begin_background_cancel_with(CancelReason::Operator)
+    }
+
+    /// Simulate a cancellation worker waiting for its first turn on the pool.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hold_termination_for_test(&self) -> impl FnOnce() {
+        let batch = self.begin_cancel_with(CancelReason::Operator);
+        move || batch.terminate()
     }
 
     /// [`ResourceGovernor::begin_background_cancel`], naming the reason.
