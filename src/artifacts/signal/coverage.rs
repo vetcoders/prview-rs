@@ -1383,13 +1383,46 @@ fn parse_cargo_crate_ident(cargo_toml: &str) -> Option<String> {
 /// visibility and attributes, NEVER an inline `mod tests { ... }` block).
 static RUST_FILE_MOD_DECL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r#"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
+        r#"((?:#\s*\[\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
     )
     .expect("module declaration regex")
 });
-static RUST_PATH_ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]"#).expect("path attribute regex")
-});
+
+/// The meaning of an outer attribute, saved at the end of its `#[]` marker
+/// in the declaration text. The attribute's contents never enter that text.
+struct RustModuleAttribute {
+    end: usize,
+    cfg_test: bool,
+    path_value: Option<String>,
+}
+
+/// A directly specified path can be an ordinary or raw Rust string. Only
+/// accept simple, repository-relative values; leave ambiguous expressions and
+/// escaped paths unresolved, never substitute the module's default location.
+fn rust_module_path_value(value: &str) -> Option<&str> {
+    let path = if let Some(raw) = value.strip_prefix('r') {
+        let hashes = raw.bytes().take_while(|&b| b == b'#').count();
+        let delimiter = &raw[..hashes];
+        let body = raw[hashes..]
+            .strip_prefix('"')?
+            .strip_suffix(delimiter)?
+            .strip_suffix('"')?;
+        if body
+            .match_indices('"')
+            .any(|(pos, _)| body[pos + 1..].starts_with(delimiter))
+        {
+            return None;
+        }
+        body
+    } else {
+        let body = value.strip_prefix('"')?.strip_suffix('"')?;
+        if body.contains('"') {
+            return None;
+        }
+        body
+    };
+    (!path.is_empty() && !path.starts_with('/') && !path.contains('\\')).then_some(path)
+}
 
 /// Files `source_path` declares as its own out-of-line modules
 /// (`mod name;`, `#[path = "file.rs"] mod name;`), resolved the way rustc
@@ -1403,9 +1436,11 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
     let mut scanner = SourceScanner::default();
     let mut top_level = String::new();
     let mut depth = 0usize;
-    // Bracket depth inside a `#[…]` attribute: only there is a literal kept,
-    // so `"mod fake;"` in a constant cannot read as a declaration.
+    // Retain attribute text separately, so a literal or nested token sequence
+    // in any attribute cannot look like an out-of-line module declaration.
     let mut attr_depth = 0usize;
+    let mut attr_body = String::new();
+    let mut attributes = Vec::new();
     let mut prev = '\0';
     for line in src_content.lines() {
         // The scanner says which bytes are literal values — strings carried
@@ -1418,23 +1453,41 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
         for (pos, ch) in code.char_indices() {
             while spans.next_if(|span| span.end <= pos).is_some() {}
             if let Some(span) = spans.peek().filter(|span| span.start <= pos) {
-                if depth == 0 {
-                    if attr_depth > 0 {
-                        top_level.push(ch);
-                    } else if span.start == pos {
-                        top_level.push_str("\"\"");
-                    }
+                if attr_depth > 0 {
+                    attr_body.push(ch);
+                } else if depth == 0 && span.start == pos {
+                    top_level.push_str("\"\"");
                 }
                 prev = '"';
                 continue;
             }
-            match ch {
-                '[' if depth == 0 && (attr_depth > 0 || prev == '#') => {
-                    attr_depth += 1;
-                    top_level.push(ch);
+            if attr_depth > 0 {
+                match ch {
+                    '[' => attr_depth += 1,
+                    ']' => attr_depth -= 1,
+                    _ => {}
                 }
-                ']' if depth == 0 && attr_depth > 0 => {
-                    attr_depth -= 1;
+                if attr_depth == 0 {
+                    top_level.push(']');
+                    attributes.push(RustModuleAttribute {
+                        end: top_level.len(),
+                        cfg_test: is_cfg_test_attribute_body(&rust_code_only(&attr_body)),
+                        path_value: attr_body
+                            .trim_start()
+                            .strip_prefix("path")
+                            .and_then(|rest| rest.trim_start().strip_prefix('='))
+                            .map(|value| value.trim().to_string()),
+                    });
+                    attr_body.clear();
+                    prev = ']';
+                } else {
+                    attr_body.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                '[' if depth == 0 && prev == '#' => {
+                    attr_depth = 1;
                     top_level.push(ch);
                 }
                 '{' => {
@@ -1453,7 +1506,9 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
                 prev = ch;
             }
         }
-        if depth == 0 {
+        if attr_depth > 0 {
+            attr_body.push('\n');
+        } else if depth == 0 {
             top_level.push('\n');
         }
     }
@@ -1477,15 +1532,25 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
         .unwrap_or("");
 
     let mut files = Vec::new();
+    let mut attributes = attributes.into_iter().peekable();
     for caps in RUST_FILE_MOD_DECL.captures_iter(&top_level) {
-        let attributes = caps.get(1).map_or("", |m| m.as_str());
+        let matched_attrs = caps.get(1).expect("attribute capture");
         let name = &caps[2];
-        let cfg_test = is_cfg_test_attribute(attributes);
+        let mut cfg_test = false;
+        let mut path_value = None;
+        // Both the markers and the declaration matches are in source order.
+        // Each attribute is visited once, discarding those on other items.
+        while let Some(attr) = attributes.next_if(|attr| attr.end <= matched_attrs.end()) {
+            if attr.end > matched_attrs.start() {
+                cfg_test |= attr.cfg_test;
+                if path_value.is_none() {
+                    path_value = attr.path_value;
+                }
+            }
+        }
         let mut push = |path: String| files.push(DeclaredModule { path, cfg_test });
-        if let Some(path) = RUST_PATH_ATTR.captures(attributes) {
-            let relative = &path[1];
-            if !relative.starts_with('/')
-                && !relative.contains('\\')
+        if let Some(value) = path_value {
+            if let Some(relative) = rust_module_path_value(&value)
                 && let Some(path) = normalize_relative_path(&join(relative))
             {
                 push(path);
@@ -3448,6 +3513,84 @@ mod tests {
             declared("src/lexer.rs", real),
             vec!["src/edge_cases_tests.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn declared_modules_do_not_read_documentation_as_code() {
+        for fixture in [
+            r#"#[doc = "mod unrelated_tests;"] pub struct Foo;"#,
+            r##"#[doc = r#"
+#[cfg(test)] #[path = "unrelated_tests.rs"] mod cases;
+"#] pub struct Foo;"##,
+        ] {
+            assert!(
+                rust_declared_module_files("src/lexer.rs", fixture).is_empty(),
+                "{fixture}"
+            );
+        }
+        let real = r##"#[doc = r#"#[cfg(test)] #[path = "unrelated_tests.rs"]"#]
+#[path = "edge_cases_tests.rs"] mod checks;"##;
+        assert_eq!(
+            rust_declared_module_files("src/lexer.rs", real),
+            vec![DeclaredModule {
+                path: "src/edge_cases_tests.rs".to_string(),
+                cfg_test: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn raw_path_attributes_do_not_fall_back_to_default_modules() {
+        for fixture in [
+            r#"#[cfg(test)] #[path = r"../../outside_tests.rs"] mod unrelated_tests;"#,
+            r##"#[cfg(test)] #[path = r#"../../outside_tests.rs"#] mod unrelated_tests;"##,
+        ] {
+            assert!(
+                rust_declared_module_files("src/lexer.rs", fixture).is_empty(),
+                "{fixture}"
+            );
+        }
+        for fixture in [
+            r#"#[cfg(test)] #[path = r"../shared_tests.rs"] mod unrelated_tests;"#,
+            r##"#[cfg(test)] #[path = r#"../shared_tests.rs"#] mod unrelated_tests;"##,
+        ] {
+            assert_eq!(
+                rust_declared_module_files("src/lexer.rs", fixture),
+                vec![DeclaredModule {
+                    path: "shared_tests.rs".to_string(),
+                    cfg_test: true,
+                }],
+                "{fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_tests_are_not_paired_by_doc_text_or_an_external_raw_path() {
+        for target in [
+            "#[doc = \"mod unrelated_tests;\"] pub struct Foo;\n",
+            "#[cfg(test)] #[path = r\"../../outside_tests.rs\"] mod unrelated_tests;\n",
+        ] {
+            let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+                ("src/lexer.rs", "pub struct Foo;\n", target),
+                (
+                    "src/lexer/unrelated_tests.rs",
+                    "#[test]\nfn works() {}\n",
+                    "#[test]\nfn works() { assert_eq!(2 + 2, 4); }\n",
+                ),
+            ]);
+            let diff = make_diff_with_ids(
+                base_id,
+                target_id,
+                vec![
+                    mock_file_change("src/lexer.rs", FileStatus::Modified, 1, 1),
+                    mock_file_change("src/lexer/unrelated_tests.rs", FileStatus::Modified, 1, 1),
+                ],
+            );
+            let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+            assert!(signal.covered_files.is_empty(), "{target}: {signal:?}");
+            assert_eq!(signal.uncovered_files, vec!["src/lexer.rs"], "{target}");
+        }
     }
 
     /// Every char-boundary prefix of non-ASCII Rust: the declaration reader
