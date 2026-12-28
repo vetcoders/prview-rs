@@ -533,9 +533,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Loctree and the MCP server now share rmcp 3.17.1.** Loctree 0.15.2
   keeps JSON snapshots. Structural scans work without the optional `aicx`
-  and `aicx-parser` crates. The dependency audit runs without the two
-  rmcp exceptions for RUSTSEC-2026-0457 and RUSTSEC-2026-0462. The lockfile
-  also replaces the yanked pin-project-lite 0.2.17 with 0.2.19.
+  and `aicx-parser` crates. The lockfile also replaces the yanked
+  pin-project-lite 0.2.17 with 0.2.19.
+
+- **Dependency audits now run without advisory exceptions.** The rmcp
+  update removes the need to ignore RUSTSEC-2026-0457 and RUSTSEC-2026-0462.
+  Updating plist to 1.11.0 brings in quick-xml 0.42.0, so both local and CI
+  audits also check RUSTSEC-2026-0194 and RUSTSEC-2026-0195.
 
 - **Compiling Cargo checks get a 900 s default cap.** `cargo check` and Clippy
   were capped at 300 s like linters, and a cold large workspace under the

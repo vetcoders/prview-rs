@@ -106,8 +106,10 @@ activate scheduled updates.
 
 The CI Security Audit uses `python3 tools/audit_dependencies.py`. This runs
 `cargo audit` at the repository root and returns its exit status. Both local
-and CI audits read the existing quick-xml exceptions in `.cargo/audit.toml`.
-The runner passes no command-line exceptions.
+and CI audits read `.cargo/audit.toml`. Its ignore list is empty, and the
+runner passes no command-line exceptions. The lockfile uses plist 1.11.0
+with quick-xml 0.42.0, which resolves [RUSTSEC-2026-0194](https://rustsec.org/advisories/RUSTSEC-2026-0194.html)
+and [RUSTSEC-2026-0195](https://rustsec.org/advisories/RUSTSEC-2026-0195.html).
 
 Loctree and the prview MCP server share one patched rmcp 3.x release.
 The previous CI exceptions for [RUSTSEC-2026-0457](https://rustsec.org/advisories/RUSTSEC-2026-0457.html)
