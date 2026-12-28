@@ -102,8 +102,9 @@ impl KeptEvidence {
             .map(|(name, status)| format!("{name} (reported {})", status.as_str()))
             .collect();
         let drift = self.caller_drift.iter().flat_map(|drift| {
+            let detail = drift.trim_start_matches("caller drift: ");
             [
-                format!("  caller drift: {drift}"),
+                format!("  caller drift: {detail}"),
                 format!(
                     "  untrusted (finished against a checkout that changed; logs only, no results): {}",
                     list(&untrusted)
@@ -325,7 +326,7 @@ fn write(
 thread_local! {
     /// Runs on the writer's thread just before it names the directory for
     /// retention, so a test can look at the directory mid-write.
-    static BEFORE_RETENTION_IDENTITY: std::cell::Cell<Option<fn(&Path)>> =
+    pub(crate) static BEFORE_RETENTION_IDENTITY: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -547,7 +548,8 @@ mod tests {
         assert!(kept.finished.is_empty());
         assert_eq!(kept.untrusted.len(), 2);
         let lines = kept.describe().join("\n");
-        assert!(lines.contains("caller drift: caller drift: reviewed checkout changed"));
+        assert!(lines.contains("caller drift: reviewed checkout changed"));
+        assert!(!lines.contains("caller drift: caller drift:"));
         assert!(lines.contains("untrusted"));
         assert!(lines.contains("finished: none"));
     }
@@ -572,6 +574,15 @@ mod tests {
             .checks
             .partial_outputs
             .insert("Cargo build".to_string(), captured.clone());
+        pending.checks.finished.push(result(
+            "Semgrep scan",
+            CheckStatus::Error,
+            "exited but its output stayed open (exit status: 7), no result",
+        ));
+        pending.checks.partial_outputs.insert(
+            "Semgrep scan".to_owned(),
+            "scan stopped after printing a fragment".to_owned(),
+        );
         write_now(pending, root.path().join("home"), Duration::from_secs(90))
             .expect("evidence is written");
         let gate = check_id_from_name("Cargo build");
@@ -580,6 +591,14 @@ mod tests {
         assert!(log.contains("not a trusted result"), "{log}");
         assert!(log.contains(&captured), "{log}");
         assert!(!out.join(format!("20_quality/{gate}.result.json")).exists());
+        let scan = check_id_from_name("Semgrep scan");
+        let log =
+            std::fs::read_to_string(out.join(format!("20_quality/{scan}.untrusted.log"))).unwrap();
+        assert!(
+            log.contains("scan stopped after printing a fragment"),
+            "{log}"
+        );
+        assert!(!out.join(format!("20_quality/{scan}.result.json")).exists());
     }
 
     /// While its writer is still writing, the evidence directory does not
