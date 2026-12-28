@@ -8,6 +8,26 @@
 use super::*;
 use crate::config::{DetectedProfile, ProfileKind};
 
+#[tokio::test]
+async fn metadata_diagnostics_follow_the_observation_across_check_scopes() {
+    use crate::checks::{capture_partial_log, save_partial_log};
+
+    let read = WorkspaceRead::observe(async {
+        save_partial_log("metadata stderr and stdout".to_owned());
+        Err(WorkspaceError::Timeout)
+    })
+    .await;
+    for _ in 0..2 {
+        let (result, log) = capture_partial_log(async { read.replay() }).await;
+        assert_eq!(result, Err(WorkspaceError::Timeout));
+        assert_eq!(log.as_deref(), Some("metadata stderr and stdout"));
+        assert!(!result.unwrap_err().detail().contains("stderr"));
+    }
+    let other = WorkspaceRead::observe(async { Err(WorkspaceError::NoMembers) }).await;
+    let (_, log) = capture_partial_log(async { other.replay() }).await;
+    assert!(log.is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------

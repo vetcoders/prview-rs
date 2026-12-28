@@ -905,7 +905,31 @@ impl CargoWorkspace {
     }
 }
 
-type WorkspaceReads = std::collections::HashMap<PathBuf, Result<CargoWorkspace, WorkspaceError>>;
+/// The first reader may be the scope resolver, before any check owns a log.
+/// Keep its bounded diagnostic with the in-memory observation so a later
+/// check reading this same root can report the failure without rerunning it.
+struct WorkspaceRead {
+    result: Result<CargoWorkspace, WorkspaceError>,
+    partial: Option<String>,
+}
+
+impl WorkspaceRead {
+    async fn observe(
+        read: impl std::future::Future<Output = Result<CargoWorkspace, WorkspaceError>>,
+    ) -> Self {
+        let (result, partial) = super::capture_partial_log(read).await;
+        Self { result, partial }
+    }
+
+    fn replay(&self) -> Result<CargoWorkspace, WorkspaceError> {
+        if let Some(partial) = &self.partial {
+            super::save_partial_log(partial.clone());
+        }
+        self.result.clone()
+    }
+}
+
+type WorkspaceReads = std::collections::HashMap<PathBuf, WorkspaceRead>;
 
 tokio::task_local! {
     static WORKSPACE_READS: std::sync::Arc<tokio::sync::Mutex<WorkspaceReads>>;
@@ -935,12 +959,14 @@ pub(crate) async fn read_cargo_workspace(
         WORKSPACE_READS.try_with(Clone::clone),
     ) {
         let mut reads = reads.lock().await;
-        if let Some(result) = reads.get(&root) {
-            return result.clone();
-        }
-        let result = read_cargo_workspace_uncached(&root).await;
-        reads.insert(root, result.clone());
-        return result;
+        use std::collections::hash_map::Entry;
+        return match reads.entry(root) {
+            Entry::Occupied(entry) => entry.get().replay(),
+            Entry::Vacant(entry) => {
+                let read = WorkspaceRead::observe(read_cargo_workspace_uncached(entry.key())).await;
+                entry.insert(read).replay()
+            }
+        };
     }
     read_cargo_workspace_uncached(cargo_root).await
 }
@@ -957,11 +983,10 @@ async fn read_cargo_workspace_uncached(
     )
     .await
     .map_err(|err| {
-        let text = err.to_string();
-        if text.contains("timed out") {
+        if err.is::<super::CommandTimedOut>() {
             WorkspaceError::Timeout
         } else {
-            WorkspaceError::Spawn(text)
+            WorkspaceError::Spawn(err.to_string())
         }
     })?;
     if !output.status.success() {

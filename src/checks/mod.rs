@@ -48,8 +48,22 @@ tokio::task_local! {
 
     /// Keep a stopped command's streams even when a check shortens its error
     /// message or captures provenance before a private scan tree disappears.
-    /// This slot belongs to one check future, outside the result and cache.
+    /// Each check or preparation future gets its own slot. Diagnostics stay
+    /// outside the result and the persistent check cache.
     static CHECK_PARTIAL_LOG: std::cell::Cell<Option<String>>;
+}
+
+async fn capture_partial_log<F: std::future::Future>(future: F) -> (F::Output, Option<String>) {
+    CHECK_PARTIAL_LOG
+        .scope(std::cell::Cell::new(None), async {
+            let result = future.await;
+            (result, CHECK_PARTIAL_LOG.with(std::cell::Cell::take))
+        })
+        .await
+}
+
+fn save_partial_log(partial: String) {
+    let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
 }
 
 /// Run `future` with `caps` governing the per-command caps of the check and
@@ -1034,6 +1048,65 @@ async fn run_all_checks(
     .await
 }
 
+/// A tool stopped before dispatch owns its diagnostic. None of the checks
+/// waiting for this tool has started yet.
+#[derive(Debug)]
+struct InterruptedPreparation {
+    name: &'static str,
+    started_at: std::time::Instant,
+    partial: Option<String>,
+}
+
+impl std::fmt::Display for InterruptedPreparation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} interrupted before dispatch", self.name)
+    }
+}
+
+fn run_preparation<F: std::future::Future>(
+    governor: &Arc<ResourceGovernor>,
+    name: &'static str,
+    future: F,
+) -> impl std::future::Future<Output = Result<F::Output>> {
+    // Both dispatchers wrap this future in several task-local scopes. Box
+    // it before those wrappers store copies of the large metadata future.
+    let future = Box::pin(future);
+    async move {
+        let started_at = std::time::Instant::now();
+        let ((result, partial), stopped) = crate::governor::with_child_scope_observed(
+            Arc::clone(governor),
+            name,
+            capture_partial_log(future),
+        )
+        .await;
+        if stopped {
+            governor.wait_for_child_termination().await;
+            return Err(
+                anyhow::Error::new(Cancelled).context(InterruptedPreparation {
+                    name,
+                    started_at,
+                    partial,
+                }),
+            );
+        }
+        Ok(result)
+    }
+}
+
+/// A failed caller check still takes precedence, but must not erase the
+/// already captured diagnostics of a preparation stopped by the deadline.
+fn verified_preparation(outcome: Result<()>, verification: Result<()>) -> Result<()> {
+    let Err(error) = verification else {
+        return outcome;
+    };
+    if let Err(stopped) = outcome
+        && let Ok(step) = stopped.downcast::<InterruptedPreparation>()
+    {
+        return Err(error.context(step));
+    }
+    Err(error)
+}
+
 /// The snapshot, test scope and optional venv must describe the same tree
 /// in both dispatchers. Even a cache-only run needs the snapshot for context.
 async fn prepare_checks(
@@ -1044,7 +1117,12 @@ async fn prepare_checks(
     emit: bool,
 ) -> Result<()> {
     share_target_snapshot(config, checks, ledger)?;
-    install_run_scope(config, checks, ledger).await;
+    run_preparation(
+        governor,
+        "Cargo metadata",
+        install_run_scope(config, checks, ledger),
+    )
+    .await?;
     if config.profile.runs_python_checks()
         && checks
             .iter()
@@ -1055,10 +1133,10 @@ async fn prepare_checks(
             .verify_caller("before-presync", Some("Python pre-sync"))
             .await?;
         let outcome = presync_python_venv_guarded(config, governor, emit, Some(ledger)).await;
-        ledger
+        let verification = ledger
             .verify_caller("after-presync", Some("Python pre-sync"))
-            .await?;
-        outcome?;
+            .await;
+        verified_preparation(outcome, verification)?;
     }
     Ok(())
 }
@@ -1077,11 +1155,22 @@ fn dispatch_boundary_error(
     if !cancelled && !governor.is_cancelled() {
         return error;
     }
+    let mut board = RunBoard::new(pending.iter().map(|check| check.name()));
+    let mut partials = std::collections::BTreeMap::new();
+    if let Some(step) = error.downcast_ref::<InterruptedPreparation>() {
+        board.entries.push(BoardEntry {
+            name: step.name.to_owned(),
+            started_at: Some(step.started_at),
+        });
+        if let Some(partial) = &step.partial {
+            partials.insert(step.name.to_owned(), partial.clone());
+        }
+    }
     checks_interrupted_from_board(
-        &RunBoard::new(pending.iter().map(|check| check.name())),
+        &board,
         finished,
         skipped,
-        Default::default(),
+        partials,
         (!cancelled).then_some(error),
     )
 }
@@ -1487,8 +1576,8 @@ async fn presync_python_venv_guarded(
     if governor.is_cancelled() {
         return Err(Cancelled.into());
     }
-    let outcome = crate::governor::with_child_scope(
-        Arc::clone(governor),
+    let outcome = run_preparation(
+        governor,
         "uv sync",
         run_command_with_timeout_and_env(
             "uv",
@@ -1498,7 +1587,7 @@ async fn presync_python_venv_guarded(
             &plan.env,
         ),
     )
-    .await;
+    .await?;
 
     match outcome {
         Ok(output) => {
@@ -2167,12 +2256,7 @@ async fn execute_live_check_inner(
             provenance: None,
         };
     }
-    let (outcome, private_log) = CHECK_PARTIAL_LOG
-        .scope(std::cell::Cell::new(None), async {
-            let outcome = check.run(config).await;
-            (outcome, CHECK_PARTIAL_LOG.with(std::cell::Cell::take))
-        })
-        .await;
+    let (outcome, private_log) = capture_partial_log(check.run(config)).await;
     // The following observations may outlast the remaining settling time.
     // Save captured bytes before yielding. For a tool that already returned
     // a result, keep its bounded tail only until verification succeeds.
@@ -3254,7 +3338,7 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         if let Some((bytes, reason)) = captured
             && let Some(partial) = render_captured_before_stop(bytes, reason)
         {
-            let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
+            save_partial_log(partial);
         }
     })?;
     // Both readers may have finished by the time the cancellation is
@@ -3265,7 +3349,7 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         && let Some(partial) =
             render_partial_streams(&output.stdout, &output.stderr, "the run was stopped")
     {
-        let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
+        save_partial_log(partial);
     }
     Ok(output)
 }
@@ -8961,6 +9045,27 @@ fi
         assert!(evidence.caller_drift.is_none());
         assert_eq!(evidence.finished.len(), 2);
         assert!(evidence.settle_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_presync_keeps_its_log_even_on_caller_drift() {
+        let governor = Arc::new(ResourceGovernor::new());
+        let outcome = run_preparation(&governor, "uv sync", async {
+            save_partial_log("setup diagnostics".to_owned());
+            governor.cancel();
+            crate::governor::mark_current_child_scope_stopped();
+        })
+        .await;
+        let drift = caller_integrity::CallerDriftError::for_test("HEAD moved");
+        let error = verified_preparation(outcome, Err(drift.into())).unwrap_err();
+        let interrupted =
+            dispatch_boundary_error(error, &governor, &[Box::new(RuffCheck)], vec![], vec![])
+                .downcast::<ChecksInterrupted>()
+                .unwrap();
+        assert!(interrupted.caller_drift.unwrap().contains("HEAD moved"));
+        assert_eq!(interrupted.interrupted, ["uv sync"]);
+        assert_eq!(interrupted.not_started, ["Ruff"]);
+        assert_eq!(interrupted.partial_outputs["uv sync"], "setup diagnostics");
     }
 
     /// A caller drift raised while a cancelled run settles is kept typed and

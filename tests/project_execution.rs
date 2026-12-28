@@ -180,6 +180,82 @@ fn project_execution_state_does_not_invoke_git_filters() {
     assert!(!marker.exists());
 }
 
+/// Scope discovery runs before either Cargo gate owns a process. A deadline
+/// there must stop metadata itself and leave the two gates in the queue.
+/// Allow time for cold repository setup before the fake metadata command.
+#[cfg(unix)]
+#[test]
+fn a_deadline_during_cargo_scope_selection_keeps_the_planning_log() {
+    let dir = fixture();
+    let owned = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn value() -> u8 { 2 }\n",
+    )
+    .unwrap();
+    commit(dir.path());
+    write_executable(
+        &owned.path().join("cargo"),
+        r#"#!/bin/sh
+[ "$1" = metadata ] || exit 64
+echo metadata-out
+echo metadata-err >&2
+exec sleep 25
+"#,
+    );
+    let paths = std::env::var_os("PATH").unwrap();
+    let search = std::iter::once(owned.path().to_owned()).chain(std::env::split_paths(&paths));
+    let pack = owned.path().join("pack");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_prview"))
+        .current_dir(dir.path())
+        .env("PRVIEW_HOME", owned.path().join("home"))
+        .env("PATH", std::env::join_paths(search).unwrap())
+        .args([
+            "--no-fetch",
+            "--no-cache",
+            "--local-only",
+            "--no-zip",
+            "--skip-lint",
+            "--with-tests",
+            "--no-heuristics",
+            "--allow-project-execution",
+            "--skip-security",
+            "--profile",
+            "rust",
+            "--deadline",
+            "12s",
+            "--output-dir",
+        ])
+        .arg(&pack)
+        .args(["HEAD", "HEAD~1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(pack.join("00_summary/INCOMPLETE.json")).unwrap())
+            .unwrap();
+    assert_eq!(marker["checks_finished"], serde_json::json!([]));
+    let interrupted = marker["checks_interrupted"].as_array().unwrap();
+    assert_eq!(interrupted.len(), 1, "{marker}");
+    assert_eq!(interrupted[0]["gate"], "cargo_metadata");
+    assert_eq!(
+        interrupted[0]["partial_log"],
+        "20_quality/cargo_metadata.partial.log"
+    );
+    let pending = marker["checks_not_started"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    for gate in ["cargo", "cargo_test"] {
+        assert!(pending.iter().any(|entry| entry["gate"] == gate));
+    }
+    let log = std::fs::read_to_string(pack.join("20_quality/cargo_metadata.partial.log")).unwrap();
+    assert!(
+        log.contains("metadata-out") && log.contains("metadata-err"),
+        "{log}"
+    );
+    assert!(!pack.join("20_quality/cargo_metadata.result.json").exists());
+    assert!(!pack.join("00_summary/MERGE_GATE.json").exists());
+}
+
 /// Native runtime acceptance: deliberately not ignored when the harness cannot
 /// establish process ownership. Such a failure is an environment gap, not PASS.
 #[tokio::test]
