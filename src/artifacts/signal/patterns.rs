@@ -226,10 +226,7 @@ fn strip_keyword<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
     Some(rest.trim_start())
 }
 
-/// Whether `code` begins a `#[cfg(test)]` item whose boundary is `;`, rather
-/// than a body-opening `{`. Braces in grouped imports and const expressions
-/// are syntax inside that item, not the start of a test block.
-fn is_cfg_test_semicolon_item(code: &str) -> bool {
+fn strip_cfg_item_visibility(code: &str) -> &str {
     let mut item = strip_leading_attrs(code);
     if let Some(after_pub) = item.strip_prefix("pub")
         && after_pub
@@ -243,7 +240,14 @@ fn is_cfg_test_semicolon_item(code: &str) -> bool {
             item = after_visibility.1.trim_start();
         }
     }
+    item
+}
 
+/// Whether `code` begins a `#[cfg(test)]` item whose boundary is `;`, rather
+/// than a body-opening `{`. Braces in grouped imports and const expressions
+/// are syntax inside that item, not the start of a test block.
+fn is_cfg_test_semicolon_item(code: &str) -> bool {
+    let item = strip_cfg_item_visibility(code);
     strip_keyword(item, "use").is_some()
         || strip_keyword(item, "static").is_some()
         || strip_keyword(item, "type").is_some()
@@ -257,6 +261,87 @@ struct CfgTestSemicolonItem {
     base_brace_depth: i32,
     paren_depth: u32,
     bracket_depth: u32,
+}
+
+/// A guarded declaration may end before it ever opens a body. Track the
+/// delimiters in its own header, field type or variant so only an outer `;`,
+/// a field's `,`, or the enclosing close delimiter can end it.
+struct PendingCfgDeclaration {
+    start_line: usize,
+    comma_terminated: bool,
+    module: bool,
+    groups: Vec<char>,
+    expression: bool,
+}
+
+enum CfgDeclarationStep {
+    Continue,
+    OpenBody,
+    End(bool), // true when the delimiter belongs to the enclosing scope
+}
+
+impl PendingCfgDeclaration {
+    fn new(code: &str, start_line: usize) -> Self {
+        let item = strip_cfg_item_visibility(code);
+        let first = item
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .next()
+            .unwrap_or("");
+        let comma_terminated = !matches!(
+            first,
+            "fn" | "struct"
+                | "enum"
+                | "union"
+                | "trait"
+                | "impl"
+                | "mod"
+                | "extern"
+                | "async"
+                | "unsafe"
+                | "const"
+                | "static"
+                | "type"
+                | "use"
+                | "macro"
+                | "macro_rules"
+                | "let"
+        );
+        Self {
+            start_line,
+            comma_terminated,
+            module: first == "mod",
+            groups: Vec::new(),
+            expression: false,
+        }
+    }
+
+    fn step(&mut self, ch: char, previous: char) -> CfgDeclarationStep {
+        match ch {
+            '(' => self.groups.push(')'),
+            '[' => self.groups.push(']'),
+            '{' if self.groups.is_empty() => return CfgDeclarationStep::OpenBody,
+            '{' => self.groups.push('}'),
+            '<' if (!self.expression || previous == ':')
+                && self.groups.last().is_none_or(|close| *close == '>') =>
+            {
+                self.groups.push('>');
+            }
+            '>' if self.groups.last() == Some(&'>') && !matches!(previous, '-' | '=') => {
+                self.groups.pop();
+            }
+            ')' | ']' | '}' if self.groups.last() == Some(&ch) => {
+                self.groups.pop();
+            }
+            ')' | ']' | '}' if self.groups.is_empty() => return CfgDeclarationStep::End(true),
+            ';' if self.groups.is_empty() => return CfgDeclarationStep::End(false),
+            ',' if self.groups.is_empty() && self.comma_terminated => {
+                return CfgDeclarationStep::End(false);
+            }
+            '=' if self.groups.is_empty() => self.expression = true,
+            _ => {}
+        }
+        CfgDeclarationStep::Continue
+    }
 }
 
 /// Prove that a `cfg` attribute cannot hold when the Rust `test` flag is off.
@@ -364,6 +449,7 @@ pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
     let mut in_test_block = false;
     let mut in_test_fn = false;
     let mut pending_cfg_test = false;
+    let mut pending_cfg_declaration = None::<PendingCfgDeclaration>;
     let mut pending_cfg_test_semicolon: Option<CfgTestSemicolonItem> = None;
     let mut pending_test_fn = false;
     let mut brace_depth: i32 = 0;
@@ -439,18 +525,43 @@ pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
                 bracket_depth: 0,
             });
             pending_cfg_test = false;
+            pending_cfg_declaration = None;
             is_test_line = true;
         }
 
-        for ch in trimmed.chars() {
+        if pending_cfg_test && pending_cfg_declaration.is_none() && !trimmed.is_empty() {
+            pending_cfg_declaration = Some(PendingCfgDeclaration::new(trimmed, idx + 1));
+        }
+
+        let mut previous = ' ';
+        for (offset, ch) in trimmed.char_indices() {
+            let step = pending_cfg_declaration
+                .as_mut()
+                .map_or(CfgDeclarationStep::Continue, |item| item.step(ch, previous));
+            previous = ch;
+            if let CfgDeclarationStep::End(enclosing) = step {
+                if let Some(item) = pending_cfg_declaration.take()
+                    && !item.module
+                {
+                    // The preceding lines belong to the declaration. Keep
+                    // a mixed line with following code or an enclosing close
+                    // in production unless the declaration occupies it.
+                    let include_current = trimmed[offset + ch.len_utf8()..].trim().is_empty()
+                        && (!enclosing || !trimmed[..offset].trim().is_empty());
+                    test_lines.extend(item.start_line..=idx + usize::from(include_current));
+                }
+                pending_cfg_test = false;
+                pending_test_fn = false;
+            }
             match ch {
                 '{' => {
                     brace_depth += 1;
                     if pending_cfg_test_semicolon.is_none() {
-                        if pending_cfg_test {
+                        if pending_cfg_test && matches!(step, CfgDeclarationStep::OpenBody) {
                             in_test_block = true;
                             test_block_start = brace_depth;
                             pending_cfg_test = false;
+                            pending_cfg_declaration = None;
                         }
                         if pending_test_fn {
                             in_test_fn = true;
@@ -502,10 +613,6 @@ pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
             }
         }
 
-        // A bodyless module declaration must not mark the next item as a test.
-        if pending_cfg_test && trimmed.ends_with(';') && trimmed.contains("mod ") {
-            pending_cfg_test = false;
-        }
         if is_test_line {
             test_lines.insert(idx + 1); // 1-indexed to match hunk header line numbers
         }
@@ -1785,6 +1892,64 @@ fn also_prod() {}
     fn compound_cfg_test_semicolon_item_does_not_mark_the_following_production_body() {
         let content = "#[cfg(all(unix, test))]\nconst FIXTURE: &str = {\n    test_data()\n};\nfn live() { real_data() }\n";
         assert_eq!(build_test_line_set(content), HashSet::from([2, 3, 4]));
+    }
+
+    #[test]
+    fn cfg_test_unit_and_tuple_structs_end_at_their_semicolon() {
+        for attribute in ["#[cfg(test)]", "#[cfg(all(test, unix))]"] {
+            for declaration in [
+                "struct Fixture;",
+                "pub(crate) struct Fixture(u8);",
+                "struct Fixture<T, U>(T, U);",
+                "struct Fixture(\n    [u8; { 1 }],\n    bool,\n);",
+            ] {
+                let content = format!(
+                    "{attribute}\n{declaration}\nfn live() {{\n    real_data().unwrap();\n}}\n"
+                );
+                let expected: HashSet<_> = (2..2 + declaration.lines().count()).collect();
+                assert_eq!(build_test_line_set(&content), expected, "{content}");
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_test_fields_variants_and_declarations_do_not_reach_the_next_item() {
+        for attribute in ["#[cfg(test)]", "#[cfg(all(test, unix))]"] {
+            for (prefix, field, suffix) in [
+                (
+                    "struct Config {",
+                    "    fixture: bool,",
+                    "    live: bool,\n}",
+                ),
+                (
+                    "struct Config {",
+                    "    pub fixture: bool,",
+                    "    live: bool,\n}",
+                ),
+                ("struct Config {", "    fixture: bool", "}"),
+                (
+                    "struct Config {",
+                    "    fixture: Result<\n        u8,\n        u8,\n    >,",
+                    "    live: bool,\n}",
+                ),
+                ("struct Config(", "    bool,", "    bool,\n);"),
+                ("struct Config(", "    bool", ");"),
+                ("enum Config {", "    Fixture,", "    Live,\n}"),
+                ("enum Config {", "    Fixture(u8, bool),", "    Live,\n}"),
+                ("trait Config {", "    fn fixture();", "    fn live();\n}"),
+                (
+                    "fn config(",
+                    "    fixture: bool,",
+                    "    live: bool,\n) { real_data().unwrap(); }",
+                ),
+            ] {
+                let content = format!(
+                    "{prefix}\n    {attribute}\n{field}\n{suffix}\nfn live() {{\n    real_data().unwrap();\n}}\n"
+                );
+                let expected: HashSet<_> = (3..3 + field.lines().count()).collect();
+                assert_eq!(build_test_line_set(&content), expected, "{content}");
+            }
+        }
     }
 
     #[test]

@@ -4061,6 +4061,35 @@ fn raw_name() { std::env::var(r"RAW_TOKEN").unwrap(); }
     }
 
     #[test]
+    fn a_cfg_test_only_structure_or_field_cannot_hide_a_later_production_requirement() {
+        for attribute in ["#[cfg(test)]", "#[cfg(all(test, unix))]"] {
+            for prefix in [
+                format!("{attribute}\nstruct Fixture;\n"),
+                format!("{attribute}\nstruct Fixture(u8, bool);\n"),
+                format!(
+                    "struct Config {{\n    {attribute}\n    fixture: bool,\n    live: bool,\n}}\n"
+                ),
+                format!("struct Config(\n    {attribute}\n    bool,\n    bool,\n);\n"),
+                format!("enum Config {{\n    {attribute}\n    Fixture,\n    Live,\n}}\n"),
+            ] {
+                let target = format!(
+                    "{prefix}fn live() {{\n    std::env::var(\"APP_TOKEN\").unwrap();\n}}\n"
+                );
+                let patches = [hunk_lines(&target)];
+                let production = production_env_patches(&patches, |_| Some(target.clone()));
+                assert_eq!(
+                    env_vars(&analyze_rust_env_requirements(&production)),
+                    ["APP_TOKEN"],
+                    "{target}"
+                );
+                let baseline =
+                    env_requirements_required_at_base([("src/config.rs", target.as_str())]);
+                assert!(baseline.code.contains("APP_TOKEN"), "{target}");
+            }
+        }
+    }
+
+    #[test]
     fn production_filter_removes_test_literal_delimiters_with_the_test_body() {
         let target = r##"#[test]
 fn example() {

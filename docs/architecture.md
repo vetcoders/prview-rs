@@ -4189,9 +4189,10 @@ Environment-requirement semantics (`signal/env_requirements.rs`):
   Rust tests with the pattern scanner, including parameterized test attributes.
   Compound `cfg` predicates must rule out production builds. For example,
   `all(test, unix)` requires a test build, while `any(test, unix)` can also
-  include production code.
-  A hunk inside a test can begin after
-  its attribute. An example in such a hunk cannot add a runtime requirement,
+  include production code. A test-only field or bodyless declaration ends
+  at its own boundary so the next production function stays visible.
+  A hunk inside a test can begin after its attribute. An example in such
+  a hunk cannot add a runtime requirement,
   and a test at the base cannot suppress a new requirement in production.
   The scanner reads from the beginning of each Rust file through the last
   requested line so a block comment or string that begins outside a hunk
