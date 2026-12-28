@@ -321,6 +321,20 @@ fn review_summary_states_the_essentials_and_repeats_nothing_from_pr_review() {
 }
 
 #[test]
+fn summary_handles_backticks_in_file_names() {
+    let fixture = Fixture::new(&[]);
+    let path = "src/file``name.rs";
+    fixture.commit("change", &[(path, lines("line", 90))]);
+    let pack = fixture.review("backticks", &["topic", "main", "--local-only"]);
+    for surface in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
+        assert!(
+            pack.text(surface).contains("```src/file``name.rs```"),
+            "{surface}"
+        );
+    }
+}
+
+#[test]
 fn loop_evidence_lists_fifty_hits_without_an_omission_line() {
     let fixture = Fixture::new(&[]);
     fixture.commit("hits", &[("zsrc/hot.rs", loop_clones("keep", HIT_CAP))]);
@@ -594,6 +608,17 @@ fn unknown_generator_sha_has_a_reason_and_a_known_one_does_not() {
     let tool = pack.json("report.json")["meta"]["tool"].clone();
     let runner = pack.json("00_summary/RUN.json")["runner"].clone();
     let embedded = env!("PRVIEW_BUILD_SOURCE_SHA");
+
+    let narrative = pack.text("PR_REVIEW.md");
+    let system = pack.text("00_summary/system_meta.txt");
+    assert!(narrative.contains(&format!("Generator git_sha: `{embedded}`")));
+    assert!(system.contains(&format!("generator_git_sha: {embedded}\n")));
+    if let Some(reason) = tool["git_sha_unavailable_reason"].as_str() {
+        assert!(narrative.contains(reason));
+        assert!(system.contains(&format!("generator_git_sha_unavailable_reason: {reason}")));
+    } else {
+        assert!(!system.contains("generator_git_sha_unavailable_reason:"));
+    }
 
     for identity in [&tool, &runner] {
         assert_eq!(identity["git_sha"], embedded);

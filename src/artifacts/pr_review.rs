@@ -468,8 +468,8 @@ pub(crate) fn generate_pr_review(
             .take(3)
             .map(|file| {
                 format!(
-                    "`{}` ({})",
-                    file.path.escape_debug(),
+                    "{} ({})",
+                    markdown_path_code_span(&file.path),
                     file.additions + file.deletions
                 )
             })
@@ -1008,6 +1008,19 @@ pub(crate) fn append_api_evidence(dir: &Path, evidence: &BreakingEvidence) -> Re
     ));
     fs::write(path, md)?;
     Ok(())
+}
+
+/// A delimiter longer than any run in the path keeps the whole filename literal.
+pub(super) fn markdown_path_code_span(path: &str) -> String {
+    let display = path.escape_debug().to_string();
+    let width = display.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1;
+    let ticks = "`".repeat(width);
+    let pad = if display.starts_with(['`', ' ']) || display.ends_with(['`', ' ']) {
+        " "
+    } else {
+        ""
+    };
+    format!("{ticks}{pad}{display}{pad}{ticks}")
 }
 
 pub(super) fn append_loop_hits(
