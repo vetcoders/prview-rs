@@ -46,9 +46,9 @@ tokio::task_local! {
     /// one task, so the scope reaches all of them.
     static COMMAND_CAPS: crate::config::CommandCaps;
 
-    /// A check that owns a short-lived scan tree must capture provenance
-    /// inside Check::run. Hand its partial log back to this check's dispatcher
-    /// separately, without adding bytes to the public result or cache.
+    /// Keep a stopped command's streams even when a check shortens its error
+    /// message or captures provenance before a private scan tree disappears.
+    /// This slot belongs to one check future, outside the result and cache.
     static CHECK_PARTIAL_LOG: std::cell::Cell<Option<String>>;
 }
 
@@ -2995,12 +2995,16 @@ pub(crate) fn render_captured_before_stop(
     captured: &crate::proc::CapturedBeforeStop,
     stopped_by: &str,
 ) -> Option<String> {
-    if captured.stdout.is_empty() && captured.stderr.is_empty() {
+    render_partial_streams(&captured.stdout, &captured.stderr, stopped_by)
+}
+
+fn render_partial_streams(stdout: &[u8], stderr: &[u8], stopped_by: &str) -> Option<String> {
+    if stdout.is_empty() && stderr.is_empty() {
         return None;
     }
     let half = PARTIAL_OUTPUT_LIMIT_BYTES / 2;
     let mut rendered = String::new();
-    for (stream, bytes) in [("stdout", &captured.stdout), ("stderr", &captured.stderr)] {
+    for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
         if bytes.is_empty() {
             continue;
         }
@@ -3208,7 +3212,7 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
         .collect::<Vec<_>>()
         .join(" ");
     let not_drained_label = command_line.clone();
-    crate::proc::run_capture_with_timeout_keeping_partial(
+    let output = crate::proc::run_capture_with_timeout_keeping_partial(
         command,
         Duration::from_secs(timeout_secs),
         cmd,
@@ -3231,7 +3235,18 @@ async fn capture_check_command(command: Command, cmd: &str, timeout_secs: u64) -
             }
             Err(error) => error,
         },
-    )
+    )?;
+    // Both readers may have finished by the time the cancellation is
+    // observed. A killed tool then returns an ordinary process exit, and a
+    // check such as Semgrep can summarize just one diagnostic. Save both
+    // streams before the check gets a chance to discard either one.
+    if crate::governor::current_child_scope_stopped()
+        && let Some(partial) =
+            render_partial_streams(&output.stdout, &output.stderr, "the run was stopped")
+    {
+        let _ = CHECK_PARTIAL_LOG.try_with(|slot| slot.set(Some(partial)));
+    }
+    Ok(output)
 }
 
 /// One JS tool run, carrying the binary that was actually spawned.
@@ -7729,7 +7744,8 @@ fi
                     // machine and test a refused command instead.
                     let script = match self.0 {
                         CancelScript::PrintsThenKilled => {
-                            "echo 'test api::slow has been running for over 60 seconds' >&2; \
+                            "echo 'stdout before the kill'; \
+                             echo 'test api::slow has been running for over 60 seconds' >&2; \
                              : > \"$1\"; sleep 30"
                         }
                         CancelScript::PrintsThenOutputHeld => {
@@ -7868,6 +7884,9 @@ fi
         assert!(evidence.finished.is_empty());
         assert_eq!(evidence.interrupted, ["Scripted"]);
         let partial = &evidence.partial_outputs["Scripted"];
+        // The check itself returns only stderr. Completion of both pipe
+        // readers before the cancel arm runs must not discard stdout.
+        assert!(partial.contains("stdout before the kill"), "{partial}");
         assert!(
             partial.contains("partial output, not a result"),
             "{partial}"
