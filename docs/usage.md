@@ -691,7 +691,8 @@ allocated itself under `runs/` follow the same count and size limits as
 published runs (20 per branch, 200 per repository, 5 GB), counted among
 incomplete runs only and removed through the same reversible staging when a
 later run publishes. A directory is touched only if its own `INCOMPLETE.json`
-names it as its `artifacts_root`. That covers evidence and packs cancelled
+names it as its `artifacts_root`, which evidence records only once it is fully
+written. That covers evidence and packs cancelled
 during artifact generation in directories prview allocated, including the run
 directories MCP reviews use. Evidence in an explicit `--output-dir` never
 records one and is never removed, and neither is a pack kept after a caller

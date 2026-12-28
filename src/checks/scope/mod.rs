@@ -721,7 +721,7 @@ pub enum WorkspaceError {
 }
 
 impl WorkspaceError {
-    fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         match self {
             Self::UnlocatableRoot => reason::REVIEWED_CARGO_ROOT_UNLOCATABLE.to_string(),
             Self::Spawn(err) => format!("cargo metadata could not run: {err}"),
@@ -847,6 +847,11 @@ impl CargoWorkspace {
         self.members.len()
     }
 
+    /// Every member's directory, as cargo reported it.
+    pub(crate) fn member_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.members.keys().map(PathBuf::as_path)
+    }
+
     pub fn is_proc_macro(&self, package: &str) -> bool {
         self.proc_macros.contains(package)
     }
@@ -887,10 +892,15 @@ impl CargoWorkspace {
 ///
 /// `--frozen` guarantees no network and no lockfile write; `--no-deps` keeps it
 /// to the members' own manifests. Any failure at all is the caller's signal to
-/// run the full workspace.
-// Keep command-backed discovery behind the Config-authorized scope resolver.
-// A public read-only-looking helper must not bypass review execution consent.
-async fn read_cargo_workspace(cargo_root: &Path) -> Result<CargoWorkspace, WorkspaceError> {
+/// run the full workspace — or, for the cargo checks' snapshot guard, to
+/// refuse the run.
+// Command-backed discovery stays crate-private and behind review execution
+// consent: the scope resolver runs under it, and the cargo checks call this
+// only after their own consent gate. A public read-only-looking helper must
+// not bypass it.
+pub(crate) async fn read_cargo_workspace(
+    cargo_root: &Path,
+) -> Result<CargoWorkspace, WorkspaceError> {
     let output = crate::checks::run_command_with_timeout_and_env(
         "cargo",
         &["metadata", "--format-version", "1", "--no-deps", "--frozen"],

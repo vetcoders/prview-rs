@@ -3,6 +3,10 @@ use std::process::Command;
 #[test]
 fn mcp_probe_human_output_smokes_server() {
     let output = Command::new(env!("CARGO_BIN_EXE_prview"))
+        .env(
+            "PRVIEW_HOME",
+            std::env::temp_dir().join(format!("prview-test-home-{}", std::process::id())),
+        )
         .args(["mcp", "--probe"])
         .output()
         .expect("run prview mcp --probe");
@@ -25,6 +29,10 @@ fn mcp_probe_human_output_smokes_server() {
 #[test]
 fn mcp_probe_json_output_is_machine_readable() {
     let output = Command::new(env!("CARGO_BIN_EXE_prview"))
+        .env(
+            "PRVIEW_HOME",
+            std::env::temp_dir().join(format!("prview-test-home-{}", std::process::id())),
+        )
         .args(["mcp", "--probe", "--json"])
         .output()
         .expect("run prview mcp --probe --json");

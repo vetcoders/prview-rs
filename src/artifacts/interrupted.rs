@@ -225,10 +225,16 @@ fn write(
     let summary_dir = out_dir.join("00_summary");
     std::fs::create_dir_all(&summary_dir)?;
     // First, so that a directory this writer could not finish is already
-    // typed: whatever else is missing, nothing here claims a verdict.
+    // typed: whatever else is missing, nothing here claims a verdict. It does
+    // not yet name the directory for retention, though: retention moves only
+    // an incomplete run whose marker names it, and it must not move this one
+    // while its logs are still being written (an ordinary pack, likewise,
+    // becomes retention's only once its writer has finished it). A writer
+    // abandoned at its time limit therefore leaves a directory retention
+    // never takes; it stays until removed by hand.
     std::fs::write(
         summary_dir.join("INCOMPLETE.json"),
-        serde_json::to_string_pretty(&marker(pending, deadline, &out_dir, managed_root))?,
+        serde_json::to_string_pretty(&marker(pending, deadline, &out_dir, false))?,
     )?;
 
     let quality_dir = out_dir.join("20_quality");
@@ -239,18 +245,25 @@ fn write(
         })?;
     } else {
         // Results reached against a checkout that changed are not results:
-        // no result.json, only the log under a name that says so.
+        // no result.json, only the log under a name that says so. A check
+        // whose command was stopped at its limit or left its output open keeps
+        // what it captured in that log, as its trusted log would.
         for check in &checks.finished {
-            std::fs::write(
-                quality_dir.join(untrusted_log_name(&check.name)),
-                format!(
-                    "{} finished against a reviewed checkout that changed during the run \
-                     (caller drift). It reported `{}`; that is not a trusted result.\n\n{}",
-                    check.name,
-                    check.status.as_str(),
-                    check.output
-                ),
-            )?;
+            let mut log = format!(
+                "{} finished against a reviewed checkout that changed during the run \
+                 (caller drift). It reported `{}`; that is not a trusted result.\n\n{}",
+                check.name,
+                check.status.as_str(),
+                check.output
+            );
+            if (crate::checks::timed_out_limit_secs(check).is_some()
+                || crate::checks::output_not_drained(check))
+                && let Some(partial) = checks.partial_outputs.get(&check.name)
+            {
+                log.push_str("\n\n");
+                log.push_str(partial);
+            }
+            std::fs::write(quality_dir.join(untrusted_log_name(&check.name)), log)?;
         }
     }
     // An interrupted check gets its partial output in a log of its own and no
@@ -262,6 +275,22 @@ fn write(
                 partial_log(name, partial),
             )?;
         }
+    }
+
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RETENTION_IDENTITY.with(std::cell::Cell::get) {
+        hook(&out_dir);
+    }
+    // Last: the writer is done, so the directory may now name itself for
+    // retention. Replaced in one rename, so a reader sees one marker or the
+    // other, never a torn one.
+    if managed_root {
+        let final_marker = summary_dir.join(".INCOMPLETE.json.tmp");
+        std::fs::write(
+            &final_marker,
+            serde_json::to_string_pretty(&marker(pending, deadline, &out_dir, true))?,
+        )?;
+        std::fs::rename(&final_marker, summary_dir.join("INCOMPLETE.json"))?;
     }
 
     let reached: Vec<(String, CheckStatus)> = checks
@@ -290,6 +319,14 @@ fn write(
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on the writer's thread just before it names the directory for
+    /// retention, so a test can look at the directory mid-write.
+    static BEFORE_RETENTION_IDENTITY: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn untrusted_log_name(name: &str) -> String {
@@ -513,6 +550,75 @@ mod tests {
         assert!(lines.contains("caller drift: caller drift: reviewed checkout changed"));
         assert!(lines.contains("untrusted"));
         assert!(lines.contains("finished: none"));
+    }
+
+    /// A check that timed out before the caller drifted keeps the output it
+    /// captured in its untrusted log, still with no result.json.
+    #[test]
+    fn an_untrusted_log_keeps_the_output_a_timed_out_check_captured() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("evidence");
+        let mut pending = pending(&out);
+        pending.checks.caller_drift = Some("caller drift: HEAD moved".to_string());
+        pending.checks.finished.push(result(
+            "Cargo build",
+            CheckStatus::Error,
+            "timed out after 300s, no result: `cargo build`",
+        ));
+        let captured =
+            crate::checks::render_partial_text("Compiling slow-crate v1.0.0\n", "the time limit")
+                .unwrap();
+        pending
+            .checks
+            .partial_outputs
+            .insert("Cargo build".to_string(), captured.clone());
+        write_now(pending, root.path().join("home"), Duration::from_secs(90))
+            .expect("evidence is written");
+        let gate = check_id_from_name("Cargo build");
+        let log =
+            std::fs::read_to_string(out.join(format!("20_quality/{gate}.untrusted.log"))).unwrap();
+        assert!(log.contains("not a trusted result"), "{log}");
+        assert!(log.contains(&captured), "{log}");
+        assert!(!out.join(format!("20_quality/{gate}.result.json")).exists());
+    }
+
+    /// While its writer is still writing, the evidence directory does not
+    /// name itself for retention, so a concurrent publication cannot move its
+    /// marker away from the logs still being written. It does once the
+    /// writer has finished.
+    #[test]
+    fn evidence_names_itself_for_retention_only_once_written() {
+        fn mid_write(out_dir: &Path) {
+            let marker: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(out_dir.join("00_summary/INCOMPLETE.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(marker["status"], "incomplete");
+            assert!(
+                marker.get("artifacts_root").is_none(),
+                "named for retention while still being written: {marker}"
+            );
+            MID_WRITE_SEEN.with(|seen| seen.set(true));
+        }
+        thread_local! {
+            static MID_WRITE_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let mut pending = pending(&root.path().join("unused"));
+        pending.config.output_dir = None;
+        BEFORE_RETENTION_IDENTITY.with(|hook| hook.set(Some(mid_write)));
+        let kept = write_now(pending, home, Duration::from_secs(90));
+        BEFORE_RETENTION_IDENTITY.with(|hook| hook.set(None));
+        let kept = kept.expect("evidence is written");
+        assert!(MID_WRITE_SEEN.with(std::cell::Cell::get), "the hook ran");
+        let marker: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(kept.dir.join("00_summary/INCOMPLETE.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker["artifacts_root"], kept.dir.display().to_string());
+        assert!(!kept.dir.join("00_summary/.INCOMPLETE.json.tmp").exists());
     }
 
     /// Only a directory prview owns under its runs root names itself as

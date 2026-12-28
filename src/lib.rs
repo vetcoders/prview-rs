@@ -121,6 +121,10 @@ pub struct App {
 type InterruptedChecksSlot =
     std::sync::Arc<std::sync::Mutex<Option<artifacts::interrupted::PendingChecksEvidence>>>;
 
+/// How long a stopped run may spend observing its caller once more before it
+/// keeps its checks evidence. A stuck filesystem must not hold the exit.
+const EVIDENCE_CALLER_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl App {
     fn should_emit_human_stdout(&self) -> bool {
         // Human progress is emitted only when neither machine mode is active:
@@ -193,7 +197,7 @@ impl App {
 
     /// Park `checks` for `main` when `error` is the run being cancelled, and
     /// return the error the run ends in.
-    fn park_interrupted_checks(
+    async fn park_interrupted_checks(
         &self,
         error: anyhow::Error,
         known: Option<checks::ChecksInterrupted>,
@@ -212,16 +216,45 @@ impl App {
             },
         };
         // A caller that drifted voids the finished results, whether the drift
-        // surfaced while the checks settled or only the guard knows it now.
-        if evidence.caller_drift.is_none()
-            && let Err(drift) = ledger.ensure_caller_valid()
-        {
-            evidence.caller_drift = Some(format!("{drift:#}"));
+        // surfaced while the checks settled, the guard latched it since, or the
+        // checkout changed after the last observation (an edit during the
+        // heuristics, say): the caller is observed once more before any result
+        // is trusted. The observation is bounded, and one that does not finish
+        // in time vouches for nothing.
+        //
+        // Only a deadline keeps the evidence (`main` writes it for exit 3 and
+        // drops it for Ctrl-C), so only a deadline pays for the observation:
+        // Ctrl-C still exits at once, on the drift the guard already latched.
+        let deadline = matches!(
+            self.governor.cancel_reason(),
+            Some(governor::CancelReason::Deadline { .. })
+        );
+        if evidence.caller_drift.is_none() && !deadline {
+            evidence.caller_drift = ledger
+                .ensure_caller_valid()
+                .err()
+                .map(|drift| format!("{drift:#}"));
+        } else if evidence.caller_drift.is_none() {
+            let observed = tokio::time::timeout(
+                EVIDENCE_CALLER_OBSERVATION_LIMIT,
+                ledger.verify_caller("before-interrupted-evidence", None),
+            )
+            .await;
+            let drift = match observed {
+                Ok(Ok(())) => None,
+                Ok(Err(drift)) => Some(format!("{drift:#}")),
+                Err(_) => Some(format!(
+                    "caller observation before keeping the evidence did not finish within {}s",
+                    EVIDENCE_CALLER_OBSERVATION_LIMIT.as_secs()
+                )),
+            };
+            evidence.caller_drift = drift;
         }
-        // A finished check whose command hit its own limit has its captured
-        // output on the ledger, for its log.
+        // A finished check whose command hit its own limit, or exited with
+        // its output still held open, has its captured output on the ledger,
+        // for its log.
         for check in &evidence.finished {
-            if checks::timed_out_limit_secs(check).is_some()
+            if (checks::timed_out_limit_secs(check).is_some() || checks::output_not_drained(check))
                 && let Some(partial) = ledger.partial_output(&check.name)
             {
                 evidence
@@ -496,13 +529,9 @@ impl App {
         let (check_results, skipped_checks) = match checks_outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                return Err(self.park_interrupted_checks(
-                    error,
-                    None,
-                    &ledger,
-                    &run_config,
-                    &target,
-                ));
+                return Err(self
+                    .park_interrupted_checks(error, None, &ledger, &run_config, &target)
+                    .await);
             }
         };
         // The test scope as the CHECKS saw it. Decided inside `run_all`, at the
@@ -550,13 +579,9 @@ impl App {
                     settle_error: None,
                     caller_drift: None,
                 };
-                return Err(self.park_interrupted_checks(
-                    error,
-                    Some(finished),
-                    &ledger,
-                    &run_config,
-                    &target,
-                ));
+                return Err(self
+                    .park_interrupted_checks(error, Some(finished), &ledger, &run_config, &target)
+                    .await);
             }
         };
 
@@ -1769,7 +1794,7 @@ mod tests {
         ));
         crate::tui::run_analysis(config, tx, governor)
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("analysis failed: {error:#}"));
         let mut pack = None;
         let mut saw_profile = false;
         while let Ok(event) = rx.try_recv() {
@@ -1810,7 +1835,7 @@ mod tests {
             ));
             crate::tui::run_analysis_with_explicit_bases(config.clone(), tx, governor, explicit)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| panic!("analysis failed: {error:#}"));
             let read = |name: &str| -> serde_json::Value {
                 serde_json::from_slice(
                     &std::fs::read(config.output_dir.as_ref().unwrap().join(name)).unwrap(),
@@ -1832,7 +1857,10 @@ mod tests {
         for index in 0..2 {
             // Each immutable pack needs its own explicit output directory.
             app.config.output_dir = Some(out.path().join(format!("quick-watch-{index}")));
-            let report = app.run_quick().await.unwrap();
+            let report = app
+                .run_quick()
+                .await
+                .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
             let gate: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(report.artifacts_dir.join("00_summary/MERGE_GATE.json")).unwrap(),
             )
@@ -1863,7 +1891,10 @@ mod tests {
         config.run_lint = false;
         config.run_tests = false;
         let app = crate::App::from_config(config).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_slice(
             &std::fs::read(report.artifacts_dir.join("00_summary/MERGE_GATE.json")).unwrap(),
         )
@@ -1913,7 +1944,10 @@ mod tests {
             "pub fn keep() {}\n// watched edit\n",
         )
         .unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
 
         let provenance: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/PROVENANCE.json"))
@@ -1973,7 +2007,10 @@ mod tests {
         assert_eq!(supplied.requested_profile, None);
 
         let app = crate::App::from_config(supplied.clone()).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -1985,7 +2022,10 @@ mod tests {
         automatic.requested_profile = Some(crate::cli::Profile::Auto);
         automatic.output_dir = Some(out.path().join("auto-pack"));
         let app = crate::App::from_config(automatic).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -2001,7 +2041,10 @@ mod tests {
         overridden_cli.profile_at_cli_detection = Some(crate::config::test_generic_profile());
         overridden_cli.output_dir = Some(out.path().join("overridden-cli-pack"));
         let app = crate::App::from_config(overridden_cli).unwrap();
-        let report = app.run_quick().await.unwrap();
+        let report = app
+            .run_quick()
+            .await
+            .unwrap_or_else(|error| panic!("quick run failed: {error:#}"));
         let gate: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(report.artifacts_dir.join("00_summary/MERGE_GATE.json"))
                 .unwrap(),
@@ -2621,6 +2664,131 @@ mod tests {
             reused.is_none(),
             "incomplete evidence must never be reused as a previous review"
         );
+    }
+
+    fn finished_check(name: &str, output: &str) -> crate::checks::CheckResult {
+        crate::checks::CheckResult {
+            name: name.to_string(),
+            status: crate::checks::CheckStatus::Error,
+            duration: std::time::Duration::from_secs(1),
+            output: output.to_string(),
+            cached: false,
+            provenance: None,
+        }
+    }
+
+    fn only_finished(checks: Vec<crate::checks::CheckResult>) -> crate::checks::ChecksInterrupted {
+        crate::checks::ChecksInterrupted {
+            finished: checks,
+            interrupted: Vec::new(),
+            not_started: Vec::new(),
+            skipped: Vec::new(),
+            partial_outputs: std::collections::BTreeMap::new(),
+            settle_error: None,
+            caller_drift: None,
+        }
+    }
+
+    /// A deadline after the checks finished: the caller is observed once more
+    /// before their results are kept, so an edit made after the last check
+    /// (during the heuristics, say) turns them into untrusted logs. An
+    /// unchanged caller keeps them as results. Ctrl-C keeps no evidence, so it
+    /// does not wait on an observation and relies on the latched drift only.
+    #[tokio::test]
+    async fn interrupted_evidence_observes_the_caller_once_more() {
+        for (edited, deadline) in [(false, true), (true, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::config::override_test_prview_home(home.path());
+            let config = reviewable_repo(tmp.path(), out.path());
+            let head = rev_parse(tmp.path(), "HEAD");
+            let app = crate::App::from_config(config.clone()).unwrap();
+            let ledger = crate::ledger::TaskLedger::new();
+            ledger
+                .initialize_caller_guard(&config.repo_root)
+                .await
+                .unwrap();
+            if edited {
+                std::fs::write(tmp.path().join("src/lib.rs"), "pub fn edited() {}\n").unwrap();
+            }
+            app.governor().cancel_with(if deadline {
+                crate::governor::CancelReason::Deadline {
+                    budget: std::time::Duration::from_secs(60),
+                }
+            } else {
+                crate::governor::CancelReason::Operator
+            });
+            let error = app
+                .park_interrupted_checks(
+                    app.governor().cancellation_error(),
+                    Some(only_finished(vec![finished_check("Cargo check", "")])),
+                    &ledger,
+                    &config,
+                    &resolved(&head),
+                )
+                .await;
+            assert!(crate::governor::is_cancellation(&error), "{error:#}");
+            let kept = crate::artifacts::interrupted::write_now(
+                app.take_interrupted_checks()
+                    .expect("the evidence is parked"),
+                home.path().join("home"),
+                std::time::Duration::from_secs(60),
+            )
+            .expect("evidence is written");
+            let voided = edited && deadline;
+            assert_eq!(
+                kept.caller_drift.is_some(),
+                voided,
+                "{:?}",
+                kept.caller_drift
+            );
+            assert_eq!(kept.finished.is_empty(), voided, "{kept:?}");
+        }
+    }
+
+    /// A finished check whose tool exited with its output held open keeps
+    /// what it captured in its log when the deadline stops the run later.
+    #[tokio::test]
+    async fn interrupted_evidence_keeps_the_output_of_an_undrained_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::config::override_test_prview_home(home.path());
+        let config = reviewable_repo(tmp.path(), out.path());
+        let head = rev_parse(tmp.path(), "HEAD");
+        let app = crate::App::from_config(config.clone()).unwrap();
+        let ledger = crate::ledger::TaskLedger::new();
+        let captured = "--- stdout captured before the output was abandoned (partial output, not a result) ---\nfound 3 errors\n";
+        ledger.record_partial_output("Mypy", captured.to_string());
+        let check = finished_check(
+            "Mypy",
+            "exited but its output stayed open (exit status: 1; held by a process outside its tree), no result: `mypy`",
+        );
+        assert!(crate::checks::output_not_drained(&check));
+        app.governor()
+            .cancel_with(crate::governor::CancelReason::Deadline {
+                budget: std::time::Duration::from_secs(60),
+            });
+        let _ = app
+            .park_interrupted_checks(
+                app.governor().cancellation_error(),
+                Some(only_finished(vec![check])),
+                &ledger,
+                &config,
+                &resolved(&head),
+            )
+            .await;
+        let kept = crate::artifacts::interrupted::write_now(
+            app.take_interrupted_checks()
+                .expect("the evidence is parked"),
+            home.path().join("home"),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("evidence is written");
+        let gate = crate::check_id::check_id_from_name("Mypy");
+        let log = std::fs::read_to_string(kept.dir.join(format!("20_quality/{gate}.log"))).unwrap();
+        assert!(log.contains("found 3 errors"), "{log}");
     }
 
     /// The snapshot-regression base must be exactly the base ref handed to

@@ -342,10 +342,44 @@ pub fn stylelint_hash(repo_root: &Path) -> String {
 }
 
 /// Generate a content-based cache key for Rust checks.
+///
+/// Every `Cargo.toml` under the root counts, not only the root's own: a
+/// `--workspace` build compiles each member under its own manifest, so a
+/// member's changed features or dependencies change what the checks see.
+///
+/// One walk of the tree finds both the manifests and the Rust sources: the
+/// walk (which also crosses `target/`) is the whole cost of this key, and the
+/// key is computed for every cargo check, so it is not paid twice.
 pub fn rust_hash(repo_root: &Path) -> String {
-    let cargo_hash = hash_cargo_files(repo_root, &["Cargo.toml", "Cargo.lock"]);
-    let src_hash = hash_cargo_files(repo_root, &["*.rs", "**/*.rs"]);
+    let escaped_root = glob::Pattern::escape(&repo_root.display().to_string());
+    let mut manifests = Vec::new();
+    let mut sources = Vec::new();
+    if let Ok(entries) = glob::glob(&format!("{escaped_root}/**/*")) {
+        for path in entries.filter_map(|entry| entry.ok()) {
+            if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+                manifests.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                sources.push(path);
+            }
+        }
+    }
+    manifests.sort();
+    sources.sort();
+    manifests.push(repo_root.join("Cargo.lock"));
+    let cargo_hash = framed_digest(repo_root, &manifests);
+    let src_hash = framed_digest(repo_root, &sources);
     format!("{}-{}", cargo_hash, src_hash)
+}
+
+/// The framed Cargo fingerprint of `paths`, in the order given; a path that
+/// cannot be read is left out, as in [`hash_cargo_files`].
+fn framed_digest(repo_root: &Path, paths: &[std::path::PathBuf]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cargo-files-v2");
+    for path in paths {
+        hash_one_file(&mut hasher, repo_root, path, true);
+    }
+    hex::encode(&hasher.finalize()[..16])
 }
 
 /// Hash only the dependency manifest (Cargo.lock / Cargo.toml). Used by the
@@ -407,24 +441,28 @@ fn hash_files_impl(repo_root: &Path, patterns: &[&str], frame_files: bool) -> St
             paths.sort();
 
             for path in paths {
-                if let Ok(content) = fs::read(&path) {
-                    if frame_files {
-                        let name = path
-                            .strip_prefix(repo_root)
-                            .unwrap_or(&path)
-                            .to_string_lossy();
-                        hasher.update((name.len() as u64).to_le_bytes());
-                        hasher.update(name.as_bytes());
-                        hasher.update((content.len() as u64).to_le_bytes());
-                    }
-                    hasher.update(&content);
-                }
+                hash_one_file(&mut hasher, repo_root, &path, frame_files);
             }
         }
     }
 
     let result = hasher.finalize();
     hex::encode(&result[..16])
+}
+
+fn hash_one_file(hasher: &mut Sha256, repo_root: &Path, path: &Path, frame_files: bool) {
+    if let Ok(content) = fs::read(path) {
+        if frame_files {
+            let name = path
+                .strip_prefix(repo_root)
+                .unwrap_or(path)
+                .to_string_lossy();
+            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((content.len() as u64).to_le_bytes());
+        }
+        hasher.update(&content);
+    }
 }
 
 #[cfg(test)]
@@ -984,6 +1022,30 @@ mod tests {
         // At minimum, the file hash part should differ
         assert!(!hash1.is_empty());
         assert!(!hash2.is_empty());
+    }
+
+    /// A workspace member's manifest is an input of the workspace build: a
+    /// change to it alone, at any depth, changes the key.
+    #[test]
+    fn rust_hash_covers_every_member_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a/b/c/*\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("a/b/c/member/src")).unwrap();
+        fs::write(root.join("a/b/c/member/src/lib.rs"), "").unwrap();
+        let manifest = root.join("a/b/c/member/Cargo.toml");
+        fs::write(&manifest, "[package]\nname = \"member\"\n").unwrap();
+        let before = rust_hash(root);
+        fs::write(
+            &manifest,
+            "[package]\nname = \"member\"\n[features]\ndefault = [\"broken\"]\nbroken = []\n",
+        )
+        .unwrap();
+        assert_ne!(before, rust_hash(root));
     }
 
     #[test]

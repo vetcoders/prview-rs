@@ -82,6 +82,10 @@ fn poisoned_git_env_does_not_leak_into_prview() {
     let victim_git_dir = victim.path().join(".git");
 
     let assert = Command::new(assert_cmd::cargo::cargo_bin!("prview"))
+        .env(
+            "PRVIEW_HOME",
+            std::env::temp_dir().join(format!("prview-test-home-{}", std::process::id())),
+        )
         .current_dir(work.path())
         .args(["state", "--json", "--fast"])
         .env("GIT_DIR", &victim_git_dir)

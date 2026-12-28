@@ -1636,14 +1636,34 @@ fn mypy_configuration_in(dir: &Path, run_dir: &Path) -> MypyConfiguration {
         }
     };
     let mut unreadable: Option<String> = None;
+    // Every candidate is read like the other Python configuration readers: a
+    // special file (a FIFO named `requirements-dev.txt`) is refused before
+    // the open and again after it, the open never blocks, and the read stops
+    // at the limit whatever the file claimed its length was.
     let mut read = |name: &str| -> Option<String> {
         let path = dir.join(name);
-        let len = std::fs::metadata(&path).ok()?.len();
-        if len > MAX_PYTHON_CONFIG_BYTES {
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
+            unreadable.get_or_insert(format!("{} is not a regular file", label(name)));
+            return None;
+        }
+        if metadata.len() > MAX_PYTHON_CONFIG_BYTES {
             unreadable.get_or_insert(format!("{} is larger than 1 MiB", label(name)));
             return None;
         }
-        match std::fs::read_to_string(&path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let text = options
+            .open(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|file| read_bounded_python_config(file, name))
+            .and_then(|bytes| String::from_utf8(bytes).map_err(anyhow::Error::from));
+        match text {
             Ok(text) => Some(text),
             Err(_) => {
                 unreadable.get_or_insert(format!("{} could not be read", label(name)));
@@ -4436,6 +4456,32 @@ mod tests {
         assert_eq!(
             mypy_config_of(&[("pyproject.toml", &big)]),
             MypyConfiguration::Unchecked("pyproject.toml is larger than 1 MiB".to_string())
+        );
+    }
+
+    /// A FIFO named like a requirements file reports length zero, and a
+    /// blocking read of it waits for a writer forever. The inspection must
+    /// return, reporting the file as unchecked.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_among_the_mypy_candidates_never_blocks_the_inspection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let fifo = dir.path().join("requirements-dev.txt");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path in a directory this test owns.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let root = dir.path().to_path_buf();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(mypy_configuration(&root).0);
+        });
+        let configuration = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the inspection returns instead of waiting for a FIFO writer");
+        assert_eq!(
+            configuration,
+            MypyConfiguration::Unchecked("requirements-dev.txt is not a regular file".to_string())
         );
     }
 

@@ -34,6 +34,10 @@ fn binary() -> Command {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("prview"));
     command
         .timeout(Duration::from_secs(5))
+        .env(
+            "PRVIEW_HOME",
+            std::env::temp_dir().join(format!("prview-test-home-{}", std::process::id())),
+        )
         .env("RAYON_NUM_THREADS", "1")
         .env("TOKIO_WORKER_THREADS", "1")
         .env_remove("PRVIEW_INTERNAL_RUST_API_WORKER")

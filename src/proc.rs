@@ -46,18 +46,19 @@ thread_local! {
 }
 
 /// Test-only replacement for [`OUTPUT_DRAIN_GRACE`] on the current thread, so
-/// tests exercise the grace without waiting the real 30 s.
-#[cfg(test)]
+/// tests exercise the grace without waiting the real 30 s. Only the unix tests
+/// can hold a pipe open past the root's exit, so only they set it.
+#[cfg(all(test, unix))]
 pub(crate) struct OutputDrainGraceOverride(Option<Duration>);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for OutputDrainGraceOverride {
     fn drop(&mut self) {
         TEST_OUTPUT_DRAIN_GRACE.with(|grace| grace.set(self.0));
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn override_output_drain_grace(grace: Duration) -> OutputDrainGraceOverride {
     OutputDrainGraceOverride(TEST_OUTPUT_DRAIN_GRACE.with(|slot| slot.replace(Some(grace))))
 }
@@ -105,6 +106,33 @@ impl std::fmt::Display for OutputNotDrained {
 }
 
 impl std::error::Error for OutputNotDrained {}
+
+/// What a command had printed when the run's cancel (Ctrl-C or its deadline)
+/// ended the wait for its output.
+///
+/// Never the error a caller sees first: it rides beneath the run's typed
+/// cancellation (see [`crate::governor::ResourceGovernor::cancellation_error_over`]),
+/// so the run still ends as cancelled. Like [`CapturedBeforeStop`] after a
+/// timeout, the bytes exist only to be shown as partial output, never parsed
+/// into a result.
+#[derive(Debug)]
+pub struct CapturedAtCancel {
+    pub label: String,
+    pub captured: CapturedBeforeStop,
+}
+
+impl std::fmt::Display for CapturedAtCancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} was stopped by the run's cancel after printing {} bytes",
+            self.label,
+            self.captured.stdout.len() + self.captured.stderr.len()
+        )
+    }
+}
+
+impl std::error::Error for CapturedAtCancel {}
 
 #[cfg(unix)]
 const EXTERNAL_CHILD_GROUP_TOKEN_ENV: &str = "PRVIEW_INTERNAL_CHILD_GROUP_TOKEN";
@@ -1698,11 +1726,31 @@ fn freeze_hardened_descendant_groups(
 /// reparented, so documentation deliberately limits the claim to live ancestry.
 #[cfg(unix)]
 pub fn terminate_hardened_process_tree(pid: u32) -> bool {
+    terminate_hardened_process_tree_settling(pid, || close_exited_child_process_group(pid))
+}
+
+/// [`terminate_hardened_process_tree`] with the census that settles a group
+/// the suspend could not signal handed in, so a test can give it a budget
+/// that a loaded machine cannot exhaust.
+#[cfg(unix)]
+fn terminate_hardened_process_tree_settling(
+    pid: u32,
+    settle_unsignalled_group: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
     if !unix_process_group_exists(pid) {
         return true;
     }
 
     let root_suspended = suspend_process_group(pid);
+    // macOS refuses any signal to a group whose only members are zombies (a
+    // cancelled tool's child waiting for launchd to reap it, say), so a failed
+    // suspend is not yet evidence that anything is alive. When the census
+    // finds no live member, nothing is left to contain or kill: the same
+    // settlement as for an exited child's group, and still fail-closed on a
+    // live member or an unreadable census.
+    if !root_suspended && settle_unsignalled_group().is_ok() {
+        return true;
+    }
     let descendants = if root_suspended {
         freeze_hardened_descendant_groups(pid, Duration::from_secs(1))
     } else {
@@ -2911,6 +2959,45 @@ async fn drain_pipe_into(
     }
 }
 
+/// The error of a command whose owned tree could not be proven torn down after
+/// its root exited.
+///
+/// When the run's cancel already took this command — it killed the tree
+/// itself, and the command's scope says so — the re-proof can fail only
+/// because the kill is still landing (a member not yet a zombie, a process
+/// table that cannot be read in time under load). The command's outcome is
+/// then the run's cancellation, with what it printed beneath it, exactly as
+/// when the cancel ends its output wait. Otherwise the failure stands.
+fn cleanup_failure_error(
+    label: &str,
+    governor: Option<&crate::governor::ResourceGovernor>,
+    captured: CapturedBeforeStop,
+) -> anyhow::Error {
+    match governor {
+        Some(governor)
+            if governor.is_cancelled() && crate::governor::current_child_scope_stopped() =>
+        {
+            governor.cancellation_error_over(
+                CapturedAtCancel {
+                    label: label.to_string(),
+                    captured,
+                }
+                .into(),
+            )
+        }
+        _ => anyhow::anyhow!("failed to terminate descendants of completed {label}"),
+    }
+}
+
+/// Stop a pipe reader and wait until it has stopped, unless `ended` says its
+/// result was already taken: awaiting a spent `JoinHandle` again panics.
+async fn stop_reader(task: &mut tokio::task::JoinHandle<()>, ended: bool) {
+    if !ended {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 fn take_captured(buffer: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
     std::mem::take(
         &mut *buffer
@@ -2994,8 +3081,10 @@ async fn run_capture_with_timeout_after_spawn(
                 stderr_task.abort();
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
-                return Err(anyhow::anyhow!(
-                    "failed to terminate descendants of completed {label}"
+                return Err(cleanup_failure_error(
+                    label,
+                    scoped_governor.as_deref(),
+                    captured_before_stop(),
                 ));
             }
             // The direct child is reaped. Keeping its pid registered while
@@ -3017,11 +3106,18 @@ async fn run_capture_with_timeout_after_spawn(
                     None => std::future::pending().await,
                 }
             };
+            // A reader whose result the drain already took must never be
+            // awaited again (a spent `JoinHandle` panics when polled), so the
+            // cleanup below stops only the readers still running.
+            let mut stdout_ended = false;
+            let mut stderr_ended = false;
             let drained = tokio::select! {
                 biased;
                 drained = tokio::time::timeout_at(drain_started + grace, async {
                     let _ = (&mut stdout_task).await;
+                    stdout_ended = true;
                     let _ = (&mut stderr_task).await;
+                    stderr_ended = true;
                 }) => Some(drained),
                 () = run_cancelled => None,
             };
@@ -3029,14 +3125,18 @@ async fn run_capture_with_timeout_after_spawn(
                 // The cancel cut this command's result short: never a
                 // finished check.
                 crate::governor::mark_current_child_scope_stopped();
-                stdout_task.abort();
-                stderr_task.abort();
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                return Err(scoped_governor.as_ref().map_or_else(
-                    || crate::governor::Cancelled.into(),
-                    |governor| governor.cancellation_error(),
-                ));
+                stop_reader(&mut stdout_task, stdout_ended).await;
+                stop_reader(&mut stderr_task, stderr_ended).await;
+                // What it printed until then stays with the cancellation, for
+                // its partial log.
+                let captured = anyhow::Error::new(CapturedAtCancel {
+                    label: label.to_string(),
+                    captured: captured_before_stop(),
+                });
+                return Err(match scoped_governor.as_ref() {
+                    Some(governor) => governor.cancellation_error_over(captured),
+                    None => captured.context(crate::governor::Cancelled),
+                });
             };
             match drained {
                 Ok(()) => Ok(std::process::Output {
@@ -3045,10 +3145,8 @@ async fn run_capture_with_timeout_after_spawn(
                     stderr: take_captured(&stderr_buffer),
                 }),
                 Err(_) => {
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
+                    stop_reader(&mut stdout_task, stdout_ended).await;
+                    stop_reader(&mut stderr_task, stderr_ended).await;
                     Err(OutputNotDrained {
                         label: label.to_string(),
                         status,
@@ -4201,9 +4299,146 @@ mod tests {
             "{error:#}"
         );
         assert!(
+            error.to_string().starts_with("run deadline of 2h exceeded"),
+            "the run's own deadline stays the error a caller reads: {error}"
+        );
+        assert!(
             stopped,
             "the cancel cut the check short: never a finished one"
         );
+        let kept = error
+            .downcast_ref::<CapturedAtCancel>()
+            .expect("what the command printed rides with the cancellation");
+        assert_eq!(kept.captured.stdout, b"root-said");
+        assert_eq!(kept.captured.stderr, b"root-err");
+    }
+
+    /// An escaped holder that closed stdout and keeps only stderr open: the
+    /// drain has already taken the stdout reader's result when its grace runs
+    /// out, and must stop only the stderr reader instead of awaiting the spent
+    /// stdout handle again (which panics).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_holder_of_stderr_alone_ends_the_drain_as_not_drained() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script_doing(
+            &pidfile,
+            "close(STDOUT); kill(\"STOP\", $$); sleep 60",
+        ));
+        let _grace = override_output_drain_grace(Duration::from_secs(2));
+        let result =
+            run_capture_with_timeout_keeping_partial(cmd, Duration::from_secs(60), "sh", |_| {
+                anyhow::anyhow!("timed out")
+            })
+            .await;
+        kill_escaped_holder(&pidfile);
+        let error = result.expect_err("possibly truncated output is not a result");
+        let not_drained = error
+            .downcast_ref::<OutputNotDrained>()
+            .expect("typed OutputNotDrained");
+        assert_eq!(not_drained.captured.stdout, b"root-said");
+        assert_eq!(not_drained.captured.stderr, b"root-err");
+    }
+
+    /// The same stderr-only holder, with the run's deadline ending the drain:
+    /// the cancel stops only the reader still running and the command ends
+    /// in the run's typed deadline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_while_only_stderr_is_held_ends_in_the_deadline() {
+        use std::sync::Arc;
+
+        let _grace = override_output_drain_grace(Duration::from_secs(60));
+        let budget = Duration::from_secs(7200);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pidfile = tmp.path().join("holder.pid");
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c").arg(escaped_pipe_holder_script_doing(
+            &pidfile,
+            "close(STDOUT); kill(\"STOP\", $$); sleep 60",
+        ));
+        let governor = Arc::new(crate::governor::ResourceGovernor::new());
+        let canceller = Arc::clone(&governor);
+        let marker = pidfile.clone();
+        let cancel = tokio::spawn(async move {
+            while read_published_unix_pid(&marker).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            canceller.cancel_with(crate::governor::CancelReason::Deadline { budget });
+        });
+        let (result, stopped) = crate::governor::with_child_scope_observed(
+            Arc::clone(&governor),
+            "held-stderr",
+            run_capture_with_timeout(cmd, Duration::from_secs(600), "sh", || {
+                anyhow::anyhow!("timed out")
+            }),
+        )
+        .await;
+        cancel.await.expect("canceller");
+        kill_escaped_holder(&pidfile);
+        let error = result.expect_err("a cancelled drain is no result");
+        assert_eq!(
+            crate::governor::deadline_exceeded(&error),
+            Some(budget),
+            "{error:#}"
+        );
+        assert!(stopped, "the cancel cut the command short");
+    }
+
+    /// A tree the run's cancel killed may not yet be provably gone when its
+    /// command cleans up. In a scope the cancel stopped, that failed re-proof
+    /// is the run's cancellation with the captured bytes beneath it; anywhere
+    /// else it remains the containment failure it reports.
+    #[tokio::test]
+    async fn a_failed_cleanup_after_the_cancel_is_the_cancellation() {
+        use std::sync::Arc;
+
+        let captured = || CapturedBeforeStop {
+            stdout: b"said".to_vec(),
+            stderr: Vec::new(),
+        };
+        let governor = Arc::new(crate::governor::ResourceGovernor::new());
+        let (outside_cancel, _) =
+            crate::governor::with_child_scope_observed(Arc::clone(&governor), "x", async {
+                crate::governor::mark_current_child_scope_stopped();
+                cleanup_failure_error("tool", Some(&governor), captured())
+            })
+            .await;
+        assert!(!crate::governor::is_cancellation(&outside_cancel));
+        assert!(
+            outside_cancel
+                .to_string()
+                .contains("failed to terminate descendants")
+        );
+
+        governor.cancel_with(crate::governor::CancelReason::Deadline {
+            budget: Duration::from_secs(60),
+        });
+        let (not_this_scope, _) =
+            crate::governor::with_child_scope_observed(Arc::clone(&governor), "y", async {
+                cleanup_failure_error("tool", Some(&governor), captured())
+            })
+            .await;
+        assert!(!crate::governor::is_cancellation(&not_this_scope));
+
+        let (cut_short, stopped) =
+            crate::governor::with_child_scope_observed(Arc::clone(&governor), "z", async {
+                crate::governor::mark_current_child_scope_stopped();
+                cleanup_failure_error("tool", Some(&governor), captured())
+            })
+            .await;
+        assert!(stopped);
+        assert_eq!(
+            crate::governor::deadline_exceeded(&cut_short),
+            Some(Duration::from_secs(60))
+        );
+        let kept = cut_short
+            .downcast_ref::<CapturedAtCancel>()
+            .expect("the captured bytes ride with the cancellation");
+        assert_eq!(kept.captured.stdout, b"said");
     }
 
     /// The synchronous runner: Ctrl-C ends the wait for an escaped holder.
@@ -4791,6 +5026,43 @@ mod tests {
         );
         assert!(crate::governor::is_cancellation(&error), "{error:#}");
         assert_eq!(governor.inflight_count(), 0);
+    }
+
+    /// A group whose only member is an unreaped zombie is already terminated.
+    /// macOS rejects every signal to such a group, which used to read as a
+    /// failure to contain the tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_left_with_only_a_zombie_counts_as_terminated() {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = std::process::Command::new("true");
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn true");
+        let pid = child.id();
+        // Wait for the exit without reaping it, so the leader stays a zombie.
+        // SAFETY: waitid on our own child with WNOWAIT only observes its state.
+        let waited = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0, "{}", std::io::Error::last_os_error());
+        // The production census, with a budget a loaded machine cannot
+        // exhaust: the question here is the zombie, not the census deadline.
+        let settled = terminate_hardened_process_tree_settling(pid, || {
+            close_exited_child_process_group_with(
+                pid,
+                || sigkill_process_group_result(pid),
+                || bounded_unix_process_table(Duration::from_secs(10)),
+            )
+        });
+        assert!(settled, "a zombie-only group has nothing left to terminate");
+        child.wait().expect("reap the zombie");
     }
 
     /// Direct primitive test: `sigkill_process_group` reaps a grandchild through

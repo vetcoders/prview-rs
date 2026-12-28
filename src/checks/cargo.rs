@@ -78,7 +78,7 @@ struct CargoRun {
 /// all. That combination is refused by [`CargoCheck::check_eligibility`] and
 /// friends before a command is built; reaching it here is a bug, and the error
 /// is loud rather than a silent fallback onto the operator's local tree.
-fn plan_cargo_run(config: &Config) -> Result<CargoRun> {
+async fn plan_cargo_run(config: &Config) -> Result<CargoRun> {
     let local_root = cargo_cache_root(config).to_path_buf();
     let plan = plan_check_run(config)?;
 
@@ -124,7 +124,7 @@ fn plan_cargo_run(config: &Config) -> Result<CargoRun> {
         ReviewedCargoRoot::Unknown => reviewed_cargo_root(mapped, &plan.scan_dir),
     };
     let cwd = contained_in_snapshot(cwd, &plan.scan_dir)?;
-    dependency_paths_stay_in_snapshot(&cwd, &plan.scan_dir)?;
+    dependency_paths_stay_in_snapshot(&cwd, &plan.scan_dir).await?;
 
     Ok(CargoRun {
         env: vec![
@@ -825,28 +825,61 @@ fn contained_in_snapshot(cwd: PathBuf, scan_dir: &Path) -> Result<PathBuf> {
 /// tree as it stands, and a path dependency on a sibling checkout is an ordinary
 /// local setup; nothing there claims the verdict describes a commit's contents.
 ///
-/// The root manifest is not the only one cargo reads. `cargo check` at a
-/// workspace root builds its members, and a member declares its own
-/// dependencies, so every manifest within [`MEMBER_MANIFEST_DEPTH`] of the cargo
-/// root is held to the same rule. That walk is the whole cost: no subprocess, no
-/// registry, no resolve. What it still does not cover is a member outside that
-/// subtree, a `[patch]` in `.cargo/config.toml`, and anything a build script
-/// does — it refuses what it can prove escapes rather than pretending to be
-/// complete, because resolving the true graph means a full `cargo metadata`, a
-/// network-capable second resolve for each of six gates.
+/// The root manifest is not the only one cargo reads. `cargo check --workspace`
+/// builds every member, a member declares its own dependencies, and a path
+/// dependency is compiled too and declares its own. So the manifests held to
+/// this rule are the cargo root's, every workspace member's — exactly the
+/// members cargo reports, through the same `cargo metadata --no-deps --frozen`
+/// call the test scope makes, never a guess from globs or a depth — and every
+/// manifest a path dependency or override leads to, transitively.
 ///
-/// That refusal is about the FULL resolve, and only about it. It is not a
-/// refusal of `cargo metadata --no-deps --frozen`, which is a different
-/// contract: it returns the workspace members' own manifests without resolving
-/// the dependency graph, cannot reach the network and cannot write a lockfile.
-/// The test-scope decision uses exactly that call, once per run, to map files
-/// to packages — see `crate::checks::scope`.
-fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Result<()> {
+/// When the members cannot be established, the run is refused: a guard that
+/// cannot see what will be compiled cannot vouch that it stays in the
+/// snapshot. That call is not the full resolve this guard declines to make:
+/// `--no-deps` returns the members' own manifests without resolving the
+/// dependency graph, cannot reach the network and cannot write a lockfile, so
+/// a project with no `Cargo.lock` or an offline machine reads exactly as
+/// before. Only a cargo root whose manifest declares a workspace asks for it; a
+/// lone package is followed from its own manifest.
+///
+/// What it still does not cover is a `[patch]` in `.cargo/config.toml` and
+/// anything a build script does: it refuses what it can prove escapes rather
+/// than pretending to be complete.
+async fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Result<()> {
     let Ok(root) = scan_dir.canonicalize() else {
         return Ok(());
     };
 
-    for manifest_dir in manifest_dirs_below(cwd, MEMBER_MANIFEST_DEPTH) {
+    let mut pending: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    // A manifest that is missing, unreadable or malformed builds nothing:
+    // cargo fails on it before compiling a line, so it asks for no members.
+    let declares_workspace = read_bounded_regular_cargo_config(&cwd.join("Cargo.toml"))
+        .ok()
+        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok())
+        .is_some_and(|document| document.get("workspace").is_some_and(toml::Value::is_table));
+    if declares_workspace {
+        let workspace = crate::checks::scope::read_cargo_workspace(cwd)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "the workspace members cargo would build in the reviewed snapshot ({}) could \
+                     not be established ({}), so what they compile cannot be held to it",
+                    scan_dir.display(),
+                    error.detail(),
+                )
+            })?;
+        pending.extend(workspace.member_dirs().map(Path::to_path_buf));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    while let Some(manifest_dir) = pending.pop() {
+        if !seen.insert(
+            manifest_dir
+                .canonicalize()
+                .unwrap_or_else(|_| manifest_dir.clone()),
+        ) {
+            continue;
+        }
         let manifest_path = manifest_dir.join("Cargo.toml");
         // A member manifest that is itself a link out of the snapshot is the
         // same escape as an escaping dependency, one file earlier.
@@ -882,53 +915,13 @@ fn dependency_paths_stay_in_snapshot(cwd: &Path, scan_dir: &Path) -> Result<()> 
                     scan_dir.display(),
                 );
             }
+            // Compiled as well, so what it declares is held to the same rule.
+            if resolved.join("Cargo.toml").is_file() {
+                pending.push(resolved);
+            }
         }
     }
     Ok(())
-}
-
-/// How far below the cargo root a workspace member's manifest is looked for.
-///
-/// Members live a level or two down (`crates/core`, `services/api/worker`);
-/// past that the walk costs more than it proves.
-const MEMBER_MANIFEST_DEPTH: usize = 3;
-
-/// Directories at or below `root` that carry a `Cargo.toml`.
-///
-/// Symlinked directories are never entered: the snapshot links dependency
-/// scaffolding (`node_modules`) in, and a link is not part of the reviewed tree.
-/// `target/` and `.git/` hold no manifest cargo would read as a member.
-fn manifest_dirs_below(root: &Path, depth: usize) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    collect_manifest_dirs(root, depth, &mut found);
-    found
-}
-
-fn collect_manifest_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    if dir.join("Cargo.toml").is_file() {
-        found.push(dir.to_path_buf());
-    }
-    if depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // `symlink_metadata` does not follow, so a linked directory is not a
-        // directory here and is skipped.
-        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-            continue;
-        }
-        if matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("target" | ".git")
-        ) {
-            continue;
-        }
-        collect_manifest_dirs(&path, depth - 1, found);
-    }
 }
 
 /// Every local path a manifest points cargo at, dependencies and overrides alike,
@@ -1313,6 +1306,12 @@ fn cargo_substrate_hash(config: &Config) -> Option<String> {
         ),
         ReviewSubstrate::Ambient => {
             let cargo_root = cargo_cache_root(config);
+            // The fingerprint covers every manifest under the cargo root. A
+            // member listed outside it is an input the fingerprint cannot see,
+            // so no key: such a result is never replayed.
+            if workspace_lists_members_outside(cargo_root) {
+                return None;
+            }
             let base = cache::rust_hash(cargo_root);
             Some(if cargo_root == config.repo_root.as_path() {
                 base
@@ -1325,6 +1324,34 @@ fn cargo_substrate_hash(config: &Config) -> Option<String> {
             })
         }
     }
+}
+
+/// Whether the manifest at `cargo_root` lists a workspace member outside the
+/// directory: an absolute path or one that climbs out. Not a resolution of the
+/// members, only of whether they can all lie under the root; anything this
+/// cannot read answers no, because cargo then fails on the same manifest.
+fn workspace_lists_members_outside(cargo_root: &Path) -> bool {
+    let Ok(contents) = read_bounded_regular_cargo_config(&cargo_root.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(document) = toml::from_str::<toml::Value>(&contents) else {
+        return false;
+    };
+    let Some(workspace) = document.get("workspace").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    ["members", "default-members"]
+        .into_iter()
+        .filter_map(|key| workspace.get(key).and_then(toml::Value::as_array))
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .any(|member| {
+            let member = Path::new(member);
+            member.is_absolute()
+                || member
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+        })
 }
 
 /// Freshness stamp for a substrate whose dependencies are not pinned.
@@ -1782,7 +1809,7 @@ impl Check for CargoCheck {
         let start = std::time::Instant::now();
         let started_at = Local::now().to_rfc3339();
 
-        let run = plan_cargo_run(config)?;
+        let run = plan_cargo_run(config).await?;
         let cwd = run.cwd.as_path();
 
         let owned_args =
@@ -1881,7 +1908,7 @@ impl Check for ClippyCheck {
         let start = std::time::Instant::now();
         let started_at = Local::now().to_rfc3339();
 
-        let run = plan_cargo_run(config)?;
+        let run = plan_cargo_run(config).await?;
         let cwd = run.cwd.as_path();
 
         // Clippy lints only what it compiles, so it needs the same selection
@@ -2024,7 +2051,7 @@ impl Check for CargoTestCheck {
         // tree the decision was taken in. No cargo process is started until the
         // plan below says so, so an invalid or semantically unsupported
         // selector still costs no Cargo work.
-        let run = plan_cargo_run(config)?;
+        let run = plan_cargo_run(config).await?;
         let cwd = run.cwd.as_path();
 
         let selection = cargo_selection(cwd);
@@ -2155,7 +2182,7 @@ impl Check for RustfmtCheck {
         let start = std::time::Instant::now();
         let started_at = Local::now().to_rfc3339();
 
-        let run = plan_cargo_run(config)?;
+        let run = plan_cargo_run(config).await?;
         let cwd = run.cwd.as_path();
 
         let args = &["fmt", "--check"];
@@ -2310,7 +2337,7 @@ impl Check for CargoAuditCheck {
         let start = std::time::Instant::now();
         let started_at = Local::now().to_rfc3339();
 
-        let run = plan_cargo_run(config)?;
+        let run = plan_cargo_run(config).await?;
         let cwd = run.cwd.as_path();
 
         let args = &["audit", "--json"];
@@ -2496,7 +2523,7 @@ impl Check for CargoGeigerCheck {
         let start = std::time::Instant::now();
         let started_at = Local::now().to_rfc3339();
 
-        let run = plan_cargo_run(config)?;
+        let run = plan_cargo_run(config).await?;
         let cwd = run.cwd.as_path();
 
         if cargo_metadata_is_virtual_manifest(cwd, &run.env).await {
@@ -4404,7 +4431,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.profile.cargo_root = Some(repo_root.path().to_path_buf());
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let run = plan_cargo_run(&config).expect("plan");
+        let run = plan_cargo_run(&config).await.expect("plan");
 
         assert_eq!(run.cwd, scan_dir.path());
         assert_eq!(
@@ -4446,7 +4473,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         // No scan_dir_override, and a non-git repo_root: plan_check_run resolves
         // back to the working tree — the ordinary local path.
 
-        let run = plan_cargo_run(&config).expect("plan");
+        let run = plan_cargo_run(&config).await.expect("plan");
 
         assert_eq!(run.cwd, repo_root.path());
         assert_eq!(
@@ -4814,7 +4841,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.profile.cargo_root = Some(repo_root.path().join("backend"));
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let cwd = match plan_cargo_run(&config) {
+        let cwd = match plan_cargo_run(&config).await {
             Ok(run) => run.cwd,
             // Refusing outright is equally honest — what must never happen is a
             // verdict earned outside the reviewed tree.
@@ -4841,9 +4868,9 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
     /// reviewed commit tracking its lock as a link to an external file had the
     /// whole dependency graph resolved from another project's pins — under this
     /// commit's cache key and a `snapshot` provenance row.
-    #[test]
+    #[tokio::test]
     #[cfg(unix)]
-    fn a_symlinked_lockfile_never_escapes_the_snapshot() {
+    async fn a_symlinked_lockfile_never_escapes_the_snapshot() {
         let outside = tempfile::tempdir().expect("outside tempdir");
         std::fs::write(outside.path().join("Cargo.lock"), "version = 4\n").unwrap();
         let scan_dir = tempfile::tempdir().expect("scan_dir tempdir");
@@ -4860,7 +4887,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.repo_root = repo_root.path().to_path_buf();
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let Err(err) = plan_cargo_run(&config) else {
+        let Err(err) = plan_cargo_run(&config).await else {
             panic!("a lockfile pointing out of the reviewed tree must not pin this run");
         };
         let err = err.to_string();
@@ -4875,8 +4902,9 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
     /// of the snapshot) has cargo compile a directory the reviewed commit does
     /// not contain, while provenance reports a `snapshot` scan and the verdict is
     /// cached under the reviewed commit.
-    #[test]
-    fn a_path_dependency_outside_the_snapshot_is_refused() {
+    #[tokio::test]
+
+    async fn a_path_dependency_outside_the_snapshot_is_refused() {
         let outside = tempfile::tempdir().expect("outside tempdir");
         write_crate(outside.path(), true);
         let scan_dir = tempfile::tempdir().expect("scan_dir tempdir");
@@ -4897,7 +4925,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.repo_root = repo_root.path().to_path_buf();
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let Err(err) = plan_cargo_run(&config) else {
+        let Err(err) = plan_cargo_run(&config).await else {
             panic!("a dependency outside the reviewed tree must not be compiled as its own");
         };
         let err = err.to_string();
@@ -4911,12 +4939,14 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
     /// declares its own dependencies. Reading only the root manifest left a
     /// member free to point cargo at an absolute path outside the snapshot,
     /// under an exact `snapshot` provenance row.
-    #[test]
-    fn a_member_path_dependency_outside_the_snapshot_is_refused() {
+    #[tokio::test]
+
+    async fn a_member_path_dependency_outside_the_snapshot_is_refused() {
         let outside = tempfile::tempdir().expect("outside tempdir");
         write_crate(outside.path(), true);
         let scan_dir = tempfile::tempdir().expect("scan_dir tempdir");
-        std::fs::create_dir_all(scan_dir.path().join("crates/member")).unwrap();
+        std::fs::create_dir_all(scan_dir.path().join("crates/member/src")).unwrap();
+        std::fs::write(scan_dir.path().join("crates/member/src/lib.rs"), "").unwrap();
         std::fs::write(
             scan_dir.path().join("Cargo.toml"),
             "[workspace]\nmembers=[\"crates/member\"]\nresolver=\"2\"\n",
@@ -4938,7 +4968,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.repo_root = repo_root.path().to_path_buf();
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let Err(err) = plan_cargo_run(&config) else {
+        let Err(err) = plan_cargo_run(&config).await else {
             panic!("a member may not point the workspace build at a foreign directory");
         };
         let err = err.to_string();
@@ -4948,10 +4978,120 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         );
     }
 
+    /// A snapshot workspace whose manifests are under test: each member a
+    /// library crate whose manifest carries the given dependencies.
+    fn snapshot_workspace(
+        members: &[(&str, &str)],
+        root_manifest: &str,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Config) {
+        let scan_dir = tempfile::tempdir().expect("scan_dir tempdir");
+        for (member, deps) in members {
+            let dir = scan_dir.path().join(member);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+            let name = member.rsplit('/').next().unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname=\"{name}\"\nversion=\"0.0.0\"\n\n[dependencies]\n{deps}"),
+            )
+            .unwrap();
+        }
+        std::fs::write(scan_dir.path().join("Cargo.toml"), root_manifest).unwrap();
+        let repo_root = tempfile::tempdir().expect("repo_root tempdir");
+        write_crate(repo_root.path(), true);
+        let mut config = create_test_config(true, true, true);
+        config.repo_root = repo_root.path().to_path_buf();
+        config.scan_dir_override = Some(scan_dir.path().to_path_buf());
+        (scan_dir, repo_root, config)
+    }
+
+    /// `--workspace` builds every member cargo reports, however deep. A member
+    /// four levels down was past the old fixed-depth walk, so its escaping
+    /// dependency was compiled under the reviewed commit's provenance.
+    #[tokio::test]
+    async fn a_deep_member_path_dependency_outside_the_snapshot_is_refused() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let foreign = format!("foreign = {{ path = \"{}\" }}\n", outside.path().display());
+        let (_scan_dir, _repo_root, config) = snapshot_workspace(
+            &[("a/b/c/deep", &foreign)],
+            "[workspace]\nmembers=[\"a/b/c/*\"]\nresolver=\"2\"\n",
+        );
+        let Err(err) = plan_cargo_run(&config).await else {
+            panic!("a deep member may not point the workspace build at a foreign directory");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("a/b/c/deep") && err.contains("outside the reviewed snapshot"),
+            "the refusal must name the member manifest that declares it: {err}",
+        );
+    }
+
+    /// A path dependency is compiled too: what it declares is held to the same
+    /// rule, however deep it sits in the snapshot.
+    #[tokio::test]
+    async fn a_path_dependency_of_a_path_dependency_outside_the_snapshot_is_refused() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        write_crate(outside.path(), true);
+        let foreign = format!("foreign = {{ path = \"{}\" }}\n", outside.path().display());
+        let (scan_dir, _repo_root, config) = snapshot_workspace(
+            &[("vendor/x/y/inner", &foreign)],
+            "[package]\nname=\"x\"\nversion=\"0.0.0\"\n\n[dependencies]\n\
+             inner = { path = \"vendor/x/y/inner\" }\n",
+        );
+        std::fs::create_dir_all(scan_dir.path().join("src")).unwrap();
+        std::fs::write(scan_dir.path().join("src/lib.rs"), "").unwrap();
+        let Err(err) = plan_cargo_run(&config).await else {
+            panic!("a dependency's escaping dependency must not be compiled as reviewed source");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("foreign") && err.contains("outside the reviewed snapshot"),
+            "{err}",
+        );
+    }
+
+    /// When cargo cannot say which members it would build, nothing vouches that
+    /// they stay in the snapshot: the run is refused, never passed.
+    #[tokio::test]
+    async fn unestablished_workspace_members_refuse_the_snapshot_run() {
+        let (_scan_dir, _repo_root, config) =
+            snapshot_workspace(&[], "[workspace]\nmembers=[\"missing\"]\nresolver=\"2\"\n");
+        let Err(err) = plan_cargo_run(&config).await else {
+            panic!("a workspace whose members cannot be read must not be built as reviewed");
+        };
+        assert!(
+            err.to_string().contains("could not be established"),
+            "{err}"
+        );
+    }
+
+    /// The members are read without a resolve: a workspace with a registry
+    /// dependency and no `Cargo.lock` plans exactly as before, offline.
+    #[tokio::test]
+    async fn a_workspace_without_a_lockfile_still_plans() {
+        let (scan_dir, _repo_root, config) = snapshot_workspace(
+            &[
+                ("crates/core", "serde = \"1\"\n"),
+                ("crates/app", "core = { path = \"../core\" }\n"),
+            ],
+            "[workspace]\nmembers=[\"crates/*\"]\nresolver=\"2\"\n",
+        );
+        assert!(!scan_dir.path().join("Cargo.lock").exists());
+        assert_eq!(
+            plan_cargo_run(&config)
+                .await
+                .expect("an in-tree workspace without a lockfile is not an escape")
+                .cwd,
+            scan_dir.path(),
+        );
+    }
+
     /// The everyday case must survive: a workspace member depending on a sibling
     /// by relative path stays inside the snapshot and still runs.
-    #[test]
-    fn a_path_dependency_inside_the_snapshot_still_runs() {
+    #[tokio::test]
+
+    async fn a_path_dependency_inside_the_snapshot_still_runs() {
         let scan_dir = tempfile::tempdir().expect("scan_dir tempdir");
         write_crate(&scan_dir.path().join("sibling"), true);
         write_crate(scan_dir.path(), true);
@@ -4970,6 +5110,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
 
         assert_eq!(
             plan_cargo_run(&config)
+                .await
                 .expect("an in-tree dependency is not an escape")
                 .cwd,
             scan_dir.path(),
@@ -5049,7 +5190,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.profile.cargo_root = Some(repo_root.path().to_path_buf());
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let Err(err) = plan_cargo_run(&config) else {
+        let Err(err) = plan_cargo_run(&config).await else {
             panic!("a manifest resolving outside the snapshot must not be built");
         };
         assert!(
@@ -5081,7 +5222,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.repo_root = repo_root.path().to_path_buf();
         config.profile.cargo_root = Some(repo_root.path().to_path_buf());
 
-        let Err(err) = plan_cargo_run(&config) else {
+        let Err(err) = plan_cargo_run(&config).await else {
             panic!("a local manifest resolving outside its root must not be built");
         };
         assert!(
@@ -5100,12 +5241,18 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         let mut config = create_test_config(true, true, true);
         config.repo_root = repo_root.path().to_path_buf();
         config.profile.cargo_root = Some(repo_root.path().to_path_buf());
-        assert_eq!(plan_cargo_run(&config).expect("plan").cwd, repo_root.path());
+        assert_eq!(
+            plan_cargo_run(&config).await.expect("plan").cwd,
+            repo_root.path()
+        );
 
         let external = tempfile::tempdir().expect("external tempdir");
         write_crate(external.path(), true);
         config.profile.cargo_root = Some(external.path().to_path_buf());
-        assert_eq!(plan_cargo_run(&config).expect("plan").cwd, external.path());
+        assert_eq!(
+            plan_cargo_run(&config).await.expect("plan").cwd,
+            external.path()
+        );
     }
 
     /// A member root that the reviewed commit does not have still counts as a
@@ -5196,6 +5343,48 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
             cache.get("Clippy", &key).expect("cache hit").status,
             "passed",
         );
+    }
+
+    /// The ambient check and Clippy keys follow every member manifest a
+    /// `--workspace` build reads, and a member outside the cargo root, which
+    /// the fingerprint cannot see, leaves no key at all.
+    #[test]
+    fn ambient_workspace_keys_follow_member_manifests() {
+        let repo_root = tempfile::tempdir().expect("repo tempdir");
+        write_crate(repo_root.path(), true);
+        let root_manifest = std::fs::read_to_string(repo_root.path().join("Cargo.toml")).unwrap();
+        std::fs::write(
+            repo_root.path().join("Cargo.toml"),
+            format!("{root_manifest}\n[workspace]\nmembers = [\"crates/member\"]\n"),
+        )
+        .unwrap();
+        write_crate(&repo_root.path().join("crates/member"), true);
+
+        let mut config = create_test_config(true, true, true);
+        config.repo_root = repo_root.path().to_path_buf();
+        config.profile.cargo_root = Some(repo_root.path().to_path_buf());
+        let keys = |config: &Config| (CargoCheck.cache_key(config), ClippyCheck.cache_key(config));
+        let before = keys(&config);
+        assert!(before.0.is_some() && before.1.is_some());
+        let member = repo_root.path().join("crates/member/Cargo.toml");
+        let manifest = std::fs::read_to_string(&member).unwrap();
+        std::fs::write(&member, format!("{manifest}\n[features]\ndefault = []\n")).unwrap();
+        let after = keys(&config);
+        assert_ne!(
+            before.0, after.0,
+            "a member manifest change invalidates check"
+        );
+        assert_ne!(
+            before.1, after.1,
+            "a member manifest change invalidates Clippy"
+        );
+
+        std::fs::write(
+            repo_root.path().join("Cargo.toml"),
+            format!("{root_manifest}\n[workspace]\nmembers = [\"../elsewhere\"]\n"),
+        )
+        .unwrap();
+        assert_eq!(keys(&config), (None, None));
     }
 
     /// The local (non-reviewed) member key carried the same colon, which is an
@@ -5393,7 +5582,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.profile.cargo_root = Some(repo_root.path().join("crates/core"));
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let run = plan_cargo_run(&config).expect("plan");
+        let run = plan_cargo_run(&config).await.expect("plan");
         assert_eq!(
             run.cwd,
             scan_dir.path(),
@@ -5402,7 +5591,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
 
         // When the mapped root DOES exist in the snapshot, it still wins.
         write_crate(&scan_dir.path().join("crates/core"), true);
-        let run = plan_cargo_run(&config).expect("plan");
+        let run = plan_cargo_run(&config).await.expect("plan");
         assert_eq!(run.cwd, scan_dir.path().join("crates/core"));
     }
 
@@ -5421,7 +5610,7 @@ src/lib.rs:3:1: warning: function `foo` is never used\n";
         config.profile.cargo_root = Some(outside.path().to_path_buf());
         config.scan_dir_override = Some(scan_dir.path().to_path_buf());
 
-        let err = match plan_cargo_run(&config) {
+        let err = match plan_cargo_run(&config).await {
             Ok(run) => panic!(
                 "external root off-HEAD must not resolve, got cwd {}",
                 run.cwd.display()

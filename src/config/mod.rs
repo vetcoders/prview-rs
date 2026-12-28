@@ -201,13 +201,17 @@ pub fn resolve_gate_command_caps(cli: &Cli) -> CommandCaps {
 }
 
 /// The per-command caps for a front end that only holds a resolved [`Config`]
-/// — the TUI. `--ci` is the only automation mode a TUI can be started in, so
-/// the mode's default follows the execution mode; the gate never gets here.
+/// — the TUI. `--ci` is the only automation mode a TUI can be started in; the
+/// gate never gets here. `--ci` is read from the enforcement mode it leaves on
+/// the config, not from the execution mode, because a mode flag that takes
+/// precedence (`--update --ci`) leaves the run's CI deadline in place.
 #[must_use]
 pub fn command_caps_for_config(config: &Config) -> CommandCaps {
     CommandCaps::for_run(
         config.deadline,
-        default_deadline(config.execution_mode == ExecutionMode::Ci),
+        default_deadline(
+            config.execution_mode == ExecutionMode::Ci || config.enforcement_mode.is_ci(),
+        ),
     )
 }
 
@@ -801,8 +805,17 @@ impl TestConfigBuilder {
 /// Priority: `PRVIEW_HOME` env > `~/.prview`
 pub fn prview_home() -> PathBuf {
     #[cfg(test)]
-    if let Some(path) = TEST_PRVIEW_HOME.with(|slot| slot.borrow().clone()) {
-        return path;
+    {
+        if let Some(path) = TEST_PRVIEW_HOME.with(|slot| slot.borrow().clone()) {
+            return path;
+        }
+        // A unit test never reaches the operator's own home: unless the test
+        // names one, every test in the process shares one scratch home, so
+        // neither a real prview run nor another test process can change the
+        // shared index or lock a test is using, and a test never changes theirs.
+        if std::env::var_os("PRVIEW_HOME").is_none() {
+            return test_process_prview_home();
+        }
     }
     std::env::var("PRVIEW_HOME")
         .map(PathBuf::from)
@@ -811,6 +824,21 @@ pub fn prview_home() -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join(".prview")
         })
+}
+
+/// The scratch prview home of this test process, created on first use and
+/// left in the temp directory for inspection after a failure.
+#[cfg(test)]
+fn test_process_prview_home() -> PathBuf {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        tempfile::Builder::new()
+            .prefix("prview-test-home-")
+            .tempdir()
+            .expect("scratch prview home for tests")
+            .keep()
+    })
+    .clone()
 }
 
 #[cfg(test)]
@@ -2395,6 +2423,27 @@ mod tests {
     /// `cargo test` at its fixed 900 s cap. A budget the operator bought must
     /// govern the per-command caps too — and only a LONGER one, so neither the
     /// defaults nor a tighter deadline loosen anything.
+    /// Without an override, a unit test's prview home is a scratch directory
+    /// of its own process, never the operator's `~/.prview`.
+    #[test]
+    fn tests_never_use_the_operator_prview_home() {
+        if std::env::var_os("PRVIEW_HOME").is_some() {
+            return;
+        }
+        let home = prview_home();
+        assert_eq!(home, test_process_prview_home());
+        assert!(
+            home.starts_with(
+                std::env::temp_dir()
+                    .canonicalize()
+                    .unwrap_or(std::env::temp_dir())
+            ) || home.starts_with(std::env::temp_dir())
+        );
+        if let Some(operator) = dirs::home_dir() {
+            assert_ne!(home, operator.join(".prview"));
+        }
+    }
+
     #[test]
     fn an_explicit_longer_budget_governs_per_command_caps() {
         let caps = |args: &[&str]| resolve_command_caps(&Cli::parse_from(args));
@@ -2468,6 +2517,37 @@ mod tests {
         assert_eq!(command_caps_for_config(&config), CommandCaps::Default);
         config.deadline = None;
         assert!(command_caps_for_config(&config).is_unbounded());
+
+        // `--update` takes precedence over `--ci` as the execution mode, but
+        // the run still has the CI deadline by default, and that default is
+        // no extension: the TUI keeps the default caps, as headless does.
+        for (args, deadline) in [
+            (
+                &[
+                    "prview",
+                    "--tui",
+                    "--ci",
+                    "--update",
+                    "--with-tests",
+                    "--allow-project-execution",
+                ][..],
+                DEFAULT_CI_DEADLINE,
+            ),
+            (&["prview", "--tui", "--update"][..], DEFAULT_RUN_DEADLINE),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parses");
+            let mut config = test_config();
+            config.execution_mode = cli.execution_mode();
+            config.enforcement_mode = EnforcementMode::from_ci_flags(cli.ci, cli.fail_on_warnings);
+            config.deadline = resolve_run_deadline(&cli);
+            assert_eq!(config.deadline, Some(deadline), "{args:?}");
+            assert_eq!(
+                command_caps_for_config(&config),
+                CommandCaps::Default,
+                "{args:?}"
+            );
+            assert_eq!(resolve_command_caps(&cli), CommandCaps::Default, "{args:?}");
+        }
     }
 
     #[cfg(unix)]
