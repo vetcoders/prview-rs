@@ -733,7 +733,7 @@ pub(crate) fn generate_pr_review(
     // Contract §7: how much of each test suite ran, in prose, for the reader who
     // never opens MERGE_GATE.json. Rendered from the same `ScopeReport` those
     // rows carry, so the sentence and the JSON cannot disagree. REVIEW_SUMMARY.md
-    // embeds this file, which is how it inherits the same statement.
+    // links here for the detailed test scope.
     if let Some(scope) = config.test_scope.as_ref() {
         let sentences = scope.review_sentences(checks);
         if !sentences.is_empty() {

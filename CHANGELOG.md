@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The review summary links to the full narrative and shows the three largest
-  changes. Loop evidence in the narrative is limited to 50 distinct hits,
+  changes. Read `PR_REVIEW.md` for test scope, force-push details and API
+  evidence. Loop evidence in the narrative is limited to 50 distinct hits,
   with production first. The JSON report retains every hit.
 - Provenance records whether analysis used the operator checkout. Unstamped
   builds explain why the generator commit is unknown.
