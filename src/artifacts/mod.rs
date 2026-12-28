@@ -52,6 +52,7 @@ pub(crate) use history::*;
 pub(crate) use lint::*;
 pub(crate) use ownership::*;
 pub(crate) use pr_review::*;
+#[cfg(test)]
 use review_html::generate_review_summary;
 pub(crate) use review_html::generate_standard_review_html;
 pub(crate) use root_cause::*;
@@ -822,8 +823,9 @@ fn generate_guarded(
     // == `HEAD`, where the repo root IS the reviewed tree) or for a run whose
     // operator `HEAD` could not be read at all. The guard right below refuses to
     // publish anything else.
-    let context_scan_root = ledger
-        .scan_dir()
+    let snapshot_root = ledger.scan_dir();
+    let context_scan_root = snapshot_root
+        .clone()
         .unwrap_or_else(|| config.repo_root.clone());
     // Every source consumer needs materialized bytes, including inert static
     // analysis. Raw Git snapshots remain usable for raw Git operations only.
@@ -1151,7 +1153,6 @@ fn generate_guarded(
     // Whether out-of-diff findings may be trusted as pre-existing. Computed once
     // and shared by the merge gate and the dashboard context so both verdict
     // surfaces gate the pre-existing downgrade identically (R2-9).
-    let snapshot_root = ledger.scan_dir();
     // The checks' cargo processes inherit this process's environment.
     let inherited_cargo_home = std::env::var_os("CARGO_HOME");
     let operator_home = crate::checks::cargo_operator_home();
@@ -1411,11 +1412,12 @@ fn generate_guarded(
     range_notices.push(prev_coverage.description(&regression_report.tests));
     let heatmap = signal::compute_risk_heatmap(diffs, &dash_ctx.risk_scores);
     let assessment = report::assess_risk(&report_input, heatmap.risk_level);
-    range_notices.push(format!(
+    let headline = format!(
         "PR: {}\n\nRisk: {}",
         pr_display(config.pr_number, config.pr_url.as_deref()),
         assessment.summary
-    ));
+    );
+    range_notices.push(headline.clone());
     {
         let path = out_dir.join("PR_REVIEW.md");
         let mut narrative = fs::read_to_string(&path)?;
@@ -1428,7 +1430,13 @@ fn generate_guarded(
     // both consistency surfaces can independently audit narrative coverage claims
     // in both PR_REVIEW.md and REVIEW_SUMMARY.md during the live pack run.
     let t = Instant::now();
-    generate_review_summary(&out_dir, &context_command_timings)?;
+    review_html::generate_review_summary_with_data(
+        &out_dir,
+        &context_command_timings,
+        &headline,
+        pr_review::review_commit_count(diffs),
+        &regression_report.diff,
+    )?;
     // Root-level report.json (generated first so dashboard can embed it)
     report::generate_for_range(&report_input, &review_range)?;
     generate_consistency_check(&summary_dir, &out_dir, diffs, &provenance_consistency)?;
@@ -1461,6 +1469,16 @@ fn generate_guarded(
         resolved_target,
         resolved_bases,
         worktree_clean,
+        // The ledger owns the actual execution checkout and target snapshot.
+        // A remote name can point at the local HEAD. Likewise, an optional
+        // heuristic root says nothing about where the context stage read.
+        used_for_analysis: if ledger.execution_roots().is_some() || snapshot_root.is_some() {
+            Some(false)
+        } else {
+            // The context guard above verified the captured HEAD before local reads.
+            (worktree_head_sha.as_deref() == Some(resolved_target.commit_id.as_str()))
+                .then_some(true)
+        },
         worktree_status_digest: worktree_status_digest.as_deref(),
         worktree_head_sha: worktree_head_sha.as_deref(),
         contradictions: &provenance_consistency,
@@ -2319,6 +2337,7 @@ struct ProvenanceJsonInput<'a> {
     resolved_target: &'a ResolvedRef,
     resolved_bases: &'a [ResolvedRef],
     worktree_clean: Option<bool>,
+    used_for_analysis: Option<bool>,
     worktree_status_digest: Option<&'a str>,
     worktree_head_sha: Option<&'a str>,
     /// Disagreements between the run's substrate and the per-check rows below,
@@ -2377,6 +2396,7 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
         resolved_bases,
         worktree_clean,
         worktree_status_digest,
+        used_for_analysis,
         worktree_head_sha,
         contradictions,
     } = input;
@@ -2474,6 +2494,7 @@ fn generate_provenance_json(input: ProvenanceJsonInput<'_>) -> Result<()> {
             // (R4-19), so tool output cannot flip a clean scan to "dirty".
             "clean": worktree_clean,
             "status_digest": worktree_status_digest,
+            "used_for_analysis": used_for_analysis,
         },
         "checks": check_rows,
         "checks_summary": check_counts,
@@ -2823,9 +2844,12 @@ fn generate_system_meta(dir: &Path, allow_project_execution: bool) -> Result<()>
 
     content.push_str(&format!("prview_version: {}\n", env!("CARGO_PKG_VERSION")));
     let generator = generator_identity::current();
+    content.push_str(&format!("generator_git_sha: {}\n", generator.git_sha));
+    if let Some(reason) = generator.git_sha_unavailable_reason {
+        content.push_str(&format!("generator_git_sha_unavailable_reason: {reason}\n"));
+    }
     content.push_str(&format!(
-        "generator_git_sha: {}\ngenerator_binary_build_id: {}\ngenerator_binary_build_id_status: {}\ngenerator_binary_build_id_reason: {}\ngenerator_release_tag: {}\n",
-        generator.git_sha,
+        "generator_binary_build_id: {}\ngenerator_binary_build_id_status: {}\ngenerator_binary_build_id_reason: {}\ngenerator_release_tag: {}\n",
         generator.binary_build_id.as_deref().unwrap_or("unavailable"),
         generator.binary_build_id_status,
         generator.binary_build_id_reason.as_deref().unwrap_or("none"),

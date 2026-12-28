@@ -584,9 +584,8 @@ for any other reason — a missing tool, a preset, a crash — reports `full` wi
 **In prose, too.** `PR_REVIEW.md` carries a `## Test Scope` section with one
 sentence per suite that ran — `Cargo test: full run (manifest or lockfile
 changed: Cargo.lock)`, `Vitest: change-scoped — 1 of 12 test files related to the
-diff ran`, `Cargo test: skipped — no tests related to the change` — and
-`REVIEW_SUMMARY.md` embeds it. The sentences are rendered from the very `scope`
-objects above, so the prose and the JSON cannot disagree.
+diff ran`, `Cargo test: skipped — no tests related to the change`.
+The sentences use the `scope` objects above, so the prose and the JSON cannot disagree.
 
 **How prview knows a narrowed Vitest run found nothing.** From Vitest's JSON
 reporter, which the narrowed command carries (`--reporter=default
@@ -946,6 +945,12 @@ array, which also carries any verdict the reader had to normalize.
 
 ## Output
 
+The **Review** section of `REVIEW_SUMMARY.md` shows the PR label, risk,
+commit and file counts, and up to three files ranked by additions plus
+deletions, in `report.json` order (`regression.diff.top_hotspots`). It links
+to `PR_REVIEW.md` when present for the full narrative and evidence. With
+multiple bases, both Markdown files count commits against the first base.
+
 `REVIEW_SUMMARY.md` and its rendered view in `review.html` include an
 **Available Artifacts** section only when at least one listed context artifact
 exists (pattern scan, dependency delta, Cargo/npm SBOM, or inline SARIF).
@@ -1083,10 +1088,10 @@ $HOME/.prview/runs/my-repo/feature-x/20260225-185357/
 ```
 
 With `--no-dashboard`, the root contains `review.html` instead of
-`dashboard.html`. The static export is an explicit fallback, not a second
-default dashboard. `MERGE_GATE.json` follows the selection: its
-`files.dashboard` names `review.html` for such a run, so the canonical decision
-never points at an HTML file the pack does not contain.
+`dashboard.html`. When `PR_REVIEW.md` is present, the static page embeds it
+in a collapsed **Full Review** section immediately after **Review Summary**.
+You can expand it without opening a separate file. In this mode, the
+`files.dashboard` field in `MERGE_GATE.json` points to `review.html`.
 
 ### Identify the generator of a copied pack
 
@@ -1097,8 +1102,9 @@ embedded `git_sha`, `binary_build_id` (SHA256 of the generator executable),
 inspection. They survive ordinary ZIP export and are independent of the
 reviewed repository's base and target SHAs.
 
-An unstamped source build reports `git_sha: "unknown"`; an untagged build has
-`release_tag: null`. If the executable cannot be read, the build ID is null and
+An unstamped source build reports `git_sha: "unknown"` and explains why in
+`git_sha_unavailable_reason` and `PR_REVIEW.md`. A known SHA omits the reason.
+An untagged build has `release_tag: null`. If the executable cannot be read, the build ID is null and
 its status/reason explicitly say why. A package version alone does not prove a
 published release. The tag is build-provided metadata; the release workflow
 verifies its source binding. The executable digest is an identity check, not a
@@ -1222,7 +1228,7 @@ These describe the bounded structural observations, not semantic compatibility.
 `has_breaking: false` means no known compatibility-impact observation was found;
 when `analysis_complete` is false it does not establish absence of changes.
 Unknown observations remain visible alongside known counts in the dashboard,
-`PR_REVIEW.md`, `REVIEW_SUMMARY.md`, and the copied PR comment. Rust additions
+`PR_REVIEW.md`, and the copied PR comment. Rust additions
 remain in the typed API view without becoming breaking observations. Outside
 Rust scope, `rust_status: NOT_APPLICABLE` does not invalidate the JS/TS structural
 scan. The details anchor is available even for a measured zero.
@@ -1495,8 +1501,10 @@ quality, policy, and permission axes beside that explanation.
 - `00_summary/PROVENANCE.json` schema 2.0 answers *what was judged*: `target_sha` and the base commits (`requested_base_sha` vs `effective_base_sha`, mirrored in `RUN.json` and `report.json.meta.range`),
   separately from the pre-check operator checkout (`worktree_head_sha`) and `operator_worktree`
   cleanliness/digest (including dirty content). Unknown operator observations remain `null`.
-  A HEAD change detected between the start and end of capture makes all operator fields
-  `null`; capture is bounded and does not lock files or provide an atomic filesystem snapshot.
+  If HEAD moves during capture, the recorded operator HEAD, cleanliness and
+  status digest are `null`. The independent execution checkout or snapshot
+  can still establish `operator_worktree.used_for_analysis: false`. Capture is
+  bounded and does not lock files or provide an atomic filesystem snapshot.
   A later checkout cannot retroactively make operator-scanned findings target findings.
   The pre-existing downgrade requires captured identity and the same operator HEAD
   through artifact generation. Recorded starting provenance stays unchanged.
@@ -1771,7 +1779,11 @@ helpers, project tests and plugins can perform arbitrary external writes.
 
 ### Loop performance evidence
 
-`PR_REVIEW.md` and `report.json` (`regression.perf.clone_collect_hits`) show
+`PR_REVIEW.md` lists up to 50 distinct (file, line, snippet) hits, production
+first and tests second, preserving source order within each group. It states
+how many distinct hits were omitted when the limit applies.
+
+`report.json` (`regression.perf.clone_collect_hits`) retains all
 detected clone and collect calls with their file, one-based target line
 (`new_line`), snippet and test context. Both the call and a loop marker must
 be on added lines within eight added lines of each other in the same hunk.
