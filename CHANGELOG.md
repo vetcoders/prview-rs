@@ -275,8 +275,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `subprocess.run(["git", "add", "scripts/deploy.sh"])` counted as running the
   script. A path now runs only as the command (first argv item, the script
   after an interpreter, the first argument of a runner call or test helper),
-  and a variable counts only in its own function or as a module/class
-  constant. Real runners that were `Low` are read: `from subprocess import
+  and a variable counts when its binding reaches the runner, including
+  unshadowed bindings from enclosing functions. Each changed Python or
+  shell test is parsed at most once per coverage computation.
+  Real runners that were `Low` are read: `from subprocess import
   run`, annotated assignments, and the shell prefixes `run` (bats), `env`,
   `timeout`, `exec` and `uv run`. A path carried by a pytest fixture or
   parametrize argument stays `Low` (documented).
@@ -287,8 +289,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file could cause a false alarm. Missing mypy is an error when it has its
   own configuration or the project lists it for the active `uv run`
   environment. The check parses TOML and follows `[tool.uv].default-groups`,
-  including nested groups and an empty selection. Other declarations only
-  change the skip reason. Without a `.git` above the
+  including nested groups and an empty selection. It also checks host OS
+  markers. A dependency restricted to another platform or one whose marker
+  remains uncertain only affects the skip reason. Without a `.git` above the
   check directory (a target snapshot), the reason no longer claims to have
   read up to the repository root.
 
@@ -360,6 +363,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   required at all of them is dropped; a variable that is new, or that was only
   read optionally before, is still reported. In Rust, the scanner tracks
   comments and multiline strings even when they start before a diff hunk.
+  Test-only guards such as `#[cfg(all(test, unix))]` also exclude examples
+  from the baseline.
 
 - **Smaller misleading signals.** A check's own review signal
   (`<check> returned <status>…`) is now the message of its `CHECK_FAIL` /
@@ -403,7 +408,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command and its limit are now recorded (`command`, additive
   `timed_out_after_secs` in `<id>.result.json`), the check's `reason` in
   `MERGE_GATE.json` and its review signal read `timed out after <N>s, no
-  result`, and the failures summary states the limit and the command. The
+  result`, and the failures summary states the limit and the command.
+  This includes a `cargo metadata` timeout observed during test selection
+  and reused by the checks that validate the same workspace. The
   verdict is unchanged: a timeout stays `status: error` / `class: FAIL`, is
   never classified as pre-existing, and is never cached. No contract enum or
   schema version changes; `reason` was already a free-text field.

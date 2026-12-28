@@ -759,8 +759,11 @@ evidence, and buys no exception anywhere.
 `cargo metadata --format-version 1 --no-deps --frozen` result per canonical
 Cargo root **inside the reviewed tree**. Each run owns its lookup table,
 including any failed lookups. A stopped metadata command keeps its bounded
-output alongside the lookup for that root. Each check that encounters the
-failure can include the diagnostic in its log without another invocation.
+output alongside the lookup for that root. A timeout also retains the
+observed command and its limit. Scope selection uses the escalation reason,
+while the snapshot guard passes a typed timeout to the dispatcher. Each
+affected check can report `timed_out_after_secs`, the command and its
+diagnostic log without another invocation.
 A dependency that inherits from a separate
 workspace may require a separate lookup. An exact review detects
 `profile.cargo_root` in the pinned
@@ -4184,6 +4187,9 @@ separate non-API environment-requirement signal across code and shell scripts:
 Environment-requirement semantics (`signal/env_requirements.rs`):
 - A review uses the pinned target and each base revision to identify inline
   Rust tests with the pattern scanner, including parameterized test attributes.
+  Compound `cfg` predicates must rule out production builds. For example,
+  `all(test, unix)` requires a test build, while `any(test, unix)` can also
+  include production code.
   A hunk inside a test can begin after
   its attribute. An example in such a hunk cannot add a runtime requirement,
   and a test at the base cannot suppress a new requirement in production.
@@ -4817,8 +4823,10 @@ pre-scan that carries quotes, command and arithmetic substitutions and
 heredocs across lines. A heredoc body is data unless it feeds a shell
 that executes it (`bash <<EOF` executes it, `bash -n <<EOF` checks syntax).
 A shell function reads the assignments made by each
-caller. Brackets, statements and bindings are indexed once per file, so the
-cost is linear in the file. Since v15 the
+caller. Each coverage computation parses the changed Python and shell tests
+once per path when script matching is first needed. It reuses the parsed
+literals across source files and resolves each path against the individual
+source, preserving diff order for ties. Since v15 the
 command text written before the path inside that argument counts too: only
 nothing or a known interpreter with flags (`"bash " + str(HOOK)`,
 `f"bash {ROOT}/x.sh"`) runs it, while `"shellcheck " + str(HOOK)` and

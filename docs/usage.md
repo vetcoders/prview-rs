@@ -442,7 +442,16 @@ configuration exists (`mypy.ini`, `.mypy.ini`, `[mypy]` in `setup.cfg`,
 group. The default group is `dev`, including legacy
 `[tool.uv].dev-dependencies`. The project setting
 [`[tool.uv].default-groups`](https://docs.astral.sh/uv/concepts/projects/dependencies/#default-groups)
-can select a list, `"all"` or `[]`. Included groups are followed. Broken TOML
+can select a list, `"all"` or `[]`. Included groups are followed.
+For a selected mypy dependency, prview also checks
+[environment markers](https://packaging.python.org/en/latest/specifications/dependency-specifiers/#environment-markers).
+For example, `mypy; sys_platform == 'win32'` only requires mypy on Windows.
+On Linux, macOS and Windows the check evaluates `sys_platform`, `os_name`
+and `platform_system` with `==`, `!=`, `in`, `not in`, `and`, `or` and
+parentheses. It does not launch a Python interpreter to infer its version or
+architecture. If applicability remains uncertain, a missing mypy is skipped
+with an explanation unless another applicable declaration or mypy's own
+configuration requires it. Broken TOML
 or an invalid group selection leaves that configuration unchecked. This
 project-level inspection does not reproduce environment overrides for uv
 group selection. A bare `mypy .` installs nothing, so a dependency alone
@@ -746,11 +755,12 @@ evidence in it, or stops artifact generation there, leaves it occupied, so the
 terminal says a rerun needs a new `--output-dir`; rerunning with the same one
 fails at once instead of after the checks.
 
-**Incomplete runs are retained like runs.** Evidence directories prview
-allocated itself under `runs/` follow the same count and size limits as
-published runs (20 per branch, 200 per repository, 5 GB), counted among
-incomplete runs only and removed through the same reversible staging when a
-later run publishes. A directory is touched only if its own `INCOMPLETE.json`
+**Retention of incomplete runs.** When a later review publishes, prview
+can remove the oldest managed incomplete runs, including their logs.
+The default limits are 20 per branch, 200 per repository and 5 GiB in
+total, counted separately from completed reviews. Keep an explicit
+`--output-dir` if you need to retain diagnostics beyond those limits.
+A directory is eligible only if its own `INCOMPLETE.json`
 names it as its `artifacts_root`, which evidence records only once it is fully
 written. That covers evidence and packs cancelled
 during artifact generation in directories prview allocated, including the run
