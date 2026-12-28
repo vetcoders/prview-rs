@@ -1623,9 +1623,10 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
     for &(from, to) in &statements {
         // A one-line function can contain the same writes as a multi-line
         // body, with its simple statements separated by semicolons.
-        let mut part = def_header_end(&tokens[from..to]).map_or(from, |colon| from + colon + 1);
+        let body = def_header_end(&tokens[from..to]).map_or(from, |colon| from + colon + 1);
+        let mut part = body;
         let mut depth = 0i32;
-        for end in part..=to {
+        for end in body..=to {
             if end == to || (depth == 0 && tokens[end] == Token::Punct(';')) {
                 let start = part;
                 part = end + 1;
