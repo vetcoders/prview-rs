@@ -1424,18 +1424,13 @@ fn rust_module_path_value(value: &str) -> Option<&str> {
     (!path.is_empty() && !path.starts_with('/') && !path.contains('\\')).then_some(path)
 }
 
-/// Files `source_path` declares as its own out-of-line modules
-/// (`mod name;`, `#[path = "file.rs"] mod name;`), resolved the way rustc
-/// resolves them. Only declarations at the file's top level are read: one
-/// inside an inline `mod { … }` resolves against a nested directory, and
-/// guessing it would pair the wrong file.
-///
-/// A declared module is the compiler's own link between two files, so a
-/// changed test file declared here is the test module of this source.
-fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<DeclaredModule> {
+/// Keep only syntax at the file's top level and the attributes on that syntax.
+/// Module declarations inside delimiter groups, including any of the three
+/// macro token-tree forms, are not evidence of an actual top-level module.
+fn rust_module_declaration_input(src_content: &str) -> (String, Vec<RustModuleAttribute>) {
     let mut scanner = SourceScanner::default();
     let mut top_level = String::new();
-    let mut depth = 0usize;
+    let mut groups = Vec::new();
     // Retain attribute text separately, so a literal or nested token sequence
     // in any attribute cannot look like an out-of-line module declaration.
     let mut attr_depth = 0usize;
@@ -1455,7 +1450,7 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
             if let Some(span) = spans.peek().filter(|span| span.start <= pos) {
                 if attr_depth > 0 {
                     attr_body.push(ch);
-                } else if depth == 0 && span.start == pos {
+                } else if groups.is_empty() && span.start == pos {
                     top_level.push_str("\"\"");
                 }
                 prev = '"';
@@ -1486,20 +1481,29 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
                 continue;
             }
             match ch {
-                '[' if depth == 0 && prev == '#' => {
+                '[' if groups.is_empty() && prev == '#' => {
                     attr_depth = 1;
                     top_level.push(ch);
                 }
-                '{' => {
-                    if depth == 0 {
-                        // A statement ending in a block (`mod x { … }`, an
-                        // impl, a fn) is not an out-of-line declaration.
-                        top_level.push_str(" {} ;");
+                '(' | '[' | '{' => {
+                    // Retain an opaque group marker. In particular, `()`
+                    // preserves restricted visibility such as `pub(crate)`.
+                    let (close, marker) = match ch {
+                        '(' => (')', "()"),
+                        '[' => (']', "[]"),
+                        _ => ('}', " {} ;"),
+                    };
+                    if groups.is_empty() {
+                        top_level.push_str(marker);
                     }
-                    depth += 1;
+                    groups.push(close);
                 }
-                '}' => depth = depth.saturating_sub(1),
-                _ if depth == 0 => top_level.push(ch),
+                ')' | ']' | '}' => {
+                    if groups.last() == Some(&ch) {
+                        groups.pop();
+                    }
+                }
+                _ if groups.is_empty() => top_level.push(ch),
                 _ => {}
             }
             if !ch.is_whitespace() {
@@ -1508,10 +1512,24 @@ fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<Decla
         }
         if attr_depth > 0 {
             attr_body.push('\n');
-        } else if depth == 0 {
+        } else if groups.is_empty() {
             top_level.push('\n');
         }
     }
+
+    (top_level, attributes)
+}
+
+/// Files `source_path` declares as its own out-of-line modules
+/// (`mod name;`, `#[path = "file.rs"] mod name;`), resolved the way rustc
+/// resolves them. Only declarations at the file's top level are read: one
+/// inside an inline `mod { … }` resolves against a nested directory, and
+/// guessing it would pair the wrong file.
+///
+/// A declared module is the compiler's own link between two files, so a
+/// changed test file declared here is the test module of this source.
+fn rust_declared_module_files(source_path: &str, src_content: &str) -> Vec<DeclaredModule> {
+    let (top_level, attributes) = rust_module_declaration_input(src_content);
 
     let source = Path::new(source_path);
     let dir = source.parent().and_then(Path::to_str).unwrap_or("");
@@ -1621,62 +1639,10 @@ fn find_declared_test_module<'a>(
 }
 
 fn rust_source_declares_tests_mod(src_content: &str) -> bool {
-    let code = rust_code_only(src_content);
-    let mut brace_depth = 0usize;
-    let mut attr_depth = 0usize;
-    let mut tokens: Vec<String> = Vec::new();
-    let mut chars = code.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if attr_depth > 0 {
-            match ch {
-                '[' => attr_depth += 1,
-                ']' => attr_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        if ch == '#' && chars.peek() == Some(&'[') {
-            chars.next();
-            attr_depth = 1;
-            continue;
-        }
-        match ch {
-            '{' => {
-                if brace_depth == 0 {
-                    tokens.push("{".to_string());
-                }
-                brace_depth += 1;
-            }
-            '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                if brace_depth == 0 {
-                    tokens.push("}".to_string());
-                }
-            }
-            ';' if brace_depth == 0 => tokens.push(";".to_string()),
-            c if brace_depth == 0 && (c.is_ascii_alphanumeric() || c == '_') => {
-                let mut ident = String::new();
-                ident.push(c);
-                while let Some(&next) = chars.peek() {
-                    if next.is_ascii_alphanumeric() || next == '_' {
-                        ident.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
-                }
-                tokens.push(ident);
-            }
-            c if brace_depth == 0 && !c.is_whitespace() => {
-                tokens.push(c.to_string());
-            }
-            _ => {}
-        }
-    }
-
-    tokens
-        .windows(3)
-        .any(|w| w[0] == "mod" && w[1] == "tests" && w[2] == ";")
+    let (top_level, _) = rust_module_declaration_input(src_content);
+    RUST_FILE_MOD_DECL
+        .captures_iter(&top_level)
+        .any(|caps| &caps[2] == "tests")
 }
 
 /// Check if `code` (already stripped of comments/strings) references `prefix_with_colons`
@@ -3537,6 +3503,78 @@ mod tests {
                 cfg_test: false,
             }]
         );
+    }
+
+    #[test]
+    fn declared_modules_skip_all_macro_token_tree_delimiters() {
+        let definition = "macro_rules! ignore { ($($t:tt)*) => {} }\n";
+        for invocation in [
+            "ignore!(#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;);",
+            "ignore![#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;];",
+            "ignore!{#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;}",
+            "ignore!(\n [ { \"[\", r#\")\"#, '}' } ]\n #[cfg(test)] #[path = \"unrelated_tests.rs\"] mod tests;\n);",
+        ] {
+            let macro_only = format!("{definition}{invocation}\n");
+            assert!(
+                rust_declared_module_files("src/lexer.rs", &macro_only).is_empty(),
+                "{macro_only}"
+            );
+            assert!(!rust_source_declares_tests_mod(&macro_only), "{macro_only}");
+
+            let real = format!(
+                "{macro_only}#[cfg(test)] #[path = \"edge_cases_tests.rs\"] pub(in crate::lexer) mod checks;\npub(crate) mod tests;\n"
+            );
+            assert_eq!(
+                rust_declared_module_files("src/lexer.rs", &real),
+                vec![
+                    DeclaredModule {
+                        path: "src/edge_cases_tests.rs".to_string(),
+                        cfg_test: true,
+                    },
+                    DeclaredModule {
+                        path: "src/lexer/tests.rs".to_string(),
+                        cfg_test: false,
+                    },
+                    DeclaredModule {
+                        path: "src/lexer/tests/mod.rs".to_string(),
+                        cfg_test: false,
+                    },
+                ],
+                "{real}"
+            );
+            assert!(rust_source_declares_tests_mod(&real), "{real}");
+        }
+    }
+
+    #[test]
+    fn macro_tokens_do_not_pair_unrelated_test_files() {
+        for invocation in [
+            "ignore!(#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod cases;);",
+            "ignore![#[cfg(test)] #[path = \"unrelated_tests.rs\"] mod cases;];",
+        ] {
+            let target = format!(
+                "pub fn start() {{}}\nmacro_rules! ignore {{ ($($t:tt)*) => {{}} }}\n{invocation}\n"
+            );
+            let (_tmp, repo, base_id, target_id) = make_test_repo(&[
+                ("src/lexer.rs", "pub fn start() {}\n", target.as_str()),
+                (
+                    "src/unrelated_tests.rs",
+                    "#[test]\nfn works() {}\n",
+                    "#[test]\nfn works() { assert_eq!(2 + 2, 4); }\n",
+                ),
+            ]);
+            let diff = make_diff_with_ids(
+                base_id,
+                target_id,
+                vec![
+                    mock_file_change("src/lexer.rs", FileStatus::Modified, 2, 0),
+                    mock_file_change("src/unrelated_tests.rs", FileStatus::Modified, 1, 1),
+                ],
+            );
+            let signal = compute_coverage_signal(&[diff], None, Some(&repo));
+            assert!(signal.covered_files.is_empty(), "{target}: {signal:?}");
+            assert_eq!(signal.uncovered_files, vec!["src/lexer.rs"], "{target}");
+        }
     }
 
     #[test]
