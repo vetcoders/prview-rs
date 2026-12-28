@@ -2709,13 +2709,26 @@ returned guard unregisters on drop, so the success, timeout and error paths all
 leave the registry clean — a pid the governor still believes in is a pid it may
 signal, and pids are reused.
 
+The governor takes the registered children before it announces cancellation.
+Both check dispatchers keep their live command handles until that first
+termination worker finishes, even when a queued check wakes up first because
+its permit was refused. Otherwise dropping a handle can kill a wrapper before
+the worker can discover its descendants. The interrupt supervisor remains
+available for a second Ctrl-C throughout this wait.
+
 On Unix, cancellation and timeout do not assume that inherited PGID membership
 is permanent. The owner first stops the hardened root group, repeatedly takes a
 bounded process-table snapshot, follows the live transitive PPID closure, and
 stops every newly discovered `setsid`/`setpgid` group until the census reaches a
 fixed point. Stability requires every visible member of every owned group to be
 stopped or zombie in two consecutive censuses, including the case where no
-detached group was found. Each detached group is paired with its native
+detached group was found. The first process listings each get up to 250 ms.
+A timeout resets the stability count. Subsequent listings may use the rest
+of the same 1.5-second census budget, leaving time for cleanup within the
+two-second cooperative shutdown window. A late listing or a root missing
+after a timeout cannot establish containment. The owner still terminates
+the groups it has already identified and signals the root group.
+Each detached group is paired with its native
 process-birth identity and killed leaf-first before the root PGID. An unreadable
 or unstable census is unconfirmed containment, never success. This portable
 guarantee ends when a descendant has already double-forked and been reparented
@@ -4017,7 +4030,18 @@ the whole line uncut: noise, never a hidden change. JSX text such as a URL's
 `//` is then no comment, and the unit never equals a string literal of the
 same text. A removal pairs with an addition in
 the same file with the same name and namespace, equal forms first. Equal forms
-report nothing; different forms are one `ChangedSignature`. Re-exports without
+report nothing; different forms are checked by `signal::ts_api` using
+`oxc_parser` AST analysis over reconstructed single-line and multi-line export
+headers (including context-started multi-line headers modified inside their
+parameter list) plus same-file/same-patch `interface` and object `type`
+definitions. Backwards-compatible extensions (appended optional/defaulted
+parameters, defaulted or optional destructured component `Props` fields,
+equivalent arrow ↔ async arrow ↔ `export async function` refactors with
+identical `Promise<...>` return contract, and optional-only additions to
+exported object types) are suppressed from `BREAKING_CHANGES`, while real
+breaking changes (required parameters/props, parameter removals/reorderings,
+type/return-type changes, sync↔async without `Promise<...>`, overloads, and
+ambient `declare` signatures) emit `ChangedSignature`. Re-exports without
 a single identity remain additions or removals whether whitespace or comment
 trivia follows the `export` keyword or the list/star follows it directly.
 
@@ -4876,14 +4900,16 @@ analysis receives JS/TS patch sections only.
   plus the embedded Rust view
 - `generate_public_api_diff(dir, patch_texts)` / `write_public_api_diff(...)` —
   write `PUBLIC_API_DIFF.json` and `.md`
-- `analyze_js_ts_public_api_diff(patch_texts)` — scans added and removed
-  export lines, then pairs the two sides of one declaration (`api_pair_key`):
+- `analyze_js_ts_public_api_diff(patch_texts)` — reconstructs single-line and
+  multi-line added/removed export headers via `signal::ts_api`, then pairs the
+  two sides of one declaration (`api_pair_key`):
   same file (the old path for a removed line, the new one for an added line),
   symbol type and name, and for JS/TS the same namespace; an indented JS/TS
-  export never pairs. JS/TS lines compare on `common::js_ts_export`'s
-  comparison form, so a formatter rewriting an unchanged export is no change;
-  equal forms are claimed first and report nothing, and a pair that differs is
-  one signature change.
+  export never pairs. JS/TS declarations compare on `common::js_ts_export`'s
+  comparison form plus `ts_api::js_ts_export_contracts_equivalent` (equating
+  identical-contract arrow ↔ `async function` refactors and local destructuring
+  defaults on an unmodified `Props` type); equal forms are claimed first and
+  report nothing, and a pair that differs is one signature change.
 
 Confirmed Rust facts include namespace, cfg, before/after contracts, source
 paths, provenance, confidence, evidence, and stable IDs. JS/TS remains a bounded

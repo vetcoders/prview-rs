@@ -73,6 +73,23 @@ Scope is optional but welcome: `fix(dashboard): XSS in copy button`.
 - Ensure CI passes (fmt, clippy, tests)
 - Link related issues if applicable
 
+### Merge checks on main
+
+Update the PR with the current `main` before merging. The two required
+checks serve different purposes. `Release PR contract` validates marked
+release candidates. `CI required` checks formatting, Clippy, release
+automation contracts and the dependency audit on Ubuntu. It also checks
+tests and installer contracts separately on Ubuntu and macOS, and
+process-tree cancellation on Windows.
+Each required job must succeed. A missing, skipped, cancelled or failed
+job cannot satisfy the aggregate. Review the remaining CI results too,
+including release builds, coverage and bounded runtime acceptance.
+
+A push to an ordinary PR supersedes the opening run or an earlier push
+for that same PR. CI and Gate Shadow use independent groups. Pushes to
+`main`, release branches, ready-for-review events, reopened PRs, manual
+starts and reruns have unique groups.
+
 ## Dependency maintenance
 
 `.github/dependabot.yml` checks Cargo dependencies and GitHub Actions weekly

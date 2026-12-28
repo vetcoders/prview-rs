@@ -756,103 +756,12 @@ pub(crate) fn is_js_ts_export_line(file: &str, trimmed: &str) -> bool {
     unpaired_export || js_ts_export(file, trimmed).is_some()
 }
 
-/// Returns true only for the narrow TypeScript form where one simple optional
-/// parameter is appended to an otherwise identical named export function
-/// implementation (with a function body on the line).
-///
-/// This is a call-compatible extension for existing callers, but it does not
-/// prove semantic compatibility. Any nested type syntax, default value,
-/// rest parameter, bodyless overload or ambient `declare function` signature,
-/// or reordering stays outside this helper and therefore keeps the existing
-/// conservative changed-signature observation.
-pub(crate) fn js_ts_added_simple_optional_trailing_parameter(before: &str, after: &str) -> bool {
-    let Some(before) = simple_named_js_ts_function_parameters(before) else {
-        return false;
-    };
-    let Some(after) = simple_named_js_ts_function_parameters(after) else {
-        return false;
-    };
-    if before.name != after.name {
-        return false;
-    }
-
-    let added = if before.params.is_empty() {
-        after.params.as_str()
-    } else {
-        let Some(added) = after
-            .params
-            .strip_prefix(&before.params)
-            .and_then(|rest| rest.strip_prefix(','))
-        else {
-            return false;
-        };
-        added
-    };
-    let Some((name, ty)) = added.split_once("?:") else {
-        return false;
-    };
-    !name.is_empty()
-        && name.chars().all(is_js_identifier_char)
-        && !name.chars().next().is_some_and(|ch| ch.is_ascii_digit())
-        && !ty.is_empty()
-        && !added.contains(['=', '.', ',', '(', ')', '[', ']', '{', '}', '<', '>'])
-        && js_ts_export_contract(before.original, JsDeclKind::Function, false)
-            == js_ts_export_contract(
-                &format!("{}({}){}", after.head, before.params, after.tail),
-                JsDeclKind::Function,
-                false,
-            )
-}
-
-struct SimpleNamedJsTsFunction<'a> {
-    original: &'a str,
-    name: String,
-    params: String,
-    head: &'a str,
-    tail: &'a str,
-}
-
-fn simple_named_js_ts_function_parameters(line: &str) -> Option<SimpleNamedJsTsFunction<'_>> {
-    let declaration = strip_js_keyword(line.trim(), "export")?;
-    let declaration = strip_js_modifiers(declaration, &["async"]);
-    let rest = strip_js_keyword(declaration, "function")?;
-    if rest.starts_with('*') || !js_function_has_body(line) {
-        return None;
-    }
-    let name: String = rest
-        .chars()
-        .take_while(|ch| is_js_identifier_char(*ch))
-        .collect();
-    if name.is_empty() || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    let rest = rest[name.len()..].trim_start();
-    let params = rest.strip_prefix('(')?;
-    let close = params.find(')')?;
-    let raw_params = &params[..close];
-    if raw_params.contains(['"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>'])
-        || raw_params.contains("//")
-        || raw_params.contains("/*")
-        || raw_params.contains("*/")
-    {
-        return None;
-    }
-    let open = line.find('(')?;
-    Some(SimpleNamedJsTsFunction {
-        original: line,
-        name,
-        params: compact_js(raw_params),
-        head: &line[..open],
-        tail: &params[close + 1..],
-    })
-}
-
-/// Whether a single-line JS/TS `function` declaration opens or contains a
+/// Whether a JS/TS `function` declaration opens or contains a
 /// function body rather than being a bodyless overload or ambient signature.
 ///
 /// Reuses [`strip_js_function_body`] so a return-type literal on an overload
 /// (`export function f(): { a: string };`) is not mistaken for a body.
-fn js_function_has_body(line: &str) -> bool {
+pub(super) fn js_function_has_body(line: &str) -> bool {
     let text = strip_js_trailing_comments(line).trim_end();
     let text = text
         .strip_suffix(';')
@@ -1323,7 +1232,7 @@ fn js_binding_contract(text: &str) -> String {
 /// declarator: one followed by a name and then `=`, `:`, `,` or the end, or
 /// by a destructuring pattern. A comma between type arguments
 /// (`create<A, B>()`) is not followed by that shape.
-fn js_next_declarator(text: &str, from: usize) -> Option<usize> {
+pub(super) fn js_next_declarator(text: &str, from: usize) -> Option<usize> {
     let lexemes = js_lex(text);
     (0..lexemes.len())
         .filter(|&index| {
@@ -1359,16 +1268,16 @@ fn js_declarator_follows(text: &str, after: &[JsLexeme]) -> bool {
 
 /// One lexical unit of a JS/TS line, as a byte range of it.
 #[derive(Debug, Clone, Copy)]
-struct JsLexeme {
-    start: usize,
-    end: usize,
-    kind: JsLexKind,
+pub(super) struct JsLexeme {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) kind: JsLexKind,
     /// The bracket depth in force before the unit.
-    depth: usize,
+    pub(super) depth: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JsLexKind {
+pub(super) enum JsLexKind {
     /// A character outside every literal and comment.
     Code(char),
     /// A whole string, template or regular-expression literal.
@@ -1379,7 +1288,7 @@ enum JsLexKind {
 
 impl JsLexeme {
     /// Whitespace or a comment: what separates tokens without being one.
-    fn is_gap(&self) -> bool {
+    pub(super) fn is_gap(&self) -> bool {
         match self.kind {
             JsLexKind::Code(ch) => ch.is_whitespace(),
             JsLexKind::Literal => false,
@@ -1420,7 +1329,7 @@ const JS_KEYWORDS_BEFORE_OPERAND: &[&str] = &[
 /// block (`{} / 2` divides, `if (x) {} /[{]/` starts a regular expression), a
 /// postfix `++` or `--`, or TypeScript's non-null `!` after another operand.
 /// A literal or comment the line leaves open runs to its end.
-fn js_lex(text: &str) -> Vec<JsLexeme> {
+pub(super) fn js_lex(text: &str) -> Vec<JsLexeme> {
     js_lex_until(text, false, false).0
 }
 
@@ -1452,7 +1361,10 @@ fn js_lex_until(text: &str, interpolation: bool, jsx: bool) -> (Vec<JsLexeme>, J
         let (kind, end) = match ch {
             '\'' | '"' => (JsLexKind::Literal, js_quoted_end(bytes, at)),
             '`' => (JsLexKind::Literal, js_template_end(text, at)),
-            '/' if next == Some(b'/') => (JsLexKind::Comment, text.len()),
+            '/' if next == Some(b'/') => (
+                JsLexKind::Comment,
+                text[at..].find('\n').map_or(text.len(), |nl| at + nl),
+            ),
             '/' if next == Some(b'*') => (
                 JsLexKind::Comment,
                 text[at + 2..]
@@ -1756,7 +1668,7 @@ fn js_code_chars(text: &str) -> Vec<JsCodeChar> {
 
 /// The line without the comments that end it, so `10;// old` and `10;` both
 /// end in their `;`.
-fn strip_js_trailing_comments(text: &str) -> &str {
+pub(super) fn strip_js_trailing_comments(text: &str) -> &str {
     let end = js_lex(text)
         .iter()
         .rev()
@@ -1774,7 +1686,7 @@ fn strip_js_trailing_comments(text: &str) -> &str {
 /// An arrow after a top-level conditional `?` of its own initializer is one
 /// branch of it (`c ? (x) => 1 : (y) => 2`): what follows its body is the
 /// other branch, so there is no arrow to cut at and the line compares whole.
-fn js_arrow_end(text: &str, after_initializer: bool) -> Option<usize> {
+pub(super) fn js_arrow_end(text: &str, after_initializer: bool) -> Option<usize> {
     let lexemes = js_lex(text);
     let bytes = text.as_bytes();
     let top = |index: usize, ch: char| {
@@ -1809,7 +1721,7 @@ fn js_arrow_end(text: &str, after_initializer: bool) -> Option<usize> {
 /// (`: (a: A) => R`) start no initializer. In an initializer a `<` compares,
 /// and a top-level `,` that [`js_declarator_follows`] starts the next
 /// declarator: the comma of a generic arrow's `<A, B>` does not.
-fn js_initializers(text: &str, lexemes: &[JsLexeme]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn js_initializers(text: &str, lexemes: &[JsLexeme]) -> Vec<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
     let mut initializers = Vec::new();
     let mut open: Option<usize> = None;
@@ -1904,7 +1816,7 @@ fn strip_js_class_implementation_bodies(text: &str) -> String {
 /// finished return type: a `{` after `:`, `=>`, `|` or another type operator
 /// opens a return-type literal, which is contract, so an overload's
 /// `(): { a: string };` keeps it.
-fn strip_js_function_body(text: &str) -> &str {
+pub(super) fn strip_js_function_body(text: &str) -> &str {
     let lexemes = js_lex(text);
     let code: Vec<usize> = (0..lexemes.len())
         .filter(|&index| matches!(lexemes[index].kind, JsLexKind::Code(_)))
@@ -1956,7 +1868,7 @@ fn js_type_position_before(text: &str, before: &[JsLexeme]) -> bool {
 /// Rebuild a line with its comments and whitespace reduced to what separates
 /// tokens. Literals are kept verbatim; a gap survives as one space where the
 /// characters on both sides would otherwise join into another token.
-fn compact_js(text: &str) -> String {
+pub(super) fn compact_js(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut gap = false;
     for lexeme in js_lex(text) {
@@ -2030,12 +1942,12 @@ fn unwrap_js_arrow_parameter(compact: String) -> String {
     format!("{before}{joiner}{parameter}=>")
 }
 
-fn strip_js_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+pub(super) fn strip_js_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     let rest = text.strip_prefix(keyword)?;
     (!rest.starts_with(is_js_identifier_char)).then_some(rest.trim_start())
 }
 
-fn strip_js_modifiers<'a>(text: &'a str, modifiers: &[&str]) -> &'a str {
+pub(super) fn strip_js_modifiers<'a>(text: &'a str, modifiers: &[&str]) -> &'a str {
     let mut rest = text;
     while let Some(after) = modifiers
         .iter()
@@ -2046,7 +1958,7 @@ fn strip_js_modifiers<'a>(text: &'a str, modifiers: &[&str]) -> &'a str {
     rest
 }
 
-fn is_js_identifier_char(ch: char) -> bool {
+pub(super) fn is_js_identifier_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
@@ -3449,6 +3361,7 @@ mod tests {
 
     #[test]
     fn js_ts_optional_trailing_parameter_excludes_overloads_and_ambient_declarations() {
+        let props_ctx = super::super::ts_api::PropsTypeContext::default();
         for (before, after) in [
             (
                 "export function f(value: string): string;",
@@ -3472,7 +3385,12 @@ mod tests {
             ),
         ] {
             assert!(
-                !js_ts_added_simple_optional_trailing_parameter(before, after),
+                !super::super::ts_api::js_ts_export_change_is_compatible(
+                    "src/index.ts",
+                    before,
+                    after,
+                    &props_ctx
+                ),
                 "overload or ambient signature must not be exempted: {before} -> {after}"
             );
         }
@@ -3496,7 +3414,12 @@ mod tests {
             ),
         ] {
             assert!(
-                js_ts_added_simple_optional_trailing_parameter(before, after),
+                super::super::ts_api::js_ts_export_change_is_compatible(
+                    "src/index.ts",
+                    before,
+                    after,
+                    &props_ctx
+                ),
                 "bodyful function implementation should keep optional trailing parameter exemption: {before} -> {after}"
             );
         }
