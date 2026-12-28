@@ -3478,6 +3478,49 @@ pub(crate) fn windows_pid_exists(pid: u32) -> bool {
     crate::storage::is_process_alive(pid)
 }
 
+/// Start a test process that keeps the parent's pipes after leaving its group.
+/// The launcher owns the child until it confirms PID publication through a
+/// separate pipe. A failed fork, startup error or missing acknowledgement
+/// cannot leave the shell polling an absent file on an unbounded command.
+#[cfg(all(test, unix))]
+pub(crate) fn test_pipe_holder(pidfile: &std::path::Path, holder: &str) -> String {
+    assert!(
+        which::which("perl").is_ok(),
+        "pipe holder fixture requires Perl"
+    );
+    let path = pidfile
+        .to_str()
+        .expect("UTF-8 test path")
+        .replace('\'', "'\\''");
+    let launcher = r#"
+        use POSIX qw(setsid);
+        use IO::Select;
+        pipe(my $reader, my $writer) or die "readiness pipe: $!";
+        my $pid = fork();
+        defined $pid or die "fork: $!";
+        if ($pid) {
+            close $writer;
+            my $ready = IO::Select->new($reader);
+            if (!$ready->can_read(5) || sysread($reader, my $ack, 1) != 1) {
+                kill "KILL", $pid;
+                waitpid($pid, 0);
+                die "pipe holder failed to publish its PID";
+            }
+            exit 0;
+        }
+        close $reader;
+        defined setsid() or die "setsid: $!";
+        open(my $file, ">", $ARGV[0]) or die "open pidfile: $!";
+        print $file $$, "\n" or die "write pidfile: $!";
+        close $file or die "close pidfile: $!";
+        syswrite($writer, "1") == 1 or die "signal readiness: $!";
+        close $writer;
+    "#;
+    format!(
+        "perl -e '{launcher}{holder}' '{path}' || {{ echo 'pipe holder failed to start' >&2; exit 97; }}"
+    )
+}
+
 /// Read a test-owned Unix pidfile only after the producer has completed the
 /// write. `echo > file` creates an empty file before writing its digits, so
 /// existence alone is a racy readiness oracle under concurrent test load.
@@ -4394,15 +4437,39 @@ mod tests {
     /// publishing its pid, instead of stopping itself.
     #[cfg(unix)]
     fn escaped_pipe_holder_script_doing(pidfile: &std::path::Path, holder: &str) -> String {
-        format!(
-            "printf root-said; printf root-err >&2; \
-             perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
-             open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; close $f; \
-             {holder}' '{}'; \
-             while [ ! -s '{}' ]; do sleep 0.01; done; exit 0",
-            pidfile.display(),
-            pidfile.display()
-        )
+        let launch = test_pipe_holder(pidfile, holder);
+        format!("printf root-said; printf root-err >&2; {launch}")
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pipe_holder(marker: &std::path::Path) -> bool {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while read_published_unix_pid(marker).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_pipe_holder_launch_does_not_wait_for_a_pidfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("unpublished.pid");
+        let script = escaped_pipe_holder_script(&pidfile);
+        let mut command = TokioCommand::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("perl() {{ return 7; }}; {script}"));
+        let output = run_capture_with_timeout(command, Duration::from_secs(2), "sh", || {
+            anyhow::anyhow!("fixture waited for a nonexistent holder")
+        })
+        .await
+        .expect("the launcher must report failure before the command cap");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("pipe holder failed"));
+        assert!(!pidfile.exists());
     }
 
     /// Kill the escaped holder a test created (it is stopped and outside any
@@ -4558,11 +4625,10 @@ mod tests {
         let canceller = Arc::clone(&governor);
         let marker = pidfile.clone();
         let cancel = tokio::spawn(async move {
-            while read_published_unix_pid(&marker).is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            let ready = wait_for_pipe_holder(&marker).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             canceller.cancel_with(crate::governor::CancelReason::Deadline { budget });
+            ready
         });
         let started = std::time::Instant::now();
         let (result, stopped) = crate::governor::with_child_scope_observed(
@@ -4576,8 +4642,9 @@ mod tests {
             ),
         )
         .await;
-        cancel.await.expect("canceller");
+        let ready = cancel.await.expect("canceller");
         kill_escaped_holder(&pidfile);
+        assert!(ready, "pipe holder failed to start");
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "{:?}",
@@ -4654,11 +4721,10 @@ mod tests {
         let canceller = Arc::clone(&governor);
         let marker = pidfile.clone();
         let cancel = tokio::spawn(async move {
-            while read_published_unix_pid(&marker).is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            let ready = wait_for_pipe_holder(&marker).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             canceller.cancel_with(crate::governor::CancelReason::Deadline { budget });
+            ready
         });
         let (result, stopped) = crate::governor::with_child_scope_observed(
             Arc::clone(&governor),
@@ -4668,8 +4734,9 @@ mod tests {
             }),
         )
         .await;
-        cancel.await.expect("canceller");
+        let ready = cancel.await.expect("canceller");
         kill_escaped_holder(&pidfile);
+        assert!(ready, "pipe holder failed to start");
         let error = result.expect_err("a cancelled drain is no result");
         assert_eq!(
             crate::governor::deadline_exceeded(&error),
@@ -4744,12 +4811,16 @@ mod tests {
         let governor = Arc::new(crate::governor::ResourceGovernor::new());
         let canceller = Arc::clone(&governor);
         let marker = pidfile.clone();
-        std::thread::spawn(move || {
-            while read_published_unix_pid(&marker).is_none() {
+        let cancel = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while read_published_unix_pid(&marker).is_none() && std::time::Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            let ready = read_published_unix_pid(&marker).is_some();
             std::thread::sleep(Duration::from_millis(300));
             canceller.cancel();
+            ready
         });
         let started = std::time::Instant::now();
         let script = escaped_pipe_holder_script(&pidfile);
@@ -4760,6 +4831,10 @@ mod tests {
         })
         .await;
         kill_escaped_holder(&pidfile);
+        assert!(
+            cancel.join().expect("canceller"),
+            "pipe holder failed to start"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "{:?}",

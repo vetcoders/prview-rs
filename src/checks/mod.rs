@@ -7817,39 +7817,45 @@ fi
                     // prints), and only then does the deadline fire: a cancel
                     // on a timer could land before the spawn on a loaded
                     // machine and test a refused command instead.
-                    let script = match running_script {
-                        CancelScript::PrintsThenKilled => {
-                            "echo 'stdout before the kill'; \
-                             echo 'test api::slow has been running for over 60 seconds' >&2; \
-                             : > \"$1\"; sleep 30"
-                        }
-                        #[cfg(unix)]
-                        CancelScript::PrintsThenOutputHeld => {
-                            "echo 'test api::slow has been running for over 60 seconds' >&2; \
-                             perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
-                             open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; close $f; \
-                             kill(\"STOP\", $$); sleep 60' \"$2\"; \
-                             while [ ! -s \"$2\" ]; do sleep 0.01; done; : > \"$1\"; exit 0"
-                        }
-                        _ => ": > \"$1\"; sleep 30",
-                    };
                     let marks = tempfile::tempdir().expect("tempdir");
                     let running = marks.path().join("running");
                     let holder = marks.path().join("holder.pid");
+                    let script = match running_script {
+                        CancelScript::PrintsThenKilled => "echo 'stdout before the kill'; \
+                             echo 'test api::slow has been running for over 60 seconds' >&2; \
+                             : > \"$1\"; sleep 30"
+                            .to_owned(),
+                        #[cfg(unix)]
+                        CancelScript::PrintsThenOutputHeld => {
+                            let launch = crate::proc::test_pipe_holder(
+                                &holder,
+                                "kill(\"STOP\", $$); sleep 60",
+                            );
+                            format!(
+                                "echo 'test api::slow has been running for over 60 seconds' >&2; \
+                                     {launch}; : > \"$1\"; exit 0"
+                            )
+                        }
+                        _ => ": > \"$1\"; sleep 30".to_owned(),
+                    };
                     let governor = crate::governor::current_child_governor()
                         .expect("checks run inside the governor's child scope");
                     let seen = running.clone();
                     let killer = tokio::spawn(async move {
-                        while !seen.exists() {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
+                        let ready = tokio::time::timeout(Duration::from_secs(8), async {
+                            while !seen.exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await;
                         governor.cancel_with(crate::governor::CancelReason::Deadline {
                             budget: Duration::from_secs(1),
                         });
+                        ready.expect("scripted check failed to start");
                     });
                     let args = [
                         "-c",
-                        script,
+                        &script,
                         "sh",
                         running.to_str().expect("utf-8 temp path"),
                         holder.to_str().expect("utf-8 temp path"),
@@ -9040,12 +9046,8 @@ fi
             }
             async fn run(&self, _config: &Config) -> Result<CheckResult> {
                 let pidfile = self.0.join("holder.pid");
-                let script = format!(
-                    "printf 'All checks passed!'; perl -e 'use POSIX qw(setsid); exit 0 if fork; \
-                     setsid(); open(my $f, \">\", $ARGV[0]) or die; print $f $$, \"\\n\"; \
-                     close $f; sleep 60' '{0}'; while [ ! -s '{0}' ]; do sleep 0.01; done",
-                    pidfile.display()
-                );
+                let launch = crate::proc::test_pipe_holder(&pidfile, "sleep 60");
+                let script = format!("printf 'All checks passed!'; {launch}");
                 let result = run_command_with_timeout(
                     "sh",
                     &["-c", &script],
