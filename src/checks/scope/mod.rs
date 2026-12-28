@@ -905,23 +905,74 @@ impl CargoWorkspace {
     }
 }
 
+/// Scope selection needs a stable escalation reason. A check also needs the
+/// actual command and cap, including when it reuses the selector's read.
+/// Keep the bounded output separately so raw streams never enter the cache.
+#[derive(Debug, Clone)]
+pub(super) enum WorkspaceReadError {
+    Discovery(WorkspaceError),
+    Timeout {
+        program: String,
+        command: String,
+        timeout_secs: u64,
+    },
+}
+
+impl WorkspaceReadError {
+    fn from_command(error: anyhow::Error) -> Self {
+        match error.downcast::<super::CommandTimedOut>() {
+            Ok(timeout) => Self::Timeout {
+                program: timeout.program,
+                command: timeout.command,
+                timeout_secs: timeout.timeout_secs,
+            },
+            Err(error) => Self::Discovery(WorkspaceError::Spawn(error.to_string())),
+        }
+    }
+
+    fn scope_reason(&self) -> &WorkspaceError {
+        match self {
+            Self::Discovery(reason) => reason,
+            Self::Timeout { .. } => &WorkspaceError::Timeout,
+        }
+    }
+
+    pub(super) fn into_check_error(self) -> anyhow::Error {
+        let detail = self.scope_reason().detail();
+        match self {
+            Self::Discovery(_) => anyhow::Error::msg(detail),
+            Self::Timeout {
+                program,
+                command,
+                timeout_secs,
+            } => anyhow::Error::new(super::CommandTimedOut {
+                program,
+                command,
+                timeout_secs,
+                captured: Default::default(),
+            })
+            .context(detail),
+        }
+    }
+}
+
 /// The first reader may be the scope resolver, before any check owns a log.
 /// Keep its bounded diagnostic with the in-memory observation so a later
 /// check reading this same root can report the failure without rerunning it.
 struct WorkspaceRead {
-    result: Result<CargoWorkspace, WorkspaceError>,
+    result: Result<CargoWorkspace, WorkspaceReadError>,
     partial: Option<String>,
 }
 
 impl WorkspaceRead {
     async fn observe(
-        read: impl std::future::Future<Output = Result<CargoWorkspace, WorkspaceError>>,
+        read: impl std::future::Future<Output = Result<CargoWorkspace, WorkspaceReadError>>,
     ) -> Self {
         let (result, partial) = super::capture_partial_log(read).await;
         Self { result, partial }
     }
 
-    fn replay(&self) -> Result<CargoWorkspace, WorkspaceError> {
+    fn replay(&self) -> Result<CargoWorkspace, WorkspaceReadError> {
         if let Some(partial) = &self.partial {
             super::save_partial_log(partial.clone());
         }
@@ -951,9 +1002,9 @@ pub(crate) async fn with_cargo_workspace_cache<F: std::future::Future>(future: F
 // consent: the scope resolver runs under it, and the cargo checks call this
 // only after their own consent gate. A public read-only-looking helper must
 // not bypass it.
-pub(crate) async fn read_cargo_workspace(
+pub(super) async fn read_cargo_workspace(
     cargo_root: &Path,
-) -> Result<CargoWorkspace, WorkspaceError> {
+) -> Result<CargoWorkspace, WorkspaceReadError> {
     if let (Ok(root), Ok(reads)) = (
         cargo_root.canonicalize(),
         WORKSPACE_READS.try_with(Clone::clone),
@@ -973,7 +1024,7 @@ pub(crate) async fn read_cargo_workspace(
 
 async fn read_cargo_workspace_uncached(
     cargo_root: &Path,
-) -> Result<CargoWorkspace, WorkspaceError> {
+) -> Result<CargoWorkspace, WorkspaceReadError> {
     let output = crate::checks::run_command_with_timeout_and_env(
         "cargo",
         &["metadata", "--format-version", "1", "--no-deps", "--frozen"],
@@ -982,17 +1033,13 @@ async fn read_cargo_workspace_uncached(
         &[],
     )
     .await
-    .map_err(|err| {
-        if err.is::<super::CommandTimedOut>() {
-            WorkspaceError::Timeout
-        } else {
-            WorkspaceError::Spawn(err.to_string())
-        }
-    })?;
+    .map_err(WorkspaceReadError::from_command)?;
     if !output.status.success() {
-        return Err(WorkspaceError::ExitStatus(output.status.code()));
+        return Err(WorkspaceReadError::Discovery(WorkspaceError::ExitStatus(
+            output.status.code(),
+        )));
     }
-    CargoWorkspace::from_metadata_json(&output.stdout)
+    CargoWorkspace::from_metadata_json(&output.stdout).map_err(WorkspaceReadError::Discovery)
 }
 
 // ---------------------------------------------------------------------------
@@ -1603,7 +1650,11 @@ pub async fn resolve_run_scope(
     }
     let workspace = match reviewed_cargo_root(config, reviewed_tree.root()) {
         CargoRoot::None => None,
-        CargoRoot::Reviewed(root) => Some(read_cargo_workspace(&root).await),
+        CargoRoot::Reviewed(root) => Some(
+            read_cargo_workspace(&root)
+                .await
+                .map_err(|error| error.scope_reason().clone()),
+        ),
         CargoRoot::Unlocatable => Some(Err(WorkspaceError::UnlocatableRoot)),
     };
     decide(
