@@ -1963,8 +1963,9 @@ The per-check rows answer "what did *this gate* read". `PROVENANCE.json` answers
   known to read a target snapshot remain eligible. A detected checkout change
   disables the downgrade for the run, including these checks;
 - `operator_worktree.used_for_analysis` — `true` when analysis used the operator
-  checkout, `false` for a remote target, PR, separate snapshot or any
-  `--remote-only` run, and `null` when the source cannot be established.
+  checkout, `false` for an independent execution repository or a separate
+  target snapshot, and `null` when the source cannot be established.
+  A remote ref name alone does not establish which checkout was used.
   Cleanliness describes the operator checkout independently of this field.
 - `operator_worktree.status_digest` — `sha256:<hex>` over a canonical rendering of the
   working-tree status, from the *same* read as `clean`. Each line is

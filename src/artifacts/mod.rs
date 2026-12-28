@@ -1469,15 +1469,10 @@ fn generate_guarded(
         resolved_target,
         resolved_bases,
         worktree_clean,
-        used_for_analysis: if config.remote_only
-            || config.remote_mode
-            || config.pr_number.is_some()
-            || resolved_target.is_remote
-            || snapshot_root.is_some()
-            || heuristics
-                .and_then(|h| h.analysis_root.as_deref())
-                .is_some_and(|root| Path::new(root) != config.repo_root.as_path())
-        {
+        // The ledger owns the actual execution checkout and target snapshot.
+        // A remote name can point at the local HEAD. Likewise, an optional
+        // heuristic root says nothing about where the context stage read.
+        used_for_analysis: if ledger.execution_roots().is_some() || snapshot_root.is_some() {
             Some(false)
         } else {
             // The context guard above verified the captured HEAD before local reads.

@@ -1879,6 +1879,36 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    async fn ambient_provenance_follows_the_tree_used_by_context() {
+        for remote_label in [true, false] {
+            let repo = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let mut config = reviewable_repo(repo.path(), out.path());
+            config.target = None;
+            config.allow_project_execution = false;
+            config.pinned_target = Some(crate::git::ResolvedRef {
+                name: "feature".into(),
+                commit_id: rev_parse(repo.path(), "HEAD"),
+                is_remote: remote_label,
+            });
+            if !remote_label {
+                config.scan_dir_override = Some(other.path().to_owned());
+            }
+            let report = crate::App::from_config(config)
+                .unwrap()
+                .run_quick()
+                .await
+                .unwrap();
+            let provenance: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(report.artifacts_dir.join("00_summary/PROVENANCE.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(provenance["operator_worktree"]["used_for_analysis"], true);
+        }
+    }
+
     /// A programmatic Config may supply its own profile through the public
     /// App::from_config entrypoint. Only CLI/opt-in Configs re-detect markers
     /// from the target tree; both paths still review the same exact target.

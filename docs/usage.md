@@ -1501,8 +1501,10 @@ quality, policy, and permission axes beside that explanation.
 - `00_summary/PROVENANCE.json` schema 2.0 answers *what was judged*: `target_sha` and the base commits (`requested_base_sha` vs `effective_base_sha`, mirrored in `RUN.json` and `report.json.meta.range`),
   separately from the pre-check operator checkout (`worktree_head_sha`) and `operator_worktree`
   cleanliness/digest (including dirty content). Unknown operator observations remain `null`.
-  A HEAD change detected between the start and end of capture makes all operator fields
-  `null`; capture is bounded and does not lock files or provide an atomic filesystem snapshot.
+  If HEAD moves during capture, the recorded operator HEAD, cleanliness and
+  status digest are `null`. The independent execution checkout or snapshot
+  can still establish `operator_worktree.used_for_analysis: false`. Capture is
+  bounded and does not lock files or provide an atomic filesystem snapshot.
   A later checkout cannot retroactively make operator-scanned findings target findings.
   The pre-existing downgrade requires captured identity and the same operator HEAD
   through artifact generation. Recorded starting provenance stays unchanged.
