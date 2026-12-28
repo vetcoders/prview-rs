@@ -20,10 +20,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   builds explain why the generator commit is unknown.
 
 - Reports say when no pull request was queried. Skipped or incomplete analysis
-  no longer gives a low risk rating.
+  no longer gives a low risk rating. Consumers of the `report.json` risk
+  level should accept `not_fully_assessed`. Updating an unchanged revision
+  also checks the PR identity and assessment fields before reuse.
 
-- The performance report now shows the file, new line number and source excerpt
-  for each clone or collect near a loop. It counts test and production files separately.
+- The performance report shows the file, new line number and source excerpt
+  for detected clone or collect calls near a loop marker. Both must be on
+  added lines. Calls inside unchanged loops can go unreported. It counts
+  test and production files separately.
+
+- **Canceling a tool no longer gives up after one slow `/bin/ps` run.** On a busy
+  Mac or Linux machine, prview could report that it had not confirmed the
+  shutdown of a tool's child processes. The initial listing and retries share
+  1.5 seconds. A late result or a missing root after a timeout cannot confirm
+  cleanup.
+
+- **Ctrl-C and deadlines keep the process tree visible during cleanup.** A
+  running test that started a separate process group could leave it behind
+  when the review dropped its command handle before cleanup began.
 
 - **JS/TS source-test pairing reads imports instead of guessing (#121).**
   Changed JS/TS tests are parsed once with `oxc_parser` and their import links

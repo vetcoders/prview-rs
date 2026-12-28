@@ -479,6 +479,45 @@ explicit mutating `prview fix` command still invokes formatter/fixer toolchains
 synchronously and is not yet governed by `--resource-budget`; do not treat the
 review envelope as a product-wide cap for that separate command.
 
+### Keep snapshot build output separate from review artifacts
+
+For automated review runs with a dedicated artifacts directory, opt in to a
+separate PrView state directory and pass an explicit pack destination:
+
+```bash
+# Capture the real home before any test harness overrides HOME.
+real_home="$HOME"
+line=field-a  # Use a distinct name for each independent review line.
+run=run-001   # Choose a fresh name for every invocation.
+artifact_root="$real_home/review-artifacts"
+
+export PRVIEW_HOME="$real_home/.cache/cargo-targets/prview-$line"
+prview --pr 123 --output-dir "$artifact_root/$line/$run"
+```
+
+The review pack is written to the explicit output directory. The run index
+(`$PRVIEW_HOME/index.jsonl`), result cache, diagnostics, and other PrView state
+remain in the selected home. Pass your usual review and execution flags when
+using this layout. Use the same `PRVIEW_HOME` for subsequent history
+queries. Existing pack retention rules still apply to explicit output paths.
+
+Snapshot Cargo checks choose their own `CARGO_TARGET_DIR`. With the external
+home above, the usual path is `$PRVIEW_HOME/cargo-target/<repo>`. If that
+location would be visible in the caller's source tree (for example, an
+unignored in-checkout home), PrView can relocate it to
+`prview-managed-scratch/cargo-target/<repo>` under the system temporary
+directory for that run. An inherited `CARGO_TARGET_DIR` alone cannot direct
+snapshot checks.
+
+Leave creation of the target directory to Cargo. Before cleaning, confirm
+the effective target from the Cargo child process's `CARGO_TARGET_DIR`
+during the check or its build output paths. Verify the per-repository
+directory and its Cargo marker, and wait for all users of that cache to
+finish. Run `cargo clean --dry-run --target-dir "$verified_target"` with
+a suitable manifest before cleaning that same target. Preserve the
+surrounding PrView state and other repositories' caches. This setup
+performs no cleanup or migration of existing caches.
+
 ### Change-scoped test runs
 
 prview decides, per ecosystem, how much of a test suite a change actually
@@ -821,8 +860,11 @@ Strictness follows the `--ci` you typed, not the preset label the run reports.
 (`!quality_pass` and the warning hardening) silently inert for exactly the
 combination CI jobs use.
 
-An `--update` run that finds no new commits reuses the previous pack, and its
-exit code is derived from that pack like any other run's: a reused `BLOCK` or a
+An `--update` run with no new commits can reuse a matching published pack.
+It requires a valid `00_summary/SANITY.json` and an entry in the run index
+with the same run ID and directory. A directory left by an interrupted
+publication is insufficient, even when it contains both JSON reports.
+The exit code is derived from the reused pack. A reused `BLOCK` or a
 reused warning under `--fail-on-warnings` exits non-zero rather than reporting a
 green second invocation over an artifact nothing re-checked. `--soft-exit`
 remains the one way to ask for `0` regardless.
@@ -1738,21 +1780,39 @@ helpers, project tests and plugins can perform arbitrary external writes.
 `PR_REVIEW.md` lists up to 50 distinct (file, line, snippet) hits, production
 first and tests second, preserving source order within each group. It states
 how many distinct hits were omitted when the limit applies.
-`report.json` (`regression.perf.clone_collect_hits`) retains
-each added clone or collect near a loop with its file, one-based target line
-(`new_line`), snippet and test context. Proximity is a heuristic, not proof of
-loop membership. The distinct file counts `production_files_with_clone_collect`
+
+`report.json` (`regression.perf.clone_collect_hits`) retains all
+detected clone and collect calls with their file, one-based target line
+(`new_line`), snippet and test context. Both the call and a loop marker must
+be on added lines within eight added lines of each other in the same hunk.
+A call added inside an unchanged loop can go unreported. Proximity alone
+cannot establish loop membership. The distinct file counts `production_files_with_clone_collect`
 and `test_files_with_clone_collect` can both include a file with inline tests.
 Only production hits affect scoring. For compatibility,
 `clone_collect_in_loop_count` still counts production hunks and
 `skipped_test_hits_count` counts excluded test paths plus inline-test-only
 suspect files across patterns. It never counts skipped test executions.
 
+The same evidence is recorded in `00_summary/RUN.json`. Excerpts come from
+the bounded regression patch, so matches outside a truncated patch are not
+observed. The Markdown rendering shows control characters as visible
+escapes to keep each record on one line. Live JSON preserves the original
+values. In a portable ZIP, `snippet_redacted: true` identifies excerpts
+where local paths were replaced. Use `10_diff/full.patch` for the original
+source. These fields are specific to the pack and do not change Rust's
+public `PerfRegression` struct.
+
 ### Pull request identity and risk
 
-In `report.json`, `meta.pr_display` matches the Markdown PR label and
-`meta.pr_status` distinguishes `resolved`, `provided_url` and `not_queried`.
-A supplied URL does not imply a lookup. The existing `meta.pr` object remains
+In `report.json`, `meta.pr_display` matches the Markdown PR label.
+`meta.pr_status` is `resolved` for a numbered PR when both revision IDs are
+40 hexadecimal characters each. It is `provided_number` for a number
+without two such IDs, `provided_url` for a URL alone and `not_queried` when
+neither is available. The URL is trimmed. Blank values or those still
+containing control characters or Unicode line or paragraph separators are
+treated as absent. The status describes the
+numbered comparison. An explicit `--pr-url` is a display label and can
+override the URL even for a resolved PR. The existing `meta.pr` object is
 available for numbered pull requests.
 
 Use `quality.risk_heatmap.summary` for display and `fully_assessed` to check
@@ -1760,3 +1820,14 @@ completeness. The existing `risk_level` field now returns `not_fully_assessed`
 instead of `low` when analysis was skipped or incomplete. Medium and high
 warnings remain visible with a qualification. The numeric `total_risk_score`
 and zone data still describe the observed changes.
+
+An adverse result by itself does not make the measurement incomplete.
+A missing requested baseline, contradictory check provenance, a manual
+Cargo or Vitest filter or a skipped applicable check can prevent a full
+assessment. Local reviews scan only the selected tree. A check
+outside the project profile or an empty test selection supported by execution
+evidence does not count as a gap. Readers that enumerate risk levels must
+accept the new string value. Treat absent completeness in older packs as
+unknown. On the same commit, `--update` regenerates a pack if its recorded
+repository or PR identity differs or if it lacks the current identity and
+risk fields.
