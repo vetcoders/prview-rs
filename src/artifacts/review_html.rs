@@ -62,9 +62,10 @@ pub(super) fn generate_review_summary_with_data(
             for entry in diff.top_hotspots.iter().take(3) {
                 writeln!(
                     md,
-                    "- {} ({} changed lines)",
+                    "- {} ({} changed line{})",
                     super::pr_review::markdown_path_code_span(&entry.file),
-                    entry.churn
+                    entry.churn,
+                    if entry.churn == 1 { "" } else { "s" }
                 )?;
             }
             writeln!(md)?;

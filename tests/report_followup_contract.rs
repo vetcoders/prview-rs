@@ -324,8 +324,14 @@ fn review_summary_states_the_essentials_and_repeats_nothing_from_pr_review() {
 fn summary_handles_backticks_in_file_names() {
     let fixture = Fixture::new(&[]);
     let path = "src/file``name.rs";
-    fixture.commit("change", &[(path, lines("line", 90))]);
+    fixture.commit(
+        "change",
+        &[(path, lines("line", 90)), ("one.txt", lines("one", 1))],
+    );
     let pack = fixture.review("backticks", &["topic", "main", "--local-only"]);
+    let summary = pack.text("REVIEW_SUMMARY.md");
+    assert!(summary.contains("`one.txt` (1 changed line)"));
+    assert!(summary.contains("(90 changed lines)"));
     for surface in ["PR_REVIEW.md", "REVIEW_SUMMARY.md"] {
         assert!(
             pack.text(surface).contains("```src/file``name.rs```"),
