@@ -1802,10 +1802,12 @@ warnings remain visible with a qualification. The numeric `total_risk_score`
 and zone data still describe the observed changes.
 
 An adverse result by itself does not make the measurement incomplete.
-A missing requested baseline, contradictory check provenance, a manual test
-filter or a skipped applicable check can prevent a full assessment. A check
+A missing requested baseline, contradictory check provenance, a manual
+Cargo or Vitest filter or a skipped applicable check can prevent a full
+assessment. Local reviews scan only the selected tree. A check
 outside the project profile or an empty test selection supported by execution
 evidence does not count as a gap. Readers that enumerate risk levels must
 accept the new string value. Treat absent completeness in older packs as
 unknown. On the same commit, `--update` regenerates a pack if its recorded
-PR identity differs or if it lacks the current identity and risk fields.
+repository or PR identity differs or if it lacks the current identity and
+risk fields.

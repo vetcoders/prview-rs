@@ -1051,6 +1051,9 @@ impl App {
         };
         let risk = &previous_report["quality"]["risk_heatmap"];
         if !matching_pr
+            || meta["repo"]["full_name"].as_str() != self.config.gh_repo.as_deref()
+            || previous_run["repo"]["gh_repo"].as_str().unwrap_or("")
+                != self.config.gh_repo.as_deref().unwrap_or("")
             || previous_run["repo"].get("pr_number")
                 != Some(&serde_json::json!(self.config.pr_number))
             || previous_run["repo"]["pr_url"].as_str() != Some(expected_url.unwrap_or(""))
@@ -2230,6 +2233,7 @@ mod tests {
         let url = "https://example.test/team/repo/pull/42";
         config.pr_number = Some(42);
         config.pr_url = Some(format!(" {url} "));
+        config.gh_repo = Some("team/repo".to_owned());
         let app = crate::App::from_config(config).unwrap();
         let head = rev_parse(repo.path(), "HEAD");
         let target = resolved(&head);
@@ -2245,6 +2249,8 @@ mod tests {
             "none",
             "run-number",
             "run-url",
+            "run-repo",
+            "report-repo",
             "report-number",
             "report-url",
             "display",
@@ -2255,14 +2261,19 @@ mod tests {
         ] {
             let mut run = serde_json::json!({
                 "project_execution": {"allowed": true},
-                "repo": {"pr_number": 42, "pr_url": url}
+                "repo": {"pr_number": 42, "pr_url": url, "gh_repo": "team/repo"}
             });
             let mut report = modern_update_report();
             report["meta"] = serde_json::json!({
+                "repo": {"full_name": "team/repo"},
                 "pr": {"number": 42, "url": url},
                 "pr_display": format!("42 ({url})"), "pr_status": "provided_number"
             });
             match flaw {
+                "run-repo" => run["repo"]["gh_repo"] = serde_json::json!("another/repo"),
+                "report-repo" => {
+                    report["meta"]["repo"]["full_name"] = serde_json::json!("another/repo");
+                }
                 "run-number" => run["repo"]["pr_number"] = serde_json::json!(43),
                 "run-url" => run["repo"]["pr_url"] = serde_json::json!("other"),
                 "report-number" => report["meta"]["pr"]["number"] = serde_json::json!(43),
