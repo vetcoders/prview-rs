@@ -1468,8 +1468,6 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         }
         None
     };
-    let reaching =
-        |name: &str, use_at: usize| lookup(name, use_at).flatten().map(|binding| binding.from);
     let overrides = executable_overrides(&tokens, &enclosing);
     // Resolve each call's receiver once. Canonical module names also work in
     // partial snippets without their import, unless a known binding shadows
@@ -1579,9 +1577,9 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         };
         if let Some(runner) = direct_runner(open, start) {
             direct_calls.insert(open, runner);
-        } else if !overrides.contains(&open)
-            && let Some(helper) = helper_at(open, start)
-        {
+        } else if let Some(helper) = helper_at(open, start) {
+            // `executable` is an ordinary parameter name for a local helper.
+            // Only the actual process API interprets it as a program override.
             helper_calls.insert(open, helper);
         }
     }
@@ -1618,67 +1616,57 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
             _ => Reach::Elsewhere,
         })
     };
-    let mut execution = HashMap::new();
-    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (idx, token) in tokens.iter().enumerate() {
-        let Token::Ident(name) = token else { continue };
-        if in_header[idx]
-            || (idx > 0 && tokens[idx - 1] == Token::Punct('.'))
-            || !reads_path_value(&tokens, idx)
-        {
-            continue;
-        }
-        let Some(binding) = lookup(name, idx).flatten() else {
-            continue;
-        };
-        let Some(parameter) = binding.parameter.filter(|_| binding.scope == scope_of[idx]) else {
-            continue;
-        };
-        let (from, _) = statement_of(idx);
-        match reach(&tokens, &enclosing, from, idx, &argument_at) {
-            evidence @ (Reach::Runs | Reach::Loads) => {
-                if execution.get(&parameter) != Some(&Reach::Loads) {
-                    execution.insert(parameter, evidence);
-                }
-            }
-            Reach::Parameter(target) => dependents.entry(target).or_default().push(parameter),
-            _ => {}
-        }
-    }
-    let execution = propagate_parameter_execution(execution, &dependents);
-    let resolved_argument = |open, arg_start, commas, k| {
-        argument_at(open, arg_start, commas, k).map(|place| match place {
-            Reach::Parameter(parameter) => execution
-                .get(&parameter)
-                .copied()
-                .unwrap_or(Reach::Elsewhere),
-            _ => place,
-        })
-    };
     // Index writes by name, optional owning class, and the scope where
     // the write occurs. They do not create Python locals the way `x = …`
     // does: mutating a module-level list from a test affects that list.
     let mut mutations: HashMap<MutationKey<'_>, Vec<usize>> = HashMap::new();
     for &(from, to) in &statements {
-        let Some((name, owner)) = mutation_target(&tokens[from..to]) else {
-            continue;
-        };
-        let line = line_of(from);
-        let class = match owner {
-            Some(owner) => match scopes.class_for_owner(owner, line) {
-                Some(class) => Some(class),
-                None => continue,
-            },
-            None => scopes.class_body_of_line.get(line).copied().flatten(),
-        };
-        mutations
-            .entry((name, class, scope_of[from]))
-            .or_default()
-            .push(from);
+        // A one-line function can contain the same writes as a multi-line
+        // body, with its simple statements separated by semicolons.
+        let mut part = def_header_end(&tokens[from..to]).map_or(from, |colon| from + colon + 1);
+        let mut depth = 0i32;
+        for end in part..=to {
+            if end == to || (depth == 0 && tokens[end] == Token::Punct(';')) {
+                let start = part;
+                part = end + 1;
+                let Some((name, owner)) = mutation_target(&tokens[start..end]) else {
+                    continue;
+                };
+                let line = line_of(start);
+                let scope = scope_of[start];
+                let class = match owner {
+                    Some(owner) => match scopes.class_for_owner(owner, line) {
+                        Some(class) => Some(class),
+                        None => continue,
+                    },
+                    // The body of a one-line method belongs to the method,
+                    // although its source line is directly in the class.
+                    None => scopes
+                        .class_body_of_line
+                        .get(line)
+                        .copied()
+                        .flatten()
+                        .filter(|_| scope == scopes.of(line)),
+                };
+                mutations
+                    .entry((name, class, scope))
+                    .or_default()
+                    .push(start);
+            } else {
+                match tokens[end] {
+                    Token::Punct('(' | '[' | '{') => depth += 1,
+                    Token::Punct(')' | ']' | '}') => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
     }
-    let unmodified = |name: &str, class: Option<usize>, binding: usize, use_at: usize| {
+    let unmodified = |name: &str,
+                      class: Option<usize>,
+                      binding: usize,
+                      binding_scope: Option<usize>,
+                      use_at: usize| {
         let own = scope_of[use_at];
-        let binding_scope = scope_of[binding];
         for scope in scopes.chain_from(own) {
             count_work(1);
             if let Some(writes) = mutations.get(&(name, class, scope)) {
@@ -1701,6 +1689,46 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
             }
         }
         true
+    };
+    let mut execution = HashMap::new();
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        let Token::Ident(name) = token else { continue };
+        if in_header[idx]
+            || (idx > 0 && tokens[idx - 1] == Token::Punct('.'))
+            || !reads_path_value(&tokens, idx)
+        {
+            continue;
+        }
+        let Some(binding) = lookup(name, idx).flatten() else {
+            continue;
+        };
+        let Some(parameter) = binding.parameter.filter(|_| binding.scope == scope_of[idx]) else {
+            continue;
+        };
+        if !unmodified(name, None, binding.from, binding.scope, idx) {
+            continue;
+        }
+        let (from, _) = statement_of(idx);
+        match reach(&tokens, &enclosing, from, idx, &argument_at) {
+            evidence @ (Reach::Runs | Reach::Loads) => {
+                if execution.get(&parameter) != Some(&Reach::Loads) {
+                    execution.insert(parameter, evidence);
+                }
+            }
+            Reach::Parameter(target) => dependents.entry(target).or_default().push(parameter),
+            _ => {}
+        }
+    }
+    let execution = propagate_parameter_execution(execution, &dependents);
+    let resolved_argument = |open, arg_start, commas, k| {
+        argument_at(open, arg_start, commas, k).map(|place| match place {
+            Reach::Parameter(parameter) => execution
+                .get(&parameter)
+                .copied()
+                .unwrap_or(Reach::Elsewhere),
+            _ => place,
+        })
     };
     // Every binding some read executes: a read that sees the binding is what
     // a runner runs or a loader loads. `self.NAME` / `cls.NAME` read a class
@@ -1737,13 +1765,17 @@ fn python_path_literals(source: &str) -> Vec<PathLiteral> {
         }
         let binding = match of_class {
             // A method runs after the class body: it sees the last binding.
-            Some(class) => class_attributes.get(&(name.as_str(), class)).copied(),
-            None => reaching(name, idx),
+            Some(class) => class_attributes
+                .get(&(name.as_str(), class))
+                .map(|&from| (from, scope_of[from])),
+            None => lookup(name, idx)
+                .flatten()
+                .map(|binding| (binding.from, binding.scope)),
         };
-        if let Some(binding) = binding
-            && unmodified(name, of_class, binding, idx)
+        if let Some((from, scope)) = binding
+            && unmodified(name, of_class, from, scope, idx)
         {
-            running_bindings.insert(binding);
+            running_bindings.insert(from);
         }
     }
     let mut literals = Vec::new();
@@ -2965,6 +2997,88 @@ mod tests {
             pair("scripts/deploy.py", "tests/test_driver.py", test),
             Some(CoverageMatchTier::Medium)
         );
+    }
+
+    #[test]
+    fn executable_keyword_is_specific_to_process_runner_signatures() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            (
+                "import subprocess\ndef launch(executable): subprocess.run([executable])\nlaunch(executable='scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef launch(*, executable):\n    subprocess.run([executable])\nlaunch(executable='scripts/deploy.sh')\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef launch(command, executable):\n    subprocess.run(command)\nlaunch(['scripts/deploy.sh'], executable='metadata')\n",
+                Medium,
+            ),
+            (
+                "import subprocess\nsubprocess.run(['bash', 'scripts/deploy.sh'], executable='/bin/echo')\n",
+                Low,
+            ),
+            (
+                "from subprocess import run as rp\nrp(['bash', 'scripts/deploy.sh'], executable='/bin/echo')\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef launch(command, executable):\n    subprocess.run(command, executable=executable)\nlaunch(['bash', 'scripts/deploy.sh'], executable='/bin/echo')\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef launch(command):\n    subprocess.run(command, executable=None)\nlaunch(['scripts/deploy.sh'])\n",
+                Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_parameter_item_writes_invalidate_only_earlier_values() {
+        use CoverageMatchTier::{Low, Medium};
+        for (test, tier) in [
+            (
+                "import subprocess\ndef invoke(cmd):\n    cmd[0] = 'true'\n    subprocess.run(cmd)\ninvoke(['scripts/deploy.sh'])\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef invoke(cmd): cmd[0] = 'true'; subprocess.run(cmd)\ninvoke(['scripts/deploy.sh'])\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef invoke(cmd):\n    subprocess.run(cmd)\ninvoke(['scripts/deploy.sh'])\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef invoke(cmd):\n    subprocess.run(cmd)\n    cmd[0] = 'true'\ninvoke(['scripts/deploy.sh'])\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef invoke(cmd): subprocess.run(cmd); cmd[0] = 'true'\ninvoke(['scripts/deploy.sh'])\n",
+                Medium,
+            ),
+            (
+                "import subprocess\ndef invoke(cmd):\n    subprocess.run(cmd)\ndef relay(cmd):\n    cmd[0] = 'true'\n    invoke(cmd)\nrelay(['scripts/deploy.sh'])\n",
+                Low,
+            ),
+            (
+                "import subprocess\ndef invoke(cmd):\n    subprocess.run(cmd)\ndef relay(cmd):\n    invoke(cmd)\n    cmd[0] = 'true'\nrelay(['scripts/deploy.sh'])\n",
+                Medium,
+            ),
+        ] {
+            assert_eq!(
+                pair("scripts/deploy.sh", "tests/test_deploy.py", test),
+                Some(tier),
+                "{test}"
+            );
+        }
     }
 
     #[test]
