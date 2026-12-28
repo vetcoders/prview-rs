@@ -6,6 +6,18 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push may supersede this workflow for the same ordinary PR only.
+# Isolate other events too. GitHub replaces pending runs in a shared group
+# even when cancel-in-progress is false.
+concurrency:
+  group: >-
+    prview-gate-${{ github.event_name == 'pull_request' && github.event.pull_request.number &&
+    (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+    github.run_attempt == '1' && !startsWith(github.head_ref, 'release/') &&
+    format('pr-{0}', github.event.pull_request.number) ||
+    format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.94"
