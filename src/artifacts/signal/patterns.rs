@@ -264,7 +264,7 @@ struct CfgTestSemicolonItem {
 /// Used by `generate_pattern_scan` to correctly classify additions inside
 /// pre-existing test modules, even when the `#[cfg(test)]` annotation is
 /// outside the patch hunk.
-fn build_test_line_set(content: &str) -> HashSet<usize> {
+pub(super) fn build_test_line_set(content: &str) -> HashSet<usize> {
     let mut scanner = SourceScanner::default();
     let mut test_lines = HashSet::new();
     let mut in_test_block = false;

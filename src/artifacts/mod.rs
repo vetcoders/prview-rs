@@ -1084,7 +1084,10 @@ fn generate_guarded(
     signal::generate_checks_errors_log(&quality_dir, &all_checks)?;
     // Compute breaking changes once, reuse for file-write + dashboard
     let mut breaking_findings = signal::analyze_js_ts_breaking_changes(&patch_texts);
-    breaking_findings.extend(signal::analyze_rust_env_requirements(&patch_texts));
+    let env_patches = signal::production_env_patches(&patch_texts, |path| {
+        repo.file_at_commit(&resolved_target.commit_id, path).ok()
+    });
+    breaking_findings.extend(signal::analyze_rust_env_requirements(&env_patches));
     breaking_findings.extend(signal::analyze_non_js_non_rust_env_requirements(
         &patch_texts,
     ));
@@ -1121,11 +1124,12 @@ fn generate_guarded(
         if let Some(required) = required_at_every_base {
             signal::drop_env_requirements_required_at_base(
                 &mut breaking_findings,
-                &patch_texts,
+                &env_patches,
                 &required,
             );
         }
     }
+    drop(env_patches);
     signal::write_breaking_changes_with_api(
         &quality_dir,
         rust_breaking_view.as_ref(),

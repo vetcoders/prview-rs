@@ -4175,6 +4175,12 @@ separate non-API environment-requirement signal across code and shell scripts:
 - `write_breaking_changes_with_api(...)` — writes lossless Rust JSON and the compatible Markdown view
 
 Environment-requirement semantics (`signal/env_requirements.rs`):
+- A review uses the pinned target and each base revision to identify inline
+  Rust tests with the pattern scanner. A hunk inside a test can begin after
+  its attribute. An example in such a hunk cannot add a runtime requirement,
+  and a test at the base cannot suppress a new requirement in production.
+  If the target source is unavailable the scan keeps the patch evidence.
+  Coverage, API analysis and the exported patch retain the original lines.
 - Only genuinely required new env variables are flagged (e.g. `std::env::var("FOO").expect(...)` / `.unwrap()` / `?`, `os.environ["FOO"]`, `${FOO:?...}`, unguarded `process.env.FOO` without fallback or conditional check, or explicit `REQUIRED_ENV` / standalone `.env` markers).
 - Optional or conditionally guarded env accesses (`if let Ok(...) = env::var(...)`, `env::var_os(...)`, `.ok()`, `.unwrap_or*`, `os.environ.get(...)`, `os.getenv(...)`, `if [ -n "${VAR:-}" ]`, `process.env.VAR ?? ...`, `if (process.env.VAR)`, early-return guards without error/throw, and check-then-read blocks such as `GITHUB_STEP_SUMMARY`) are ignored and do not trigger breaking escalation.
 - Repeated references to the same variable across lines, hunks, files, or languages are deduplicated to a single `NewEnvRequirement` finding.

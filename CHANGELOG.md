@@ -87,6 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the shadowing idiom `let token = token.expect(…)` as required, also
   when rustfmt splits it over lines, and a
   `ref` pattern does not consume the result.
+- Environment names in inline Rust tests no longer count as production
+  requirements. Moving a required read from a test into the application
+  now appears as a new requirement.
 - **A script handed straight to a `subprocess` call counts as run.**
   `subprocess.run(HOOK)`, `subprocess.run(str(HOOK), shell=True)` and
   `subprocess.call(...)` with a path rather than a list made a changed test a

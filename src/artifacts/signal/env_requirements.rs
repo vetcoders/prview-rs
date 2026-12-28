@@ -15,6 +15,7 @@ use super::common::{
 };
 use crate::regression::tests::{is_config_like, is_test_file};
 use crate::rust_source::SourceScanner;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +158,65 @@ fn env_variables(findings: Vec<BreakingFinding>) -> HashSet<String> {
         .collect()
 }
 
+/// Give the environment scan a production-only view of the Rust hunks.
+/// A test module can start thousands of lines before the first change. Use
+/// the same whole-file line numbers as the pattern scan, keeping hunk
+/// boundaries and the original patch intact for all other analyses.
+pub(crate) fn production_env_patches<'a>(
+    patches: &'a [String],
+    mut target_source: impl FnMut(&str) -> Option<String>,
+) -> Cow<'a, [String]> {
+    let mut output = Cow::Borrowed(patches);
+    let mut test_lines = HashMap::new();
+    for (index, patch) in patches.iter().enumerate() {
+        if !patch.contains("env") && !patch.contains("REQUIRED_ENV") {
+            continue;
+        }
+        let mut sides = LegacyPatchSides::default();
+        let mut next = None;
+        let mut kept = String::new();
+        let (mut cursor, mut copied) = (0, 0);
+        for raw in patch.split_inclusive('\n') {
+            let start = cursor;
+            cursor += raw.len();
+            let line = raw.trim_end_matches('\n');
+            if sides.read(line).is_some() {
+                next = None;
+                continue;
+            }
+            if line.starts_with("@@") {
+                next = super::common::parse_patch_new_start(line);
+                continue;
+            }
+            let Some(number) = next else { continue };
+            if !line.starts_with(['+', ' ']) {
+                continue;
+            }
+            next = number.checked_add(1);
+            if !sides.new.ends_with(".rs")
+                || !(line.contains("env") || line.contains("REQUIRED_ENV"))
+            {
+                continue;
+            }
+            let tests = test_lines.entry(sides.new.clone()).or_insert_with(|| {
+                target_source(&sides.new)
+                    .map(|source| super::patterns::build_test_line_set(&source))
+                    .unwrap_or_default()
+            });
+            if tests.contains(&number) {
+                // Leave the diff sign and newline in place.
+                kept.push_str(&patch[copied..start + 1]);
+                copied = start + line.len();
+            }
+        }
+        if copied != 0 {
+            kept.push_str(&patch[copied..]);
+            output.to_mut()[index] = kept;
+        }
+    }
+    output
+}
+
 pub fn env_requirements_required_at_base<'a>(
     base_files: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> BaseEnvRequirements {
@@ -169,9 +229,16 @@ pub fn env_requirements_required_at_base<'a>(
             "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
             content.lines().count()
         );
-        for line in content.lines() {
+        let test_lines = if path.ends_with(".rs") && content.contains("test") {
+            super::patterns::build_test_line_set(content)
+        } else {
+            HashSet::new()
+        };
+        for (index, line) in content.lines().enumerate() {
             patch.push('+');
-            patch.push_str(line);
+            if !test_lines.contains(&(index + 1)) {
+                patch.push_str(line);
+            }
             patch.push('\n');
         }
         base.code
@@ -3608,6 +3675,61 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn env_scan_uses_the_target_test_module_even_outside_the_hunk() {
+        let target = r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn example() {
+        // put FIXTURE_HOST in .env
+        let _ = std::env::var("TEST_KEY").unwrap();
+    }
+}
+#[cfg(not(test))]
+pub fn live() { let _ = std::env::var("LIVE_TOKEN").unwrap(); }
+"#;
+        let change = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
+@@ -4,3 +4,4 @@\n     fn example() {\n-        // old\n+        // put FIXTURE_HOST in .env\n+        let _ = std::env::var(\"TEST_KEY\").unwrap();\n     }\n\
+@@ -8,0 +10,1 @@\n+pub fn live() { let _ = std::env::var(\"LIVE_TOKEN\").unwrap(); }\n";
+        let patches = vec![
+            change.to_owned(),
+            patch("src/other.rs", &["// REQUIRED_ENV OTHER_HOST"]),
+        ];
+        let view = production_env_patches(&patches, |path| {
+            (path == "src/lib.rs").then(|| target.to_owned())
+        });
+        let mut vars = env_vars(&analyze_rust_env_requirements(&view));
+        vars.sort();
+        assert_eq!(vars, ["LIVE_TOKEN", "OTHER_HOST"]);
+        assert_eq!(patches[0], change);
+    }
+
+    #[test]
+    fn an_inline_test_at_the_base_cannot_hide_a_new_production_requirement() {
+        let base = r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn example() {
+        let _ = std::env::var("SERVICE_TOKEN").expect("test only");
+        // set FIXTURE_HOST in .env
+    }
+}
+#[cfg(not(test))]
+pub fn live() { let _ = std::env::var("LIVE_TOKEN").unwrap(); }
+"#;
+        let required = env_requirements_required_at_base([("src/lib.rs", base)]);
+        assert!(required.code.contains("LIVE_TOKEN"));
+        assert!(!required.code.contains("SERVICE_TOKEN"));
+        assert!(!required.code_or_marker.contains("FIXTURE_HOST"));
+        let change = patch(
+            "src/lib.rs",
+            &["let _ = std::env::var(\"SERVICE_TOKEN\").unwrap();"],
+        );
+        let mut findings = analyze_rust_env_requirements(std::slice::from_ref(&change));
+        drop_env_requirements_required_at_base(&mut findings, &[change], &required);
+        assert_eq!(env_vars(&findings), ["SERVICE_TOKEN"]);
     }
 
     #[test]
