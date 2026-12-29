@@ -5285,15 +5285,17 @@ mod tests {
 
         let stderr = String::from_utf8_lossy(stderr);
         // uv exits 2 when it cannot spawn Ruff. Require the exact program and
-        // OS file-not-found cause; a different spawn failure is a test error.
-        let missing_cause = format!("Caused by: {}", std::io::Error::from_raw_os_error(2));
+        // OS file-not-found cause (older uv prints `Caused by:`, uv 0.12.18+
+        // prints `cause:`); a different spawn failure is a test error.
+        let os_error = std::io::Error::from_raw_os_error(2);
+        let caused_by = format!("Caused by: {os_error}");
+        let cause = format!("cause: {os_error}");
+        let mut lines = stderr.trim().lines().map(str::trim);
         if exit_code == Some(2)
             && stdout.is_empty()
-            && stderr
-                .trim()
-                .lines()
-                .map(str::trim)
-                .eq(["error: Failed to spawn: `ruff`", missing_cause.as_str()])
+            && lines.next() == Some("error: Failed to spawn: `ruff`")
+            && matches!(lines.next(), Some(line) if line == caused_by || line == cause)
+            && lines.next().is_none()
         {
             return Ok(false);
         }
@@ -5351,6 +5353,19 @@ mod tests {
         assert!(uv_ruff_probe_available(Some(1), b"", missing_ruff.as_bytes()).is_err());
         assert!(uv_ruff_probe_available(None, b"", missing_ruff.as_bytes()).is_err());
         assert!(uv_ruff_probe_available(Some(2), b"error", missing_ruff.as_bytes()).is_err());
+    }
+
+    /// Written during a read-only review of PR #132. NOT RUN: no compiler was
+    /// allowed. Expected to fail at dcc2e45 and at fee75e56. The `cause:` label
+    /// is the one the PR author reports for uv 0.12.18.
+    #[test]
+    fn review132_uv_ruff_probe_accepts_the_newer_cause_label() {
+        let os_error = std::io::Error::from_raw_os_error(2);
+        let missing_ruff = format!("error: Failed to spawn: `ruff`\n  cause: {os_error}\n");
+        assert!(!uv_ruff_probe_available(Some(2), b"", missing_ruff.as_bytes()).unwrap());
+
+        let denied = "error: Failed to spawn: `ruff`\n  cause: Permission denied (os error 13)";
+        assert!(uv_ruff_probe_available(Some(2), b"", denied.as_bytes()).is_err());
     }
 
     #[tokio::test]

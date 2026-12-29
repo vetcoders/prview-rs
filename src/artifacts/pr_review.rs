@@ -1028,14 +1028,31 @@ pub(super) fn append_loop_hits(
     perf: &crate::regression::perf::LoopEvidence,
 ) -> std::fmt::Result {
     use std::fmt::Write;
-    if perf.clone_collect_hits.is_empty() {
+    if perf.clone_collect_hits.is_empty() && perf.proximity_fallback_hunks == 0 {
         return Ok(());
     }
     writeln!(md, "\n## Clone or collect near a loop\n")?;
     writeln!(
         md,
-        "Both the call and a nearby loop marker must be on added lines. Portable ZIP excerpts may replace local paths. See the [original patch](10_diff/full.patch).\n"
+        "For Rust files, real loop scopes are tracked across added and unchanged lines of the hunk (loop headers above the hunk are not visible). Non-Rust files require both the call and a nearby loop marker on added lines within eight added lines. Portable ZIP excerpts may replace local paths. See the [original patch](10_diff/full.patch).\n"
     )?;
+    if perf.proximity_fallback_hunks > 0 {
+        let mut files = perf.proximity_fallback_files.clone();
+        files.sort();
+        writeln!(
+            md,
+            "Note: {} Rust hunk(s) encountered an unbalanced string literal (starting or ending inside a multiline or raw string) and fell back to the 8-line added-line proximity heuristic: {}.\n",
+            perf.proximity_fallback_hunks,
+            files
+                .iter()
+                .map(|file| markdown_path_code_span(file))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )?;
+    }
+    if perf.clone_collect_hits.is_empty() {
+        return Ok(());
+    }
     writeln!(
         md,
         "Files with production hits: {}. Files with test hits: {}.\n",
@@ -1198,4 +1215,25 @@ mod api_evidence_tests {
             );
         }
     }
+}
+
+/// Written during a read-only review of PR #132. NOT RUN: no compiler was
+/// allowed. Expected to fail at dcc2e45: Rust hits no longer need an added
+/// loop header, but the report still tells the reader that they do.
+#[test]
+fn review132_loop_section_describes_the_rust_rule_it_applies() {
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,3 +1,4 @@\n for x in xs {\n+    keep(x.clone());\n     visit(x);\n }\n";
+    let mut perf = crate::regression::perf::LoopEvidence::default();
+    let ctx = crate::regression::RegressionContext {
+        patch_text: Some(patch.into()),
+        ..Default::default()
+    };
+    crate::regression::compute_regression_with_evidence(&ctx, Some(&mut perf));
+    assert_eq!(perf.clone_collect_hits.len(), 1);
+    let mut md = String::new();
+    append_loop_hits(&mut md, &perf).unwrap();
+    assert!(
+        !md.contains("Both the call and a nearby loop marker must be on added lines"),
+        "{md}"
+    );
 }

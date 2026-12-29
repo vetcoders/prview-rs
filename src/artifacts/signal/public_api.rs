@@ -576,6 +576,7 @@ fn analyze_patch_for_api_diff_with_ts(
                                             &r_key.identity.0,
                                             &raw_removed[r_index].3,
                                             &raw_added[a_index].3,
+                                            &ts_data.promise_context,
                                         )))
                                 || (!multi_decl
                                     && is_js_ts_path(&r_key.identity.0)
@@ -584,6 +585,7 @@ fn analyze_patch_for_api_diff_with_ts(
                                         &raw_removed[r_index].3,
                                         &raw_added[a_index].3,
                                         props_ctx,
+                                        &ts_data.promise_context,
                                     )))
                     })
             }) else {

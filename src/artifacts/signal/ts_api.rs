@@ -18,9 +18,9 @@ use super::common::{
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameter,
-    FormalParameters, Function, FunctionBody, ObjectPattern, PropertyKey, Statement,
-    TSInterfaceBody, TSSignature, TSType, TSTypeName, TSTypeParameterInstantiation,
-    VariableDeclarationKind,
+    FormalParameters, Function, FunctionBody, ImportDeclarationSpecifier, ObjectPattern,
+    PropertyKey, Statement, TSInterfaceBody, TSSignature, TSType, TSTypeName,
+    TSTypeParameterInstantiation, UnaryOperator, VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
@@ -29,6 +29,265 @@ use std::collections::{BTreeMap, HashMap};
 /// Maximum continuation lines a single JS/TS export header or Props type block
 /// may absorb within one diff hunk.
 const MAX_JS_TS_CONTINUATION_LINES: usize = 48;
+
+/// Maximum continuation lines a multi-line JS/TS `import` statement may absorb.
+const MAX_JS_TS_IMPORT_LINES: usize = 16;
+
+/// Which promise-producing bindings are proven safe to infer on one side of a
+/// file. `invoke` is trusted only when explicitly imported from Tauri; global
+/// `fetch` and `Promise` are trusted unless shadowed by an import or top-level
+/// binding.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PromiseProducerScope {
+    invoke_from_tauri: bool,
+    invoke_shadowed: bool,
+    fetch_shadowed: bool,
+    promise_shadowed: bool,
+}
+
+impl PromiseProducerScope {
+    fn shadow(&mut self, name: &str) {
+        match name {
+            "invoke" => self.invoke_shadowed = true,
+            "fetch" => self.fetch_shadowed = true,
+            "Promise" => self.promise_shadowed = true,
+            _ => {}
+        }
+    }
+
+    fn allows_invoke(&self) -> bool {
+        self.invoke_from_tauri && !self.invoke_shadowed
+    }
+
+    fn allows_fetch(&self) -> bool {
+        !self.fetch_shadowed
+    }
+
+    fn allows_promise(&self) -> bool {
+        !self.promise_shadowed
+    }
+}
+
+/// Per-file before/after import and top-level binding visibility collected from
+/// a unified patch.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PromiseProducerContext {
+    before_by_file: HashMap<String, PromiseProducerScope>,
+    after_by_file: HashMap<String, PromiseProducerScope>,
+}
+
+impl PromiseProducerContext {
+    fn before_mut(&mut self, file: &str) -> &mut PromiseProducerScope {
+        self.before_by_file.entry(file.to_owned()).or_default()
+    }
+
+    fn after_mut(&mut self, file: &str) -> &mut PromiseProducerScope {
+        self.after_by_file.entry(file.to_owned()).or_default()
+    }
+
+    fn pair(&self, file: &str) -> (&PromiseProducerScope, &PromiseProducerScope) {
+        static DEFAULT_SCOPE: PromiseProducerScope = PromiseProducerScope {
+            invoke_from_tauri: false,
+            invoke_shadowed: false,
+            fetch_shadowed: false,
+            promise_shadowed: false,
+        };
+        (
+            self.before_by_file.get(file).unwrap_or(&DEFAULT_SCOPE),
+            self.after_by_file.get(file).unwrap_or(&DEFAULT_SCOPE),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingJsImport {
+    file: String,
+    raw_source: String,
+    lines: usize,
+}
+
+fn feed_import_line(
+    pending: &mut Option<PendingJsImport>,
+    file: &str,
+    content: &str,
+    trimmed: &str,
+    scope: &mut PromiseProducerScope,
+) {
+    if let Some(open) = pending.as_mut() {
+        open.raw_source.push('\n');
+        open.raw_source.push_str(content);
+        open.lines += 1;
+        if parsed_single_import(&open.file, &open.raw_source, scope)
+            || trimmed.ends_with(';')
+            || open.lines >= MAX_JS_TS_IMPORT_LINES
+        {
+            pending.take();
+        }
+        return;
+    }
+    if content.starts_with([' ', '\t'])
+        || (!trimmed.starts_with("import ") && trimmed != "import")
+        || trimmed.starts_with("import(")
+    {
+        return;
+    }
+    if !parsed_single_import(file, content, scope) && !trimmed.ends_with(';') {
+        *pending = Some(PendingJsImport {
+            file: file.to_owned(),
+            raw_source: content.to_owned(),
+            lines: 1,
+        });
+    }
+}
+
+fn parsed_single_import(file: &str, raw: &str, scope: &mut PromiseProducerScope) -> bool {
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(file);
+    let ret = Parser::new(&allocator, raw, source_type).parse();
+    if ret.panicked || !ret.errors.is_empty() || ret.program.body.len() != 1 {
+        return false;
+    }
+    let Statement::ImportDeclaration(decl) = &ret.program.body[0] else {
+        return true;
+    };
+    if decl.import_kind.is_type() {
+        return true;
+    }
+    let is_tauri_source = matches!(
+        decl.source.value.as_str(),
+        "@tauri-apps/api/core" | "@tauri-apps/api/tauri" | "@tauri-apps/api"
+    );
+    let Some(specifiers) = &decl.specifiers else {
+        return true;
+    };
+    for specifier in specifiers {
+        match specifier {
+            ImportDeclarationSpecifier::ImportSpecifier(spec) => {
+                if spec.import_kind.is_type() {
+                    continue;
+                }
+                let local_name = spec.local.name.as_str();
+                if local_name == "invoke" {
+                    if is_tauri_source && spec.imported.name().as_str() == "invoke" {
+                        scope.invoke_from_tauri = true;
+                    } else {
+                        scope.invoke_shadowed = true;
+                    }
+                } else {
+                    scope.shadow(local_name);
+                }
+            }
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
+                scope.shadow(spec.local.name.as_str());
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
+                scope.shadow(spec.local.name.as_str());
+            }
+        }
+    }
+    true
+}
+
+fn record_top_level_binding_for_scope(file: &str, raw: &str, scope: &mut PromiseProducerScope) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || !["invoke", "fetch", "Promise"]
+            .iter()
+            .any(|name| trimmed.contains(*name))
+    {
+        return;
+    }
+    let stripped = strip_js_keyword(trimmed, "export").unwrap_or(trimmed);
+    let stripped = strip_js_modifiers(stripped, &["default", "declare", "async"]);
+    let after_kw = strip_js_keyword(stripped, "const")
+        .or_else(|| strip_js_keyword(stripped, "let"))
+        .or_else(|| strip_js_keyword(stripped, "var"))
+        .or_else(|| strip_js_keyword(stripped, "function"))
+        .or_else(|| strip_js_keyword(stripped, "class"));
+    let Some(after_kw) = after_kw else {
+        return;
+    };
+    let candidate = if trimmed.ends_with('{') {
+        format!("{trimmed} }}")
+    } else {
+        trimmed.to_owned()
+    };
+    let allocator = Allocator::default();
+    let source_type = js_ts_source_type(file);
+    let ret = Parser::new(&allocator, &candidate, source_type).parse();
+    if !ret.panicked && ret.errors.is_empty() {
+        for stmt in &ret.program.body {
+            match stmt {
+                Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
+                    if let Some(decl) = export.declaration.as_ref() {
+                        match decl {
+                            Declaration::VariableDeclaration(var) => {
+                                for declarator in &var.declarations {
+                                    for id in declarator.id.get_binding_identifiers() {
+                                        scope.shadow(id.name.as_str());
+                                    }
+                                }
+                            }
+                            Declaration::FunctionDeclaration(func) => {
+                                if let Some(id) = &func.id {
+                                    scope.shadow(id.name.as_str());
+                                }
+                            }
+                            Declaration::ClassDeclaration(class) => {
+                                if let Some(id) = &class.id {
+                                    scope.shadow(id.name.as_str());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                        if let Some(id) = &func.id {
+                            scope.shadow(id.name.as_str());
+                        }
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                        if let Some(id) = &class.id {
+                            scope.shadow(id.name.as_str());
+                        }
+                    }
+                    _ => {}
+                },
+                Statement::VariableDeclaration(var) => {
+                    for declarator in &var.declarations {
+                        for id in declarator.id.get_binding_identifiers() {
+                            scope.shadow(id.name.as_str());
+                        }
+                    }
+                }
+                Statement::FunctionDeclaration(func) => {
+                    if let Some(id) = &func.id {
+                        scope.shadow(id.name.as_str());
+                    }
+                }
+                Statement::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        scope.shadow(id.name.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let ident_end = after_kw
+            .find(|ch: char| !is_js_identifier_char(ch))
+            .unwrap_or(after_kw.len());
+        let name = &after_kw[..ident_end];
+        if is_promise_producer_name(name) {
+            scope.shadow(name);
+        }
+    }
+}
 
 /// One exported JS/TS declaration collected from one side of a unified diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +412,7 @@ pub(super) struct JsTsPatchData {
     pub(super) removed_exports: Vec<JsTsCollectedExport>,
     pub(super) added_exports: Vec<JsTsCollectedExport>,
     pub(super) props_context: PropsTypeContext,
+    pub(super) promise_context: PromiseProducerContext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +533,13 @@ impl PendingJsExport {
                 self.awaiting_expression_tail = !self.completed
                     && balanced
                     && js_arrow_end(&self.raw_source, self.is_binding_arrow).is_some()
-                    && parse_callable_snippet(&self.file, &self.raw_source, false).is_some();
+                    && parse_callable_snippet(
+                        &self.file,
+                        &self.raw_source,
+                        false,
+                        &PromiseProducerScope::default(),
+                    )
+                    .is_some();
             }
             ExportAccumKind::ObjectType => {
                 let balance = delimiter_balance(&self.raw_source);
@@ -413,12 +679,16 @@ pub(super) fn extract_js_ts_patch_data(
     let mut pending_ctx: Option<PendingContextExportPair> = None;
     let mut props_before: Option<SidePropsBlock> = None;
     let mut props_after: Option<SidePropsBlock> = None;
+    let mut pending_import_old: Option<PendingJsImport> = None;
+    let mut pending_import_new: Option<PendingJsImport> = None;
 
     let flush_all = |pending_removed: &mut Option<PendingJsExport>,
                      pending_added: &mut Option<PendingJsExport>,
                      pending_ctx: &mut Option<PendingContextExportPair>,
                      props_before: &mut Option<SidePropsBlock>,
                      props_after: &mut Option<SidePropsBlock>,
+                     pending_import_old: &mut Option<PendingJsImport>,
+                     pending_import_new: &mut Option<PendingJsImport>,
                      data: &mut JsTsPatchData| {
         if let Some(p) = pending_removed.take() {
             data.removed_exports.push(p.into_collected());
@@ -435,6 +705,20 @@ pub(super) fn extract_js_ts_patch_data(
         if let Some(props) = props_after.take() {
             props.finalize(&mut data.props_context);
         }
+        if let Some(import) = pending_import_old.take() {
+            parsed_single_import(
+                &import.file,
+                &import.raw_source,
+                data.promise_context.before_mut(&import.file),
+            );
+        }
+        if let Some(import) = pending_import_new.take() {
+            parsed_single_import(
+                &import.file,
+                &import.raw_source,
+                data.promise_context.after_mut(&import.file),
+            );
+        }
     };
 
     for line in patch.lines() {
@@ -446,6 +730,8 @@ pub(super) fn extract_js_ts_patch_data(
                     &mut pending_ctx,
                     &mut props_before,
                     &mut props_after,
+                    &mut pending_import_old,
+                    &mut pending_import_new,
                     &mut data,
                 );
             }
@@ -470,6 +756,8 @@ pub(super) fn extract_js_ts_patch_data(
                 &mut pending_ctx,
                 &mut props_before,
                 &mut props_after,
+                &mut pending_import_old,
+                &mut pending_import_new,
                 &mut data,
             );
             // Seed Props block from hunk section header when a hunk edits inside
@@ -509,6 +797,14 @@ pub(super) fn extract_js_ts_patch_data(
 
         if let Some(content) = removed_content {
             let trimmed = content.trim();
+
+            if collect_props_old {
+                let scope = data.promise_context.before_mut(&sides.old);
+                feed_import_line(&mut pending_import_old, &sides.old, content, trimmed, scope);
+                if !content.starts_with([' ', '\t']) {
+                    record_top_level_binding_for_scope(&sides.old, content, scope);
+                }
+            }
 
             // Feed or start Props tracker on before-side (even for `types.ts`).
             if collect_props_old {
@@ -609,6 +905,14 @@ pub(super) fn extract_js_ts_patch_data(
         if let Some(content) = added_content {
             let trimmed = content.trim();
 
+            if collect_props_new {
+                let scope = data.promise_context.after_mut(&sides.new);
+                feed_import_line(&mut pending_import_new, &sides.new, content, trimmed, scope);
+                if !content.starts_with([' ', '\t']) {
+                    record_top_level_binding_for_scope(&sides.new, content, scope);
+                }
+            }
+
             // Feed or start Props tracker on after-side (even for `types.ts`).
             if collect_props_new {
                 if let Some(props) = props_after.as_mut() {
@@ -708,6 +1012,21 @@ pub(super) fn extract_js_ts_patch_data(
         // Context line: belongs to both sides.
         let content = line.strip_prefix(' ').unwrap_or(line);
         let trimmed = content.trim();
+
+        if collect_props_old {
+            let scope = data.promise_context.before_mut(&sides.old);
+            feed_import_line(&mut pending_import_old, &sides.old, content, trimmed, scope);
+            if !content.starts_with([' ', '\t']) {
+                record_top_level_binding_for_scope(&sides.old, content, scope);
+            }
+        }
+        if collect_props_new {
+            let scope = data.promise_context.after_mut(&sides.new);
+            feed_import_line(&mut pending_import_new, &sides.new, content, trimmed, scope);
+            if !content.starts_with([' ', '\t']) {
+                record_top_level_binding_for_scope(&sides.new, content, scope);
+            }
+        }
 
         // Feed or start Props trackers on both sides.
         if collect_props_old {
@@ -858,6 +1177,8 @@ pub(super) fn extract_js_ts_patch_data(
         &mut pending_ctx,
         &mut props_before,
         &mut props_after,
+        &mut pending_import_old,
+        &mut pending_import_new,
         &mut data,
     );
 
@@ -1272,6 +1593,7 @@ enum ParamType {
 struct DestructuredProp {
     key: String,
     has_default: bool,
+    default_literal_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1290,6 +1612,7 @@ struct TsParam {
     kind: ParamPatternKind,
     optional: bool,
     has_default: bool,
+    default_literal_type: Option<String>,
     type_ann: Option<ParamType>,
 }
 
@@ -1329,10 +1652,12 @@ pub(super) fn js_ts_export_contracts_equivalent(
     before_raw: &str,
     after_raw: &str,
     props_ctx: &PropsTypeContext,
+    promise_ctx: &PromiseProducerContext,
 ) -> bool {
+    let (before_bindings, after_bindings) = promise_ctx.pair(file);
     let (Some(before), Some(after)) = (
-        parse_exported_callable(file, before_raw),
-        parse_exported_callable(file, after_raw),
+        parse_exported_callable(file, before_raw, before_bindings),
+        parse_exported_callable(file, after_raw, after_bindings),
     ) else {
         return false;
     };
@@ -1365,10 +1690,12 @@ pub(super) fn js_ts_export_change_is_compatible(
     before_raw: &str,
     after_raw: &str,
     props_ctx: &PropsTypeContext,
+    promise_ctx: &PromiseProducerContext,
 ) -> bool {
+    let (before_bindings, after_bindings) = promise_ctx.pair(file);
     if let (Some(before), Some(after)) = (
-        parse_exported_callable(file, before_raw),
-        parse_exported_callable(file, after_raw),
+        parse_exported_callable(file, before_raw, before_bindings),
+        parse_exported_callable(file, after_raw, after_bindings),
     ) {
         return is_callable_compatible(file, &before, &after, props_ctx);
     }
@@ -1459,32 +1786,52 @@ pub(super) fn js_ts_export_for_pairing(file: &str, raw: &str) -> Option<JsTsExpo
     js_ts_export(file, source)
 }
 
-/// Equal legacy headers leave out implementations. They cannot establish
-/// equality when a supported inferred return appears, disappears, or changes.
-pub(super) fn js_ts_inferred_returns_conflict(file: &str, before: &str, after: &str) -> bool {
+/// Equal legacy headers leave out implementations. Flag a conflict only when
+/// both sides establish a return type and disagree (or asyncness changes), so
+/// a body-only edit under an unchanged header that turns one side unknown does
+/// not manufacture a breaking change.
+pub(super) fn js_ts_inferred_returns_conflict(
+    file: &str,
+    before: &str,
+    after: &str,
+    promise_ctx: &PromiseProducerContext,
+) -> bool {
     if before == after {
         return false;
     }
+    let (before_bindings, after_bindings) = promise_ctx.pair(file);
     let (Some(before), Some(after)) = (
-        parse_exported_callable(file, before),
-        parse_exported_callable(file, after),
+        parse_exported_callable(file, before, before_bindings),
+        parse_exported_callable(file, after, after_bindings),
     ) else {
         return false;
     };
-    [&before.return_type, &after.return_type]
-        .into_iter()
-        .any(|ret| ret.as_ref().is_some_and(|ret| ret.inferred))
-        && !return_and_async_compatible(&before, &after)
+    if before.is_async != after.is_async {
+        return true;
+    }
+    let (Some(b_ret), Some(a_ret)) = (&before.return_type, &after.return_type) else {
+        return false;
+    };
+    (b_ret.inferred || a_ret.inferred) && !return_and_async_compatible(&before, &after)
 }
 
-fn parse_exported_callable(file: &str, raw: &str) -> Option<CallableSig> {
-    parse_callable_snippet(file, raw, true).or_else(|| {
+fn parse_exported_callable(
+    file: &str,
+    raw: &str,
+    bindings: &PromiseProducerScope,
+) -> Option<CallableSig> {
+    parse_callable_snippet(file, raw, true, bindings).or_else(|| {
         let header = prepare_callable_parse_snippet(raw)?;
-        parse_callable_snippet(file, &header, false)
+        parse_callable_snippet(file, &header, false, bindings)
     })
 }
 
-fn parse_callable_snippet(file: &str, snippet: &str, infer_body: bool) -> Option<CallableSig> {
+fn parse_callable_snippet(
+    file: &str,
+    snippet: &str,
+    infer_body: bool,
+    bindings: &PromiseProducerScope,
+) -> Option<CallableSig> {
     let allocator = Allocator::default();
     let source_type = js_ts_source_type(file);
     let ret = Parser::new(&allocator, snippet, source_type).parse();
@@ -1503,7 +1850,7 @@ fn parse_callable_snippet(file: &str, snippet: &str, infer_body: bool) -> Option
                     }
                     let name = func.id.as_ref()?.name.to_string();
                     Some(callable_from_function(
-                        name, func, snippet, None, None, infer_body,
+                        name, func, snippet, None, None, infer_body, bindings,
                     ))
                 }
                 Declaration::VariableDeclaration(var_decl) => {
@@ -1531,6 +1878,7 @@ fn parse_callable_snippet(file: &str, snippet: &str, infer_body: bool) -> Option
                         binding_type_ann,
                         fc_props_type,
                         infer_body,
+                        bindings,
                     )
                 }
                 _ => None,
@@ -1548,11 +1896,20 @@ fn parse_callable_snippet(file: &str, snippet: &str, infer_body: bool) -> Option
                     None,
                     None,
                     infer_body,
+                    bindings,
                 ))
             }
             other => {
                 let expr = other.as_expression()?.without_parentheses();
-                callable_from_expr("default".to_owned(), expr, snippet, None, None, infer_body)
+                callable_from_expr(
+                    "default".to_owned(),
+                    expr,
+                    snippet,
+                    None,
+                    None,
+                    infer_body,
+                    bindings,
+                )
             }
         },
         _ => None,
@@ -1566,6 +1923,7 @@ fn callable_from_expr(
     binding_type_ann: Option<String>,
     fc_props_type: Option<ParamType>,
     infer_body: bool,
+    bindings: &PromiseProducerScope,
 ) -> Option<CallableSig> {
     let infer_body = infer_body && binding_type_ann.is_none();
     match expr {
@@ -1600,6 +1958,7 @@ fn callable_from_expr(
                         arrow.expression,
                         arrow.r#async,
                         source,
+                        bindings,
                     )
                 }),
         }),
@@ -1612,6 +1971,7 @@ fn callable_from_expr(
                 binding_type_ann,
                 fc_props_type,
                 infer_body,
+                bindings,
             ))
         }
         _ => None,
@@ -1625,6 +1985,7 @@ fn callable_from_function(
     binding_type_ann: Option<String>,
     fc_props_type: Option<ParamType>,
     infer_body: bool,
+    bindings: &PromiseProducerScope,
 ) -> CallableSig {
     CallableSig {
         name,
@@ -1660,6 +2021,7 @@ fn callable_from_function(
                     false,
                     func.r#async,
                     source,
+                    bindings,
                 )
             }),
     }
@@ -1679,6 +2041,7 @@ fn infer_promise_return(
     expression_body: bool,
     is_async: bool,
     source: &str,
+    bindings: &PromiseProducerScope,
 ) -> Option<ReturnTypeInfo> {
     if params
         .iter_bindings()
@@ -1748,9 +2111,9 @@ fn infer_promise_return(
     };
     let value = match returned.without_parentheses() {
         Expression::AwaitExpression(awaited) if is_async => {
-            promise_value_type(&awaited.argument, source)?
+            promise_value_type(&awaited.argument, source, bindings)?
         }
-        expr => promise_value_type(expr, source)?,
+        expr => promise_value_type(expr, source, bindings)?,
     };
     Some(ReturnTypeInfo {
         canonical: format!("Promise<{value}>"),
@@ -1763,22 +2126,30 @@ fn is_promise_producer_name(name: &str) -> bool {
     matches!(name, "invoke" | "fetch" | "Promise")
 }
 
-// Diff snippets carry no TypeScript symbol table. Recognize only these named
-// producers and result types that their visible arguments actually establish.
-fn promise_value_type(expr: &Expression<'_>, source: &str) -> Option<String> {
+// Diff snippets carry no TypeScript symbol table. Recognize global `fetch` and
+// `Promise` only when unshadowed, and `invoke` only when explicitly imported
+// from Tauri in the visible patch scope.
+fn promise_value_type(
+    expr: &Expression<'_>,
+    source: &str,
+    bindings: &PromiseProducerScope,
+) -> Option<String> {
     match expr.without_parentheses() {
         Expression::CallExpression(call) if !call.optional => {
             match call.callee.without_parentheses() {
-                Expression::Identifier(id) if id.name == "invoke" => {
+                Expression::Identifier(id) if id.name == "invoke" && bindings.allows_invoke() => {
                     promise_type_argument(call.type_arguments.as_deref()?, source)
                 }
                 Expression::Identifier(id)
-                    if id.name == "fetch" && call.type_arguments.is_none() =>
+                    if id.name == "fetch"
+                        && bindings.allows_fetch()
+                        && call.type_arguments.is_none() =>
                 {
                     Some("Response".to_owned())
                 }
                 Expression::StaticMemberExpression(member)
                     if !member.optional
+                        && bindings.allows_promise()
                         && matches!(member.object.without_parentheses(), Expression::Identifier(id) if id.name == "Promise") =>
                 {
                     match (member.property.name.as_str(), call.arguments.as_slice()) {
@@ -1788,7 +2159,7 @@ fn promise_value_type(expr: &Expression<'_>, source: &str) -> Option<String> {
                             if let Some(types) = call.type_arguments.as_deref() {
                                 promise_type_argument(types, source)
                             } else {
-                                promise_input_type(arg, source)
+                                promise_input_type(arg, source, bindings)
                             }
                         }
                         ("all", [arg]) if call.type_arguments.is_none() => {
@@ -1800,7 +2171,9 @@ fn promise_value_type(expr: &Expression<'_>, source: &str) -> Option<String> {
                             let values = array
                                 .elements
                                 .iter()
-                                .map(|element| promise_input_type(element.as_expression()?, source))
+                                .map(|element| {
+                                    promise_input_type(element.as_expression()?, source, bindings)
+                                })
                                 .collect::<Option<Vec<_>>>()?;
                             Some(format!("[{}]", values.join(",")))
                         }
@@ -1810,20 +2183,27 @@ fn promise_value_type(expr: &Expression<'_>, source: &str) -> Option<String> {
                 _ => None,
             }
         }
-        Expression::NewExpression(new) if matches!(new.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Promise") => {
+        Expression::NewExpression(new)
+            if bindings.allows_promise()
+                && matches!(new.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Promise") =>
+        {
             promise_type_argument(new.type_arguments.as_deref()?, source)
         }
         _ => None,
     }
 }
 
-fn promise_input_type(expr: &Expression<'_>, source: &str) -> Option<String> {
+fn promise_input_type(
+    expr: &Expression<'_>,
+    source: &str,
+    bindings: &PromiseProducerScope,
+) -> Option<String> {
     let primitive = match expr.without_parentheses() {
         Expression::StringLiteral(_) => "string",
         Expression::NumericLiteral(_) => "number",
         Expression::BooleanLiteral(_) => "boolean",
         Expression::BigIntLiteral(_) => "bigint",
-        _ => return promise_value_type(expr, source),
+        _ => return promise_value_type(expr, source, bindings),
     };
     Some(primitive.to_owned())
 }
@@ -1892,8 +2272,42 @@ fn extract_params(params: &FormalParameters<'_>, source: &str) -> Vec<TsParam> {
         .collect()
 }
 
+fn default_value_literal_type(expr: &Expression<'_>) -> Option<String> {
+    match expr.without_parentheses() {
+        Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => Some("string".to_owned()),
+        Expression::NumericLiteral(_) => Some("number".to_owned()),
+        Expression::BooleanLiteral(_) => Some("boolean".to_owned()),
+        Expression::BigIntLiteral(_) => Some("bigint".to_owned()),
+        Expression::NullLiteral(_) => Some("null".to_owned()),
+        Expression::ArrayExpression(_) => Some("array".to_owned()),
+        Expression::ObjectExpression(_) => Some("object".to_owned()),
+        Expression::Identifier(id) if id.name == "undefined" => Some("undefined".to_owned()),
+        Expression::UnaryExpression(unary)
+            if matches!(
+                unary.operator,
+                UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus
+            ) =>
+        {
+            match unary.argument.without_parentheses() {
+                Expression::NumericLiteral(_) => Some("number".to_owned()),
+                Expression::BigIntLiteral(_) => Some("bigint".to_owned()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn default_literal_types_conflict(before: Option<&str>, after: Option<&str>) -> bool {
+    matches!((before, after), (Some(b), Some(a)) if b != a)
+}
+
 fn extract_param(param: &FormalParameter<'_>, source: &str) -> TsParam {
     let has_default = param.initializer.is_some();
+    let default_literal_type = param
+        .initializer
+        .as_deref()
+        .and_then(default_value_literal_type);
     let optional = param.optional || has_default;
     let type_ann = param
         .type_annotation
@@ -1908,6 +2322,7 @@ fn extract_param(param: &FormalParameter<'_>, source: &str) -> TsParam {
         kind,
         optional,
         has_default,
+        default_literal_type,
         type_ann,
     }
 }
@@ -1924,8 +2339,20 @@ fn extract_object_pattern(obj: &ObjectPattern<'_>) -> ParamPatternKind {
             has_computed = true;
             continue;
         };
-        let has_default = matches!(prop.value, BindingPattern::AssignmentPattern(_));
-        props.insert(key.clone(), DestructuredProp { key, has_default });
+        let (has_default, default_literal_type) = match &prop.value {
+            BindingPattern::AssignmentPattern(assign) => {
+                (true, default_value_literal_type(&assign.right))
+            }
+            _ => (false, None),
+        };
+        props.insert(
+            key.clone(),
+            DestructuredProp {
+                key,
+                has_default,
+                default_literal_type,
+            },
+        );
     }
     ParamPatternKind::Object {
         props,
@@ -2075,8 +2502,10 @@ fn return_and_async_compatible(before: &CallableSig, after: &CallableSig) -> boo
                 b_ret.is_promise && a_ret.is_promise
             }
         }
+        (Some(ret), None) | (None, Some(ret)) if ret.inferred => before.is_async == after.is_async,
         (None, None) => before.is_async == after.is_async,
-        // One side's return type could not be established.
+        // One side carries an explicit return annotation while the other could
+        // not be established.
         _ => false,
     }
 }
@@ -2106,6 +2535,14 @@ fn is_callable_contract_identical(
         let b_ty = effective_param_type(before, bp, idx);
         let a_ty = effective_param_type(after, ap, idx);
         if b_ty != a_ty {
+            return false;
+        }
+        if b_ty.is_none()
+            && default_literal_types_conflict(
+                bp.default_literal_type.as_deref(),
+                ap.default_literal_type.as_deref(),
+            )
+        {
             return false;
         }
         match (&bp.kind, &ap.kind) {
@@ -2233,8 +2670,20 @@ fn is_existing_param_compatible(
         (ParamPatternKind::Identifier(b_name), ParamPatternKind::Identifier(a_name)) => {
             // Require identical identifier name + type annotation so swapping
             // same-typed required parameters `(a: string, b: string)` -> `(b: string, a: string)`
-            // is still caught as breaking.
-            b_name == a_name && b_ty == a_ty
+            // is still caught as breaking. When unannotated, a changed literal
+            // default changes the inferred parameter type (`limit = 10` -> `'10'`).
+            if b_name != a_name || b_ty != a_ty {
+                return false;
+            }
+            if b_ty.is_none()
+                && default_literal_types_conflict(
+                    bp.default_literal_type.as_deref(),
+                    ap.default_literal_type.as_deref(),
+                )
+            {
+                return false;
+            }
+            true
         }
         (
             ParamPatternKind::Object {
@@ -2294,8 +2743,27 @@ fn is_existing_param_compatible(
                     }
                 }
                 // Untyped JS destructuring: every newly destructured prop must
-                // carry a default value.
-                (None, None) => newly_destructured_are_safe(b_props, a_props, None),
+                // carry a default value, and existing defaults cannot be
+                // dropped or change literal type.
+                (None, None) => {
+                    if !newly_destructured_are_safe(b_props, a_props, None) {
+                        return false;
+                    }
+                    for (key, b_prop) in b_props {
+                        if let Some(a_prop) = a_props.get(key) {
+                            if b_prop.has_default && !a_prop.has_default {
+                                return false;
+                            }
+                            if default_literal_types_conflict(
+                                b_prop.default_literal_type.as_deref(),
+                                a_prop.default_literal_type.as_deref(),
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
                 _ => false,
             }
         }
@@ -3010,6 +3478,7 @@ diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
 --- a/apps/desktop/src/auth/ipc.ts
 +++ b/apps/desktop/src/auth/ipc.ts
 @@ -1,2 +1,3 @@
+ import { invoke } from '@tauri-apps/api/core';
 -export const portalLogout = (token: string) => invoke<void>('portal_logout', { token });
 +export async function portalLogout(token: string) {
 +  await invoke<void>('portal_logout', { token });
@@ -3023,6 +3492,7 @@ diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
 --- a/apps/desktop/src/auth/ipc.ts
 +++ b/apps/desktop/src/auth/ipc.ts
 @@ -1,2 +1,3 @@
+ import { invoke } from '@tauri-apps/api/core';
 -export const loadUser = (id: string) => invoke<User>('load_user', { id });
 +export async function loadUser(id: string) {
 +  return await invoke<User>('load_user', { id });
@@ -3037,6 +3507,61 @@ diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
         }
 
         for (label, patch) in [
+            (
+                "unimported invoke arrow -> async function stays conservative",
+                "\
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
+@@ -1,2 +1,3 @@
+-export const loadUser = (id: string) => invoke<User>('load_user', { id });
++export async function loadUser(id: string) {
++  return await invoke<User>('load_user', { id });
++}
+",
+            ),
+            (
+                "shadowed fetch import does not infer Promise<Response>",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,4 @@
+ import { fetch } from './sync-fetch';
+-export const loadUser = (id: string) => fetch(id);
++export async function loadUser(id: string) {
++  return await fetch(id);
++}
+",
+            ),
+            (
+                "shadowed Promise binding does not infer Promise<string>",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,4 @@
+ const Promise = FakePromise;
+-export const loadUser = () => Promise.resolve('ok');
++export async function loadUser() {
++  return await Promise.resolve('ok');
++}
+",
+            ),
+            (
+                "untyped default literal type change even with Tauri invoke",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,4 @@
+ import { invoke } from '@tauri-apps/api/core';
+-export const listItems = (limit = 10) => invoke<Item[]>('list_items', { limit });
++export async function listItems(limit = '10') {
++  return await invoke<Item[]>('list_items', { limit });
++}
+",
+            ),
             (
                 "arrow invoke<User> -> async function dropping return (Promise<User> vs Promise<void>)",
                 "\
@@ -3105,5 +3630,159 @@ diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
                 "{label} must remain breaking"
             );
         }
+    }
+
+    // The four tests below were written during a read-only review of PR #132.
+    // NOT RUN: no compiler was allowed. Each is expected to fail at dcc2e45.
+
+    #[test]
+    fn review132_inferred_promise_must_not_trust_a_local_invoke_binding() {
+        // `./sync-bridge` returns the value itself, so importers see
+        // `User` become `Promise<User>`.
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,4 @@
+-import { invoke } from './sync-bridge';
+-export const loadUser = (id: string) => invoke<User>('load_user', { id });
++import { invoke } from './async-bridge';
++export async function loadUser(id: string) {
++  return await invoke<User>('load_user', { id });
++}
+";
+        assert!(
+            has_breaking_signature_change(patch),
+            "the callee name alone does not prove that the old export returned a promise"
+        );
+    }
+
+    #[test]
+    fn review132_untyped_default_value_type_change_is_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,1 +1,3 @@
+-export const listItems = (limit = 10) => invoke<Item[]>('list_items', { limit });
++export async function listItems(limit = '10') {
++  return await invoke<Item[]>('list_items', { limit });
++}
+";
+        assert!(
+            has_breaking_signature_change(patch),
+            "the parameter type is inferred from its default: number became string"
+        );
+    }
+
+    #[test]
+    fn review132_dropped_destructuring_default_is_breaking() {
+        let patch = "\
+diff --git a/src/api.js b/src/api.js
+--- a/src/api.js
++++ b/src/api.js
+@@ -1,1 +1,3 @@
+-export const ping = ({ limit = 10 }) => fetch(`/ping?limit=${limit}`);
++export async function ping({ limit }) {
++  return await fetch(`/ping?limit=${limit}`);
++}
+";
+        assert!(
+            has_breaking_signature_change(patch),
+            "callers could omit `limit` before the change"
+        );
+    }
+
+    #[test]
+    fn review132_body_only_edit_under_an_unchanged_header_is_not_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,4 @@
+ export async function save(id: string) {
++  if (!id) return;
+   await invoke<void>('save', { id });
+ }
+";
+        let findings = analyze_js_ts_breaking_changes(&[patch.to_owned()]);
+        assert!(
+            findings.is_empty(),
+            "both sides return Promise<void>: {findings:#?}"
+        );
+    }
+
+    // The two tests below were written during a read-only review of PR #133.
+    // NOT RUN: no compiler was allowed. Each is expected to fail at b0f8060
+    // and to pass on fee75e56.
+
+    #[test]
+    fn review133_optional_parameter_with_a_guard_is_not_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,4 @@
+-export async function save(id: string) {
++export async function save(id: string, dryRun = false) {
++  if (dryRun) return;
+   await api.post(id);
+ }
+";
+        assert!(
+            !has_breaking_signature_change(patch),
+            "an optional trailing parameter keeps every caller working"
+        );
+    }
+
+    #[test]
+    fn review133_default_moved_to_a_constant_is_not_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,3 @@
+-export function listItems(limit = 10) {
++export function listItems(limit = DEFAULT_LIMIT) {
+   return load(limit);
+ }
+";
+        assert!(
+            !has_breaking_signature_change(patch),
+            "the type of the new default is unknown, not different"
+        );
+    }
+
+    #[test]
+    fn review133_default_literal_vs_constant_and_array_controls() {
+        let destructured_to_constant = "\
+diff --git a/src/api.js b/src/api.js
+--- a/src/api.js
++++ b/src/api.js
+@@ -1,3 +1,3 @@
+-export function badge({ size = 'md' }) {
++export function badge({ size = DEFAULT_SIZE }) {
+   return render(size);
+ }
+";
+        assert!(
+            !has_breaking_signature_change(destructured_to_constant),
+            "moving a destructured default into a constant must stay silent"
+        );
+
+        let number_to_array = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,3 @@
+-export function listItems(limit = 10) {
++export function listItems(limit = []) {
+   return load(limit);
+ }
+";
+        assert!(
+            has_breaking_signature_change(number_to_array),
+            "number default changed to array literal must stay breaking"
+        );
     }
 }

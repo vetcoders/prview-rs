@@ -154,6 +154,10 @@ pub(crate) fn regression_artifact(
     perf["production_files_with_clone_collect"] =
         evidence.production_files_with_clone_collect.into();
     perf["test_files_with_clone_collect"] = evidence.test_files_with_clone_collect.into();
+    if evidence.proximity_fallback_hunks > 0 {
+        perf["proximity_fallback_hunks"] = evidence.proximity_fallback_hunks.into();
+        perf["proximity_fallback_files"] = serde_json::json!(evidence.proximity_fallback_files);
+    }
     value
 }
 

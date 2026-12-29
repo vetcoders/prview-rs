@@ -30,24 +30,58 @@ pub struct PatternHit {
     pub cli_intended: bool,
 }
 
+fn split_rust_crate_module(path: &str) -> Option<(&str, &str)> {
+    let norm = path.trim_start_matches("./");
+    norm.rsplit_once("/src/")
+        .or_else(|| norm.strip_prefix("src/").map(|module| ("", module)))
+}
+
+fn crate_has_binary(repo: &Repository, commit_id: &str, package: &str) -> bool {
+    let main_path = if package.is_empty() {
+        "src/main.rs".to_owned()
+    } else {
+        format!("{package}/src/main.rs")
+    };
+    if repo
+        .regular_file_at_commit(commit_id, &main_path)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let bin_prefix = if package.is_empty() {
+        "src/bin/".to_owned()
+    } else {
+        format!("{package}/src/bin/")
+    };
+    repo.any_file_at_commit(commit_id, |path| {
+        path.to_str()
+            .is_some_and(|p| p.starts_with(&bin_prefix) && p.ends_with(".rs"))
+    })
+    .unwrap_or(false)
+}
+
 /// Recognize Rust CLI modules by crate-local path components.
 ///
-/// Excludes `src/lib.rs` and `*/src/lib.rs` even inside `cli` / `*-cli` /
-/// `*_cli` crates because library roots are not CLI output surfaces.
-fn is_cli_entry_point(path: &str) -> bool {
-    let norm = path.trim_start_matches("./");
-    let Some((package, module)) = norm
-        .rsplit_once("/src/")
-        .or_else(|| norm.strip_prefix("src/").map(|module| ("", module)))
-    else {
+/// Binary entry points (`src/main.rs`, `src/bin/*`) are always CLI surfaces.
+/// `cli.rs`, `cli/*`, `output.rs`, `output/mod.rs`, and `cli` / `*-cli` /
+/// `*_cli` crate-name rules apply only when `has_binary` is true (the crate
+/// contains `src/main.rs` or a `src/bin/*.rs` target). Excludes `src/lib.rs`
+/// and `*/src/lib.rs` even inside CLI crates.
+fn is_cli_entry_point(path: &str, has_binary: bool) -> bool {
+    let Some((package, module)) = split_rust_crate_module(path) else {
         return false;
     };
     if module == "lib.rs" {
         return false;
     }
+    if module == "main.rs" || module.starts_with("bin/") {
+        return true;
+    }
+    if !has_binary {
+        return false;
+    }
 
-    matches!(module, "main.rs" | "cli.rs" | "output.rs" | "output/mod.rs")
-        || module.starts_with("bin/")
+    matches!(module, "cli.rs" | "output.rs" | "output/mod.rs")
         || module.starts_with("cli/")
         || package
             .rsplit('/')
@@ -822,7 +856,7 @@ fn pattern_description(pattern: &str) -> &'static str {
     match pattern {
         "unwrap" => ".unwrap() calls",
         "println" => {
-            "println!/print!/eprintln!/eprint! output macros (CLI entry points, output.rs/output/mod.rs, src/bin/, src/cli/, and cli/*-cli/*_cli crates excluding */src/lib.rs are counted in cli_intended_count)"
+            "println!/print!/eprintln!/eprint! output macros (CLI entry points, and cli.rs/cli/*/output.rs/output/mod.rs/cli/*-cli/*_cli crates that have src/main.rs or src/bin/*.rs excluding */src/lib.rs, are counted in cli_intended_count)"
         }
         "dbg" => "dbg! macro debug leftover (never marked cli_intended)",
         "todo" => "todo!/TODO/FIXME/HACK/XXX markers",
@@ -847,7 +881,7 @@ fn counter_scopes_metadata() -> serde_json::Value {
     serde_json::json!({
         "type-cast": type_cast_scope_metadata(),
         "println": {
-            "cli_intended_scope": "stdout/stderr macros (`println!`, `print!`, `eprintln!`, `eprint!`) in CLI entry points, `output.rs`/`output/mod.rs`, `src/bin/`, `src/cli/`, and workspace `cli` / `*-cli` / `*_cli` crates (excluding `src/lib.rs` and `*/src/lib.rs`) are counted under `cli_intended_hits` (never `prod_hits`); `dbg!` is never marked `cli_intended`",
+            "cli_intended_scope": "stdout/stderr macros (`println!`, `print!`, `eprintln!`, `eprint!`) in binary entry points (`src/main.rs`, `src/bin/`), and in `cli.rs`, `cli/`, `output.rs`/`output/mod.rs`, and workspace `cli` / `*-cli` / `*_cli` crates only when that crate has `src/main.rs` or `src/bin/*.rs` (excluding `src/lib.rs` and `*/src/lib.rs`), are counted under `cli_intended_hits` (never `prod_hits`); `dbg!` is never marked `cli_intended`",
         },
         "bare-catch": {
             "js_ts": "oxc_parser AST matching empty `catch` blocks and empty `.catch(...)` callbacks (word-bounded fallback on parse panic)",
@@ -864,6 +898,8 @@ fn counter_scopes_metadata() -> serde_json::Value {
 /// Returns hits grouped by pattern type.
 pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> Result<()> {
     let mut hits: Vec<PatternHit> = Vec::new();
+    let mut binary_crate_cache: std::collections::HashMap<(String, String), bool> =
+        std::collections::HashMap::new();
 
     for diff in diffs {
         for file in &diff.files {
@@ -899,7 +935,21 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             let is_rs = Path::new(&file.path)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
-            let file_is_cli = is_rs && is_cli_entry_point(&file.path);
+            let file_is_cli = is_rs && {
+                if is_cli_entry_point(&file.path, false) {
+                    true
+                } else if is_cli_entry_point(&file.path, true) {
+                    split_rust_crate_module(&file.path).is_some_and(|(package, _)| {
+                        *binary_crate_cache
+                            .entry((diff.target_commit_id.clone(), package.to_owned()))
+                            .or_insert_with(|| {
+                                crate_has_binary(repo, &diff.target_commit_id, package)
+                            })
+                    })
+                } else {
+                    false
+                }
+            };
             let rust_source = is_rs
                 .then(|| repo.file_at_commit(&diff.target_commit_id, &file.path).ok())
                 .flatten();
@@ -3020,32 +3070,42 @@ export function View() { try { return <p>Couldn't load</p>; } catch {} }
 
     #[test]
     fn w2_workspace_cli_output_classification_and_precedence() {
-        assert!(is_cli_entry_point("src/main.rs"));
-        assert!(is_cli_entry_point("src/cli.rs"));
-        assert!(is_cli_entry_point("src/bin/tool.rs"));
-        assert!(is_cli_entry_point("src/cli/cmd.rs"));
-        assert!(is_cli_entry_point("crates/app/src/main.rs"));
-        assert!(is_cli_entry_point("crates/app/src/cli.rs"));
-        assert!(is_cli_entry_point("crates/foo-cli/src/cmd.rs"));
-        assert!(is_cli_entry_point("crates/foo_cli/src/cmd.rs"));
-        assert!(is_cli_entry_point("crates/cli/src/cmd.rs"));
-        assert!(is_cli_entry_point("src/output.rs"));
-        assert!(is_cli_entry_point("crates/app/src/output.rs"));
-        assert!(is_cli_entry_point("crates/app/src/output/mod.rs"));
-        assert!(!is_cli_entry_point("src/lib.rs"));
-        assert!(!is_cli_entry_point("crates/foo-cli/src/lib.rs"));
-        assert!(!is_cli_entry_point("crates/foo_cli/src/lib.rs"));
-        assert!(!is_cli_entry_point("crates/cli/src/lib.rs"));
-        assert!(!is_cli_entry_point("crates/core/src/lib.rs"));
+        assert!(is_cli_entry_point("src/main.rs", true));
+        assert!(is_cli_entry_point("src/main.rs", false));
+        assert!(is_cli_entry_point("src/cli.rs", true));
+        assert!(!is_cli_entry_point("src/cli.rs", false));
+        assert!(is_cli_entry_point("src/bin/tool.rs", true));
+        assert!(is_cli_entry_point("src/bin/tool.rs", false));
+        assert!(is_cli_entry_point("src/cli/cmd.rs", true));
+        assert!(!is_cli_entry_point("src/cli/cmd.rs", false));
+        assert!(is_cli_entry_point("crates/app/src/main.rs", true));
+        assert!(is_cli_entry_point("crates/app/src/cli.rs", true));
+        assert!(is_cli_entry_point("crates/foo-cli/src/cmd.rs", true));
+        assert!(!is_cli_entry_point("crates/foo-cli/src/cmd.rs", false));
+        assert!(is_cli_entry_point("crates/foo_cli/src/cmd.rs", true));
+        assert!(is_cli_entry_point("crates/cli/src/cmd.rs", true));
+        assert!(is_cli_entry_point("src/output.rs", true));
+        assert!(!is_cli_entry_point("src/output.rs", false));
+        assert!(is_cli_entry_point("crates/app/src/output.rs", true));
+        assert!(!is_cli_entry_point("crates/app/src/output.rs", false));
+        assert!(is_cli_entry_point("crates/app/src/output/mod.rs", true));
+        assert!(!is_cli_entry_point("crates/app/src/output/mod.rs", false));
+        assert!(!is_cli_entry_point("src/lib.rs", true));
+        assert!(!is_cli_entry_point("crates/foo-cli/src/lib.rs", true));
+        assert!(!is_cli_entry_point("crates/foo_cli/src/lib.rs", true));
+        assert!(!is_cli_entry_point("crates/cli/src/lib.rs", true));
+        assert!(!is_cli_entry_point("crates/core/src/lib.rs", true));
 
         let (parsed, _) = run_pattern_scan_with_review_summary(&[
             ("src/bin/x.rs", "", "pub fn f() { println!(\"ok\"); }\n"),
             ("src/cli/cmd.rs", "", "pub fn f() { eprintln!(\"ok\"); }\n"),
+            ("crates/foo-cli/src/main.rs", "", "fn main() {}\n"),
             (
                 "crates/foo-cli/src/cmd.rs",
                 "",
                 "pub fn f() { println!(\"ok\"); }\n",
             ),
+            ("crates/app/src/main.rs", "", "fn main() {}\n"),
             (
                 "crates/app/src/output.rs",
                 "",
@@ -3194,5 +3254,41 @@ export { c, p, u, s, text };
                 .all(|e| e["pattern"] != "type-cast")
         );
         assert!(pattern_description("type-cast").contains("as any"));
+    }
+
+    // The tests below were written during a read-only review of PR #132.
+    // NOT RUN: no compiler was allowed.
+
+    /// Expected to fail at dcc2e45, passes on fee75e56. Neither crate has a
+    /// binary. A repair that looks for one must also add a `main.rs` to the
+    /// fixtures of `w2_workspace_cli_output_classification_and_precedence`.
+    #[test]
+    fn review132_library_output_is_not_intended_cli_output() {
+        let leftover = "pub fn f() { println!(\"leftover\"); }\n";
+        for (root, module) in [
+            ("crates/report/src/lib.rs", "crates/report/src/output.rs"),
+            (
+                "crates/redis-cli/src/lib.rs",
+                "crates/redis-cli/src/pool.rs",
+            ),
+        ] {
+            let (parsed, _) = run_pattern_scan_with_review_summary(&[
+                (root, "", "pub mod inner;\n"),
+                (module, "", leftover),
+            ]);
+            let parsed = parsed.expect("PATTERN_SCAN.json must be emitted");
+            assert_eq!(parsed["prod_hits"].as_u64(), Some(1), "{module}: {parsed}");
+        }
+    }
+
+    /// Control, expected to pass: a file OXC gives up on is still counted by
+    /// the text fallback, not as zero.
+    #[test]
+    fn review132_unparseable_typescript_is_counted_by_the_fallback() {
+        let broken = "const value = (input as any;\n";
+        assert!(build_js_ts_ast_lines("src/broken.ts", broken).is_none());
+        let (parsed, _) = run_pattern_scan_with_review_summary(&[("src/broken.ts", "", broken)]);
+        let parsed = parsed.expect("PATTERN_SCAN.json must be emitted");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1), "{parsed}");
     }
 }

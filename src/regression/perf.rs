@@ -267,6 +267,8 @@ pub(crate) struct LoopEvidence {
     pub clone_collect_hits: Vec<LoopHit>,
     pub production_files_with_clone_collect: usize,
     pub test_files_with_clone_collect: usize,
+    pub proximity_fallback_hunks: usize,
+    pub proximity_fallback_files: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -407,11 +409,23 @@ pub(crate) fn analyze_with_evidence(
         let test_context = added_line_test_context(&file, &hunk);
 
         // Rust is judged by real loop scope; other languages by proximity.
-        let line_hits = if file.ends_with(".rs") {
-            rust_scope_hits(&hunk)
+        // If a Rust hunk ends inside an open string literal (meaning it likely
+        // began inside a multiline or raw string), fall back to proximity for
+        // that hunk and disclose it in LoopEvidence.
+        let (line_hits, used_proximity_fallback) = if file.ends_with(".rs") {
+            match rust_scope_hits(&hunk) {
+                Some(scoped) => (scoped, false),
+                None => (proximity_hits(&added_lines), true),
+            }
         } else {
-            proximity_hits(&added_lines)
+            (proximity_hits(&added_lines), false)
         };
+        if used_proximity_fallback && let Some(details) = evidence.as_deref_mut() {
+            details.proximity_fallback_hunks += 1;
+            if !details.proximity_fallback_files.contains(&file) {
+                details.proximity_fallback_files.push(file.clone());
+            }
+        }
         let hits = classify_hits(&line_hits, &test_context, |i, offset, inline_test| {
             let Some(details) = evidence.as_deref_mut() else {
                 return;
@@ -499,6 +513,7 @@ pub(crate) fn analyze_with_evidence(
     if let Some(details) = evidence {
         details.production_files_with_clone_collect = production_files.len();
         details.test_files_with_clone_collect = test_files.len();
+        details.proximity_fallback_files.sort();
     }
 
     PerfRegression {
@@ -596,15 +611,30 @@ fn is_loop_line(line: &str) -> bool {
     EXPLICIT_LOOP_PATTERN.is_match(line) || ITERATOR_LOOP_PATTERN.is_match(line)
 }
 
+fn looks_like_closing_string_tail(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('"') else {
+        return false;
+    };
+    let hash_count = rest.bytes().take_while(|&b| b == b'#').count();
+    let after = &rest[hash_count..];
+    if hash_count > 0 && (after.is_empty() || after.starts_with(char::is_whitespace)) {
+        return true;
+    }
+    after.starts_with([';', ')', ',', '.', ']', '}'])
+}
+
 /// Rust files: a hit counts when a loop encloses it. One entry per added line.
 ///
 /// Context and added lines both build the scope — a loop header the patch did
 /// not touch still encloses what it adds — while removed lines are not part of
-/// the target state.
-fn rust_scope_hits(hunk: &str) -> Vec<LineHits<'_>> {
+/// the target state. Returns `None` when a string literal is still open at the
+/// end of the hunk or a leading closing quote appears while no string is open
+/// (likely because the hunk began inside a raw or multiline string), signaling
+/// the caller to fall back to proximity and disclose it.
+fn rust_scope_hits(hunk: &str) -> Option<Vec<LineHits<'_>>> {
     let mut scanner = SourceScanner::default();
     let mut scope = LoopScope::default();
-    let mut hits = Vec::new();
+    let mut hits: Vec<LineHits<'_>> = Vec::new();
 
     for line in hunk.lines().skip(1) {
         let is_added = line.starts_with('+');
@@ -612,21 +642,41 @@ fn rust_scope_hits(hunk: &str) -> Vec<LineHits<'_>> {
             continue;
         };
 
+        let was_in_literal = scanner.carries_literal();
         let (code, literals) = scanner.code_with_literal_spans(payload);
+        if !was_in_literal
+            && scanner.carries_literal()
+            && looks_like_closing_string_tail(payload.trim_start())
+        {
+            return None;
+        }
         let (query, clones) = {
             let masked = mask_literals(&code, &literals);
-            let inside = scope.feed(&masked);
+            // Any `*/` surviving SourceScanner outside literals and matched
+            // `/* ... */` blocks closes a block comment opened above the hunk.
+            let (scan_slice, offset_shift) = match masked.rfind("*/") {
+                Some(end) => {
+                    scope = LoopScope::default();
+                    for earlier in &mut hits {
+                        earlier.query = false;
+                        earlier.clones.clear();
+                    }
+                    (&masked[end + 2..], end + 2)
+                }
+                None => (&*masked, 0),
+            };
+            let inside = scope.feed(scan_slice);
             if !is_added {
                 continue;
             }
             let in_loop = |offset: usize| inside.binary_search(&offset).is_ok();
             let query = QUERY_PATTERN
-                .find_iter(&masked)
+                .find_iter(scan_slice)
                 .any(|matched| in_loop(matched.start()));
             let clones: Vec<usize> = CLONE_COLLECT_PATTERN
-                .find_iter(&masked)
-                .map(|matched| matched.start())
-                .filter(|&offset| in_loop(offset))
+                .find_iter(scan_slice)
+                .map(|matched| offset_shift + matched.start())
+                .filter(|&offset| in_loop(offset - offset_shift))
                 .collect();
             (query, clones)
         };
@@ -646,7 +696,10 @@ fn rust_scope_hits(hunk: &str) -> Vec<LineHits<'_>> {
         });
     }
 
-    hits
+    if scanner.carries_literal() {
+        return None;
+    }
+    Some(hits)
 }
 
 /// Overwrite literal contents, byte for byte, so that a brace, a keyword or a
@@ -679,9 +732,29 @@ struct PendingLoop {
     /// `for` waits for `in`, `while let` for `=`, so that a pattern brace or an
     /// `impl … for Type {` is not taken for the body.
     ready: bool,
+    /// A block expression (`if`, `match`, `unsafe`, `async`, `const`, `try`,
+    /// `else`, or bare `{ ... }` after `=`/`in`/operator) was seen in the
+    /// header, so the claimed `{ ... }` may close before the real loop body
+    /// `{` or an `else` branch.
+    header_block_expr: bool,
     parens: usize,
     brackets: usize,
     braces: usize,
+}
+
+/// A `fn <name>` item declaration waiting for its body `{` or `;`.
+struct PendingFn {
+    parens: usize,
+    brackets: usize,
+    braces: usize,
+}
+
+enum BraceFrame {
+    Other,
+    /// A claimed loop header (or closure block body when `None`).
+    Loop(Option<PendingLoop>),
+    /// A nested `fn` item body whose statements do not execute in outer loops.
+    Function,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -716,11 +789,16 @@ struct Call {
 /// Which loops enclose the current position of one hunk.
 #[derive(Default)]
 struct LoopScope {
-    /// One entry per open `{`: does it open a loop body?
-    braces: Vec<bool>,
+    /// One entry per open `{`.
+    braces: Vec<BraceFrame>,
     calls: Vec<Call>,
     brackets: usize,
     pending: Vec<PendingLoop>,
+    pending_fns: Vec<PendingFn>,
+    /// Claimed header block expression that just closed with `}`; re-armed for
+    /// `else` or any following expression token until the real loop body `{`
+    /// opens (dropped on `;` or closing `}`).
+    just_closed_loop: Option<PendingLoop>,
     /// The last three tokens, newest first.
     recent: [String; 3],
     /// Method of the call closed last, the receiver of a chained `.method(`.
@@ -759,25 +837,61 @@ impl LoopScope {
     }
 
     fn in_loop(&self) -> bool {
+        // Ignore outer loops while inside a nested `fn` item body.
+        let fn_floor = self
+            .braces
+            .iter()
+            .rposition(|frame| matches!(frame, BraceFrame::Function))
+            .map_or(0, |index| index + 1);
         // A `while` condition is evaluated on every iteration; the iterator
         // expression of a `for` only once.
-        self.braces.contains(&true)
-            || self.calls.iter().any(|call| call.per_element)
+        self.braces[fn_floor..]
+            .iter()
+            .any(|frame| matches!(frame, BraceFrame::Loop(_)))
+            || self
+                .calls
+                .iter()
+                .any(|call| call.braces >= fn_floor && call.per_element)
             || self
                 .pending
                 .iter()
-                .any(|header| header.kind == LoopKind::While)
+                .any(|header| header.kind == LoopKind::While && header.braces >= fn_floor)
     }
 
     fn step(&mut self, token: &str, rest: &str) {
+        if let Some(mut header) = self.just_closed_loop.take() {
+            if token == "else" {
+                header.ready = true;
+                header.header_block_expr = true;
+                self.pending.push(header);
+            } else if !matches!(token, ";" | "}") {
+                header.ready = true;
+                header.header_block_expr = false;
+                self.pending.push(header);
+            }
+        }
+
         let opens_closure_body = self.step_closure(token, rest);
 
         match token {
             "for" if !rest.trim_start().starts_with('<') => self.expect_body(LoopKind::For, false),
             "while" => self.expect_body(LoopKind::While, true),
             "loop" => self.expect_body(LoopKind::Loop, true),
+            "fn" if rest
+                .trim_start()
+                .starts_with(|ch: char| ch.is_alphabetic() || ch == '_') =>
+            {
+                self.pending_fns.push(PendingFn {
+                    parens: self.calls.len(),
+                    brackets: self.brackets,
+                    braces: self.braces.len(),
+                });
+            }
             "let" if self.recent[0] == "while" => self.set_ready(LoopKind::While, false),
             "in" => self.set_ready(LoopKind::For, true),
+            "if" | "match" | "unsafe" | "async" | "const" | "try" => {
+                self.mark_header_block_expr();
+            }
             "=" if !rest.starts_with(['=', '>'])
                 && !matches!(
                     self.recent[0].as_str(),
@@ -787,15 +901,29 @@ impl LoopScope {
                 self.set_ready(LoopKind::While, true);
             }
             "{" => {
-                let opens_loop_body = self.claim_header();
-                self.braces.push(opens_loop_body || opens_closure_body);
+                if self.claim_fn_header() {
+                    self.braces.push(BraceFrame::Function);
+                } else if let Some(header) = self.claim_header() {
+                    self.braces.push(BraceFrame::Loop(Some(header)));
+                } else if opens_closure_body {
+                    self.braces.push(BraceFrame::Loop(None));
+                } else {
+                    self.braces.push(BraceFrame::Other);
+                }
             }
             "}" => {
-                self.braces.pop();
+                let closed = self.braces.pop();
                 let depth = self.braces.len();
                 self.pending.retain(|header| header.braces <= depth);
+                self.pending_fns.retain(|decl| decl.braces <= depth);
                 while self.calls.last().is_some_and(|call| call.braces > depth) {
                     self.calls.pop();
+                }
+                if let Some(BraceFrame::Loop(Some(header))) = closed
+                    && header.header_block_expr
+                    && header.braces == depth
+                {
+                    self.just_closed_loop = Some(header);
                 }
             }
             "(" => self.open_call(),
@@ -805,6 +933,7 @@ impl LoopScope {
                 }
                 let depth = self.calls.len();
                 self.pending.retain(|header| header.parens <= depth);
+                self.pending_fns.retain(|decl| decl.parens <= depth);
             }
             "[" => self.brackets += 1,
             "]" => self.brackets = self.brackets.saturating_sub(1),
@@ -815,6 +944,9 @@ impl LoopScope {
                     header.parens != parens
                         || header.brackets != brackets
                         || header.braces != braces
+                });
+                self.pending_fns.retain(|decl| {
+                    decl.parens != parens || decl.brackets != brackets || decl.braces != braces
                 });
             }
             _ => {}
@@ -829,6 +961,7 @@ impl LoopScope {
         self.pending.push(PendingLoop {
             kind,
             ready,
+            header_block_expr: false,
             parens: self.calls.len(),
             brackets: self.brackets,
             braces: self.braces.len(),
@@ -849,18 +982,61 @@ impl LoopScope {
         }
     }
 
-    /// Does the `{` being read open the body of a pending loop?
-    fn claim_header(&mut self) -> bool {
-        let (parens, braces) = (self.calls.len(), self.braces.len());
-        let Some(index) = self
-            .pending
-            .iter()
-            .rposition(|header| header.ready && header.parens == parens && header.braces == braces)
-        else {
+    fn mark_header_block_expr(&mut self) {
+        let (parens, brackets, braces) = (self.calls.len(), self.brackets, self.braces.len());
+        if let Some(header) = self.pending.iter_mut().rev().find(|header| {
+            header.ready
+                && header.parens == parens
+                && header.brackets == brackets
+                && header.braces == braces
+        }) {
+            header.header_block_expr = true;
+        }
+    }
+
+    fn claim_fn_header(&mut self) -> bool {
+        let (parens, brackets, braces) = (self.calls.len(), self.brackets, self.braces.len());
+        let Some(index) = self.pending_fns.iter().rposition(|decl| {
+            decl.parens == parens && decl.brackets == brackets && decl.braces == braces
+        }) else {
             return false;
         };
-        self.pending.remove(index);
+        self.pending_fns.remove(index);
         true
+    }
+
+    /// Return the pending loop header claimed by the `{` being read, if any.
+    fn claim_header(&mut self) -> Option<PendingLoop> {
+        let (parens, brackets, braces) = (self.calls.len(), self.brackets, self.braces.len());
+        let index = self.pending.iter().rposition(|header| {
+            header.ready
+                && header.parens == parens
+                && header.brackets == brackets
+                && header.braces == braces
+        })?;
+        let mut header = self.pending.remove(index);
+        if matches!(
+            self.recent[0].as_str(),
+            "in" | "="
+                | "else"
+                | "unsafe"
+                | "async"
+                | "const"
+                | "try"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "&"
+                | "|"
+                | "^"
+                | "!"
+                | ","
+        ) {
+            header.header_block_expr = true;
+        }
+        Some(header)
     }
 
     fn open_call(&mut self) {
@@ -3197,5 +3373,156 @@ diff --git a/tests/handler_test.rs b/tests/handler_test.rs
         assert_eq!(res.clone_collect_in_loop_count, 1);
         assert_eq!(evidence.clone_collect_hits.len(), 1);
         assert!(!evidence.clone_collect_hits[0].test_context);
+    }
+
+    // The tests below were written during a read-only review of PR #132.
+    // NOT RUN: no compiler was allowed.
+
+    fn review132_analyze(hunk: &str) -> PerfRegression {
+        analyze(&RegressionContext {
+            patch_text: Some(format!(
+                "diff --git a/src/jobs.rs b/src/jobs.rs\n+++ b/src/jobs.rs\n{hunk}"
+            )),
+            ..Default::default()
+        })
+    }
+
+    /// Expected to fail at dcc2e45, passes on fee75e56: the closing quote is
+    /// read as an opening one and the rest of the hunk is masked as text.
+    #[test]
+    fn review132_hunk_that_starts_inside_a_raw_string_keeps_its_loop() {
+        let res = review132_analyze(
+            r##"@@ -20,4 +20,7 @@ fn purge(conn: &Conn, ids: &[u64]) {
+         WHERE id = ?1
+     "#;
++    for id in ids {
++        conn.execute(sql, [id]);
++    }
+     finish();
+ }
+"##,
+        );
+        assert_eq!(res.query_in_loop_count, 1, "{res:?}");
+    }
+
+    /// Expected to fail at dcc2e45, passes on fee75e56: the block inside the
+    /// header is taken for the loop body.
+    #[test]
+    fn review132_block_expression_in_a_loop_header_does_not_hide_the_body() {
+        for header in [
+            "while let Some(job) = { queue.lock().pop() } {",
+            "for job in unsafe { jobs_from(ptr) } {",
+            "for job in match source { Source::A => a, Source::B => b } {",
+            "for job in if urgent { first } else { second } {",
+            "for job in unsafe { jobs_from(ptr) }.into_iter() {",
+            "for row in match src { A => a, B => b }.iter() {",
+            "while let Some(job) = { queue.lock() }.pop() {",
+            "for x in unsafe { load(ptr) }? {",
+        ] {
+            let res = review132_analyze(&format!(
+                "@@ -1,1 +1,4 @@\n fn drain() {{\n+{header}\n+    conn.execute(job);\n+}}\n"
+            ));
+            assert_eq!(res.query_in_loop_count, 1, "{header}: {res:?}");
+        }
+
+        // Negative controls: non-loop blocks and code after the real loop body
+        // closes must never inherit loop scope.
+        for body in [
+            "+unsafe { setup(); };\n+{ conn.execute(job); }\n",
+            "+for x in unsafe { jobs_from(ptr) }.into_iter() {\n+    step(x);\n+}\n+conn.execute(after);\n",
+        ] {
+            let res = review132_analyze(&format!("@@ -1,1 +1,5 @@\n fn drain() {{\n{body}}}\n"));
+            assert_eq!(res.query_in_loop_count, 0, "{body}: {res:?}");
+        }
+    }
+
+    /// Expected to fail at dcc2e45: a function declared in a loop is not run by it.
+    #[test]
+    fn review132_function_item_declared_in_a_loop_is_not_a_loop_body() {
+        let res = review132_analyze(
+            "@@ -1,1 +1,6 @@\n+for x in xs {\n+    fn own(v: &Item) -> Item {\n+        v.clone()\n+    }\n+    visit(x);\n+}\n",
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 0, "{res:?}");
+    }
+
+    /// Control, expected to pass: labels, brace characters, `impl … for`,
+    /// comments and strings do not disturb the scope.
+    #[test]
+    fn review132_labels_brace_characters_and_impl_for_keep_the_scope() {
+        let res = review132_analyze(
+            r#"@@ -1,1 +1,9 @@
++impl Visitor for Walker {
++    fn visit(&self) { let own = self.name.clone(); }
++}
++// for x in xs {
++let text = "for x in xs {";
++let after = text.clone();
+"#,
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 0, "{res:?}");
+
+        let res = review132_analyze(
+            r#"@@ -1,1 +1,5 @@
++'outer: for ch in text.chars() {
++    if ch == '}' { continue 'outer; }
++    out.push(name.clone());
++}
+"#,
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 1, "{res:?}");
+    }
+
+    // The tests below were written during a read-only review of PR #133.
+    // NOT RUN: no compiler was allowed. Each is expected to fail at b0f8060.
+
+    /// The header goes on after its block, or the brace is a struct literal in
+    /// an array. Both still hide the loop body; fee75e56 reports it.
+    #[test]
+    fn review133_braces_in_a_loop_header_do_not_hide_the_body() {
+        for header in [
+            "for job in [Job { id: 1 }, Job { id: 2 }] {",
+            "for job in unsafe { jobs(ptr) }.iter() {",
+            "while unsafe { advance(handle) } != 0 {",
+            "while let Some(job) = { queue.lock() }.pop() {",
+            "for job in match source { Source::A => a, Source::B => b }.into_iter() {",
+        ] {
+            let res = review132_analyze(&format!(
+                "@@ -1,1 +1,4 @@\n fn drain() {{\n+{header}\n+    conn.execute(job);\n+}}\n"
+            ));
+            assert_eq!(res.query_in_loop_count, 1, "{header}: {res:?}");
+        }
+    }
+
+    /// The hunk starts in one string and ends in the next, so no literal looks
+    /// open at its end and the proximity fallback does not start.
+    #[test]
+    fn review133_hunk_that_starts_and_ends_in_strings_keeps_its_loop() {
+        let res = review132_analyze(
+            r##"@@ -20,4 +20,7 @@ fn purge(conn: &Conn, ids: &[u64]) {
+         WHERE id = ?1
+     "#;
++    for id in ids {
++        conn.execute(sql, [id]);
++    }
+     let audit = r#"
+         INSERT INTO audit
+"##,
+        );
+        assert_eq!(res.query_in_loop_count, 1, "{res:?}");
+    }
+
+    /// The hunk starts inside a block comment whose text says "while".
+    #[test]
+    fn review133_words_in_a_comment_tail_are_not_a_loop() {
+        let res = review132_analyze(
+            r#"@@ -20,4 +20,5 @@ fn load(name: &Name) {
+        Waits while the queue is busy.
+     */
++    let owner = name.clone();
+     send(owner);
+ }
+"#,
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 0, "{res:?}");
     }
 }

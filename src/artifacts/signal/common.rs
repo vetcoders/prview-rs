@@ -3389,7 +3389,8 @@ mod tests {
                     "src/index.ts",
                     before,
                     after,
-                    &props_ctx
+                    &props_ctx,
+                    &Default::default(),
                 ),
                 "overload or ambient signature must not be exempted: {before} -> {after}"
             );
@@ -3418,7 +3419,8 @@ mod tests {
                     "src/index.ts",
                     before,
                     after,
-                    &props_ctx
+                    &props_ctx,
+                    &Default::default(),
                 ),
                 "bodyful function implementation should keep optional trailing parameter exemption: {before} -> {after}"
             );

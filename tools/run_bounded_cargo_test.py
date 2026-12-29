@@ -62,7 +62,7 @@ def terminate_process_group(pid: int, grace_seconds: float, proc: subprocess.Pop
     deadline = time.monotonic() + grace_seconds
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            return
+            break
         time.sleep(WAIT_SLICE_SECONDS)
     try:
         os.killpg(pid, signal.SIGKILL)
