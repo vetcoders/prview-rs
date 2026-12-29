@@ -5285,15 +5285,17 @@ mod tests {
 
         let stderr = String::from_utf8_lossy(stderr);
         // uv exits 2 when it cannot spawn Ruff. Require the exact program and
-        // OS file-not-found cause; a different spawn failure is a test error.
-        let missing_cause = format!("Caused by: {}", std::io::Error::from_raw_os_error(2));
+        // OS file-not-found cause (older uv prints `Caused by:`, uv 0.12.18+
+        // prints `cause:`); a different spawn failure is a test error.
+        let os_error = std::io::Error::from_raw_os_error(2);
+        let caused_by = format!("Caused by: {os_error}");
+        let cause = format!("cause: {os_error}");
+        let mut lines = stderr.trim().lines().map(str::trim);
         if exit_code == Some(2)
             && stdout.is_empty()
-            && stderr
-                .trim()
-                .lines()
-                .map(str::trim)
-                .eq(["error: Failed to spawn: `ruff`", missing_cause.as_str()])
+            && lines.next() == Some("error: Failed to spawn: `ruff`")
+            && matches!(lines.next(), Some(line) if line == caused_by || line == cause)
+            && lines.next().is_none()
         {
             return Ok(false);
         }

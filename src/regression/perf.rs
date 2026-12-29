@@ -267,6 +267,8 @@ pub(crate) struct LoopEvidence {
     pub clone_collect_hits: Vec<LoopHit>,
     pub production_files_with_clone_collect: usize,
     pub test_files_with_clone_collect: usize,
+    pub proximity_fallback_hunks: usize,
+    pub proximity_fallback_files: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -407,11 +409,23 @@ pub(crate) fn analyze_with_evidence(
         let test_context = added_line_test_context(&file, &hunk);
 
         // Rust is judged by real loop scope; other languages by proximity.
-        let line_hits = if file.ends_with(".rs") {
-            rust_scope_hits(&hunk)
+        // If a Rust hunk ends inside an open string literal (meaning it likely
+        // began inside a multiline or raw string), fall back to proximity for
+        // that hunk and disclose it in LoopEvidence.
+        let (line_hits, used_proximity_fallback) = if file.ends_with(".rs") {
+            match rust_scope_hits(&hunk) {
+                Some(scoped) => (scoped, false),
+                None => (proximity_hits(&added_lines), true),
+            }
         } else {
-            proximity_hits(&added_lines)
+            (proximity_hits(&added_lines), false)
         };
+        if used_proximity_fallback && let Some(details) = evidence.as_deref_mut() {
+            details.proximity_fallback_hunks += 1;
+            if !details.proximity_fallback_files.contains(&file) {
+                details.proximity_fallback_files.push(file.clone());
+            }
+        }
         let hits = classify_hits(&line_hits, &test_context, |i, offset, inline_test| {
             let Some(details) = evidence.as_deref_mut() else {
                 return;
@@ -499,6 +513,7 @@ pub(crate) fn analyze_with_evidence(
     if let Some(details) = evidence {
         details.production_files_with_clone_collect = production_files.len();
         details.test_files_with_clone_collect = test_files.len();
+        details.proximity_fallback_files.sort();
     }
 
     PerfRegression {
@@ -600,8 +615,10 @@ fn is_loop_line(line: &str) -> bool {
 ///
 /// Context and added lines both build the scope — a loop header the patch did
 /// not touch still encloses what it adds — while removed lines are not part of
-/// the target state.
-fn rust_scope_hits(hunk: &str) -> Vec<LineHits<'_>> {
+/// the target state. Returns `None` when a string literal is still open at the
+/// end of the hunk (likely because the hunk began inside a raw or multiline
+/// string), signaling the caller to fall back to proximity and disclose it.
+fn rust_scope_hits(hunk: &str) -> Option<Vec<LineHits<'_>>> {
     let mut scanner = SourceScanner::default();
     let mut scope = LoopScope::default();
     let mut hits = Vec::new();
@@ -646,7 +663,10 @@ fn rust_scope_hits(hunk: &str) -> Vec<LineHits<'_>> {
         });
     }
 
-    hits
+    if scanner.carries_literal() {
+        return None;
+    }
+    Some(hits)
 }
 
 /// Overwrite literal contents, byte for byte, so that a brace, a keyword or a
@@ -679,9 +699,29 @@ struct PendingLoop {
     /// `for` waits for `in`, `while let` for `=`, so that a pattern brace or an
     /// `impl … for Type {` is not taken for the body.
     ready: bool,
+    /// A block expression (`if`, `match`, `unsafe`, `async`, `const`, `try`,
+    /// `else`, or bare `{ ... }` after `=`/`in`/operator) was seen in the
+    /// header, so the claimed `{ ... }` may close before the real loop body
+    /// `{` or an `else` branch.
+    header_block_expr: bool,
     parens: usize,
     brackets: usize,
     braces: usize,
+}
+
+/// A `fn <name>` item declaration waiting for its body `{` or `;`.
+struct PendingFn {
+    parens: usize,
+    brackets: usize,
+    braces: usize,
+}
+
+enum BraceFrame {
+    Other,
+    /// A claimed loop header (or closure block body when `None`).
+    Loop(Option<PendingLoop>),
+    /// A nested `fn` item body whose statements do not execute in outer loops.
+    Function,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -716,11 +756,15 @@ struct Call {
 /// Which loops enclose the current position of one hunk.
 #[derive(Default)]
 struct LoopScope {
-    /// One entry per open `{`: does it open a loop body?
-    braces: Vec<bool>,
+    /// One entry per open `{`.
+    braces: Vec<BraceFrame>,
     calls: Vec<Call>,
     brackets: usize,
     pending: Vec<PendingLoop>,
+    pending_fns: Vec<PendingFn>,
+    /// Claimed header block expression that just closed with `}`; re-armed if
+    /// the very next token is `{` (real loop body) or `else`.
+    just_closed_loop: Option<PendingLoop>,
     /// The last three tokens, newest first.
     recent: [String; 3],
     /// Method of the call closed last, the receiver of a chained `.method(`.
@@ -759,25 +803,61 @@ impl LoopScope {
     }
 
     fn in_loop(&self) -> bool {
+        // Ignore outer loops while inside a nested `fn` item body.
+        let fn_floor = self
+            .braces
+            .iter()
+            .rposition(|frame| matches!(frame, BraceFrame::Function))
+            .map_or(0, |index| index + 1);
         // A `while` condition is evaluated on every iteration; the iterator
         // expression of a `for` only once.
-        self.braces.contains(&true)
-            || self.calls.iter().any(|call| call.per_element)
+        self.braces[fn_floor..]
+            .iter()
+            .any(|frame| matches!(frame, BraceFrame::Loop(_)))
+            || self
+                .calls
+                .iter()
+                .any(|call| call.braces >= fn_floor && call.per_element)
             || self
                 .pending
                 .iter()
-                .any(|header| header.kind == LoopKind::While)
+                .any(|header| header.kind == LoopKind::While && header.braces >= fn_floor)
     }
 
     fn step(&mut self, token: &str, rest: &str) {
+        if let Some(mut header) = self.just_closed_loop.take() {
+            if token == "else" {
+                header.ready = true;
+                header.header_block_expr = true;
+                self.pending.push(header);
+            } else if token == "{" {
+                header.ready = true;
+                header.header_block_expr = false;
+                self.pending.push(header);
+            }
+        }
+
         let opens_closure_body = self.step_closure(token, rest);
 
         match token {
             "for" if !rest.trim_start().starts_with('<') => self.expect_body(LoopKind::For, false),
             "while" => self.expect_body(LoopKind::While, true),
             "loop" => self.expect_body(LoopKind::Loop, true),
+            "fn" if rest
+                .trim_start()
+                .starts_with(|ch: char| ch.is_alphabetic() || ch == '_') =>
+            {
+                self.pending_fns.push(PendingFn {
+                    parens: self.calls.len(),
+                    brackets: self.brackets,
+                    braces: self.braces.len(),
+                });
+            }
             "let" if self.recent[0] == "while" => self.set_ready(LoopKind::While, false),
             "in" => self.set_ready(LoopKind::For, true),
+            "if" | "match" | "unsafe" | "async" | "const" | "try" => {
+                self.mark_header_block_expr();
+            }
             "=" if !rest.starts_with(['=', '>'])
                 && !matches!(
                     self.recent[0].as_str(),
@@ -787,15 +867,29 @@ impl LoopScope {
                 self.set_ready(LoopKind::While, true);
             }
             "{" => {
-                let opens_loop_body = self.claim_header();
-                self.braces.push(opens_loop_body || opens_closure_body);
+                if self.claim_fn_header() {
+                    self.braces.push(BraceFrame::Function);
+                } else if let Some(header) = self.claim_header() {
+                    self.braces.push(BraceFrame::Loop(Some(header)));
+                } else if opens_closure_body {
+                    self.braces.push(BraceFrame::Loop(None));
+                } else {
+                    self.braces.push(BraceFrame::Other);
+                }
             }
             "}" => {
-                self.braces.pop();
+                let closed = self.braces.pop();
                 let depth = self.braces.len();
                 self.pending.retain(|header| header.braces <= depth);
+                self.pending_fns.retain(|decl| decl.braces <= depth);
                 while self.calls.last().is_some_and(|call| call.braces > depth) {
                     self.calls.pop();
+                }
+                if let Some(BraceFrame::Loop(Some(header))) = closed
+                    && header.header_block_expr
+                    && header.braces == depth
+                {
+                    self.just_closed_loop = Some(header);
                 }
             }
             "(" => self.open_call(),
@@ -805,6 +899,7 @@ impl LoopScope {
                 }
                 let depth = self.calls.len();
                 self.pending.retain(|header| header.parens <= depth);
+                self.pending_fns.retain(|decl| decl.parens <= depth);
             }
             "[" => self.brackets += 1,
             "]" => self.brackets = self.brackets.saturating_sub(1),
@@ -815,6 +910,9 @@ impl LoopScope {
                     header.parens != parens
                         || header.brackets != brackets
                         || header.braces != braces
+                });
+                self.pending_fns.retain(|decl| {
+                    decl.parens != parens || decl.brackets != brackets || decl.braces != braces
                 });
             }
             _ => {}
@@ -829,6 +927,7 @@ impl LoopScope {
         self.pending.push(PendingLoop {
             kind,
             ready,
+            header_block_expr: false,
             parens: self.calls.len(),
             brackets: self.brackets,
             braces: self.braces.len(),
@@ -849,18 +948,63 @@ impl LoopScope {
         }
     }
 
-    /// Does the `{` being read open the body of a pending loop?
-    fn claim_header(&mut self) -> bool {
-        let (parens, braces) = (self.calls.len(), self.braces.len());
+    fn mark_header_block_expr(&mut self) {
+        let (parens, brackets, braces) = (self.calls.len(), self.brackets, self.braces.len());
+        if let Some(header) = self.pending.iter_mut().rev().find(|header| {
+            header.ready
+                && header.parens == parens
+                && header.brackets == brackets
+                && header.braces == braces
+        }) {
+            header.header_block_expr = true;
+        }
+    }
+
+    fn claim_fn_header(&mut self) -> bool {
+        let (parens, brackets, braces) = (self.calls.len(), self.brackets, self.braces.len());
         let Some(index) = self
-            .pending
+            .pending_fns
             .iter()
-            .rposition(|header| header.ready && header.parens == parens && header.braces == braces)
+            .rposition(|decl| {
+                decl.parens == parens && decl.brackets == brackets && decl.braces == braces
+            })
         else {
             return false;
         };
-        self.pending.remove(index);
+        self.pending_fns.remove(index);
         true
+    }
+
+    /// Return the pending loop header claimed by the `{` being read, if any.
+    fn claim_header(&mut self) -> Option<PendingLoop> {
+        let (parens, braces) = (self.calls.len(), self.braces.len());
+        let index = self
+            .pending
+            .iter()
+            .rposition(|header| header.ready && header.parens == parens && header.braces == braces)?;
+        let mut header = self.pending.remove(index);
+        if matches!(
+            self.recent[0].as_str(),
+            "in" | "="
+                | "else"
+                | "unsafe"
+                | "async"
+                | "const"
+                | "try"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "&"
+                | "|"
+                | "^"
+                | "!"
+                | ","
+        ) {
+            header.header_block_expr = true;
+        }
+        Some(header)
     }
 
     fn open_call(&mut self) {

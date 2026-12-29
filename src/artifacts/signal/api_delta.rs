@@ -812,10 +812,20 @@ fn sanitize_worker_diagnostic(bytes: &[u8]) -> String {
     printable.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[derive(Default)]
+struct SerdeRevisionItems {
+    serde_items: BTreeMap<String, BTreeSet<String>>,
+    type_aliases: BTreeMap<String, BTreeSet<String>>,
+    alias_refs: BTreeMap<String, BTreeSet<String>>,
+    referenced_types: BTreeSet<String>,
+}
+
 fn cross_language_wire_review(repo_root: &Path, diffs: &[Diff]) -> Option<CrossLanguageWireReview> {
+    let diff_has_js_ts = diffs
+        .iter()
+        .any(|diff| diff.files.iter().any(|file| is_js_ts_path(&file.path)));
     let candidates: BTreeSet<_> = diffs
         .iter()
-        .filter(|diff| diff.files.iter().any(|file| is_js_ts_path(&file.path)))
         .flat_map(|diff| {
             diff.files
                 .iter()
@@ -833,60 +843,148 @@ fn cross_language_wire_review(repo_root: &Path, diffs: &[Diff]) -> Option<CrossL
         return None;
     }
     let repo = Repository::open(repo_root).ok()?;
+    let repo_has_js_ts = if diff_has_js_ts {
+        true
+    } else {
+        let mut revisions = BTreeSet::new();
+        for (_, base, target) in &candidates {
+            revisions.insert(*target);
+            revisions.insert(*base);
+        }
+        revisions.into_iter().any(|rev| {
+            repo.any_file_at_commit(rev, |path| path.to_str().is_some_and(is_js_ts_path))
+                .unwrap_or(false)
+        })
+    };
+    if !repo_has_js_ts {
+        return None;
+    }
+
+    let skipped_over_limit = candidates.len().saturating_sub(MAX_WIRE_REVIEW_FILES);
     let mut affected: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut skipped_files: Vec<String> = Vec::new();
     for (path, base, target) in candidates.into_iter().take(MAX_WIRE_REVIEW_FILES) {
-        let (Some(before), Some(after)) = (
-            serde_items_at_revision(&repo, base, path),
-            serde_items_at_revision(&repo, target, path),
-        ) else {
-            continue;
-        };
-        for name in before.keys().chain(after.keys()) {
-            if before.get(name) != after.get(name) {
-                affected.entry(path).or_default().insert(name.clone());
+        let before = serde_items_at_revision(&repo, base, path);
+        let after = serde_items_at_revision(&repo, target, path);
+        match (before, after) {
+            (Ok(before), Ok(after)) => {
+                let mut changed = BTreeSet::new();
+                for name in before.serde_items.keys().chain(after.serde_items.keys()) {
+                    if before.serde_items.get(name) != after.serde_items.get(name) {
+                        changed.insert(name.clone());
+                    }
+                }
+                let used_types = transitive_referenced_types(&before, &after);
+                for name in before.type_aliases.keys().chain(after.type_aliases.keys()) {
+                    let short = name.rsplit("::").next().unwrap_or(name);
+                    if before.type_aliases.get(name) != after.type_aliases.get(name)
+                        && used_types.contains(short)
+                    {
+                        changed.insert(name.clone());
+                    }
+                }
+                if !changed.is_empty() {
+                    affected.entry(path).or_default().extend(changed);
+                }
+            }
+            (Err(reason), Ok(_)) | (Ok(_), Err(reason)) => {
+                skipped_files.push(format!("{path} ({reason})"));
+            }
+            (Err(before_reason), Err(after_reason)) => {
+                if before_reason == after_reason {
+                    skipped_files.push(format!("{path} ({before_reason})"));
+                } else {
+                    skipped_files.push(format!("{path} (base: {before_reason}; target: {after_reason})"));
+                }
             }
         }
     }
-    if affected.is_empty() {
+
+    let mut notes = Vec::new();
+    let context_note = if diff_has_js_ts {
+        "changed alongside JavaScript/TypeScript files"
+    } else {
+        "changed with no JavaScript/TypeScript files modified in a repository containing JavaScript/TypeScript files"
+    };
+    for (path, items) in affected {
+        let items = items.into_iter().collect::<Vec<_>>().join(", ");
+        notes.push(format!(
+            "{path} ({items}) {context_note}. {CROSS_LANGUAGE_WIRE_SCOPE_NOTE}"
+        ));
+    }
+    for skipped in skipped_files {
+        notes.push(format!(
+            "{skipped} could not be inspected for Rust serde wire changes. {CROSS_LANGUAGE_WIRE_SCOPE_NOTE}"
+        ));
+    }
+    if skipped_over_limit > 0 {
+        notes.push(format!(
+            "{skipped_over_limit} additional Rust file(s) were not inspected for serde wire changes (limit: {MAX_WIRE_REVIEW_FILES}). {CROSS_LANGUAGE_WIRE_SCOPE_NOTE}"
+        ));
+    }
+    if notes.is_empty() {
         return None;
     }
     Some(CrossLanguageWireReview {
         needs_manual_check: true,
-        notes: affected
-            .into_iter()
-            .map(|(path, items)| {
-                let items = items.into_iter().collect::<Vec<_>>().join(", ");
-                format!(
-                    "{path} ({items}) changed alongside JavaScript/TypeScript files. {CROSS_LANGUAGE_WIRE_SCOPE_NOTE}"
-                )
-            })
-            .collect(),
+        notes,
     })
+}
+
+fn transitive_referenced_types(
+    before: &SerdeRevisionItems,
+    after: &SerdeRevisionItems,
+) -> BTreeSet<String> {
+    let mut used: BTreeSet<String> = before
+        .referenced_types
+        .union(&after.referenced_types)
+        .cloned()
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for refs in [before, after] {
+            for (alias, targets) in &refs.alias_refs {
+                let short = alias.rsplit("::").next().unwrap_or(alias);
+                if used.contains(short) {
+                    for target in targets {
+                        if used.insert(target.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    used
 }
 
 fn serde_items_at_revision(
     repo: &Repository,
     revision: &str,
     path: &str,
-) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    let mut items = BTreeMap::new();
-    if let Some(bytes) = repo.regular_blob_bytes_at_oid(revision, path).ok()? {
+) -> Result<SerdeRevisionItems, &'static str> {
+    let mut items = SerdeRevisionItems::default();
+    let bytes = repo
+        .regular_blob_bytes_at_oid(revision, path)
+        .map_err(|_| "unreadable from git")?;
+    if let Some(bytes) = bytes {
         if bytes.len() > MAX_WIRE_REVIEW_SOURCE_BYTES {
-            return None;
+            return Err("exceeds 256 KiB wire-review size limit");
         }
-        let source = std::str::from_utf8(&bytes).ok()?;
+        let source = std::str::from_utf8(&bytes).map_err(|_| "non-UTF-8 source")?;
         if ["serde", "Serialize", "Deserialize"]
             .iter()
             .any(|marker| source.contains(*marker))
         {
-            let file = syn::parse_file(source).ok()?;
+            let file = syn::parse_file(source).map_err(|_| "could not be parsed")?;
             if attrs_require_test(&file.attrs) {
-                return Some(items);
+                return Ok(items);
             }
             collect_serde_items(&file.items, "", &mut items);
         }
     }
-    Some(items)
+    Ok(items)
 }
 
 fn strip_doc_attrs(attrs: &mut Vec<syn::Attribute>) {
@@ -913,55 +1011,184 @@ fn normalized_serde_item_tokens(item: &syn::Item) -> String {
                 strip_fields_doc_attrs(&mut variant.fields);
             }
         }
+        syn::Item::Impl(item) => {
+            strip_doc_attrs(&mut item.attrs);
+            for impl_item in &mut item.items {
+                match impl_item {
+                    syn::ImplItem::Const(c) => strip_doc_attrs(&mut c.attrs),
+                    syn::ImplItem::Fn(f) => strip_doc_attrs(&mut f.attrs),
+                    syn::ImplItem::Type(t) => strip_doc_attrs(&mut t.attrs),
+                    syn::ImplItem::Macro(m) => strip_doc_attrs(&mut m.attrs),
+                    _ => {}
+                }
+            }
+        }
+        syn::Item::Type(item) => {
+            strip_doc_attrs(&mut item.attrs);
+        }
         _ => {}
     }
     normalized.to_token_stream().to_string()
 }
 
-fn collect_serde_items(
-    items: &[syn::Item],
-    module: &str,
-    declarations: &mut BTreeMap<String, BTreeSet<String>>,
-) {
+fn collect_type_idents(ty: &syn::Type, out: &mut BTreeSet<String>) {
+    match ty {
+        syn::Type::Path(path) => {
+            for segment in &path.path.segments {
+                out.insert(segment.ident.to_string());
+                match &segment.arguments {
+                    syn::PathArguments::AngleBracketed(args) => {
+                        for arg in &args.args {
+                            if let syn::GenericArgument::Type(inner) = arg {
+                                collect_type_idents(inner, out);
+                            }
+                        }
+                    }
+                    syn::PathArguments::Parenthesized(args) => {
+                        for input in &args.inputs {
+                            collect_type_idents(input, out);
+                        }
+                        if let syn::ReturnType::Type(_, ret) = &args.output {
+                            collect_type_idents(ret, out);
+                        }
+                    }
+                    syn::PathArguments::None => {}
+                }
+            }
+        }
+        syn::Type::Reference(r) => collect_type_idents(&r.elem, out),
+        syn::Type::Slice(s) => collect_type_idents(&s.elem, out),
+        syn::Type::Array(a) => collect_type_idents(&a.elem, out),
+        syn::Type::Tuple(t) => {
+            for elem in &t.elems {
+                collect_type_idents(elem, out);
+            }
+        }
+        syn::Type::Paren(p) => collect_type_idents(&p.elem, out),
+        syn::Type::Group(g) => collect_type_idents(&g.elem, out),
+        syn::Type::Ptr(p) => collect_type_idents(&p.elem, out),
+        syn::Type::BareFn(f) => {
+            for input in &f.inputs {
+                collect_type_idents(&input.ty, out);
+            }
+            if let syn::ReturnType::Type(_, ret) = &f.output {
+                collect_type_idents(ret, out);
+            }
+        }
+        syn::Type::TraitObject(o) => {
+            for bound in &o.bounds {
+                if let syn::TypeParamBound::Trait(trait_bound) = bound {
+                    for segment in &trait_bound.path.segments {
+                        out.insert(segment.ident.to_string());
+                    }
+                }
+            }
+        }
+        syn::Type::ImplTrait(i) => {
+            for bound in &i.bounds {
+                if let syn::TypeParamBound::Trait(trait_bound) = bound {
+                    for segment in &trait_bound.path.segments {
+                        out.insert(segment.ident.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_serde_items(items: &[syn::Item], module: &str, out: &mut SerdeRevisionItems) {
     for item in items {
-        let (name, annotated) = match item {
-            syn::Item::Struct(item) => {
-                if attrs_require_test(&item.attrs) {
+        match item {
+            syn::Item::Struct(struct_item) => {
+                if attrs_require_test(&struct_item.attrs) {
                     continue;
                 }
-                (
-                    &item.ident,
-                    serde_wire_attrs(&item.attrs) || serde_wire_fields(&item.fields),
-                )
+                if serde_wire_attrs(&struct_item.attrs) || serde_wire_fields(&struct_item.fields) {
+                    for field in &struct_item.fields {
+                        collect_type_idents(&field.ty, &mut out.referenced_types);
+                    }
+                    out.serde_items
+                        .entry(format!("{module}{}", struct_item.ident))
+                        .or_default()
+                        .insert(normalized_serde_item_tokens(item));
+                }
             }
-            syn::Item::Enum(item) => {
-                if attrs_require_test(&item.attrs) {
+            syn::Item::Enum(enum_item) => {
+                if attrs_require_test(&enum_item.attrs) {
                     continue;
                 }
-                (
-                    &item.ident,
-                    serde_wire_attrs(&item.attrs)
-                        || item.variants.iter().any(|variant| {
-                            serde_wire_attrs(&variant.attrs) || serde_wire_fields(&variant.fields)
-                        }),
-                )
+                if serde_wire_attrs(&enum_item.attrs)
+                    || enum_item.variants.iter().any(|variant| {
+                        serde_wire_attrs(&variant.attrs) || serde_wire_fields(&variant.fields)
+                    })
+                {
+                    for variant in &enum_item.variants {
+                        for field in &variant.fields {
+                            collect_type_idents(&field.ty, &mut out.referenced_types);
+                        }
+                    }
+                    out.serde_items
+                        .entry(format!("{module}{}", enum_item.ident))
+                        .or_default()
+                        .insert(normalized_serde_item_tokens(item));
+                }
             }
-            syn::Item::Mod(item) => {
-                if attrs_require_test(&item.attrs) {
+            syn::Item::Impl(impl_item) => {
+                if attrs_require_test(&impl_item.attrs) {
                     continue;
                 }
-                if let Some((_, items)) = &item.content {
-                    collect_serde_items(items, &format!("{module}{}::", item.ident), declarations);
+                let Some((_, trait_path, _)) = &impl_item.trait_ else {
+                    continue;
+                };
+                if !is_serde_trait_path(trait_path) {
+                    continue;
                 }
-                continue;
+                let trait_name = trait_path
+                    .segments
+                    .last()
+                    .map(|segment| segment.ident.to_string())
+                    .unwrap_or_default();
+                let self_ty = impl_item.self_ty.to_token_stream().to_string();
+                collect_type_idents(&impl_item.self_ty, &mut out.referenced_types);
+                for member in &impl_item.items {
+                    match member {
+                        syn::ImplItem::Const(c) => {
+                            collect_type_idents(&c.ty, &mut out.referenced_types);
+                        }
+                        syn::ImplItem::Type(t) => {
+                            collect_type_idents(&t.ty, &mut out.referenced_types);
+                        }
+                        _ => {}
+                    }
+                }
+                out.serde_items
+                    .entry(format!("{module}impl {trait_name} for {self_ty}"))
+                    .or_default()
+                    .insert(normalized_serde_item_tokens(item));
             }
-            _ => continue,
-        };
-        if annotated {
-            declarations
-                .entry(format!("{module}{name}"))
-                .or_default()
-                .insert(normalized_serde_item_tokens(item));
+            syn::Item::Type(type_item) => {
+                if attrs_require_test(&type_item.attrs) {
+                    continue;
+                }
+                let key = format!("{module}{}", type_item.ident);
+                let mut refs = BTreeSet::new();
+                collect_type_idents(&type_item.ty, &mut refs);
+                out.alias_refs.entry(key.clone()).or_default().extend(refs);
+                out.type_aliases
+                    .entry(key)
+                    .or_default()
+                    .insert(normalized_serde_item_tokens(item));
+            }
+            syn::Item::Mod(mod_item) => {
+                if attrs_require_test(&mod_item.attrs) {
+                    continue;
+                }
+                if let Some((_, items)) = &mod_item.content {
+                    collect_serde_items(items, &format!("{module}{}::", mod_item.ident), out);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -972,6 +1199,19 @@ fn serde_wire_fields(fields: &syn::Fields) -> bool {
 
 fn serde_wire_attrs(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| serde_wire_meta(&attr.meta))
+}
+
+fn is_serde_trait_path(path: &syn::Path) -> bool {
+    let serde_namespace = path.segments.len() == 1
+        || (path.segments.len() == 2
+            && path.segments.first().is_some_and(|segment| {
+                segment.ident == "serde" || segment.ident == "serde_derive"
+            }));
+    serde_namespace
+        && path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Serialize" || segment.ident == "Deserialize")
 }
 
 fn serde_wire_meta(meta: &syn::Meta) -> bool {
@@ -985,19 +1225,7 @@ fn serde_wire_meta(meta: &syn::Meta) -> bool {
         let paths = list.parse_args_with(
             syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
         );
-        return paths.is_ok_and(|paths| {
-            paths.iter().any(|path| {
-                let serde_namespace = path.segments.len() == 1
-                    || (path.segments.len() == 2
-                        && path.segments.first().is_some_and(|segment| {
-                            segment.ident == "serde" || segment.ident == "serde_derive"
-                        }));
-                serde_namespace
-                    && path.segments.last().is_some_and(|segment| {
-                        segment.ident == "Serialize" || segment.ident == "Deserialize"
-                    })
-            })
-        });
+        return paths.is_ok_and(|paths| paths.iter().any(is_serde_trait_path));
     }
     list.path.is_ident("cfg_attr")
         && list

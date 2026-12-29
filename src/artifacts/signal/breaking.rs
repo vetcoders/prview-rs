@@ -7,9 +7,9 @@ use super::common::{
     JsTsExport, LegacyPatchHeader, LegacyPatchSides, is_public_api_candidate, js_ts_patch_sections,
 };
 use super::ts_api::{
-    JsTsCollectedExport, JsTsPatchData, PropsTypeContext, extract_js_ts_patch_data,
-    js_ts_export_change_is_compatible, js_ts_export_contracts_equivalent, js_ts_export_for_pairing,
-    js_ts_inferred_returns_conflict,
+    JsTsCollectedExport, JsTsPatchData, PromiseProducerContext, PropsTypeContext,
+    extract_js_ts_patch_data, js_ts_export_change_is_compatible,
+    js_ts_export_contracts_equivalent, js_ts_export_for_pairing, js_ts_inferred_returns_conflict,
 };
 use crate::owned_output::fs;
 use anyhow::Result;
@@ -907,6 +907,7 @@ fn analyze_patch_for_breaking_changes_with_ts(
         &ts_data.removed_exports,
         &ts_data.added_exports,
         props_ctx,
+        &ts_data.promise_context,
         &mut findings,
     );
 
@@ -939,6 +940,7 @@ fn pair_js_ts_exports(
     removed: &[JsTsCollectedExport],
     added: &[JsTsCollectedExport],
     props_ctx: &PropsTypeContext,
+    promise_ctx: &PromiseProducerContext,
     findings: &mut Vec<BreakingFinding>,
 ) {
     let identity = |item: &JsTsCollectedExport| {
@@ -985,6 +987,7 @@ fn pair_js_ts_exports(
                                             r_file,
                                             &removed[r_index].raw_source,
                                             &added[a_index].raw_source,
+                                            promise_ctx,
                                         )))
                                 || (!multi_decl
                                     && js_ts_export_contracts_equivalent(
@@ -992,6 +995,7 @@ fn pair_js_ts_exports(
                                         &removed[r_index].raw_source,
                                         &added[a_index].raw_source,
                                         props_ctx,
+                                        promise_ctx,
                                     )))
                     })
             }) else {
@@ -1006,6 +1010,7 @@ fn pair_js_ts_exports(
                         &removed[r_index].raw_source,
                         &added[a_index].raw_source,
                         props_ctx,
+                        promise_ctx,
                     ))
             {
                 findings.push(BreakingFinding {
