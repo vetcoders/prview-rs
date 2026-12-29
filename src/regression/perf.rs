@@ -763,7 +763,8 @@ struct LoopScope {
     pending: Vec<PendingLoop>,
     pending_fns: Vec<PendingFn>,
     /// Claimed header block expression that just closed with `}`; re-armed if
-    /// the very next token is `{` (real loop body) or `else`.
+    /// the very next token is `{` (real loop body), `else`, or a postfix or
+    /// expression continuation (`.`, `?`, `[`, `as`, operators).
     just_closed_loop: Option<PendingLoop>,
     /// The last three tokens, newest first.
     recent: [String; 3],
@@ -830,7 +831,25 @@ impl LoopScope {
                 header.ready = true;
                 header.header_block_expr = true;
                 self.pending.push(header);
-            } else if token == "{" {
+            } else if matches!(
+                token,
+                "{" | "."
+                    | "?"
+                    | "["
+                    | "as"
+                    | "+"
+                    | "-"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "&"
+                    | "|"
+                    | "^"
+                    | "<"
+                    | ">"
+                    | "="
+                    | "!"
+            ) {
                 header.ready = true;
                 header.header_block_expr = false;
                 self.pending.push(header);
@@ -3377,11 +3396,25 @@ diff --git a/tests/handler_test.rs b/tests/handler_test.rs
             "for job in unsafe { jobs_from(ptr) } {",
             "for job in match source { Source::A => a, Source::B => b } {",
             "for job in if urgent { first } else { second } {",
+            "for job in unsafe { jobs_from(ptr) }.into_iter() {",
+            "for row in match src { A => a, B => b }.iter() {",
+            "while let Some(job) = { queue.lock() }.pop() {",
+            "for x in unsafe { load(ptr) }? {",
         ] {
             let res = review132_analyze(&format!(
                 "@@ -1,1 +1,4 @@\n fn drain() {{\n+{header}\n+    conn.execute(job);\n+}}\n"
             ));
             assert_eq!(res.query_in_loop_count, 1, "{header}: {res:?}");
+        }
+
+        // Negative controls: non-loop blocks and code after the real loop body
+        // closes must never inherit loop scope.
+        for body in [
+            "+unsafe { setup(); };\n+{ conn.execute(job); }\n",
+            "+for x in unsafe { jobs_from(ptr) }.into_iter() {\n+    step(x);\n+}\n+conn.execute(after);\n",
+        ] {
+            let res = review132_analyze(&format!("@@ -1,1 +1,5 @@\n fn drain() {{\n{body}}}\n"));
+            assert_eq!(res.query_in_loop_count, 0, "{body}: {res:?}");
         }
     }
 
