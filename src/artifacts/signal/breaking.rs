@@ -8,8 +8,8 @@ use super::common::{
 };
 use super::ts_api::{
     JsTsCollectedExport, JsTsPatchData, PromiseProducerContext, PropsTypeContext,
-    extract_js_ts_patch_data, js_ts_export_change_is_compatible,
-    js_ts_export_contracts_equivalent, js_ts_export_for_pairing, js_ts_inferred_returns_conflict,
+    extract_js_ts_patch_data, js_ts_export_change_is_compatible, js_ts_export_contracts_equivalent,
+    js_ts_export_for_pairing, js_ts_inferred_returns_conflict,
 };
 use crate::owned_output::fs;
 use anyhow::Result;

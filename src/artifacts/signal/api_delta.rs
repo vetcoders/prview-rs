@@ -894,7 +894,9 @@ fn cross_language_wire_review(repo_root: &Path, diffs: &[Diff]) -> Option<CrossL
                 if before_reason == after_reason {
                     skipped_files.push(format!("{path} ({before_reason})"));
                 } else {
-                    skipped_files.push(format!("{path} (base: {before_reason}; target: {after_reason})"));
+                    skipped_files.push(format!(
+                        "{path} (base: {before_reason}; target: {after_reason})"
+                    ));
                 }
             }
         }

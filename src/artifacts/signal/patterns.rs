@@ -3267,7 +3267,10 @@ export { c, p, u, s, text };
         let leftover = "pub fn f() { println!(\"leftover\"); }\n";
         for (root, module) in [
             ("crates/report/src/lib.rs", "crates/report/src/output.rs"),
-            ("crates/redis-cli/src/lib.rs", "crates/redis-cli/src/pool.rs"),
+            (
+                "crates/redis-cli/src/lib.rs",
+                "crates/redis-cli/src/pool.rs",
+            ),
         ] {
             let (parsed, _) = run_pattern_scan_with_review_summary(&[
                 (root, "", "pub mod inner;\n"),

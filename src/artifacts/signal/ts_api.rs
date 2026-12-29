@@ -533,7 +533,13 @@ impl PendingJsExport {
                 self.awaiting_expression_tail = !self.completed
                     && balanced
                     && js_arrow_end(&self.raw_source, self.is_binding_arrow).is_some()
-                    && parse_callable_snippet(&self.file, &self.raw_source, false).is_some();
+                    && parse_callable_snippet(
+                        &self.file,
+                        &self.raw_source,
+                        false,
+                        &PromiseProducerScope::default(),
+                    )
+                    .is_some();
             }
             ExportAccumKind::ObjectType => {
                 let balance = delimiter_balance(&self.raw_source);

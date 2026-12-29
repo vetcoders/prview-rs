@@ -962,13 +962,9 @@ impl LoopScope {
 
     fn claim_fn_header(&mut self) -> bool {
         let (parens, brackets, braces) = (self.calls.len(), self.brackets, self.braces.len());
-        let Some(index) = self
-            .pending_fns
-            .iter()
-            .rposition(|decl| {
-                decl.parens == parens && decl.brackets == brackets && decl.braces == braces
-            })
-        else {
+        let Some(index) = self.pending_fns.iter().rposition(|decl| {
+            decl.parens == parens && decl.brackets == brackets && decl.braces == braces
+        }) else {
             return false;
         };
         self.pending_fns.remove(index);
@@ -978,10 +974,9 @@ impl LoopScope {
     /// Return the pending loop header claimed by the `{` being read, if any.
     fn claim_header(&mut self) -> Option<PendingLoop> {
         let (parens, braces) = (self.calls.len(), self.braces.len());
-        let index = self
-            .pending
-            .iter()
-            .rposition(|header| header.ready && header.parens == parens && header.braces == braces)?;
+        let index = self.pending.iter().rposition(|header| {
+            header.ready && header.parens == parens && header.braces == braces
+        })?;
         let mut header = self.pending.remove(index);
         if matches!(
             self.recent[0].as_str(),
