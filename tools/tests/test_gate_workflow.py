@@ -101,6 +101,36 @@ class GateWorkflowContractTests(unittest.TestCase):
                 for status in ("failure", "cancelled", "skipped"):
                     self.assertFalse(passes({**good, key: {"result": status}}))
 
+    def test_windows_process_tree_job_and_step_timeouts(self) -> None:
+        workflow = CI.read_text(encoding="utf-8")
+        job = re.split(
+            r"^  [\w-]+:\s*$",
+            workflow.split("\n  windows-process-tree:\n", 1)[1],
+            maxsplit=1,
+            flags=re.M,
+        )[0]
+        self.assertEqual(re.findall(r"^    timeout-minutes: (.+)$", job, re.M), ["25"])
+
+        steps = re.split(r"^      - ", job, flags=re.M)[1:]
+        step_timeouts = [
+            (step.splitlines()[0], timeout)
+            for step in steps
+            for timeout in re.findall(r"^        timeout-minutes: (.+)$", step, re.M)
+        ]
+        self.assertEqual(
+            step_timeouts,
+            [
+                ("name: Prove owned Git transport on Windows", "3"),
+                ("name: Prove caller output accounting on Windows", "3"),
+                ("name: Prove cancellation owns first and late process trees", "2"),
+                ("name: Prove Tokio root-exit ownership", "2"),
+                ("name: Prove synchronous root-exit ownership", "2"),
+                ("name: Prove pipeline root-exit ownership repeatedly", "2"),
+                ("name: Prove context root-exit ownership", "2"),
+                ("name: Prove the Windows contract scanner invocation", "3"),
+            ],
+        )
+
     def test_gate_shadow_explicitly_opts_in_at_its_gate_invocation(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
 
