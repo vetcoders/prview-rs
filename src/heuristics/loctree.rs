@@ -15,7 +15,7 @@ use std::sync::Arc;
 use loctree::analyzer::twins::detect_exact_twins;
 use loctree::analyzer::{cycles, dead_parrots, twins};
 use loctree::args::ParsedArgs;
-use loctree::snapshot::{Snapshot, project_cache_dir};
+use loctree::snapshot::{Snapshot, disable_legacy_snapshot_migration};
 
 pub const LOCTREE_WORKER_ROOT_ENV: &str = "PRVIEW_INTERNAL_LOCTREE_WORKER_ROOT";
 #[doc(hidden)]
@@ -31,8 +31,11 @@ pub fn run_loctree_worker(root: &Path) -> Result<()> {
     let roots = vec![root.to_path_buf()];
     // Reviewed revisions are deliberate source-only `git archive` directories,
     // so they have no `.git`. Loctree requires explicit non-git scan opt-in.
+    // A full scan analyses the source files and reuses no earlier results.
+    disable_legacy_snapshot_migration();
     let parsed = ParsedArgs {
         force_non_git: true,
+        full_scan: true,
         ..ParsedArgs::default()
     };
     loctree::snapshot::run_init(&roots, &parsed).context("Failed to run loctree worker scan")
@@ -302,7 +305,7 @@ async fn load_or_create_snapshot(
     let expected = loctree::snapshot::SNAPSHOT_SCHEMA_VERSION;
 
     // Try loading existing snapshot first
-    if let Ok(snapshot) = Snapshot::load(root) {
+    if let Ok(snapshot) = load_stored_snapshot(root) {
         if schema_major_minor(&snapshot.metadata.schema_version) == schema_major_minor(expected) {
             // Freshness gate: a schema-compatible snapshot can still be stale —
             // git HEAD moved or the worktree is dirty since it was scanned. Serving
@@ -326,16 +329,22 @@ async fn load_or_create_snapshot(
     create_snapshot(root, governor.clone()).await?;
     ensure_not_cancelled(governor.as_deref())?;
 
-    // Load only the JSON file this scan wrote. Snapshot::load can fall back
-    // to flat or project-local artifacts when the fresh cache entry is absent.
-    let snapshot_path = Snapshot::snapshot_path(root);
-    let cache_root = project_cache_dir(root);
-    let content = crate::paths::read_to_string_within(&cache_root, &snapshot_path)
-        .with_context(|| format!("Failed to read snapshot from {}", snapshot_path.display()))?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&content).context("Failed to parse freshly created snapshot")?;
+    let snapshot = load_stored_snapshot(root)
+        .with_context(|| format!("Failed to load fresh snapshot for {}", root.display()))?;
     ensure_not_cancelled(governor.as_deref())?;
     Ok(snapshot)
+}
+
+/// Loads the snapshot from Loctree's SQLite store only. Without a store,
+/// Loctree falls back to JSON files, including `.loctree/snapshot.json` inside
+/// the reviewed tree. A reviewed change must not supply its own analysis.
+fn load_stored_snapshot(root: &Path) -> Result<Snapshot> {
+    // Loading must not copy such a file into the cache or write to the tree.
+    disable_legacy_snapshot_migration();
+    match Snapshot::load_with_generation(root)? {
+        (snapshot, Some(_generation)) => Ok(snapshot),
+        (_, None) => anyhow::bail!("Loctree has no stored snapshot for {}", root.display()),
+    }
 }
 
 #[cfg(not(test))]
