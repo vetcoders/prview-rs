@@ -1,13 +1,15 @@
 //! Breaking changes manifest — heuristic scan for API-breaking changes.
 
-use super::api_delta::{ApiArtifactView, ApiDeltaConfidence, ApiDeltaKind};
+use super::api_delta::{
+    ApiArtifactView, ApiDeltaConfidence, ApiDeltaKind, CROSS_LANGUAGE_WIRE_SCOPE_NOTE,
+};
 use super::common::{
-    JsTsExport, LegacyPatchHeader, LegacyPatchSides, is_public_api_candidate, js_ts_export,
-    js_ts_patch_sections,
+    JsTsExport, LegacyPatchHeader, LegacyPatchSides, is_public_api_candidate, js_ts_patch_sections,
 };
 use super::ts_api::{
     JsTsCollectedExport, JsTsPatchData, PropsTypeContext, extract_js_ts_patch_data,
-    js_ts_export_change_is_compatible, js_ts_export_contracts_equivalent,
+    js_ts_export_change_is_compatible, js_ts_export_contracts_equivalent, js_ts_export_for_pairing,
+    js_ts_inferred_returns_conflict,
 };
 use crate::owned_output::fs;
 use anyhow::Result;
@@ -534,8 +536,9 @@ pub fn write_breaking_changes_with_api(
     let mut md = String::from("# Breaking Changes (auto-detected)\n\n");
     if let Some(view) = rust_view {
         md.push_str(
-            "> Rust facts are derived from exact revision-backed repository trees. Unknown regions remain explicit; no diff-only Rust fallback is used.\n\n",
+            "> Rust public API analysis uses exact repository revisions when available. Unknown regions are listed below.\n\n",
         );
+        let _ = writeln!(md, "> {CROSS_LANGUAGE_WIRE_SCOPE_NOTE}\n");
         let _ = writeln!(
             md,
             "- Analysis source: `{}`\n- Base: `{}`\n- Target: `{}`\n- Counts: removed={}, changed={}, relocated={}, visibility_changed={}, unknown={}\n",
@@ -921,7 +924,7 @@ fn analyze_patch_for_breaking_changes_with_ts(
 /// rewriting an unchanged export (`=> {` block body to `=>` expression body)
 /// reported the export as removed although importers see the same binding.
 /// A removal now pairs with an addition in the same file that exports the same
-/// name in the same namespace ([`js_ts_export`]), in the same two passes as the
+/// name in the same namespace ([`js_ts_export_for_pairing`]), in the same two passes as the
 /// Rust declarations above:
 ///   - equal comparison forms -> the export was re-emitted: no finding
 ///   - different forms -> a `ChangedSignature`
@@ -939,7 +942,7 @@ fn pair_js_ts_exports(
     findings: &mut Vec<BreakingFinding>,
 ) {
     let identity = |item: &JsTsCollectedExport| {
-        js_ts_export(&item.file, &item.raw_source)
+        js_ts_export_for_pairing(&item.file, &item.raw_source)
             .filter(|_| !item.nested)
             .map(|export| (item.file.clone(), export))
     };
@@ -976,7 +979,13 @@ fn pair_js_ts_exports(
                             && a_export.name == r_export.name
                             && a_export.type_only == r_export.type_only
                             && (!require_equal_contract
-                                || a_export.contract == r_export.contract
+                                || (a_export.contract == r_export.contract
+                                    && (multi_decl
+                                        || !js_ts_inferred_returns_conflict(
+                                            r_file,
+                                            &removed[r_index].raw_source,
+                                            &added[a_index].raw_source,
+                                        )))
                                 || (!multi_decl
                                     && js_ts_export_contracts_equivalent(
                                         r_file,

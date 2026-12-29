@@ -1,8 +1,17 @@
 //! Performance regression detection (v4, "cheap wins")
 //!
 //! Scans patch text for simple anti-patterns:
-//! - "query in loop": explicit loops / iterator callbacks + execute/query/fetch nearby
-//! - Rust: clone()/collect() in explicit loops (P2 signal)
+//! - "query in loop": explicit loops / iterator callbacks + execute/query/fetch
+//! - "clone/collect in loop": clone()/collect() in the same loops (P2 signal)
+//!
+//! Rust files are judged by **loop scope**: a hit counts only when it sits inside
+//! a `for` / `while` / `loop` body, a `while` condition, a `for_each` closure, or
+//! a block-bodied per-element closure (`.map(|x| { … })` and friends). The scope
+//! is tracked token by token over the target lines of one hunk, so distance from
+//! the loop header is irrelevant. A header above the hunk is not visible and its
+//! body is therefore not reported. `Option`/`Result` and iterator `map` share a
+//! spelling; only obvious `Option` producers are told apart. Other languages
+//! keep the proximity heuristic ([`PROXIMITY_WINDOW`]).
 //!
 //! Non-code files (docs, scripts, configs, assets) are skipped entirely.
 //! Test/e2e files contribute evidence only — a query-in-loop in a Playwright test
@@ -17,9 +26,9 @@
 //! provably holds solely in a test build opens test context, so
 //! `#[cfg(not(test))]` and `#[cfg(any(test, …))]` are production. The context is read from the patch's **target
 //! state** only (added and context lines); removed lines describe what the
-//! patch replaces and never open or close a scope. A hit is paired only with a
-//! nearby loop in the *same* context, so a production statement cannot borrow a
-//! loop from an adjacent test module (or the reverse).
+//! patch replaces and never open or close a scope. A hit belongs only to a loop
+//! that encloses it (or, outside Rust, sits nearby), so a production statement
+//! cannot borrow a loop from an adjacent test module (or the reverse).
 
 use super::RegressionContext;
 use crate::artifacts::signal::{
@@ -30,6 +39,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 /// Maximum suspected files to report.
@@ -53,7 +63,8 @@ const NON_CODE_PREFIXES: &[&str] = &[
     "stories/",
 ];
 
-/// Lines within this distance (in added-lines) count as "near a loop."
+/// Non-Rust files only: lines within this distance (in added lines) count as
+/// "near a loop."
 const PROXIMITY_WINDOW: usize = 8;
 
 static EXPLICIT_LOOP_PATTERN: LazyLock<Regex> =
@@ -69,6 +80,59 @@ static QUERY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 
 static CLONE_COLLECT_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\.(clone|collect)\s*\(\s*\)").unwrap());
+
+/// Iterator adapters that exist for their side effect: any closure body, block or
+/// expression, runs once per element.
+const EACH_ADAPTERS: &[&str] = &["for_each", "try_for_each"];
+
+/// Adapters whose closure is a loop body only when it is written as a block.
+/// An expression-bodied projection (`.map(|user| user.name.clone())`) is the
+/// ordinary way to build owned values and stays quiet.
+const BLOCK_ADAPTERS: &[&str] = &[
+    "map",
+    "filter_map",
+    "flat_map",
+    "filter",
+    "find_map",
+    "map_while",
+    "take_while",
+    "skip_while",
+    "fold",
+    "try_fold",
+    "scan",
+    "inspect",
+    "retain",
+    "any",
+    "all",
+    "position",
+];
+
+/// Methods that hand back an `Option`/`Result`: a `map`/`filter`/`inspect`
+/// chained straight onto one of them runs at most once.
+const OPTION_PRODUCERS: &[&str] = &[
+    "get",
+    "get_mut",
+    "first",
+    "last",
+    "next",
+    "nth",
+    "find",
+    "find_map",
+    "pop",
+    "ok",
+    "err",
+    "as_ref",
+    "as_mut",
+    "as_deref",
+    "strip_prefix",
+    "strip_suffix",
+    "split_once",
+    "to_str",
+    "max",
+    "min",
+    "max_by_key",
+    "min_by_key",
+];
 
 /// Markers that PROVE the item below them exists only in a test build.
 ///
@@ -342,9 +406,13 @@ pub(crate) fn analyze_with_evidence(
         // `added_lines`, so each hit is classified by its own line.
         let test_context = added_line_test_context(&file, &hunk);
 
-        // Proximity-based detection: patterns must appear within PROXIMITY_WINDOW
-        // added lines of each other, not just anywhere in the same hunk.
-        let hits = check_proximity(&added_lines, &test_context, |i, offset, inline_test| {
+        // Rust is judged by real loop scope; other languages by proximity.
+        let line_hits = if file.ends_with(".rs") {
+            rust_scope_hits(&hunk)
+        } else {
+            proximity_hits(&added_lines)
+        };
+        let hits = classify_hits(&line_hits, &test_context, |i, offset, inline_test| {
             let Some(details) = evidence.as_deref_mut() else {
                 return;
             };
@@ -354,7 +422,7 @@ pub(crate) fn analyze_with_evidence(
             } else {
                 production_files.insert(file.clone());
             }
-            let code = added_lines[i];
+            let code: &str = &line_hits[i].text;
             let start = code[..offset]
                 .char_indices()
                 .rev()
@@ -450,77 +518,426 @@ fn push_reason(reasons: &mut Vec<String>, reason: &str) {
     }
 }
 
-/// Proximity hits of one hunk, split by the context of the hit itself.
+/// Loop hits of one hunk, split by the context of the hit itself.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ProximityHits {
+struct HunkHits {
     query_prod: bool,
     query_test: bool,
     clone_prod: bool,
     clone_test: bool,
 }
 
-/// Check if query/clone patterns appear within [`PROXIMITY_WINDOW`] added lines
-/// of a loop pattern, classifying **each hit** as production or test context.
+/// The loop hits of one added line.
+#[derive(Debug, Default)]
+struct LineHits<'a> {
+    query: bool,
+    /// Byte offsets into `text` of each `clone()` / `collect()` in a loop.
+    clones: Vec<usize>,
+    /// What the offsets index and the evidence snippet is cut from.
+    text: Cow<'a, str>,
+}
+
+/// Classify **each hit** as production or test context.
 ///
-/// `test_context[i]` describes `added_lines[i]`. A hit counts as test context
-/// only when **its own line** sits in test context; anything else — including a
-/// missing or unknown classification — counts as production.
-///
-/// The nearby loop must share the hit's context. A production statement sitting
-/// just above a trailing `#[cfg(test)]` module is not "in" the loop of a test
-/// that happens to be within [`PROXIMITY_WINDOW`] lines of it — pairing across
-/// the boundary invents a loop that exists in neither context. Unknown context
-/// still resolves to production on both sides, so ambiguity keeps pairing.
-fn check_proximity(
-    added_lines: &[&str],
+/// `test_context[i]` describes `lines[i]`. A hit counts as test context only when
+/// **its own line** sits in test context; anything else — including a missing or
+/// unknown classification — counts as production.
+fn classify_hits(
+    lines: &[LineHits<'_>],
     test_context: &[bool],
     mut record_clone: impl FnMut(usize, usize, bool),
-) -> ProximityHits {
-    // Missing context data means "unknown" — treat it as production.
-    let context_of = |i: usize| test_context.get(i).copied().unwrap_or(false);
-
-    let loop_lines: Vec<bool> = added_lines.iter().map(|line| is_loop_line(line)).collect();
-
-    let mut hits = ProximityHits::default();
-    if !loop_lines.contains(&true) {
-        return hits;
-    }
-
-    for (i, line) in added_lines.iter().enumerate() {
-        let is_query = QUERY_PATTERN.is_match(line);
-        let mut matches = CLONE_COLLECT_PATTERN.find_iter(line).peekable();
-        let is_clone = matches.peek().is_some();
-        if !is_query && !is_clone {
-            continue;
-        }
-
-        let in_test = context_of(i);
-
-        let start = i.saturating_sub(PROXIMITY_WINDOW);
-        let end = (i + PROXIMITY_WINDOW + 1).min(loop_lines.len());
-        let near_loop = (start..end).any(|l| loop_lines[l] && context_of(l) == in_test);
-        if !near_loop {
-            continue;
-        }
-
-        if is_query {
+) -> HunkHits {
+    let mut hits = HunkHits::default();
+    for (i, line) in lines.iter().enumerate() {
+        let in_test = test_context.get(i).copied().unwrap_or(false);
+        if line.query {
             hits.query_prod |= !in_test;
             hits.query_test |= in_test;
         }
-        if is_clone {
+        if !line.clones.is_empty() {
             hits.clone_prod |= !in_test;
             hits.clone_test |= in_test;
-            for matched in matches {
-                record_clone(i, matched.start(), in_test);
+            for &offset in &line.clones {
+                record_clone(i, offset, in_test);
             }
         }
+    }
+    hits
+}
+
+/// Non-Rust files: a hit counts when a loop line sits within
+/// [`PROXIMITY_WINDOW`] added lines of it. One entry per added line.
+fn proximity_hits<'a>(added_lines: &[&'a str]) -> Vec<LineHits<'a>> {
+    let loop_lines: Vec<bool> = added_lines.iter().map(|line| is_loop_line(line)).collect();
+
+    added_lines
+        .iter()
+        .enumerate()
+        .map(|(i, &line)| {
+            let start = i.saturating_sub(PROXIMITY_WINDOW);
+            let end = (i + PROXIMITY_WINDOW + 1).min(loop_lines.len());
+            let mut hits = LineHits {
+                text: Cow::Borrowed(line),
+                ..LineHits::default()
+            };
+            if loop_lines[start..end].contains(&true) {
+                hits.query = QUERY_PATTERN.is_match(line);
+                hits.clones = CLONE_COLLECT_PATTERN
+                    .find_iter(line)
+                    .map(|matched| matched.start())
+                    .collect();
+            }
+            hits
+        })
+        .collect()
+}
+
+fn is_loop_line(line: &str) -> bool {
+    EXPLICIT_LOOP_PATTERN.is_match(line) || ITERATOR_LOOP_PATTERN.is_match(line)
+}
+
+/// Rust files: a hit counts when a loop encloses it. One entry per added line.
+///
+/// Context and added lines both build the scope — a loop header the patch did
+/// not touch still encloses what it adds — while removed lines are not part of
+/// the target state.
+fn rust_scope_hits(hunk: &str) -> Vec<LineHits<'_>> {
+    let mut scanner = SourceScanner::default();
+    let mut scope = LoopScope::default();
+    let mut hits = Vec::new();
+
+    for line in hunk.lines().skip(1) {
+        let is_added = line.starts_with('+');
+        let Some(payload) = line.strip_prefix('+').or_else(|| line.strip_prefix(' ')) else {
+            continue;
+        };
+
+        let (code, literals) = scanner.code_with_literal_spans(payload);
+        let (query, clones) = {
+            let masked = mask_literals(&code, &literals);
+            let inside = scope.feed(&masked);
+            if !is_added {
+                continue;
+            }
+            let in_loop = |offset: usize| inside.binary_search(&offset).is_ok();
+            let query = QUERY_PATTERN
+                .find_iter(&masked)
+                .any(|matched| in_loop(matched.start()));
+            let clones: Vec<usize> = CLONE_COLLECT_PATTERN
+                .find_iter(&masked)
+                .map(|matched| matched.start())
+                .filter(|&offset| in_loop(offset))
+                .collect();
+            (query, clones)
+        };
+
+        // The scanner only removes comments. When what it removed is a tail, the
+        // offsets still index the line as written, so quote that; otherwise quote
+        // the text the offsets actually index.
+        let text = if payload.starts_with(&*code) {
+            Cow::Borrowed(payload)
+        } else {
+            code
+        };
+        hits.push(LineHits {
+            query,
+            clones,
+            text,
+        });
     }
 
     hits
 }
 
-fn is_loop_line(line: &str) -> bool {
-    EXPLICIT_LOOP_PATTERN.is_match(line) || ITERATOR_LOOP_PATTERN.is_match(line)
+/// Overwrite literal contents, byte for byte, so that a brace, a keyword or a
+/// `.clone()` typed inside a string is never read as code.
+fn mask_literals<'a>(code: &'a str, literals: &[Range<usize>]) -> Cow<'a, str> {
+    if literals.is_empty() {
+        return Cow::Borrowed(code);
+    }
+    let mut bytes = code.as_bytes().to_vec();
+    for span in literals {
+        if let Some(literal) = bytes.get_mut(span.clone()) {
+            literal.fill(b'"');
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    For,
+    While,
+    Loop,
+}
+
+/// A loop keyword whose body has not opened yet, with the delimiter depths it
+/// was read at. Depths are compared, never required to be zero: a hunk may carry
+/// delimiters that never close.
+struct PendingLoop {
+    kind: LoopKind,
+    /// `for` waits for `in`, `while let` for `=`, so that a pattern brace or an
+    /// `impl … for Type {` is not taken for the body.
+    ready: bool,
+    parens: usize,
+    brackets: usize,
+    braces: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adapter {
+    EveryBody,
+    BlockBody,
+}
+
+#[derive(Clone, Copy)]
+enum Closure {
+    /// Waiting for a `|` that starts an argument.
+    Awaiting,
+    Parameters,
+    /// Parameters closed; `returns` once a `->` was read.
+    Head {
+        returns: bool,
+    },
+    Done,
+}
+
+/// One open `(`.
+struct Call {
+    method: String,
+    adapter: Option<Adapter>,
+    closure: Closure,
+    argument_start: bool,
+    /// Everything left of this call's arguments runs once per element.
+    per_element: bool,
+    braces: usize,
+}
+
+/// Which loops enclose the current position of one hunk.
+#[derive(Default)]
+struct LoopScope {
+    /// One entry per open `{`: does it open a loop body?
+    braces: Vec<bool>,
+    calls: Vec<Call>,
+    brackets: usize,
+    pending: Vec<PendingLoop>,
+    /// The last three tokens, newest first.
+    recent: [String; 3],
+    /// Method of the call closed last, the receiver of a chained `.method(`.
+    closed_method: String,
+}
+
+impl LoopScope {
+    /// Advance over one line of code and return the start offsets, ascending, of
+    /// the tokens that lie inside a loop.
+    fn feed(&mut self, code: &str) -> Vec<usize> {
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut inside = Vec::new();
+        let mut chars = code.char_indices().peekable();
+
+        while let Some((start, ch)) = chars.next() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            let mut end = start + ch.len_utf8();
+            if is_word(ch) {
+                while let Some(&(index, next)) = chars.peek() {
+                    if !is_word(next) {
+                        break;
+                    }
+                    end = index + next.len_utf8();
+                    chars.next();
+                }
+            }
+            if self.in_loop() {
+                inside.push(start);
+            }
+            self.step(&code[start..end], &code[end..]);
+        }
+
+        inside
+    }
+
+    fn in_loop(&self) -> bool {
+        // A `while` condition is evaluated on every iteration; the iterator
+        // expression of a `for` only once.
+        self.braces.contains(&true)
+            || self.calls.iter().any(|call| call.per_element)
+            || self
+                .pending
+                .iter()
+                .any(|header| header.kind == LoopKind::While)
+    }
+
+    fn step(&mut self, token: &str, rest: &str) {
+        let opens_closure_body = self.step_closure(token, rest);
+
+        match token {
+            "for" if !rest.trim_start().starts_with('<') => self.expect_body(LoopKind::For, false),
+            "while" => self.expect_body(LoopKind::While, true),
+            "loop" => self.expect_body(LoopKind::Loop, true),
+            "let" if self.recent[0] == "while" => self.set_ready(LoopKind::While, false),
+            "in" => self.set_ready(LoopKind::For, true),
+            "=" if !rest.starts_with(['=', '>'])
+                && !matches!(
+                    self.recent[0].as_str(),
+                    "=" | "!" | "<" | ">" | "." | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
+                ) =>
+            {
+                self.set_ready(LoopKind::While, true);
+            }
+            "{" => {
+                let opens_loop_body = self.claim_header();
+                self.braces.push(opens_loop_body || opens_closure_body);
+            }
+            "}" => {
+                self.braces.pop();
+                let depth = self.braces.len();
+                self.pending.retain(|header| header.braces <= depth);
+                while self.calls.last().is_some_and(|call| call.braces > depth) {
+                    self.calls.pop();
+                }
+            }
+            "(" => self.open_call(),
+            ")" => {
+                if let Some(call) = self.calls.pop() {
+                    self.closed_method = call.method;
+                }
+                let depth = self.calls.len();
+                self.pending.retain(|header| header.parens <= depth);
+            }
+            "[" => self.brackets += 1,
+            "]" => self.brackets = self.brackets.saturating_sub(1),
+            ";" => {
+                let (parens, brackets, braces) =
+                    (self.calls.len(), self.brackets, self.braces.len());
+                self.pending.retain(|header| {
+                    header.parens != parens
+                        || header.brackets != brackets
+                        || header.braces != braces
+                });
+            }
+            _ => {}
+        }
+
+        self.recent.rotate_right(1);
+        self.recent[0].clear();
+        self.recent[0].push_str(token);
+    }
+
+    fn expect_body(&mut self, kind: LoopKind, ready: bool) {
+        self.pending.push(PendingLoop {
+            kind,
+            ready,
+            parens: self.calls.len(),
+            brackets: self.brackets,
+            braces: self.braces.len(),
+        });
+    }
+
+    /// Update the innermost header read at the current depth, if it is `kind`.
+    fn set_ready(&mut self, kind: LoopKind, ready: bool) {
+        let (parens, braces) = (self.calls.len(), self.braces.len());
+        if let Some(header) = self
+            .pending
+            .iter_mut()
+            .rev()
+            .find(|header| header.parens == parens && header.braces == braces)
+            && header.kind == kind
+        {
+            header.ready = ready;
+        }
+    }
+
+    /// Does the `{` being read open the body of a pending loop?
+    fn claim_header(&mut self) -> bool {
+        let (parens, braces) = (self.calls.len(), self.braces.len());
+        let Some(index) = self
+            .pending
+            .iter()
+            .rposition(|header| header.ready && header.parens == parens && header.braces == braces)
+        else {
+            return false;
+        };
+        self.pending.remove(index);
+        true
+    }
+
+    fn open_call(&mut self) {
+        let method = if self.recent[1] == "." {
+            self.recent[0].clone()
+        } else {
+            String::new()
+        };
+        let name = method.as_str();
+        let runs_at_most_once = matches!(name, "map" | "filter" | "inspect")
+            && self.recent[2] == ")"
+            && OPTION_PRODUCERS.contains(&self.closed_method.as_str());
+        let adapter = if EACH_ADAPTERS.contains(&name) {
+            Some(Adapter::EveryBody)
+        } else if BLOCK_ADAPTERS.contains(&name) && !runs_at_most_once {
+            Some(Adapter::BlockBody)
+        } else {
+            None
+        };
+
+        self.calls.push(Call {
+            method,
+            adapter,
+            closure: Closure::Awaiting,
+            argument_start: true,
+            per_element: false,
+            braces: self.braces.len(),
+        });
+    }
+
+    /// Follow the closure argument of the innermost adapter call. Returns `true`
+    /// when `token` is the `{` opening the block body of that closure.
+    fn step_closure(&mut self, token: &str, rest: &str) -> bool {
+        let depth = self.braces.len();
+        let after_dash = self.recent[0] == "-";
+        let Some(call) = self.calls.last_mut() else {
+            return false;
+        };
+        let Some(adapter) = call.adapter else {
+            return false;
+        };
+        // Braces inside the parameter pattern or an earlier argument.
+        if call.braces != depth {
+            return false;
+        }
+
+        match call.closure {
+            Closure::Awaiting => {
+                if token == "|" && call.argument_start {
+                    call.closure = Closure::Parameters;
+                    call.per_element = adapter == Adapter::EveryBody;
+                } else {
+                    call.argument_start = token == "," || (call.argument_start && token == "move");
+                }
+            }
+            Closure::Parameters => {
+                if token == "|" {
+                    call.closure = Closure::Head { returns: false };
+                }
+            }
+            Closure::Head { returns } => match token {
+                "{" => {
+                    call.closure = Closure::Done;
+                    return true;
+                }
+                "-" if rest.starts_with('>') => call.closure = Closure::Head { returns: true },
+                ">" if after_dash => {}
+                "async" | "move" | "unsafe" => {}
+                // The tokens of a declared return type.
+                _ if returns => {}
+                // Anything else starts an expression body.
+                _ => call.closure = Closure::Done,
+            },
+            Closure::Done => {}
+        }
+        false
+    }
 }
 
 /// Returns `true` for hunk lines that are diff bookkeeping rather than source.
@@ -2640,5 +3057,145 @@ diff --git a/tests/handler_test.rs b/tests/handler_test.rs
             vec![false, false, false],
             "inline Rust test context does not apply to non-Rust files"
         );
+    }
+
+    #[test]
+    fn w2_rust_loop_scopes_distance_expressions_and_cfg_test_isolation() {
+        let mut long_for = String::from(
+            "diff --git a/src/long_for.rs b/src/long_for.rs\n+++ b/src/long_for.rs\n@@ -1,1 +1,22 @@\n+for item in items {\n",
+        );
+        for i in 0..17 {
+            long_for.push_str(&format!("+    let step_{i} = {i};\n"));
+        }
+        long_for.push_str("+    let copy = item.clone();\n");
+        long_for.push_str("+    let rows = db.query(\"SELECT 1\");\n");
+        long_for.push_str("+    let out: Vec<_> = rows.iter().collect();\n");
+        long_for.push_str("+}");
+        let res = analyze(&RegressionContext {
+            patch_text: Some(long_for),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+        assert_eq!(res.query_in_loop_count, 1);
+
+        let mut long_while = String::from(
+            "diff --git a/src/long_while.rs b/src/long_while.rs\n+++ b/src/long_while.rs\n@@ -1,1 +1,20 @@\n+while ready {\n",
+        );
+        for i in 0..16 {
+            long_while.push_str(&format!("+    let w_{i} = {i};\n"));
+        }
+        long_while.push_str("+    let _c = state.clone();\n+}\n");
+        let res = analyze(&RegressionContext {
+            patch_text: Some(long_while),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+
+        let mut long_loop = String::from(
+            "diff --git a/src/long_loop.rs b/src/long_loop.rs\n+++ b/src/long_loop.rs\n@@ -1,1 +1,20 @@\n+loop {\n",
+        );
+        for i in 0..16 {
+            long_loop.push_str(&format!("+    let l_{i} = {i};\n"));
+        }
+        long_loop.push_str("+    let _r = db.execute(\"DELETE\");\n+}\n");
+        let res = analyze(&RegressionContext {
+            patch_text: Some(long_loop),
+            ..Default::default()
+        });
+        assert_eq!(res.query_in_loop_count, 1);
+
+        let quiet_cases = r#"diff --git a/src/quiet.rs b/src/quiet.rs
++++ b/src/quiet.rs
+@@ -1,1 +1,12 @@
++for x in xs {
++    process(x);
++}
++let after_loop = value.clone();
++let names: Vec<_> = users.iter().map(|u| u.name.clone()).collect();
++#[derive(serde::Serialize)]
++struct S {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    opt: Option<String>,
++}
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(quiet_cases.to_string()),
+            ..Default::default()
+        });
+        assert!(!res.perf_regression_suspected, "{res:?}");
+        assert_eq!(res.clone_collect_in_loop_count, 0);
+        assert_eq!(res.query_in_loop_count, 0);
+
+        let while_cond = r#"diff --git a/src/while_cond.rs b/src/while_cond.rs
++++ b/src/while_cond.rs
+@@ -1,1 +1,4 @@
++while cache.clone().is_some() {
++    step();
++}
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(while_cond.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+
+        let for_each = r#"diff --git a/src/for_each.rs b/src/for_each.rs
++++ b/src/for_each.rs
+@@ -1,1 +1,4 @@
++items.iter().for_each(|x| {
++    sink.push(x.clone());
++});
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(for_each.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+
+        let block_map = r#"diff --git a/src/block_map.rs b/src/block_map.rs
++++ b/src/block_map.rs
+@@ -1,1 +1,5 @@
++let mapped: Vec<_> = items.iter().map(|x| {
++    let _y = db.fetch_one(x);
++    x.clone()
++}).collect();
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(block_map.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+        assert_eq!(res.query_in_loop_count, 1);
+
+        let cfg_test_isolated = r#"diff --git a/src/isolated.rs b/src/isolated.rs
++++ b/src/isolated.rs
+@@ -1,1 +1,14 @@
++#[cfg(test)]
++mod tests {
++    fn helper() {
++        for x in xs {
++            let _ = db.query(x);
++        }
++    }
++}
++fn prod(items: &[String]) {
++    for x in items {
++        let _ = x.clone();
++    }
++}
+"#;
+        let mut evidence = LoopEvidence::default();
+        let res = analyze_with_evidence(
+            &RegressionContext {
+                patch_text: Some(cfg_test_isolated.to_string()),
+                ..Default::default()
+            },
+            Some(&mut evidence),
+        );
+        assert!(res.perf_regression_suspected);
+        assert_eq!(res.query_in_loop_count, 0);
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+        assert_eq!(evidence.clone_collect_hits.len(), 1);
+        assert!(!evidence.clone_collect_hits[0].test_context);
     }
 }
