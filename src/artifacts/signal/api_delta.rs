@@ -971,14 +971,14 @@ fn serde_items_at_revision(
         .regular_blob_bytes_at_oid(revision, path)
         .map_err(|_| "unreadable from git")?;
     if let Some(bytes) = bytes {
-        if bytes.len() > MAX_WIRE_REVIEW_SOURCE_BYTES {
-            return Err("exceeds 256 KiB wire-review size limit");
-        }
         let source = std::str::from_utf8(&bytes).map_err(|_| "non-UTF-8 source")?;
         if ["serde", "Serialize", "Deserialize"]
             .iter()
             .any(|marker| source.contains(*marker))
         {
+            if bytes.len() > MAX_WIRE_REVIEW_SOURCE_BYTES {
+                return Err("exceeds 256 KiB wire-review size limit");
+            }
             let file = syn::parse_file(source).map_err(|_| "could not be parsed")?;
             if attrs_require_test(&file.attrs) {
                 return Ok(items);

@@ -2279,6 +2279,8 @@ fn default_value_literal_type(expr: &Expression<'_>) -> Option<String> {
         Expression::BooleanLiteral(_) => Some("boolean".to_owned()),
         Expression::BigIntLiteral(_) => Some("bigint".to_owned()),
         Expression::NullLiteral(_) => Some("null".to_owned()),
+        Expression::ArrayExpression(_) => Some("array".to_owned()),
+        Expression::ObjectExpression(_) => Some("object".to_owned()),
         Expression::Identifier(id) if id.name == "undefined" => Some("undefined".to_owned()),
         Expression::UnaryExpression(unary)
             if matches!(
@@ -2294,6 +2296,10 @@ fn default_value_literal_type(expr: &Expression<'_>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn default_literal_types_conflict(before: Option<&str>, after: Option<&str>) -> bool {
+    matches!((before, after), (Some(b), Some(a)) if b != a)
 }
 
 fn extract_param(param: &FormalParameter<'_>, source: &str) -> TsParam {
@@ -2496,8 +2502,10 @@ fn return_and_async_compatible(before: &CallableSig, after: &CallableSig) -> boo
                 b_ret.is_promise && a_ret.is_promise
             }
         }
+        (Some(ret), None) | (None, Some(ret)) if ret.inferred => before.is_async == after.is_async,
         (None, None) => before.is_async == after.is_async,
-        // One side's return type could not be established.
+        // One side carries an explicit return annotation while the other could
+        // not be established.
         _ => false,
     }
 }
@@ -2529,7 +2537,12 @@ fn is_callable_contract_identical(
         if b_ty != a_ty {
             return false;
         }
-        if b_ty.is_none() && bp.default_literal_type != ap.default_literal_type {
+        if b_ty.is_none()
+            && default_literal_types_conflict(
+                bp.default_literal_type.as_deref(),
+                ap.default_literal_type.as_deref(),
+            )
+        {
             return false;
         }
         match (&bp.kind, &ap.kind) {
@@ -2663,8 +2676,10 @@ fn is_existing_param_compatible(
                 return false;
             }
             if b_ty.is_none()
-                && bp.default_literal_type.is_some()
-                && bp.default_literal_type != ap.default_literal_type
+                && default_literal_types_conflict(
+                    bp.default_literal_type.as_deref(),
+                    ap.default_literal_type.as_deref(),
+                )
             {
                 return false;
             }
@@ -2739,9 +2754,10 @@ fn is_existing_param_compatible(
                             if b_prop.has_default && !a_prop.has_default {
                                 return false;
                             }
-                            if b_prop.default_literal_type.is_some()
-                                && b_prop.default_literal_type != a_prop.default_literal_type
-                            {
+                            if default_literal_types_conflict(
+                                b_prop.default_literal_type.as_deref(),
+                                a_prop.default_literal_type.as_deref(),
+                            ) {
                                 return false;
                             }
                         }
@@ -3734,6 +3750,39 @@ diff --git a/src/api.ts b/src/api.ts
         assert!(
             !has_breaking_signature_change(patch),
             "the type of the new default is unknown, not different"
+        );
+    }
+
+    #[test]
+    fn review133_default_literal_vs_constant_and_array_controls() {
+        let destructured_to_constant = "\
+diff --git a/src/api.js b/src/api.js
+--- a/src/api.js
++++ b/src/api.js
+@@ -1,3 +1,3 @@
+-export function badge({ size = 'md' }) {
++export function badge({ size = DEFAULT_SIZE }) {
+   return render(size);
+ }
+";
+        assert!(
+            !has_breaking_signature_change(destructured_to_constant),
+            "moving a destructured default into a constant must stay silent"
+        );
+
+        let number_to_array = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,3 @@
+-export function listItems(limit = 10) {
++export function listItems(limit = []) {
+   return load(limit);
+ }
+";
+        assert!(
+            has_breaking_signature_change(number_to_array),
+            "number default changed to array literal must stay breaking"
         );
     }
 }

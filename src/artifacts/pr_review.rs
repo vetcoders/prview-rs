@@ -1041,7 +1041,7 @@ pub(super) fn append_loop_hits(
         files.sort();
         writeln!(
             md,
-            "Note: {} Rust hunk(s) ended inside an open string literal (likely starting inside a multiline or raw string) and fell back to the 8-line added-line proximity heuristic: {}.\n",
+            "Note: {} Rust hunk(s) encountered an unbalanced string literal (starting or ending inside a multiline or raw string) and fell back to the 8-line added-line proximity heuristic: {}.\n",
             perf.proximity_fallback_hunks,
             files
                 .iter()

@@ -611,17 +611,30 @@ fn is_loop_line(line: &str) -> bool {
     EXPLICIT_LOOP_PATTERN.is_match(line) || ITERATOR_LOOP_PATTERN.is_match(line)
 }
 
+fn looks_like_closing_string_tail(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('"') else {
+        return false;
+    };
+    let hash_count = rest.bytes().take_while(|&b| b == b'#').count();
+    let after = &rest[hash_count..];
+    if hash_count > 0 && (after.is_empty() || after.starts_with(char::is_whitespace)) {
+        return true;
+    }
+    after.starts_with([';', ')', ',', '.', ']', '}'])
+}
+
 /// Rust files: a hit counts when a loop encloses it. One entry per added line.
 ///
 /// Context and added lines both build the scope — a loop header the patch did
 /// not touch still encloses what it adds — while removed lines are not part of
 /// the target state. Returns `None` when a string literal is still open at the
-/// end of the hunk (likely because the hunk began inside a raw or multiline
-/// string), signaling the caller to fall back to proximity and disclose it.
+/// end of the hunk or a leading closing quote appears while no string is open
+/// (likely because the hunk began inside a raw or multiline string), signaling
+/// the caller to fall back to proximity and disclose it.
 fn rust_scope_hits(hunk: &str) -> Option<Vec<LineHits<'_>>> {
     let mut scanner = SourceScanner::default();
     let mut scope = LoopScope::default();
-    let mut hits = Vec::new();
+    let mut hits: Vec<LineHits<'_>> = Vec::new();
 
     for line in hunk.lines().skip(1) {
         let is_added = line.starts_with('+');
@@ -629,21 +642,41 @@ fn rust_scope_hits(hunk: &str) -> Option<Vec<LineHits<'_>>> {
             continue;
         };
 
+        let was_in_literal = scanner.carries_literal();
         let (code, literals) = scanner.code_with_literal_spans(payload);
+        if !was_in_literal
+            && scanner.carries_literal()
+            && looks_like_closing_string_tail(payload.trim_start())
+        {
+            return None;
+        }
         let (query, clones) = {
             let masked = mask_literals(&code, &literals);
-            let inside = scope.feed(&masked);
+            // Any `*/` surviving SourceScanner outside literals and matched
+            // `/* ... */` blocks closes a block comment opened above the hunk.
+            let (scan_slice, offset_shift) = match masked.rfind("*/") {
+                Some(end) => {
+                    scope = LoopScope::default();
+                    for earlier in &mut hits {
+                        earlier.query = false;
+                        earlier.clones.clear();
+                    }
+                    (&masked[end + 2..], end + 2)
+                }
+                None => (&*masked, 0),
+            };
+            let inside = scope.feed(scan_slice);
             if !is_added {
                 continue;
             }
             let in_loop = |offset: usize| inside.binary_search(&offset).is_ok();
             let query = QUERY_PATTERN
-                .find_iter(&masked)
+                .find_iter(scan_slice)
                 .any(|matched| in_loop(matched.start()));
             let clones: Vec<usize> = CLONE_COLLECT_PATTERN
-                .find_iter(&masked)
-                .map(|matched| matched.start())
-                .filter(|&offset| in_loop(offset))
+                .find_iter(scan_slice)
+                .map(|matched| offset_shift + matched.start())
+                .filter(|&offset| in_loop(offset - offset_shift))
                 .collect();
             (query, clones)
         };
@@ -762,9 +795,9 @@ struct LoopScope {
     brackets: usize,
     pending: Vec<PendingLoop>,
     pending_fns: Vec<PendingFn>,
-    /// Claimed header block expression that just closed with `}`; re-armed if
-    /// the very next token is `{` (real loop body), `else`, or a postfix or
-    /// expression continuation (`.`, `?`, `[`, `as`, operators).
+    /// Claimed header block expression that just closed with `}`; re-armed for
+    /// `else` or any following expression token until the real loop body `{`
+    /// opens (dropped on `;` or closing `}`).
     just_closed_loop: Option<PendingLoop>,
     /// The last three tokens, newest first.
     recent: [String; 3],
@@ -831,25 +864,7 @@ impl LoopScope {
                 header.ready = true;
                 header.header_block_expr = true;
                 self.pending.push(header);
-            } else if matches!(
-                token,
-                "{" | "."
-                    | "?"
-                    | "["
-                    | "as"
-                    | "+"
-                    | "-"
-                    | "*"
-                    | "/"
-                    | "%"
-                    | "&"
-                    | "|"
-                    | "^"
-                    | "<"
-                    | ">"
-                    | "="
-                    | "!"
-            ) {
+            } else if !matches!(token, ";" | "}") {
                 header.ready = true;
                 header.header_block_expr = false;
                 self.pending.push(header);
@@ -992,9 +1007,12 @@ impl LoopScope {
 
     /// Return the pending loop header claimed by the `{` being read, if any.
     fn claim_header(&mut self) -> Option<PendingLoop> {
-        let (parens, braces) = (self.calls.len(), self.braces.len());
+        let (parens, brackets, braces) = (self.calls.len(), self.brackets, self.braces.len());
         let index = self.pending.iter().rposition(|header| {
-            header.ready && header.parens == parens && header.braces == braces
+            header.ready
+                && header.parens == parens
+                && header.brackets == brackets
+                && header.braces == braces
         })?;
         let mut header = self.pending.remove(index);
         if matches!(

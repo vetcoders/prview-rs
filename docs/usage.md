@@ -1437,7 +1437,14 @@ name (`export { a } from`, `export{ a } from`, `export/*…*/{ a }`, `export *`)
 one moved to another file (the old path of a renamed module included), and one written indented inside
 TypeScript `namespace` or `declare module` block keep their removal (and an
 added one its addition) in both `PUBLIC_API_DIFF` and `BREAKING_CHANGES`, since
-importers of the old path or qualified name still break.
+importers of the old path or qualified name still break. For inferred `Promise`
+return types in diff-only JS/TS analysis, `invoke` is inferred only when its
+Tauri import is visible in the patch (`@tauri-apps/api/core`,
+`@tauri-apps/api/tauri`, or `@tauri-apps/api`), while `fetch` and `Promise`
+are treated as globals unless shadowed by an import or top-level binding
+visible in the patch. Known limitation: if `fetch` or `Promise` is shadowed
+outside the diff hunk (or by a multi-line destructured binding), the diff-only
+analyzer cannot observe that binding.
 
 The ordinary remote `prview --pr <number>` fast preset does not enter the full
 repo-backed Rust engine. It emits an exact-revision typed unknown instead, so
@@ -1964,7 +1971,12 @@ closures such as `.map(|x| { ... })`), regardless of distance from the loop
 header; a loop header above the hunk is not visible. For non-Rust files, both
 the call and a loop marker must be on added lines within eight added lines of
 each other in the same hunk, so a call added inside an unchanged loop can go
-unreported and proximity alone cannot establish loop membership. The distinct
+unreported and proximity alone cannot establish loop membership. When a Rust
+hunk starts mid-string (showing a leading closing quote) or ends inside an open
+string literal, detection falls back to the eight-line added-line proximity
+heuristic for that hunk and records `proximity_fallback_hunks` and
+`proximity_fallback_files` in `report.json` (plus a note in `PR_REVIEW.md`).
+The distinct
 file counts `production_files_with_clone_collect`
 and `test_files_with_clone_collect` can both include a file with inline tests.
 Only production hits affect scoring. For compatibility,
