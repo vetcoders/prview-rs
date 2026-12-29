@@ -1715,6 +1715,24 @@ fn infer_promise_return(
             }
             init
         }
+        (false, statements)
+            if is_async
+                && !statements.is_empty()
+                && statements.iter().all(|stmt| {
+                    matches!(
+                        stmt,
+                        Statement::ExpressionStatement(_)
+                            | Statement::VariableDeclaration(_)
+                            | Statement::EmptyStatement(_)
+                    )
+                }) =>
+        {
+            return Some(ReturnTypeInfo {
+                canonical: "Promise<void>".to_owned(),
+                is_promise: true,
+                inferred: true,
+            });
+        }
         _ => return None,
     };
     let value = match returned.without_parentheses() {
@@ -2967,6 +2985,113 @@ diff --git a/src/api.ts b/src/api.ts
             assert!(
                 has_breaking_signature_change(patch),
                 "{label} must be detected as breaking"
+            );
+        }
+    }
+
+    #[test]
+    fn w2_portal_logout_void_arrow_to_async_block_and_return_await_semantics() {
+        for (label, patch) in [
+            (
+                "arrow invoke<void> -> async function awaiting invoke<void> without return",
+                "\
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
+@@ -1,2 +1,3 @@
+-export const portalLogout = (token: string) => invoke<void>('portal_logout', { token });
++export async function portalLogout(token: string) {
++  await invoke<void>('portal_logout', { token });
++}
+",
+            ),
+            (
+                "arrow invoke<User> -> async function returning await invoke<User>",
+                "\
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
+@@ -1,2 +1,3 @@
+-export const loadUser = (id: string) => invoke<User>('load_user', { id });
++export async function loadUser(id: string) {
++  return await invoke<User>('load_user', { id });
++}
+",
+            ),
+        ] {
+            assert!(
+                !has_breaking_signature_change(patch),
+                "{label} must be compatible (0 breaking)"
+            );
+        }
+
+        for (label, patch) in [
+            (
+                "arrow invoke<User> -> async function dropping return (Promise<User> vs Promise<void>)",
+                "\
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
+@@ -1,2 +1,3 @@
+-export const loadUser = (id: string) => invoke<User>('load_user', { id });
++export async function loadUser(id: string) {
++  await invoke<User>('load_user', { id });
++}
+",
+            ),
+            (
+                "differing inferred returns under identical legacy headers",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,2 @@
+-export const getValue = () => Promise.resolve('a');
++export const getValue = () => Promise.resolve(1);
+",
+            ),
+            (
+                "sync -> async with unannotated body",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,3 @@
+-export function ping(id: string) { return id; }
++export async function ping(id: string) {
++  await invoke<void>('ping', { id });
++}
+",
+            ),
+            (
+                "added required param",
+                "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,3 @@
+-export const portalLogout = (token: string) => invoke<void>('portal_logout', { token });
++export async function portalLogout(token: string, force: boolean) {
++  await invoke<void>('portal_logout', { token, force });
++}
+",
+            ),
+            (
+                "truncated async block hunk stays conservative",
+                "\
+diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
+--- a/apps/desktop/src/auth/ipc.ts
++++ b/apps/desktop/src/auth/ipc.ts
+@@ -1,2 +1,2 @@
+-export const portalLogout = (token: string) => invoke<void>('portal_logout', { token });
++export async function portalLogout(token: string) {
++  await invoke<void>('portal_logout', { token });
+",
+            ),
+        ] {
+            assert!(
+                has_breaking_signature_change(patch),
+                "{label} must remain breaking"
             );
         }
     }

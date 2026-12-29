@@ -3051,4 +3051,144 @@ diff --git a/tests/handler_test.rs b/tests/handler_test.rs
             "inline Rust test context does not apply to non-Rust files"
         );
     }
+
+    #[test]
+    fn w2_rust_loop_scopes_distance_expressions_and_cfg_test_isolation() {
+        let mut long_for = String::from(
+            "diff --git a/src/long_for.rs b/src/long_for.rs\n+++ b/src/long_for.rs\n@@ -1,1 +1,22 @@\n+for item in items {\n",
+        );
+        for i in 0..17 {
+            long_for.push_str(&format!("+    let step_{i} = {i};\n"));
+        }
+        long_for.push_str("+    let copy = item.clone();\n");
+        long_for.push_str("+    let rows = db.query(\"SELECT 1\");\n");
+        long_for.push_str("+    let out: Vec<_> = rows.iter().collect();\n");
+        long_for.push_str("+}");
+        let res = analyze(&RegressionContext {
+            patch_text: Some(long_for),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+        assert_eq!(res.query_in_loop_count, 1);
+
+        let mut long_while = String::from(
+            "diff --git a/src/long_while.rs b/src/long_while.rs\n+++ b/src/long_while.rs\n@@ -1,1 +1,20 @@\n+while ready {\n",
+        );
+        for i in 0..16 {
+            long_while.push_str(&format!("+    let w_{i} = {i};\n"));
+        }
+        long_while.push_str("+    let _c = state.clone();\n+}\n");
+        let res = analyze(&RegressionContext {
+            patch_text: Some(long_while),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+
+        let mut long_loop = String::from(
+            "diff --git a/src/long_loop.rs b/src/long_loop.rs\n+++ b/src/long_loop.rs\n@@ -1,1 +1,20 @@\n+loop {\n",
+        );
+        for i in 0..16 {
+            long_loop.push_str(&format!("+    let l_{i} = {i};\n"));
+        }
+        long_loop.push_str("+    let _r = db.execute(\"DELETE\");\n+}\n");
+        let res = analyze(&RegressionContext {
+            patch_text: Some(long_loop),
+            ..Default::default()
+        });
+        assert_eq!(res.query_in_loop_count, 1);
+
+        let quiet_cases = r#"diff --git a/src/quiet.rs b/src/quiet.rs
++++ b/src/quiet.rs
+@@ -1,1 +1,12 @@
++for x in xs {
++    process(x);
++}
++let after_loop = value.clone();
++let names: Vec<_> = users.iter().map(|u| u.name.clone()).collect();
++#[derive(serde::Serialize)]
++struct S {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    opt: Option<String>,
++}
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(quiet_cases.to_string()),
+            ..Default::default()
+        });
+        assert!(!res.perf_regression_suspected, "{res:?}");
+        assert_eq!(res.clone_collect_in_loop_count, 0);
+        assert_eq!(res.query_in_loop_count, 0);
+
+        let while_cond = r#"diff --git a/src/while_cond.rs b/src/while_cond.rs
++++ b/src/while_cond.rs
+@@ -1,1 +1,4 @@
++while cache.clone().is_some() {
++    step();
++}
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(while_cond.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+
+        let for_each = r#"diff --git a/src/for_each.rs b/src/for_each.rs
++++ b/src/for_each.rs
+@@ -1,1 +1,4 @@
++items.iter().for_each(|x| {
++    sink.push(x.clone());
++});
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(for_each.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+
+        let block_map = r#"diff --git a/src/block_map.rs b/src/block_map.rs
++++ b/src/block_map.rs
+@@ -1,1 +1,5 @@
++let mapped: Vec<_> = items.iter().map(|x| {
++    let _y = db.fetch_one(x);
++    x.clone()
++}).collect();
+"#;
+        let res = analyze(&RegressionContext {
+            patch_text: Some(block_map.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+        assert_eq!(res.query_in_loop_count, 1);
+
+        let cfg_test_isolated = r#"diff --git a/src/isolated.rs b/src/isolated.rs
++++ b/src/isolated.rs
+@@ -1,1 +1,14 @@
++#[cfg(test)]
++mod tests {
++    fn helper() {
++        for x in xs {
++            let _ = db.query(x);
++        }
++    }
++}
++fn prod(items: &[String]) {
++    for x in items {
++        let _ = x.clone();
++    }
++}
+"#;
+        let mut evidence = LoopEvidence::default();
+        let res = analyze_with_evidence(
+            &RegressionContext {
+                patch_text: Some(cfg_test_isolated.to_string()),
+                ..Default::default()
+            },
+            Some(&mut evidence),
+        );
+        assert!(res.perf_regression_suspected);
+        assert_eq!(res.query_in_loop_count, 0);
+        assert_eq!(res.clone_collect_in_loop_count, 1);
+        assert_eq!(evidence.clone_collect_hits.len(), 1);
+        assert!(!evidence.clone_collect_hits[0].test_context);
+    }
 }

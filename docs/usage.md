@@ -1957,10 +1957,15 @@ how many distinct hits were omitted when the limit applies.
 
 `report.json` (`regression.perf.clone_collect_hits`) retains all
 detected clone and collect calls with their file, one-based target line
-(`new_line`), snippet and test context. Both the call and a loop marker must
-be on added lines within eight added lines of each other in the same hunk.
-A call added inside an unchanged loop can go unreported. Proximity alone
-cannot establish loop membership. The distinct file counts `production_files_with_clone_collect`
+(`new_line`), snippet and test context. For Rust files, detection tracks real
+loop scopes across the target lines of each hunk (`for`, `while`, and `loop`
+bodies, `while` conditions, `for_each` closures, and block-bodied per-element
+closures such as `.map(|x| { ... })`), regardless of distance from the loop
+header; a loop header above the hunk is not visible. For non-Rust files, both
+the call and a loop marker must be on added lines within eight added lines of
+each other in the same hunk, so a call added inside an unchanged loop can go
+unreported and proximity alone cannot establish loop membership. The distinct
+file counts `production_files_with_clone_collect`
 and `test_files_with_clone_collect` can both include a file with inline tests.
 Only production hits affect scoring. For compatibility,
 `clone_collect_in_loop_count` still counts production hunks and

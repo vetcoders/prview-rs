@@ -5634,7 +5634,7 @@ fn normalized_confirmed_contract_without_item_name(
     normalized_contract_without_item_name(item)
 }
 
-fn attrs_require_test(attrs: &[Attribute]) -> bool {
+pub(super) fn attrs_require_test(attrs: &[Attribute]) -> bool {
     guard_requires_test(&canonical_cfg(attrs).guards)
 }
 

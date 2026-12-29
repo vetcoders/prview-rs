@@ -6,14 +6,19 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
+import sys
+import tempfile
 import textwrap
+import time
 import unittest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "gate.yml"
 CI = WORKFLOW.with_name("ci.yml")
+BOUNDED_TEST_RUNNER = ROOT / "tools" / "run_bounded_cargo_test.py"
 
 
 class GateWorkflowContractTests(unittest.TestCase):
@@ -130,6 +135,149 @@ class GateWorkflowContractTests(unittest.TestCase):
                 ("name: Prove the Windows contract scanner invocation", "3"),
             ],
         )
+
+    def test_test_jobs_use_bounded_full_cargo_test_and_preserve_logs(self) -> None:
+        workflow = CI.read_text(encoding="utf-8")
+        for job_name in ("test-linux", "test-macos"):
+            with self.subTest(job=job_name):
+                job = re.split(
+                    r"^  [\w-]+:\s*$",
+                    workflow.split(f"\n  {job_name}:\n", 1)[1],
+                    maxsplit=1,
+                    flags=re.M,
+                )[0]
+                self.assertEqual(
+                    re.findall(r"^    timeout-minutes: (.+)$", job, re.M),
+                    ["25"],
+                )
+
+        test_linux_job = re.split(
+            r"^  [\w-]+:\s*$",
+            workflow.split("\n  test-linux:\n", 1)[1],
+            maxsplit=1,
+            flags=re.M,
+        )[0]
+        self.assertIn("steps: &test-steps", test_linux_job)
+        self.assertIn("python3 tools/run_bounded_cargo_test.py", test_linux_job)
+        timeout_match = re.search(r"--timeout-seconds\s+(\d+)", test_linux_job)
+        self.assertIsNotNone(timeout_match)
+        timeout_seconds = int(timeout_match.group(1))
+        self.assertGreater(timeout_seconds, 0)
+        self.assertLess(timeout_seconds, 25 * 60)
+        self.assertIn('--log-file "${{ runner.temp }}/cargo-test.log"', test_linux_job)
+        self.assertIn("-- cargo test", test_linux_job)
+        self.assertNotIn("--skip", test_linux_job)
+        self.assertIn("if: failure() || cancelled()", test_linux_job)
+        self.assertIn("uses: actions/upload-artifact@v7", test_linux_job)
+        self.assertIn("path: ${{ runner.temp }}/cargo-test.log", test_linux_job)
+
+    def test_bounded_cargo_test_runner_reports_all_four_outcomes(self) -> None:
+        self.assertTrue(BOUNDED_TEST_RUNNER.exists())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+
+            pass_log = tmp / "pass.log"
+            res_pass = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOUNDED_TEST_RUNNER),
+                    "--timeout-seconds",
+                    "5",
+                    "--log-file",
+                    str(pass_log),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "print('synthetic-pass-output', flush=True)",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_pass.returncode, 0, res_pass.stdout + res_pass.stderr)
+            pass_text = pass_log.read_text(encoding="utf-8")
+            self.assertIn("synthetic-pass-output", pass_text)
+            self.assertIn("outcome=pass", pass_text)
+
+            fail_log = tmp / "fail.log"
+            res_fail = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOUNDED_TEST_RUNNER),
+                    "--timeout-seconds",
+                    "5",
+                    "--log-file",
+                    str(fail_log),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import sys; print('synthetic-fail-output', flush=True); sys.exit(7)",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_fail.returncode, 7, res_fail.stdout + res_fail.stderr)
+            fail_text = fail_log.read_text(encoding="utf-8")
+            self.assertIn("synthetic-fail-output", fail_text)
+            self.assertIn("outcome=fail", fail_text)
+
+            timeout_log = tmp / "timeout.log"
+            res_timeout = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOUNDED_TEST_RUNNER),
+                    "--timeout-seconds",
+                    "0.4",
+                    "--log-file",
+                    str(timeout_log),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import time; print('synthetic-timeout-output', flush=True); time.sleep(30)",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                res_timeout.returncode, 124, res_timeout.stdout + res_timeout.stderr
+            )
+            timeout_text = timeout_log.read_text(encoding="utf-8")
+            self.assertIn("synthetic-timeout-output", timeout_text)
+            self.assertIn("outcome=timeout", timeout_text)
+
+            cancel_log = tmp / "cancel.log"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(BOUNDED_TEST_RUNNER),
+                    "--timeout-seconds",
+                    "30",
+                    "--log-file",
+                    str(cancel_log),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import time; print('synthetic-cancel-ready', flush=True); time.sleep(30)",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if cancel_log.exists() and "synthetic-cancel-ready" in cancel_log.read_text(
+                    encoding="utf-8"
+                ):
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143, stdout + stderr)
+            cancel_text = cancel_log.read_text(encoding="utf-8")
+            self.assertIn("synthetic-cancel-ready", cancel_text)
+            self.assertIn("outcome=cancelled", cancel_text)
 
     def test_gate_shadow_explicitly_opts_in_at_its_gate_invocation(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")

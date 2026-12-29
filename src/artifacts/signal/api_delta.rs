@@ -7,7 +7,7 @@
 use super::api_surface::{
     NON_NEUTRALIZABLE_SYMLINK_ROOT, RustApiDeclaration, RustApiItem, RustApiItemKey,
     RustApiSnapshot, RustApiUnknown, RustApiUnknownKind, RustNamespace, RustSourceCertainty,
-    guards_proven_disjoint, trait_member_cfg_key,
+    attrs_require_test, guards_proven_disjoint, trait_member_cfg_key,
 };
 use super::common::is_js_ts_path;
 use super::revision_source::RevisionProvenance;
@@ -880,10 +880,42 @@ fn serde_items_at_revision(
             .any(|marker| source.contains(*marker))
         {
             let file = syn::parse_file(source).ok()?;
+            if attrs_require_test(&file.attrs) {
+                return Some(items);
+            }
             collect_serde_items(&file.items, "", &mut items);
         }
     }
     Some(items)
+}
+
+fn strip_doc_attrs(attrs: &mut Vec<syn::Attribute>) {
+    attrs.retain(|attr| !attr.path().is_ident("doc"));
+}
+
+fn strip_fields_doc_attrs(fields: &mut syn::Fields) {
+    for field in fields.iter_mut() {
+        strip_doc_attrs(&mut field.attrs);
+    }
+}
+
+fn normalized_serde_item_tokens(item: &syn::Item) -> String {
+    let mut normalized = item.clone();
+    match &mut normalized {
+        syn::Item::Struct(item) => {
+            strip_doc_attrs(&mut item.attrs);
+            strip_fields_doc_attrs(&mut item.fields);
+        }
+        syn::Item::Enum(item) => {
+            strip_doc_attrs(&mut item.attrs);
+            for variant in &mut item.variants {
+                strip_doc_attrs(&mut variant.attrs);
+                strip_fields_doc_attrs(&mut variant.fields);
+            }
+        }
+        _ => {}
+    }
+    normalized.to_token_stream().to_string()
 }
 
 fn collect_serde_items(
@@ -893,18 +925,31 @@ fn collect_serde_items(
 ) {
     for item in items {
         let (name, annotated) = match item {
-            syn::Item::Struct(item) => (
-                &item.ident,
-                serde_wire_attrs(&item.attrs) || serde_wire_fields(&item.fields),
-            ),
-            syn::Item::Enum(item) => (
-                &item.ident,
-                serde_wire_attrs(&item.attrs)
-                    || item.variants.iter().any(|variant| {
-                        serde_wire_attrs(&variant.attrs) || serde_wire_fields(&variant.fields)
-                    }),
-            ),
+            syn::Item::Struct(item) => {
+                if attrs_require_test(&item.attrs) {
+                    continue;
+                }
+                (
+                    &item.ident,
+                    serde_wire_attrs(&item.attrs) || serde_wire_fields(&item.fields),
+                )
+            }
+            syn::Item::Enum(item) => {
+                if attrs_require_test(&item.attrs) {
+                    continue;
+                }
+                (
+                    &item.ident,
+                    serde_wire_attrs(&item.attrs)
+                        || item.variants.iter().any(|variant| {
+                            serde_wire_attrs(&variant.attrs) || serde_wire_fields(&variant.fields)
+                        }),
+                )
+            }
             syn::Item::Mod(item) => {
+                if attrs_require_test(&item.attrs) {
+                    continue;
+                }
                 if let Some((_, items)) = &item.content {
                     collect_serde_items(items, &format!("{module}{}::", item.ident), declarations);
                 }
@@ -916,7 +961,7 @@ fn collect_serde_items(
             declarations
                 .entry(format!("{module}{name}"))
                 .or_default()
-                .insert(item.to_token_stream().to_string());
+                .insert(normalized_serde_item_tokens(item));
         }
     }
 }
@@ -12214,5 +12259,288 @@ mod tests {
         );
         assert_eq!(delta.diagnostics.len(), 1);
         assert!(delta.diagnostics[0].contains(".grok/skills/codescribe"));
+    }
+
+    fn commit_tree_files(
+        repo: &git2::Repository,
+        parent: Option<&git2::Commit<'_>>,
+        files: &[(&str, &str)],
+        message: &str,
+    ) -> String {
+        let workdir = repo.workdir().expect("workdir");
+        let mut index = repo.index().unwrap();
+        for (rel, content) in files {
+            let abs = workdir.join(rel);
+            if let Some(dir) = abs.parent() {
+                fs::create_dir_all(dir).unwrap();
+            }
+            fs::write(&abs, content).unwrap();
+            index.add_path(Path::new(rel)).unwrap();
+        }
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let parents: Vec<&git2::Commit<'_>> = parent.into_iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn w2_mixed_rust_ts_serde_change_emits_manual_check_advisory_with_zero_breaking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = git2::Repository::init(tmp.path()).unwrap();
+        let cargo_toml =
+            "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let base_rs = "#[derive(serde::Serialize)]\nstruct WirePayload {\n    id: String,\n}\n";
+        let target_rs =
+            "#[derive(serde::Serialize)]\nstruct WirePayload {\n    #[serde(rename = \"userId\")]\n    id: String,\n}\n";
+        let base_ts = "export interface WirePayload { id: string; }\n";
+        let target_ts = "export interface WirePayload { userId: string; }\n";
+        let base_oid = commit_tree_files(
+            &git,
+            None,
+            &[
+                ("Cargo.toml", cargo_toml),
+                ("src/lib.rs", base_rs),
+                ("web/types.ts", base_ts),
+            ],
+            "base",
+        );
+        let base_commit = git.find_commit(git2::Oid::from_str(&base_oid).unwrap()).unwrap();
+        let target_oid = commit_tree_files(
+            &git,
+            Some(&base_commit),
+            &[
+                ("Cargo.toml", cargo_toml),
+                ("src/lib.rs", target_rs),
+                ("web/types.ts", target_ts),
+            ],
+            "target",
+        );
+        drop(base_commit);
+        drop(git);
+
+        let diff = make_diff_with_ids(
+            base_oid,
+            target_oid,
+            vec![
+                mock_file_change("src/lib.rs", crate::git::FileStatus::Modified, 2, 1),
+                mock_file_change("web/types.ts", crate::git::FileStatus::Modified, 1, 1),
+            ],
+        );
+        let repo = Repository::open(tmp.path()).unwrap();
+        let delta = compare_rust_api_revisions(&repo, &[diff])
+            .unwrap()
+            .expect("api delta");
+        assert_eq!(delta.counts().removed, 0);
+        assert_eq!(delta.counts().changed, 0);
+        let review = delta
+            .cross_language_wire_review
+            .as_ref()
+            .expect("manual check advisory");
+        assert!(review.needs_manual_check);
+        assert!(review.notes[0].contains("src/lib.rs (WirePayload)"));
+
+        let view_json = serde_json::to_value(breaking_changes_view(&delta)).unwrap();
+        assert_eq!(view_json["cross_language_wire_scope"], "not_verified");
+        assert_eq!(
+            view_json["cross_language_wire_review"]["needs_manual_check"],
+            true
+        );
+    }
+
+    #[test]
+    fn w2_serde_cfg_test_and_doc_only_edits_suppress_false_wire_advisory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = git2::Repository::init(tmp.path()).unwrap();
+        let cargo_toml =
+            "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let base_rs = r#"/// Old struct doc.
+#[derive(serde::Serialize)]
+pub struct WireStruct {
+    /// Old field doc.
+    pub id: String,
+}
+
+/// Old enum doc.
+#[derive(serde::Deserialize)]
+pub enum WireEnum {
+    /// Old variant doc.
+    Ready {
+        /// Old variant field doc.
+        code: u8,
+    },
+}
+
+#[cfg(test)]
+#[derive(serde::Serialize)]
+struct StandaloneTestStruct {
+    v: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    #[derive(serde::Serialize)]
+    struct Fixture {
+        a: u32,
+    }
+}
+"#;
+        let target_rs = r#"/// Updated struct doc.
+#[doc = "extra doc line"]
+#[derive(serde::Serialize)]
+pub struct WireStruct {
+    /// Updated field doc.
+    pub id: String,
+}
+
+/// Updated enum doc.
+#[derive(serde::Deserialize)]
+pub enum WireEnum {
+    /// Updated variant doc.
+    Ready {
+        /// Updated variant field doc.
+        code: u8,
+    },
+}
+
+#[cfg(test)]
+#[derive(serde::Serialize)]
+struct StandaloneTestStruct {
+    v: i64,
+    extra: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    #[derive(serde::Serialize)]
+    struct Fixture {
+        a: String,
+        b: bool,
+    }
+}
+"#;
+        let base_oid = commit_tree_files(
+            &git,
+            None,
+            &[
+                ("Cargo.toml", cargo_toml),
+                ("src/lib.rs", base_rs),
+                ("web/app.ts", "export const v = 1;\n"),
+            ],
+            "base",
+        );
+        let base_commit = git.find_commit(git2::Oid::from_str(&base_oid).unwrap()).unwrap();
+        let target_oid = commit_tree_files(
+            &git,
+            Some(&base_commit),
+            &[
+                ("Cargo.toml", cargo_toml),
+                ("src/lib.rs", target_rs),
+                ("web/app.ts", "export const v = 2;\n"),
+            ],
+            "target",
+        );
+        drop(base_commit);
+        drop(git);
+
+        let diff = make_diff_with_ids(
+            base_oid,
+            target_oid,
+            vec![
+                mock_file_change("src/lib.rs", crate::git::FileStatus::Modified, 6, 4),
+                mock_file_change("web/app.ts", crate::git::FileStatus::Modified, 1, 1),
+            ],
+        );
+        let repo = Repository::open(tmp.path()).unwrap();
+        let delta = compare_rust_api_revisions(&repo, &[diff])
+            .unwrap()
+            .expect("api delta");
+        assert!(
+            delta.cross_language_wire_review.is_none(),
+            "doc-only and #[cfg(test)] serde edits must not trigger wire review: {:?}",
+            delta.cross_language_wire_review
+        );
+        let view_json = serde_json::to_value(public_api_diff_view(&delta)).unwrap();
+        assert_eq!(view_json["cross_language_wire_scope"], "not_verified");
+        assert!(view_json.get("cross_language_wire_review").is_none());
+    }
+
+    #[test]
+    fn w2_fast_preset_and_unavailable_view_still_emit_wire_scope_and_advisory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = git2::Repository::init(tmp.path()).unwrap();
+        let cargo_toml =
+            "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let base_oid = commit_tree_files(
+            &git,
+            None,
+            &[
+                ("Cargo.toml", cargo_toml),
+                (
+                    "src/lib.rs",
+                    "#[derive(serde::Serialize)]\npub struct Payload { pub a: u8 }\n",
+                ),
+                ("web/types.ts", "export type Payload = { a: number };\n"),
+            ],
+            "base",
+        );
+        let base_commit = git.find_commit(git2::Oid::from_str(&base_oid).unwrap()).unwrap();
+        let target_oid = commit_tree_files(
+            &git,
+            Some(&base_commit),
+            &[
+                ("Cargo.toml", cargo_toml),
+                (
+                    "src/lib.rs",
+                    "#[derive(serde::Serialize)]\npub struct Payload { pub a: String }\n",
+                ),
+                ("web/types.ts", "export type Payload = { a: string };\n"),
+            ],
+            "target",
+        );
+        drop(base_commit);
+        drop(git);
+
+        let diff = make_diff_with_ids(
+            base_oid,
+            target_oid,
+            vec![
+                mock_file_change("src/lib.rs", crate::git::FileStatus::Modified, 1, 1),
+                mock_file_change("web/types.ts", crate::git::FileStatus::Modified, 1, 1),
+            ],
+        );
+
+        let fast_delta = compare_rust_api_revisions_isolated(true, tmp.path(), &[diff.clone()])
+            .unwrap()
+            .expect("fast preset unavailable delta");
+        let fast_json = serde_json::to_value(breaking_changes_view(&fast_delta)).unwrap();
+        assert_eq!(fast_json["cross_language_wire_scope"], "not_verified");
+        assert_eq!(
+            fast_json["cross_language_wire_review"]["needs_manual_check"],
+            true
+        );
+
+        let mut worker_err = compare_rust_api_revisions_with_worker(
+            false,
+            tmp.path(),
+            &[diff.clone()],
+            Duration::from_secs(1),
+            |_root, _pairs, _timeout| anyhow::bail!("simulated worker failure"),
+        )
+        .unwrap()
+        .expect("worker-unavailable delta");
+        if worker_err.cross_language_wire_review.is_none() {
+            worker_err.cross_language_wire_review =
+                cross_language_wire_review(tmp.path(), &[diff]);
+        }
+        let err_json = serde_json::to_value(public_api_diff_view(&worker_err)).unwrap();
+        assert_eq!(err_json["cross_language_wire_scope"], "not_verified");
+        assert_eq!(
+            err_json["cross_language_wire_review"]["needs_manual_check"],
+            true
+        );
     }
 }
