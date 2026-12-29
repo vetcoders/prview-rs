@@ -15,7 +15,7 @@ use std::sync::Arc;
 use loctree::analyzer::twins::detect_exact_twins;
 use loctree::analyzer::{cycles, dead_parrots, twins};
 use loctree::args::ParsedArgs;
-use loctree::snapshot::Snapshot;
+use loctree::snapshot::{Snapshot, disable_legacy_snapshot_migration};
 
 pub const LOCTREE_WORKER_ROOT_ENV: &str = "PRVIEW_INTERNAL_LOCTREE_WORKER_ROOT";
 #[doc(hidden)]
@@ -31,8 +31,11 @@ pub fn run_loctree_worker(root: &Path) -> Result<()> {
     let roots = vec![root.to_path_buf()];
     // Reviewed revisions are deliberate source-only `git archive` directories,
     // so they have no `.git`. Loctree requires explicit non-git scan opt-in.
+    // A full scan analyses the source files and reuses no earlier results.
+    disable_legacy_snapshot_migration();
     let parsed = ParsedArgs {
         force_non_git: true,
+        full_scan: true,
         ..ParsedArgs::default()
     };
     loctree::snapshot::run_init(&roots, &parsed).context("Failed to run loctree worker scan")
@@ -336,6 +339,8 @@ async fn load_or_create_snapshot(
 /// Loctree falls back to JSON files, including `.loctree/snapshot.json` inside
 /// the reviewed tree. A reviewed change must not supply its own analysis.
 fn load_stored_snapshot(root: &Path) -> Result<Snapshot> {
+    // Loading must not copy such a file into the cache or write to the tree.
+    disable_legacy_snapshot_migration();
     match Snapshot::load_with_generation(root)? {
         (snapshot, Some(_generation)) => Ok(snapshot),
         (_, None) => anyhow::bail!("Loctree has no stored snapshot for {}", root.display()),
