@@ -22,23 +22,28 @@ pub struct PatternHit {
     pub pattern: &'static str,
     pub context: String,
     pub test_code: bool,
-    /// `println!`/`print!`/`eprintln!` hits in CLI binary entry points are
-    /// intended user-facing output, not debug leftovers. Such hits are flagged
-    /// here and kept out of the alarming prod count (P2-05).
+    /// Output macro hits in CLI binary and command modules are user-facing
+    /// and kept out of the alarming prod count (P2-05).
     pub cli_intended: bool,
 }
 
-/// Heuristic: is `path` a CLI binary entry point where `println!`/`print!` is
-/// intended user-facing output rather than a debug leftover?
-///
-/// Deliberately a small, conservative allowlist of common entry/output modules
-/// — not a full call-graph analysis.
+/// Recognize Rust CLI modules by crate-local path components.
 fn is_cli_entry_point(path: &str) -> bool {
     let norm = path.trim_start_matches("./");
-    matches!(
-        norm,
-        "src/main.rs" | "src/cli/mod.rs" | "src/cli.rs" | "src/output/mod.rs" | "src/output.rs"
-    ) || norm.ends_with("/src/main.rs")
+    let Some((package, module)) = norm
+        .rsplit_once("/src/")
+        .or_else(|| norm.strip_prefix("src/").map(|module| ("", module)))
+    else {
+        return false;
+    };
+
+    matches!(module, "main.rs" | "cli.rs")
+        || module.starts_with("bin/")
+        || module.starts_with("cli/")
+        || (package.is_empty() && matches!(module, "output/mod.rs" | "output.rs"))
+        || package.rsplit('/').next().is_some_and(|name| {
+            name == "cli" || name.ends_with("-cli") || name.ends_with("_cli")
+        })
 }
 
 /// True if `c` can be part of an identifier in one of the scanned languages.
@@ -124,7 +129,8 @@ fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
 /// reporting `myprintln!(`. Bounding the needle ends both, and the family it
 /// was catching for real is named here instead.
 ///
-/// One hit is kept per line, first match wins. `expect` is the same panic site
+/// One hit is kept per line, first match wins, with intended CLI output used
+/// as a fallback when the line has no diagnostic hit. `expect` is the same panic site
 /// as `unwrap` with a message attached, but it was added after the other
 /// patterns, so it is LAST and has no priority over a `panic!` on the line:
 /// a line that already reported something keeps reporting it. It is matched in
@@ -783,10 +789,10 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             // This correctly classifies additions inside pre-existing #[cfg(test)]
             // modules, even when the #[cfg(test)] line itself is outside the hunk.
             let file_is_test = is_test_file(&file.path);
-            let file_is_entry_point = is_cli_entry_point(&file.path);
             let is_rs = Path::new(&file.path)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+            let file_is_cli = is_rs && is_cli_entry_point(&file.path);
             let rust_source = is_rs
                 .then(|| repo.file_at_commit(&diff.target_commit_id, &file.path).ok())
                 .flatten();
@@ -849,6 +855,8 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
 
                 let line_no = target_line.unwrap_or(0);
                 let is_test_code = file_is_test || test_lines.contains(&line_no);
+                let cli_output = file_is_cli && !is_test_code;
+                let mut intended_output = None;
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
                     let matched = match (name, &bare_catch_lines, &rust_type_cast_lines) {
@@ -859,17 +867,20 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                             .iter()
                             .any(|needle| contains_word_bounded(content, needle)),
                     };
+                    if matched && name == "println" && cli_output {
+                        intended_output = Some(name);
+                        return None;
+                    }
                     matched.then_some(name)
                 });
                 // Preserve one hit per line, with unwrap first and panic second.
                 let pattern = match raw_pattern {
                     Some("unwrap") => raw_pattern,
                     _ if panic_lines.contains(&line_no) => Some("panic"),
-                    _ => raw_pattern,
+                    _ => raw_pattern.or(intended_output),
                 };
                 if let Some(pattern) = pattern {
-                    // Output macros in CLI entry points are user-facing (P2-05).
-                    let cli_intended = pattern == "println" && file_is_entry_point && !is_test_code;
+                    let cli_intended = pattern == "println" && cli_output;
                     hits.push(PatternHit {
                         file: file.path.clone(),
                         line: line_no,
