@@ -3453,4 +3453,58 @@ diff --git a/tests/handler_test.rs b/tests/handler_test.rs
         );
         assert_eq!(res.clone_collect_in_loop_count, 1, "{res:?}");
     }
+
+    // The tests below were written during a read-only review of PR #133.
+    // NOT RUN: no compiler was allowed. Each is expected to fail at b0f8060.
+
+    /// The header goes on after its block, or the brace is a struct literal in
+    /// an array. Both still hide the loop body; fee75e56 reports it.
+    #[test]
+    fn review133_braces_in_a_loop_header_do_not_hide_the_body() {
+        for header in [
+            "for job in [Job { id: 1 }, Job { id: 2 }] {",
+            "for job in unsafe { jobs(ptr) }.iter() {",
+            "while unsafe { advance(handle) } != 0 {",
+            "while let Some(job) = { queue.lock() }.pop() {",
+            "for job in match source { Source::A => a, Source::B => b }.into_iter() {",
+        ] {
+            let res = review132_analyze(&format!(
+                "@@ -1,1 +1,4 @@\n fn drain() {{\n+{header}\n+    conn.execute(job);\n+}}\n"
+            ));
+            assert_eq!(res.query_in_loop_count, 1, "{header}: {res:?}");
+        }
+    }
+
+    /// The hunk starts in one string and ends in the next, so no literal looks
+    /// open at its end and the proximity fallback does not start.
+    #[test]
+    fn review133_hunk_that_starts_and_ends_in_strings_keeps_its_loop() {
+        let res = review132_analyze(
+            r##"@@ -20,4 +20,7 @@ fn purge(conn: &Conn, ids: &[u64]) {
+         WHERE id = ?1
+     "#;
++    for id in ids {
++        conn.execute(sql, [id]);
++    }
+     let audit = r#"
+         INSERT INTO audit
+"##,
+        );
+        assert_eq!(res.query_in_loop_count, 1, "{res:?}");
+    }
+
+    /// The hunk starts inside a block comment whose text says "while".
+    #[test]
+    fn review133_words_in_a_comment_tail_are_not_a_loop() {
+        let res = review132_analyze(
+            r#"@@ -20,4 +20,5 @@ fn load(name: &Name) {
+        Waits while the queue is busy.
+     */
++    let owner = name.clone();
+     send(owner);
+ }
+"#,
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 0, "{res:?}");
+    }
 }

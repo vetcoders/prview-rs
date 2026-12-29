@@ -3695,4 +3695,45 @@ diff --git a/src/api.ts b/src/api.ts
             "both sides return Promise<void>: {findings:#?}"
         );
     }
+
+    // The two tests below were written during a read-only review of PR #133.
+    // NOT RUN: no compiler was allowed. Each is expected to fail at b0f8060
+    // and to pass on fee75e56.
+
+    #[test]
+    fn review133_optional_parameter_with_a_guard_is_not_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,4 @@
+-export async function save(id: string) {
++export async function save(id: string, dryRun = false) {
++  if (dryRun) return;
+   await api.post(id);
+ }
+";
+        assert!(
+            !has_breaking_signature_change(patch),
+            "an optional trailing parameter keeps every caller working"
+        );
+    }
+
+    #[test]
+    fn review133_default_moved_to_a_constant_is_not_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,3 @@
+-export function listItems(limit = 10) {
++export function listItems(limit = DEFAULT_LIMIT) {
+   return load(limit);
+ }
+";
+        assert!(
+            !has_breaking_signature_change(patch),
+            "the type of the new default is unknown, not different"
+        );
+    }
 }

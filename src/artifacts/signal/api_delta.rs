@@ -12903,4 +12903,22 @@ mod tests {
             assert!(review.is_some(), "cfg({guard}) is production code");
         }
     }
+
+    /// Written during a read-only review of PR #133. NOT RUN: no compiler was
+    /// allowed. Expected to fail at b0f8060: the size limit is checked before
+    /// the serde marker, so every edit of a large file gets the note.
+    #[test]
+    fn review133_large_rust_file_without_serde_gets_no_wire_note() {
+        let before = format!("fn before() {{}}\n{}", "// padding\n".repeat(30_000));
+        let after = before.replace("before", "after");
+        let ts = "export const v = 1;\n";
+        let review = review132_wire_review(
+            &[
+                ("src/big.rs", before.as_str(), after.as_str()),
+                ("web/app.ts", ts, ts),
+            ],
+            &["src/big.rs"],
+        );
+        assert!(review.is_none(), "{:?}", review.map(|review| review.notes));
+    }
 }
