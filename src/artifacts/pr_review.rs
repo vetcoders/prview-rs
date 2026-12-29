@@ -1199,3 +1199,24 @@ mod api_evidence_tests {
         }
     }
 }
+
+/// Written during a read-only review of PR #132. NOT RUN: no compiler was
+/// allowed. Expected to fail at dcc2e45: Rust hits no longer need an added
+/// loop header, but the report still tells the reader that they do.
+#[test]
+fn review132_loop_section_describes_the_rust_rule_it_applies() {
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,3 +1,4 @@\n for x in xs {\n+    keep(x.clone());\n     visit(x);\n }\n";
+    let mut perf = crate::regression::perf::LoopEvidence::default();
+    let ctx = crate::regression::RegressionContext {
+        patch_text: Some(patch.into()),
+        ..Default::default()
+    };
+    crate::regression::compute_regression_with_evidence(&ctx, Some(&mut perf));
+    assert_eq!(perf.clone_collect_hits.len(), 1);
+    let mut md = String::new();
+    append_loop_hits(&mut md, &perf).unwrap();
+    assert!(
+        !md.contains("Both the call and a nearby loop marker must be on added lines"),
+        "{md}"
+    );
+}

@@ -5353,6 +5353,19 @@ mod tests {
         assert!(uv_ruff_probe_available(Some(2), b"error", missing_ruff.as_bytes()).is_err());
     }
 
+    /// Written during a read-only review of PR #132. NOT RUN: no compiler was
+    /// allowed. Expected to fail at dcc2e45 and at fee75e56. The `cause:` label
+    /// is the one the PR author reports for uv 0.12.18.
+    #[test]
+    fn review132_uv_ruff_probe_accepts_the_newer_cause_label() {
+        let os_error = std::io::Error::from_raw_os_error(2);
+        let missing_ruff = format!("error: Failed to spawn: `ruff`\n  cause: {os_error}\n");
+        assert!(!uv_ruff_probe_available(Some(2), b"", missing_ruff.as_bytes()).unwrap());
+
+        let denied = "error: Failed to spawn: `ruff`\n  cause: Permission denied (os error 13)";
+        assert!(uv_ruff_probe_available(Some(2), b"", denied.as_bytes()).is_err());
+    }
+
     #[tokio::test]
     async fn test_ruff_runs_on_fetched_target_in_remote_mode() {
         let tmp = tempfile::tempdir().expect("tempdir");

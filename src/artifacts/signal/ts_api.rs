@@ -3106,4 +3106,84 @@ diff --git a/apps/desktop/src/auth/ipc.ts b/apps/desktop/src/auth/ipc.ts
             );
         }
     }
+
+    // The four tests below were written during a read-only review of PR #132.
+    // NOT RUN: no compiler was allowed. Each is expected to fail at dcc2e45.
+
+    #[test]
+    fn review132_inferred_promise_must_not_trust_a_local_invoke_binding() {
+        // `./sync-bridge` returns the value itself, so importers see
+        // `User` become `Promise<User>`.
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,2 +1,4 @@
+-import { invoke } from './sync-bridge';
+-export const loadUser = (id: string) => invoke<User>('load_user', { id });
++import { invoke } from './async-bridge';
++export async function loadUser(id: string) {
++  return await invoke<User>('load_user', { id });
++}
+";
+        assert!(
+            has_breaking_signature_change(patch),
+            "the callee name alone does not prove that the old export returned a promise"
+        );
+    }
+
+    #[test]
+    fn review132_untyped_default_value_type_change_is_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,1 +1,3 @@
+-export const listItems = (limit = 10) => invoke<Item[]>('list_items', { limit });
++export async function listItems(limit = '10') {
++  return await invoke<Item[]>('list_items', { limit });
++}
+";
+        assert!(
+            has_breaking_signature_change(patch),
+            "the parameter type is inferred from its default: number became string"
+        );
+    }
+
+    #[test]
+    fn review132_dropped_destructuring_default_is_breaking() {
+        let patch = "\
+diff --git a/src/api.js b/src/api.js
+--- a/src/api.js
++++ b/src/api.js
+@@ -1,1 +1,3 @@
+-export const ping = ({ limit = 10 }) => fetch(`/ping?limit=${limit}`);
++export async function ping({ limit }) {
++  return await fetch(`/ping?limit=${limit}`);
++}
+";
+        assert!(
+            has_breaking_signature_change(patch),
+            "callers could omit `limit` before the change"
+        );
+    }
+
+    #[test]
+    fn review132_body_only_edit_under_an_unchanged_header_is_not_breaking() {
+        let patch = "\
+diff --git a/src/api.ts b/src/api.ts
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,3 +1,4 @@
+ export async function save(id: string) {
++  if (!id) return;
+   await invoke<void>('save', { id });
+ }
+";
+        let findings = analyze_js_ts_breaking_changes(&[patch.to_owned()]);
+        assert!(
+            findings.is_empty(),
+            "both sides return Promise<void>: {findings:#?}"
+        );
+    }
 }

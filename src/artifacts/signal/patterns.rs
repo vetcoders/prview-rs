@@ -3195,4 +3195,37 @@ export { c, p, u, s, text };
         );
         assert!(pattern_description("type-cast").contains("as any"));
     }
+
+    // The tests below were written during a read-only review of PR #132.
+    // NOT RUN: no compiler was allowed.
+
+    /// Expected to fail at dcc2e45, passes on fee75e56. Neither crate has a
+    /// binary. A repair that looks for one must also add a `main.rs` to the
+    /// fixtures of `w2_workspace_cli_output_classification_and_precedence`.
+    #[test]
+    fn review132_library_output_is_not_intended_cli_output() {
+        let leftover = "pub fn f() { println!(\"leftover\"); }\n";
+        for (root, module) in [
+            ("crates/report/src/lib.rs", "crates/report/src/output.rs"),
+            ("crates/redis-cli/src/lib.rs", "crates/redis-cli/src/pool.rs"),
+        ] {
+            let (parsed, _) = run_pattern_scan_with_review_summary(&[
+                (root, "", "pub mod inner;\n"),
+                (module, "", leftover),
+            ]);
+            let parsed = parsed.expect("PATTERN_SCAN.json must be emitted");
+            assert_eq!(parsed["prod_hits"].as_u64(), Some(1), "{module}: {parsed}");
+        }
+    }
+
+    /// Control, expected to pass: a file OXC gives up on is still counted by
+    /// the text fallback, not as zero.
+    #[test]
+    fn review132_unparseable_typescript_is_counted_by_the_fallback() {
+        let broken = "const value = (input as any;\n";
+        assert!(build_js_ts_ast_lines("src/broken.ts", broken).is_none());
+        let (parsed, _) = run_pattern_scan_with_review_summary(&[("src/broken.ts", "", broken)]);
+        let parsed = parsed.expect("PATTERN_SCAN.json must be emitted");
+        assert_eq!(parsed["prod_hits"].as_u64(), Some(1), "{parsed}");
+    }
 }

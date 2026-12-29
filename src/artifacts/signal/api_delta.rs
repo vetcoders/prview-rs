@@ -12547,4 +12547,130 @@ mod tests {
             true
         );
     }
+
+    // The tests below were written during a read-only review of PR #132.
+    // NOT RUN: no compiler was allowed.
+
+    fn review132_wire_review(
+        files: &[(&str, &str, &str)],
+        touched: &[&str],
+    ) -> Option<super::CrossLanguageWireReview> {
+        let (_tmp, repo, base, target) = make_test_repo(files);
+        let changes = touched
+            .iter()
+            .map(|path| mock_file_change(path, crate::git::FileStatus::Modified, 1, 1))
+            .collect();
+        let diff = make_diff_with_ids(base, target, changes);
+        super::cross_language_wire_review(repo.path(), &[diff])
+    }
+
+    /// Expected to fail at dcc2e45: a forgotten client is the dangerous case.
+    #[test]
+    fn review132_wire_advisory_speaks_when_only_the_rust_side_changed() {
+        let ts = "export interface Payload { id: string; }\n";
+        let review = review132_wire_review(
+            &[
+                (
+                    "src/wire.rs",
+                    "#[derive(serde::Serialize)]\npub struct Payload { pub id: String }\n",
+                    "#[derive(serde::Serialize)]\npub struct Payload { pub user_id: String }\n",
+                ),
+                ("web/types.ts", ts, ts),
+            ],
+            &["src/wire.rs"],
+        );
+        assert!(
+            review.is_some(),
+            "the TypeScript side was left behind and nobody is told"
+        );
+    }
+
+    /// Expected to fail at dcc2e45: the 65th Rust file is dropped in silence.
+    #[test]
+    fn review132_wire_advisory_reports_files_past_its_limit() {
+        let names: Vec<String> = (0..super::MAX_WIRE_REVIEW_FILES)
+            .map(|index| format!("src/a_{index:03}.rs"))
+            .collect();
+        let mut files: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), "fn before() {}\n", "fn after() {}\n"))
+            .collect();
+        files.push((
+            "src/z_wire.rs",
+            "#[derive(serde::Serialize)]\npub struct Payload { pub id: String }\n",
+            "#[derive(serde::Serialize)]\npub struct Payload { pub user_id: String }\n",
+        ));
+        files.push((
+            "web/app.ts",
+            "export const v = 1;\n",
+            "export const v = 2;\n",
+        ));
+        let touched: Vec<&str> = files.iter().map(|(path, _, _)| *path).collect();
+        assert!(
+            review132_wire_review(&files, &touched).is_some(),
+            "a file that was not examined must not read as `nothing to check`"
+        );
+    }
+
+    /// Expected to fail at dcc2e45: unreadable and hand-written cases are silent.
+    #[test]
+    fn review132_wire_advisory_covers_unparsed_files_and_manual_impls() {
+        let base = "#[derive(serde::Serialize)]\npub struct Payload { pub id: String }\n";
+        let unparsed = "#[derive(serde::Serialize)]\npub struct Payload { pub user_id: String\n";
+        let manual_base = r#"impl serde::Serialize for Payload {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut state = s.serialize_struct("Payload", 1)?;
+        state.serialize_field("id", &self.id)?;
+        state.end()
+    }
+}
+"#;
+        let manual_target = manual_base.replace("\"id\"", "\"userId\"");
+        for (label, before, after) in [
+            ("file that syn cannot parse", base, unparsed),
+            ("manual Serialize impl", manual_base, manual_target.as_str()),
+        ] {
+            let review = review132_wire_review(
+                &[
+                    ("src/wire.rs", before, after),
+                    (
+                        "web/app.ts",
+                        "export const v = 1;\n",
+                        "export const v = 2;\n",
+                    ),
+                ],
+                &["src/wire.rs", "web/app.ts"],
+            );
+            assert!(review.is_some(), "{label}: the advisory stayed silent");
+        }
+    }
+
+    /// Control, expected to pass: these predicates also hold in production.
+    #[test]
+    fn review132_wire_advisory_keeps_production_cfg_items() {
+        for guard in [
+            "any(test, feature = \"wire\")",
+            "not(test)",
+            "all(unix, not(test))",
+        ] {
+            let source = |field: &str| {
+                format!(
+                    "#[cfg({guard})]\n#[derive(serde::Serialize)]\npub struct Payload {{ pub {field}: String }}\n"
+                )
+            };
+            let (before, after) = (source("id"), source("user_id"));
+            let review = review132_wire_review(
+                &[
+                    ("src/wire.rs", before.as_str(), after.as_str()),
+                    (
+                        "web/app.ts",
+                        "export const v = 1;\n",
+                        "export const v = 2;\n",
+                    ),
+                ],
+                &["src/wire.rs", "web/app.ts"],
+            );
+            assert!(review.is_some(), "cfg({guard}) is production code");
+        }
+    }
 }

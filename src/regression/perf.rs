@@ -3198,4 +3198,87 @@ diff --git a/tests/handler_test.rs b/tests/handler_test.rs
         assert_eq!(evidence.clone_collect_hits.len(), 1);
         assert!(!evidence.clone_collect_hits[0].test_context);
     }
+
+    // The tests below were written during a read-only review of PR #132.
+    // NOT RUN: no compiler was allowed.
+
+    fn review132_analyze(hunk: &str) -> PerfRegression {
+        analyze(&RegressionContext {
+            patch_text: Some(format!(
+                "diff --git a/src/jobs.rs b/src/jobs.rs\n+++ b/src/jobs.rs\n{hunk}"
+            )),
+            ..Default::default()
+        })
+    }
+
+    /// Expected to fail at dcc2e45, passes on fee75e56: the closing quote is
+    /// read as an opening one and the rest of the hunk is masked as text.
+    #[test]
+    fn review132_hunk_that_starts_inside_a_raw_string_keeps_its_loop() {
+        let res = review132_analyze(
+            r##"@@ -20,4 +20,7 @@ fn purge(conn: &Conn, ids: &[u64]) {
+         WHERE id = ?1
+     "#;
++    for id in ids {
++        conn.execute(sql, [id]);
++    }
+     finish();
+ }
+"##,
+        );
+        assert_eq!(res.query_in_loop_count, 1, "{res:?}");
+    }
+
+    /// Expected to fail at dcc2e45, passes on fee75e56: the block inside the
+    /// header is taken for the loop body.
+    #[test]
+    fn review132_block_expression_in_a_loop_header_does_not_hide_the_body() {
+        for header in [
+            "while let Some(job) = { queue.lock().pop() } {",
+            "for job in unsafe { jobs_from(ptr) } {",
+            "for job in match source { Source::A => a, Source::B => b } {",
+            "for job in if urgent { first } else { second } {",
+        ] {
+            let res = review132_analyze(&format!(
+                "@@ -1,1 +1,4 @@\n fn drain() {{\n+{header}\n+    conn.execute(job);\n+}}\n"
+            ));
+            assert_eq!(res.query_in_loop_count, 1, "{header}: {res:?}");
+        }
+    }
+
+    /// Expected to fail at dcc2e45: a function declared in a loop is not run by it.
+    #[test]
+    fn review132_function_item_declared_in_a_loop_is_not_a_loop_body() {
+        let res = review132_analyze(
+            "@@ -1,1 +1,6 @@\n+for x in xs {\n+    fn own(v: &Item) -> Item {\n+        v.clone()\n+    }\n+    visit(x);\n+}\n",
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 0, "{res:?}");
+    }
+
+    /// Control, expected to pass: labels, brace characters, `impl … for`,
+    /// comments and strings do not disturb the scope.
+    #[test]
+    fn review132_labels_brace_characters_and_impl_for_keep_the_scope() {
+        let res = review132_analyze(
+            r#"@@ -1,1 +1,9 @@
++impl Visitor for Walker {
++    fn visit(&self) { let own = self.name.clone(); }
++}
++// for x in xs {
++let text = "for x in xs {";
++let after = text.clone();
+"#,
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 0, "{res:?}");
+
+        let res = review132_analyze(
+            r#"@@ -1,1 +1,5 @@
++'outer: for ch in text.chars() {
++    if ch == '}' { continue 'outer; }
++    out.push(name.clone());
++}
+"#,
+        );
+        assert_eq!(res.clone_collect_in_loop_count, 1, "{res:?}");
+    }
 }

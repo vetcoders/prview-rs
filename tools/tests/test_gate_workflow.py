@@ -279,6 +279,75 @@ class GateWorkflowContractTests(unittest.TestCase):
             self.assertIn("synthetic-cancel-ready", cancel_text)
             self.assertIn("outcome=cancelled", cancel_text)
 
+    # The two tests below were written during a read-only review of PR #132.
+    # NOT RUN as tests: no test command was allowed.
+
+    def test_review132_killed_or_unstarted_command_is_never_green(self) -> None:
+        """Control, expected to pass."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, command in (
+                (
+                    "killed",
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+                    ],
+                ),
+                ("never started", [str(pathlib.Path(tmpdir) / "missing-tool")]),
+            ):
+                with self.subTest(case=label):
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(BOUNDED_TEST_RUNNER),
+                            "--timeout-seconds",
+                            "5",
+                            "--log-file",
+                            str(pathlib.Path(tmpdir) / "run.log"),
+                            "--",
+                            *command,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_review132_timeout_leaves_no_process_that_ignores_sigterm(self) -> None:
+        """Expected to fail at dcc2e45: the runner returns once the leader exits."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = pathlib.Path(tmpdir) / "child.pid"
+            script = (
+                "(trap '' TERM; exec sleep 20) >/dev/null 2>&1 & "
+                f"echo $! > '{pid_file}'; wait"
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOUNDED_TEST_RUNNER),
+                    "--timeout-seconds",
+                    "1",
+                    "--log-file",
+                    str(pathlib.Path(tmpdir) / "run.log"),
+                    "--",
+                    "sh",
+                    "-c",
+                    script,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 124, result.stdout)
+            child = int(pid_file.read_text(encoding="utf-8"))
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            os.kill(child, signal.SIGKILL)
+            self.fail("a child that ignores SIGTERM outlived the timed-out run")
+
     def test_gate_shadow_explicitly_opts_in_at_its_gate_invocation(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
 
