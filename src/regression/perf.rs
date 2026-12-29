@@ -696,7 +696,9 @@ enum Closure {
     Awaiting,
     Parameters,
     /// Parameters closed; `returns` once a `->` was read.
-    Head { returns: bool },
+    Head {
+        returns: bool,
+    },
     Done,
 }
 
@@ -761,7 +763,10 @@ impl LoopScope {
         // expression of a `for` only once.
         self.braces.contains(&true)
             || self.calls.iter().any(|call| call.per_element)
-            || self.pending.iter().any(|header| header.kind == LoopKind::While)
+            || self
+                .pending
+                .iter()
+                .any(|header| header.kind == LoopKind::While)
     }
 
     fn step(&mut self, token: &str, rest: &str) {
@@ -847,9 +852,11 @@ impl LoopScope {
     /// Does the `{` being read open the body of a pending loop?
     fn claim_header(&mut self) -> bool {
         let (parens, braces) = (self.calls.len(), self.braces.len());
-        let Some(index) = self.pending.iter().rposition(|header| {
-            header.ready && header.parens == parens && header.braces == braces
-        }) else {
+        let Some(index) = self
+            .pending
+            .iter()
+            .rposition(|header| header.ready && header.parens == parens && header.braces == braces)
+        else {
             return false;
         };
         self.pending.remove(index);

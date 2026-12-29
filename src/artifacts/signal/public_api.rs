@@ -6,8 +6,7 @@ use super::api_delta::{
 };
 use super::common::{
     LegacyPatchHeader, LegacyPatchSides, RustLexState, is_js_ts_export_line, is_js_ts_path,
-    is_public_api_candidate, js_ts_export_is_nested, js_ts_patch_sections,
-    strip_rust_non_code,
+    is_public_api_candidate, js_ts_export_is_nested, js_ts_patch_sections, strip_rust_non_code,
 };
 use super::ts_api::{
     JsTsPatchData, PropsTypeContext, extract_js_ts_patch_data, js_ts_export_contracts_equivalent,

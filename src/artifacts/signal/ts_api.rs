@@ -197,7 +197,7 @@ impl PendingJsExport {
 
     fn push_line(&mut self, line: &str) {
         let trimmed = line.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !self.function_body_started {
             if !self.display_text.ends_with('(') && !trimmed.starts_with(')') {
                 self.display_text.push(' ');
             }
@@ -1654,7 +1654,13 @@ fn callable_from_function(
                 if !infer_body || func.generator {
                     return None;
                 }
-                infer_promise_return(func.body.as_ref()?, &func.params, false, func.r#async, source)
+                infer_promise_return(
+                    func.body.as_ref()?,
+                    &func.params,
+                    false,
+                    func.r#async,
+                    source,
+                )
             }),
     }
 }
@@ -1684,14 +1690,19 @@ fn infer_promise_return(
     let returned = match (expression_body, body.statements.as_slice()) {
         (true, [Statement::ExpressionStatement(expr)]) => &expr.expression,
         (false, [Statement::ReturnStatement(ret)]) => ret.argument.as_ref()?,
-        (false, [Statement::VariableDeclaration(var), Statement::ReturnStatement(ret)])
-            if is_async
-                && matches!(
-                    var.kind,
-                    VariableDeclarationKind::Const
-                        | VariableDeclarationKind::Let
-                        | VariableDeclarationKind::Var
-                ) =>
+        (
+            false,
+            [
+                Statement::VariableDeclaration(var),
+                Statement::ReturnStatement(ret),
+            ],
+        ) if is_async
+            && matches!(
+                var.kind,
+                VariableDeclarationKind::Const
+                    | VariableDeclarationKind::Let
+                    | VariableDeclarationKind::Var
+            ) =>
         {
             let [decl] = var.declarations.as_slice() else {
                 return None;
@@ -1761,7 +1772,9 @@ fn promise_value_type(expr: &Expression<'_>, source: &str) -> Option<String> {
                 Expression::Identifier(id) if id.name == "invoke" => {
                     promise_type_argument(call.type_arguments.as_deref()?, source)
                 }
-                Expression::Identifier(id) if id.name == "fetch" && call.type_arguments.is_none() => {
+                Expression::Identifier(id)
+                    if id.name == "fetch" && call.type_arguments.is_none() =>
+                {
                     Some("Response".to_owned())
                 }
                 Expression::StaticMemberExpression(member)
@@ -1797,9 +1810,7 @@ fn promise_value_type(expr: &Expression<'_>, source: &str) -> Option<String> {
                 _ => None,
             }
         }
-        Expression::NewExpression(new)
-            if matches!(new.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Promise") =>
-        {
+        Expression::NewExpression(new) if matches!(new.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Promise") => {
             promise_type_argument(new.type_arguments.as_deref()?, source)
         }
         _ => None,

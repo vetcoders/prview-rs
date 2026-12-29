@@ -2781,7 +2781,9 @@ mod tests {
         RevisionBytes, RevisionContentKind, RevisionEntry, RevisionEntryKind, RevisionEntryState,
         RevisionFileSource, RevisionRead, RevisionSourceError,
     };
-    use crate::artifacts::signal::test_helpers::{make_diff_with_ids, make_test_repo};
+    use crate::artifacts::signal::test_helpers::{
+        make_diff_with_ids, make_test_repo, mock_file_change,
+    };
     use crate::git::git_cmd;
     use sha2::Digest;
     use std::fs;
@@ -12291,11 +12293,9 @@ mod tests {
     fn w2_mixed_rust_ts_serde_change_emits_manual_check_advisory_with_zero_breaking() {
         let tmp = tempfile::TempDir::new().unwrap();
         let git = git2::Repository::init(tmp.path()).unwrap();
-        let cargo_toml =
-            "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let cargo_toml = "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         let base_rs = "#[derive(serde::Serialize)]\nstruct WirePayload {\n    id: String,\n}\n";
-        let target_rs =
-            "#[derive(serde::Serialize)]\nstruct WirePayload {\n    #[serde(rename = \"userId\")]\n    id: String,\n}\n";
+        let target_rs = "#[derive(serde::Serialize)]\nstruct WirePayload {\n    #[serde(rename = \"userId\")]\n    id: String,\n}\n";
         let base_ts = "export interface WirePayload { id: string; }\n";
         let target_ts = "export interface WirePayload { userId: string; }\n";
         let base_oid = commit_tree_files(
@@ -12308,7 +12308,9 @@ mod tests {
             ],
             "base",
         );
-        let base_commit = git.find_commit(git2::Oid::from_str(&base_oid).unwrap()).unwrap();
+        let base_commit = git
+            .find_commit(git2::Oid::from_str(&base_oid).unwrap())
+            .unwrap();
         let target_oid = commit_tree_files(
             &git,
             Some(&base_commit),
@@ -12355,8 +12357,7 @@ mod tests {
     fn w2_serde_cfg_test_and_doc_only_edits_suppress_false_wire_advisory() {
         let tmp = tempfile::TempDir::new().unwrap();
         let git = git2::Repository::init(tmp.path()).unwrap();
-        let cargo_toml =
-            "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let cargo_toml = "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         let base_rs = r#"/// Old struct doc.
 #[derive(serde::Serialize)]
 pub struct WireStruct {
@@ -12432,7 +12433,9 @@ mod tests {
             ],
             "base",
         );
-        let base_commit = git.find_commit(git2::Oid::from_str(&base_oid).unwrap()).unwrap();
+        let base_commit = git
+            .find_commit(git2::Oid::from_str(&base_oid).unwrap())
+            .unwrap();
         let target_oid = commit_tree_files(
             &git,
             Some(&base_commit),
@@ -12472,8 +12475,7 @@ mod tests {
     fn w2_fast_preset_and_unavailable_view_still_emit_wire_scope_and_advisory() {
         let tmp = tempfile::TempDir::new().unwrap();
         let git = git2::Repository::init(tmp.path()).unwrap();
-        let cargo_toml =
-            "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let cargo_toml = "[package]\nname = \"wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         let base_oid = commit_tree_files(
             &git,
             None,
@@ -12487,7 +12489,9 @@ mod tests {
             ],
             "base",
         );
-        let base_commit = git.find_commit(git2::Oid::from_str(&base_oid).unwrap()).unwrap();
+        let base_commit = git
+            .find_commit(git2::Oid::from_str(&base_oid).unwrap())
+            .unwrap();
         let target_oid = commit_tree_files(
             &git,
             Some(&base_commit),
@@ -12513,9 +12517,10 @@ mod tests {
             ],
         );
 
-        let fast_delta = compare_rust_api_revisions_isolated(true, tmp.path(), &[diff.clone()])
-            .unwrap()
-            .expect("fast preset unavailable delta");
+        let fast_delta =
+            compare_rust_api_revisions_isolated(true, tmp.path(), std::slice::from_ref(&diff))
+                .unwrap()
+                .expect("fast preset unavailable delta");
         let fast_json = serde_json::to_value(breaking_changes_view(&fast_delta)).unwrap();
         assert_eq!(fast_json["cross_language_wire_scope"], "not_verified");
         assert_eq!(
@@ -12526,15 +12531,14 @@ mod tests {
         let mut worker_err = compare_rust_api_revisions_with_worker(
             false,
             tmp.path(),
-            &[diff.clone()],
+            std::slice::from_ref(&diff),
             Duration::from_secs(1),
             |_root, _pairs, _timeout| anyhow::bail!("simulated worker failure"),
         )
         .unwrap()
         .expect("worker-unavailable delta");
         if worker_err.cross_language_wire_review.is_none() {
-            worker_err.cross_language_wire_review =
-                cross_language_wire_review(tmp.path(), &[diff]);
+            worker_err.cross_language_wire_review = cross_language_wire_review(tmp.path(), &[diff]);
         }
         let err_json = serde_json::to_value(public_api_diff_view(&worker_err)).unwrap();
         assert_eq!(err_json["cross_language_wire_scope"], "not_verified");

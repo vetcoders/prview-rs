@@ -49,9 +49,10 @@ fn is_cli_entry_point(path: &str) -> bool {
     matches!(module, "main.rs" | "cli.rs" | "output.rs" | "output/mod.rs")
         || module.starts_with("bin/")
         || module.starts_with("cli/")
-        || package.rsplit('/').next().is_some_and(|name| {
-            name == "cli" || name.ends_with("-cli") || name.ends_with("_cli")
-        })
+        || package
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name == "cli" || name.ends_with("-cli") || name.ends_with("_cli"))
 }
 
 /// True if `c` can be part of an identifier in one of the scanned languages.
@@ -820,16 +821,22 @@ fn type_cast_scope_metadata() -> serde_json::Value {
 fn pattern_description(pattern: &str) -> &'static str {
     match pattern {
         "unwrap" => ".unwrap() calls",
-        "println" => "println!/print!/eprintln!/eprint! output macros (CLI entry points, output.rs/output/mod.rs, src/bin/, src/cli/, and cli/*-cli/*_cli crates excluding */src/lib.rs are counted in cli_intended_count)",
+        "println" => {
+            "println!/print!/eprintln!/eprint! output macros (CLI entry points, output.rs/output/mod.rs, src/bin/, src/cli/, and cli/*-cli/*_cli crates excluding */src/lib.rs are counted in cli_intended_count)"
+        }
         "dbg" => "dbg! macro debug leftover (never marked cli_intended)",
         "todo" => "todo!/TODO/FIXME/HACK/XXX markers",
         "ts-ignore" => "@ts-ignore/@ts-expect-error/@ts-nocheck suppressions",
         "eslint-disable" => "eslint-disable suppressions",
         "console" => "console.log/error/warn calls",
-        "bare-catch" => "empty catch handlers (AST-verified for JS/TS and PowerShell; word-bounded fallback otherwise)",
+        "bare-catch" => {
+            "empty catch handlers (AST-verified for JS/TS and PowerShell; word-bounded fallback otherwise)"
+        }
         "unsafe" => "unsafe blocks and unsafe fn declarations",
         "allow-lint" => "#[allow(...)] and #![allow(...)] lint suppressions",
-        "type-cast" => "JS/TS: only `as any` (including `any[]`, `(any)`, and unions containing `any`) and `as unknown as ...` assertions (oxc_parser AST, fallback on parse panic); Rust: only raw pointer `as *const` / `as *mut` casts (excludes safe `as` casts and `use ... as ...` aliases)",
+        "type-cast" => {
+            "JS/TS: only `as any` (including `any[]`, `(any)`, and unions containing `any`) and `as unknown as ...` assertions (oxc_parser AST, fallback on parse panic); Rust: only raw pointer `as *const` / `as *mut` casts (excludes safe `as` casts and `use ... as ...` aliases)"
+        }
         "expect" => "Rust .expect() calls (Rust files only)",
         "panic" => "Rust panic! macro invocations (code tokens only)",
         _ => "",
@@ -3079,7 +3086,11 @@ export function View() { try { return <p>Couldn't load</p>; } catch {} }
         assert_eq!(println_entry["cli_intended_count"].as_u64(), Some(5));
         assert_eq!(println_entry["prod_count"].as_u64(), Some(2));
         let println_files = println_entry["files"].as_array().unwrap();
-        assert!(println_files.iter().any(|v| v == "crates/foo-cli/src/lib.rs"));
+        assert!(
+            println_files
+                .iter()
+                .any(|v| v == "crates/foo-cli/src/lib.rs")
+        );
         assert!(println_files.iter().any(|v| v == "crates/core/src/lib.rs"));
 
         let dbg_entry = patterns
@@ -3124,15 +3135,16 @@ export { c, p, u, s, text };
   const c = x as (any);
   const d = x as string | any;
   const e = x as unknown as { id: string };
-  const f = x as unknown
-    as { name: string };
+  const f = x as
+    unknown as
+    { name: string };
   return [a, b, c, d, e, f];
 }
 "#;
         let lines = build_js_ts_ast_lines("src/unsafe.ts", unsafe_casts)
             .expect("oxc_parser must succeed")
             .type_cast_lines;
-        assert_eq!(lines, HashSet::from([2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(lines, HashSet::from([2, 3, 4, 5, 6, 8, 9]));
 
         let (unsafe_scan, _) =
             run_pattern_scan_with_review_summary(&[("src/unsafe.ts", "", unsafe_casts)]);
@@ -3145,7 +3157,12 @@ export { c, p, u, s, text };
             .expect("type-cast entry");
         assert_eq!(entry["prod_count"].as_u64(), Some(7), "{parsed}");
         assert!(entry["description"].as_str().unwrap().contains("any[]"));
-        assert!(entry["scope"]["js_ts"].as_str().unwrap().contains("multiline"));
+        assert!(
+            entry["scope"]["js_ts"]
+                .as_str()
+                .unwrap()
+                .contains("multiline")
+        );
     }
 
     #[test]
