@@ -9,15 +9,23 @@ use super::api_surface::{
     RustApiSnapshot, RustApiUnknown, RustApiUnknownKind, RustNamespace, RustSourceCertainty,
     guards_proven_disjoint, trait_member_cfg_key,
 };
+use super::common::is_js_ts_path;
 use super::revision_source::RevisionProvenance;
 use crate::git::{Diff, Repository};
 use anyhow::{Context, Result};
+use quote::ToTokens;
+use serde::ser::SerializeMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 pub const REPO_BACKED_RUST_API_SOURCE: &str = "repo_backed_rust_api";
+pub(super) const CROSS_LANGUAGE_WIRE_SCOPE_NOTE: &str =
+    "Rust serde ↔ TypeScript JSON wire-field compatibility is not automatically verified.";
+const WIRE_REVIEW_DIAGNOSTIC_PREFIX: &str = "Cross-language JSON wire fields need manual review: ";
+const MAX_WIRE_REVIEW_FILES: usize = 64;
+const MAX_WIRE_REVIEW_SOURCE_BYTES: usize = 256 * 1024;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -117,10 +125,27 @@ pub struct ApiDelta {
     pub unknown: Vec<ApiDeltaFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
+    #[serde(default)]
+    pub cross_language_wire_scope: CrossLanguageWireScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_language_wire_review: Option<CrossLanguageWireReview>,
 }
 
 fn repo_backed_analysis_source() -> &'static str {
     REPO_BACKED_RUST_API_SOURCE
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossLanguageWireScope {
+    #[default]
+    NotVerified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CrossLanguageWireReview {
+    pub needs_manual_check: bool,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -148,8 +173,43 @@ pub struct ApiArtifactView {
     pub target_revision: String,
     pub counts: ApiDeltaCounts,
     pub findings: Vec<ApiDeltaFinding>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(flatten, serialize_with = "serialize_view_diagnostics")]
     pub diagnostics: Vec<String>,
+}
+
+// Reuse the view's existing diagnostics channel for advisory text in human
+// renderers. Serialize the advisory separately from analyzer diagnostics.
+fn serialize_view_diagnostics<S>(diagnostics: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut notes = Vec::new();
+    let mut other_diagnostics = Vec::new();
+    for diagnostic in diagnostics {
+        if let Some(note) = diagnostic.strip_prefix(WIRE_REVIEW_DIAGNOSTIC_PREFIX) {
+            notes.push(note.to_owned());
+        } else {
+            other_diagnostics.push(diagnostic);
+        }
+    }
+    let mut fields = serializer.serialize_map(None)?;
+    fields.serialize_entry(
+        "cross_language_wire_scope",
+        &CrossLanguageWireScope::NotVerified,
+    )?;
+    if !notes.is_empty() {
+        fields.serialize_entry(
+            "cross_language_wire_review",
+            &CrossLanguageWireReview {
+                needs_manual_check: true,
+                notes,
+            },
+        )?;
+    }
+    if !other_diagnostics.is_empty() {
+        fields.serialize_entry("diagnostics", &other_diagnostics)?;
+    }
+    fields.end()
 }
 
 struct SnapshotEvidence<'a> {
@@ -322,6 +382,8 @@ pub fn compare_rust_api(base: &RustApiSnapshot, target: &RustApiSnapshot) -> Api
         visibility_changed: Vec::new(),
         unknown: snapshot_unknown_findings(base, target),
         diagnostics,
+        cross_language_wire_scope: CrossLanguageWireScope::NotVerified,
+        cross_language_wire_review: None,
     };
     let base_regions = SnapshotRegions::new(base);
     let target_regions = SnapshotRegions::new(target);
@@ -474,7 +536,9 @@ pub fn compare_rust_api_revisions(repo: &Repository, diffs: &[Diff]) -> Result<O
         comparisons.push(compare_rust_api(&base, target));
     }
 
-    Ok(Some(merge_comparisons(comparisons)))
+    let mut delta = merge_comparisons(comparisons);
+    delta.cross_language_wire_review = cross_language_wire_review(repo.path(), diffs);
+    Ok(Some(delta))
 }
 
 #[doc(hidden)]
@@ -508,7 +572,7 @@ pub(crate) fn compare_rust_api_revisions_isolated(
     repo_root: &Path,
     diffs: &[Diff],
 ) -> Result<Option<ApiDelta>> {
-    compare_rust_api_revisions_with_worker(
+    let mut delta = compare_rust_api_revisions_with_worker(
         fast_remote_only_standard,
         repo_root,
         diffs,
@@ -553,7 +617,15 @@ pub(crate) fn compare_rust_api_revisions_isolated(
                 })
             }
         },
-    )
+    )?;
+    if let Some(delta) = delta.as_mut()
+        && delta.cross_language_wire_review.is_none()
+    {
+        // This advisory reads a bounded set of touched blobs independently of
+        // the public API worker, so skipping it or losing it cannot imply parity.
+        delta.cross_language_wire_review = cross_language_wire_review(repo_root, diffs);
+    }
+    Ok(delta)
 }
 
 fn rust_api_worker_command(
@@ -718,6 +790,8 @@ fn unavailable_delta(
                 visibility_changed: Vec::new(),
                 unknown: vec![finding],
                 diagnostics: Vec::new(),
+                cross_language_wire_scope: CrossLanguageWireScope::NotVerified,
+                cross_language_wire_review: None,
             }
         })
         .collect();
@@ -736,6 +810,156 @@ fn sanitize_worker_diagnostic(bytes: &[u8]) -> String {
         })
         .collect::<String>();
     printable.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cross_language_wire_review(repo_root: &Path, diffs: &[Diff]) -> Option<CrossLanguageWireReview> {
+    let candidates: BTreeSet<_> = diffs
+        .iter()
+        .filter(|diff| diff.files.iter().any(|file| is_js_ts_path(&file.path)))
+        .flat_map(|diff| {
+            diff.files
+                .iter()
+                .filter(|file| file.path.ends_with(".rs"))
+                .map(|file| {
+                    (
+                        file.path.as_str(),
+                        diff.base_commit_id.as_str(),
+                        diff.target_commit_id.as_str(),
+                    )
+                })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let repo = Repository::open(repo_root).ok()?;
+    let mut affected: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (path, base, target) in candidates.into_iter().take(MAX_WIRE_REVIEW_FILES) {
+        let (Some(before), Some(after)) = (
+            serde_items_at_revision(&repo, base, path),
+            serde_items_at_revision(&repo, target, path),
+        ) else {
+            continue;
+        };
+        for name in before.keys().chain(after.keys()) {
+            if before.get(name) != after.get(name) {
+                affected.entry(path).or_default().insert(name.clone());
+            }
+        }
+    }
+    if affected.is_empty() {
+        return None;
+    }
+    Some(CrossLanguageWireReview {
+        needs_manual_check: true,
+        notes: affected
+            .into_iter()
+            .map(|(path, items)| {
+                let items = items.into_iter().collect::<Vec<_>>().join(", ");
+                format!(
+                    "{path} ({items}) changed alongside JavaScript/TypeScript files. {CROSS_LANGUAGE_WIRE_SCOPE_NOTE}"
+                )
+            })
+            .collect(),
+    })
+}
+
+fn serde_items_at_revision(
+    repo: &Repository,
+    revision: &str,
+    path: &str,
+) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let mut items = BTreeMap::new();
+    if let Some(bytes) = repo.regular_blob_bytes_at_oid(revision, path).ok()? {
+        if bytes.len() > MAX_WIRE_REVIEW_SOURCE_BYTES {
+            return None;
+        }
+        let source = std::str::from_utf8(&bytes).ok()?;
+        if ["serde", "Serialize", "Deserialize"]
+            .iter()
+            .any(|marker| source.contains(*marker))
+        {
+            let file = syn::parse_file(source).ok()?;
+            collect_serde_items(&file.items, "", &mut items);
+        }
+    }
+    Some(items)
+}
+
+fn collect_serde_items(
+    items: &[syn::Item],
+    module: &str,
+    declarations: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for item in items {
+        let (name, annotated) = match item {
+            syn::Item::Struct(item) => (
+                &item.ident,
+                serde_wire_attrs(&item.attrs) || serde_wire_fields(&item.fields),
+            ),
+            syn::Item::Enum(item) => (
+                &item.ident,
+                serde_wire_attrs(&item.attrs)
+                    || item.variants.iter().any(|variant| {
+                        serde_wire_attrs(&variant.attrs) || serde_wire_fields(&variant.fields)
+                    }),
+            ),
+            syn::Item::Mod(item) => {
+                if let Some((_, items)) = &item.content {
+                    collect_serde_items(items, &format!("{module}{}::", item.ident), declarations);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if annotated {
+            declarations
+                .entry(format!("{module}{name}"))
+                .or_default()
+                .insert(item.to_token_stream().to_string());
+        }
+    }
+}
+
+fn serde_wire_fields(fields: &syn::Fields) -> bool {
+    fields.iter().any(|field| serde_wire_attrs(&field.attrs))
+}
+
+fn serde_wire_attrs(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| serde_wire_meta(&attr.meta))
+}
+
+fn serde_wire_meta(meta: &syn::Meta) -> bool {
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    if list.path.is_ident("serde") {
+        return true;
+    }
+    if list.path.is_ident("derive") {
+        let paths = list.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+        );
+        return paths.is_ok_and(|paths| {
+            paths.iter().any(|path| {
+                let serde_namespace = path.segments.len() == 1
+                    || (path.segments.len() == 2
+                        && path.segments.first().is_some_and(|segment| {
+                            segment.ident == "serde" || segment.ident == "serde_derive"
+                        }));
+                serde_namespace
+                    && path.segments.last().is_some_and(|segment| {
+                        segment.ident == "Serialize" || segment.ident == "Deserialize"
+                    })
+            })
+        });
+    }
+    list.path.is_ident("cfg_attr")
+        && list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|items| items.iter().skip(1).any(serde_wire_meta))
 }
 
 fn unique_exact_revision_pairs(diffs: &[Diff]) -> Vec<&Diff> {
@@ -770,6 +994,8 @@ fn merge_comparisons(mut comparisons: Vec<ApiDelta>) -> ApiDelta {
         visibility_changed: Vec::new(),
         unknown: Vec::new(),
         diagnostics: Vec::new(),
+        cross_language_wire_scope: CrossLanguageWireScope::NotVerified,
+        cross_language_wire_review: None,
     };
     for mut delta in comparisons {
         let comparison = format!("{} -> {}", delta.base_revision, delta.target_revision);
@@ -811,6 +1037,15 @@ pub fn public_api_diff_view(delta: &ApiDelta) -> ApiArtifactView {
 }
 
 fn project(delta: &ApiDelta, view: ApiArtifactViewKind) -> ApiArtifactView {
+    let mut diagnostics = delta.diagnostics.clone();
+    if let Some(review) = &delta.cross_language_wire_review {
+        diagnostics.extend(
+            review
+                .notes
+                .iter()
+                .map(|note| format!("{WIRE_REVIEW_DIAGNOSTIC_PREFIX}{note}")),
+        );
+    }
     ApiArtifactView {
         view,
         analysis_source: delta.analysis_source,
@@ -818,7 +1053,7 @@ fn project(delta: &ApiDelta, view: ApiArtifactViewKind) -> ApiArtifactView {
         target_revision: delta.target_revision.clone(),
         counts: delta.counts(),
         findings: delta.findings(),
-        diagnostics: delta.diagnostics.clone(),
+        diagnostics,
     }
 }
 

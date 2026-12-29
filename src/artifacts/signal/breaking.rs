@@ -1,6 +1,8 @@
 //! Breaking changes manifest — heuristic scan for API-breaking changes.
 
-use super::api_delta::{ApiArtifactView, ApiDeltaConfidence, ApiDeltaKind};
+use super::api_delta::{
+    ApiArtifactView, ApiDeltaConfidence, ApiDeltaKind, CROSS_LANGUAGE_WIRE_SCOPE_NOTE,
+};
 use super::common::{
     JsTsExport, LegacyPatchHeader, LegacyPatchSides, is_public_api_candidate, js_ts_patch_sections,
 };
@@ -534,8 +536,9 @@ pub fn write_breaking_changes_with_api(
     let mut md = String::from("# Breaking Changes (auto-detected)\n\n");
     if let Some(view) = rust_view {
         md.push_str(
-            "> Rust facts are derived from exact revision-backed repository trees. Unknown regions remain explicit; no diff-only Rust fallback is used.\n\n",
+            "> Rust public API analysis uses exact repository revisions when available. Unknown regions are listed below.\n\n",
         );
+        let _ = writeln!(md, "> {CROSS_LANGUAGE_WIRE_SCOPE_NOTE}\n");
         let _ = writeln!(
             md,
             "- Analysis source: `{}`\n- Base: `{}`\n- Target: `{}`\n- Counts: removed={}, changed={}, relocated={}, visibility_changed={}, unknown={}\n",
