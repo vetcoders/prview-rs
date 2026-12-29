@@ -1117,6 +1117,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
 name = "fancy-regex"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2193,6 +2205,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libsqlite3-sys"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "libz-sys"
 version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2248,9 +2271,9 @@ dependencies = [
 
 [[package]]
 name = "loctree"
-version = "0.15.2"
+version = "0.17.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d5ff5cd142abe0275f6682f2c9d018072e647fc5326281fff87452dd892c1a8"
+checksum = "524067b065c28c664c91508998d173caca04cc4c8950fe2daa8f39e11f175253"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2281,6 +2304,7 @@ dependencies = [
  "regex",
  "report-leptos",
  "rmcp",
+ "rusqlite",
  "schemars",
  "serde",
  "serde_json",
@@ -2295,6 +2319,7 @@ dependencies = [
  "tree-sitter-c",
  "tree-sitter-cpp",
  "tree-sitter-objc",
+ "tree-sitter-rust",
  "tree-sitter-swift",
  "urlencoding",
  "uuid",
@@ -2303,9 +2328,9 @@ dependencies = [
 
 [[package]]
 name = "loctree-ast"
-version = "0.15.2"
+version = "0.17.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77c54afc84de7809ff61dd47199fd7c9f0bad626ac7796989cd8d1a8f7b91115"
+checksum = "b2b401d7bda7adc5ad1a9fbc2a3638cbb052f8a14cfe9ffb7839e751ac904ce2"
 dependencies = [
  "thiserror 2.0.18",
  "tree-sitter",
@@ -3644,9 +3669,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "report-leptos"
-version = "0.15.2"
+version = "0.17.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4055b4f88731e63b56c62aa795aa7be93a3f3838cb91e3b50cf8a50dc9f5a4f2"
+checksum = "7f153e09d612f4314ea6c41d1e26f2002fab4a31a34fd383581bb73b8c81a380"
 dependencies = [
  "leptos",
  "serde",
@@ -3711,6 +3736,19 @@ dependencies = [
  "syn 2.0.117",
  "syn_derive",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
+dependencies = [
+ "bitflags 2.11.0",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "libsqlite3-sys",
+ "smallvec",
 ]
 
 [[package]]
@@ -4675,6 +4713,16 @@ name = "tree-sitter-python"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bf85fd39652e740bf60f46f4cda9492c3a9ad75880575bf14960f775cb74a1c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-rust"
+version = "0.24.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "439e577dbe07423ec2582ac62c7531120dbfccfa6e5f92406f93dd271a120e45"
 dependencies = [
  "cc",
  "tree-sitter-language",

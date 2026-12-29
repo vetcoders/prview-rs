@@ -544,10 +544,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instance as prview. Consumers using rmcp 2.x need to update that dependency.
   The six stdio tools keep their `prview.mcp.v1` response schema.
 
-- **Loctree and the MCP server now share rmcp 3.17.1.** Loctree 0.15.2
-  keeps JSON snapshots. Structural scans work without the optional `aicx`
-  and `aicx-parser` crates. The lockfile also replaces the yanked
-  pin-project-lite 0.2.17 with 0.2.19.
+- **Loctree library updated to 0.17.8, sharing rmcp 3.17.1 with the MCP
+  server.** Loctree keeps snapshots in SQLite instead of JSON and no longer
+  depends on the `aicx` crates. prview reads only that store, so a
+  `.loctree/snapshot.json` in the reviewed tree is ignored. The lockfile also
+  replaces the yanked pin-project-lite 0.2.17 with 0.2.19.
 
 - **Dependency audits now run without advisory exceptions.** The rmcp
   update removes the need to ignore RUSTSEC-2026-0457 and RUSTSEC-2026-0462.

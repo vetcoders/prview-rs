@@ -5404,8 +5404,7 @@ Panel labels preserve the scope of their evidence:
 
 ### heuristics/
 
-prview compiles against Loctree 0.15.2 with its optional `aicx-inprocess`
-integration disabled. The library version in `Cargo.lock` determines the
+prview compiles against Loctree 0.17.8. The library version in `Cargo.lock` determines the
 analyzer independently of any installed `loctree` CLI. Snapshot creation
 stays inside the governed same-binary
 worker, with the existing timeout and cancellation cleanup. The library
@@ -5413,9 +5412,9 @@ upgrade retains the source-only base/target archives and their SHA provenance.
 These deliberate archives contain no `.git`, so the integration explicitly
 sets Loctree's `force_non_git` option; library tests use the same scan function
 as the production worker. No operator environment opt-in is required.
-Loctree 0.15.2 uses JSON snapshot schema 0.11.0. prview checks schema
-compatibility and Git freshness before reusing a snapshot. After a scan it
-reads the exact cache entry for the reviewed tree.
+Loctree 0.17.8 keeps snapshots in SQLite. prview checks schema compatibility
+and Git freshness before reusing one. It accepts only snapshots from that store,
+never a `.loctree/snapshot.json` in the reviewed tree.
 
 Structural code analysis:
 - `loctree.rs` — universal heuristic (works with any profile): cycles, dead

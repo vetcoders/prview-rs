@@ -98,9 +98,8 @@ hex = "0.4"
 # Error handling
 anyhow = "1"
 
-# prview uses structural scans only. Loctree's default aicx-inprocess
-# integration is optional and is outside the review pipeline.
-loctree = { version = "0.15.2", default-features = false }
+# Code analysis (structural scans only)
+loctree = "0.17.8"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
