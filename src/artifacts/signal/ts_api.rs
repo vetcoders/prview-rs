@@ -9,16 +9,18 @@
 //! `Props` interface/type definitions.
 
 use super::common::{
-    JsLexKind, LegacyPatchHeader, LegacyPatchSides, ReviewFileCategory, classify_review_file,
-    compact_js, is_js_identifier_char, is_js_ts_export_line, is_js_ts_path, js_arrow_end,
-    js_function_has_body, js_initializers, js_lex, js_next_declarator, js_ts_export_is_nested,
-    strip_js_function_body, strip_js_keyword, strip_js_modifiers, strip_js_trailing_comments,
+    JsLexKind, JsTsExport, LegacyPatchHeader, LegacyPatchSides, ReviewFileCategory,
+    classify_review_file, compact_js, is_js_identifier_char, is_js_ts_export_line, is_js_ts_path,
+    js_arrow_end, js_function_has_body, js_initializers, js_lex, js_next_declarator, js_ts_export,
+    js_ts_export_is_nested, strip_js_function_body, strip_js_keyword, strip_js_modifiers,
+    strip_js_trailing_comments,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameter,
-    FormalParameters, Function, ObjectPattern, PropertyKey, Statement, TSInterfaceBody,
-    TSSignature, TSType, TSTypeName,
+    FormalParameters, Function, FunctionBody, ObjectPattern, PropertyKey, Statement,
+    TSInterfaceBody, TSSignature, TSType, TSTypeName, TSTypeParameterInstantiation,
+    VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
@@ -34,7 +36,7 @@ pub(super) struct JsTsCollectedExport {
     pub(super) file: String,
     /// Human-readable single-line display form (trimmed line for single-line
     /// exports; trimmed continuation lines joined with spaces for multi-line
-    /// headers).
+    /// declarations).
     pub(super) display_text: String,
     /// Raw lines joined with `'\n'` so `//` comments remain terminated at
     /// physical line breaks when parsed by `oxc_parser` or `js_lex`.
@@ -170,6 +172,8 @@ struct PendingJsExport {
     lines: usize,
     completed: bool,
     awaiting_optional_tail: bool,
+    function_body_started: bool,
+    awaiting_expression_tail: bool,
 }
 
 impl PendingJsExport {
@@ -184,6 +188,8 @@ impl PendingJsExport {
             lines: 1,
             completed: false,
             awaiting_optional_tail: false,
+            function_body_started: false,
+            awaiting_expression_tail: false,
         };
         pending.update_completion();
         pending
@@ -216,6 +222,17 @@ impl PendingJsExport {
             // starts a new statement.
             return !next_trimmed.starts_with('{') && !next_trimmed.starts_with(':');
         }
+        if self.awaiting_expression_tail && !next_trimmed.is_empty() {
+            // A balanced expression can still continue across a newline before
+            // a member access, an operator, a call, or another declarator.
+            let continues_expression = next_trimmed.starts_with([
+                '.', '?', '(', '[', '<', '>', '+', '-', '*', '/', '%', '&', '|', '^', '=', '!',
+                ',', ';', '`',
+            ]) || ["as", "satisfies", "in", "instanceof"]
+                .iter()
+                .any(|keyword| strip_js_keyword(next_trimmed, keyword).is_some());
+            return !continues_expression;
+        }
         // A top-level `export ` inside an unclosed object-type or header means
         // the hunk truncated the earlier declaration before its closing token.
         is_js_ts_export_line(&self.file, next_trimmed)
@@ -234,8 +251,9 @@ impl PendingJsExport {
                     && balance.brace == 0
                     && balance.bracket == 0
                     && balance.angle == 0;
-                if js_function_has_body(&self.raw_source) {
-                    self.completed = true;
+                self.function_body_started |= js_function_has_body(&self.raw_source);
+                if self.function_body_started {
+                    self.completed = balance.brace == 0;
                     self.awaiting_optional_tail = false;
                     return;
                 }
@@ -248,21 +266,14 @@ impl PendingJsExport {
                 self.awaiting_optional_tail = balance.seen_paren && balanced;
             }
             ExportAccumKind::ArrowBinding => {
-                if js_arrow_end(&self.raw_source, self.is_binding_arrow).is_some() {
-                    self.completed = true;
-                    self.awaiting_optional_tail = false;
-                    return;
-                }
                 let clean = strip_js_trailing_comments(&self.raw_source).trim_end();
                 let balance = delimiter_balance(&self.raw_source);
-                if clean.ends_with(';')
-                    && balance.paren == 0
-                    && balance.brace == 0
-                    && balance.bracket == 0
-                {
-                    self.completed = true;
-                    self.awaiting_optional_tail = false;
-                }
+                let balanced = balance.paren == 0 && balance.brace == 0 && balance.bracket == 0;
+                self.completed = balanced && clean.ends_with(';');
+                self.awaiting_expression_tail = !self.completed
+                    && balanced
+                    && js_arrow_end(&self.raw_source, self.is_binding_arrow).is_some()
+                    && parse_callable_snippet(&self.file, &self.raw_source, false).is_some();
             }
             ExportAccumKind::ObjectType => {
                 let balance = delimiter_balance(&self.raw_source);
@@ -1244,6 +1255,7 @@ fn compact_span(source: &str, span: Span) -> String {
 struct ReturnTypeInfo {
     canonical: String,
     is_promise: bool,
+    inferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1386,10 +1398,11 @@ fn prepare_callable_parse_snippet(raw: &str) -> Option<String> {
     if strip_js_keyword(after_async, "function").is_some() {
         // Must have a real function body — bodyless TypeScript overloads must
         // stay conservative.
-        if !js_function_has_body(trimmed) {
+        let header_source = function_header_source(trimmed);
+        if !js_function_has_body(header_source) {
             return None;
         }
-        let no_comment = strip_js_trailing_comments(trimmed).trim_end();
+        let no_comment = strip_js_trailing_comments(header_source).trim_end();
         let no_semi = no_comment
             .strip_suffix(';')
             .map_or(no_comment, |s| strip_js_trailing_comments(s).trim_end());
@@ -1423,11 +1436,58 @@ fn prepare_callable_parse_snippet(raw: &str) -> Option<String> {
     None
 }
 
+// Diff hunks often end inside a function. Reuse its last complete header for
+// legacy matching and header-only AST checks, without synthesizing return facts.
+fn function_header_source(raw: &str) -> &str {
+    if js_function_has_body(raw) {
+        return raw;
+    }
+    raw.match_indices('\n')
+        .map(|(end, _)| &raw[..end])
+        .find(|prefix| js_function_has_body(prefix))
+        .unwrap_or(raw)
+}
+
+pub(super) fn js_ts_export_for_pairing(file: &str, raw: &str) -> Option<JsTsExport> {
+    let declaration = strip_js_keyword(raw.trim(), "export")?;
+    let declaration = strip_js_modifiers(declaration, &["default", "async", "declare"]);
+    let source = if strip_js_keyword(declaration, "function").is_some() {
+        function_header_source(raw)
+    } else {
+        raw
+    };
+    js_ts_export(file, source)
+}
+
+/// Equal legacy headers leave out implementations. They cannot establish
+/// equality when a supported inferred return appears, disappears, or changes.
+pub(super) fn js_ts_inferred_returns_conflict(file: &str, before: &str, after: &str) -> bool {
+    if before == after {
+        return false;
+    }
+    let (Some(before), Some(after)) = (
+        parse_exported_callable(file, before),
+        parse_exported_callable(file, after),
+    ) else {
+        return false;
+    };
+    [&before.return_type, &after.return_type]
+        .into_iter()
+        .any(|ret| ret.as_ref().is_some_and(|ret| ret.inferred))
+        && !return_and_async_compatible(&before, &after)
+}
+
 fn parse_exported_callable(file: &str, raw: &str) -> Option<CallableSig> {
-    let snippet = prepare_callable_parse_snippet(raw)?;
+    parse_callable_snippet(file, raw, true).or_else(|| {
+        let header = prepare_callable_parse_snippet(raw)?;
+        parse_callable_snippet(file, &header, false)
+    })
+}
+
+fn parse_callable_snippet(file: &str, snippet: &str, infer_body: bool) -> Option<CallableSig> {
     let allocator = Allocator::default();
     let source_type = js_ts_source_type(file);
-    let ret = Parser::new(&allocator, &snippet, source_type).parse();
+    let ret = Parser::new(&allocator, snippet, source_type).parse();
     if ret.panicked || !ret.errors.is_empty() || ret.program.body.len() != 1 {
         return None;
     }
@@ -1442,7 +1502,9 @@ fn parse_exported_callable(file: &str, raw: &str) -> Option<CallableSig> {
                         return None;
                     }
                     let name = func.id.as_ref()?.name.to_string();
-                    Some(callable_from_function(name, func, &snippet, None, None))
+                    Some(callable_from_function(
+                        name, func, snippet, None, None, infer_body,
+                    ))
                 }
                 Declaration::VariableDeclaration(var_decl) => {
                     if var_decl.declare || var_decl.declarations.len() != 1 {
@@ -1456,13 +1518,20 @@ fn parse_exported_callable(file: &str, raw: &str) -> Option<CallableSig> {
                     let binding_type_ann = declarator
                         .type_annotation
                         .as_ref()
-                        .map(|ann| compact_span(&snippet, ann.type_annotation.span()));
+                        .map(|ann| compact_span(snippet, ann.type_annotation.span()));
                     let fc_props_type = declarator
                         .type_annotation
                         .as_ref()
-                        .and_then(|ann| extract_fc_props_type(&ann.type_annotation, &snippet));
+                        .and_then(|ann| extract_fc_props_type(&ann.type_annotation, snippet));
                     let init = declarator.init.as_ref()?.without_parentheses();
-                    callable_from_expr(name, init, &snippet, binding_type_ann, fc_props_type)
+                    callable_from_expr(
+                        name,
+                        init,
+                        snippet,
+                        binding_type_ann,
+                        fc_props_type,
+                        infer_body,
+                    )
                 }
                 _ => None,
             }
@@ -1475,14 +1544,15 @@ fn parse_exported_callable(file: &str, raw: &str) -> Option<CallableSig> {
                 Some(callable_from_function(
                     "default".to_owned(),
                     func,
-                    &snippet,
+                    snippet,
                     None,
                     None,
+                    infer_body,
                 ))
             }
             other => {
                 let expr = other.as_expression()?.without_parentheses();
-                callable_from_expr("default".to_owned(), expr, &snippet, None, None)
+                callable_from_expr("default".to_owned(), expr, snippet, None, None, infer_body)
             }
         },
         _ => None,
@@ -1495,7 +1565,9 @@ fn callable_from_expr(
     source: &str,
     binding_type_ann: Option<String>,
     fc_props_type: Option<ParamType>,
+    infer_body: bool,
 ) -> Option<CallableSig> {
+    let infer_body = infer_body && binding_type_ann.is_none();
     match expr {
         Expression::ArrowFunctionExpression(arrow) => Some(CallableSig {
             name,
@@ -1517,7 +1589,19 @@ fn callable_from_expr(
             return_type: arrow
                 .return_type
                 .as_ref()
-                .map(|rt| extract_return_type(&rt.type_annotation, source)),
+                .map(|rt| extract_return_type(&rt.type_annotation, source))
+                .or_else(|| {
+                    if !infer_body {
+                        return None;
+                    }
+                    infer_promise_return(
+                        &arrow.body,
+                        &arrow.params,
+                        arrow.expression,
+                        arrow.r#async,
+                        source,
+                    )
+                }),
         }),
         Expression::FunctionExpression(func) => {
             func.body.as_ref()?;
@@ -1527,6 +1611,7 @@ fn callable_from_expr(
                 source,
                 binding_type_ann,
                 fc_props_type,
+                infer_body,
             ))
         }
         _ => None,
@@ -1539,6 +1624,7 @@ fn callable_from_function(
     source: &str,
     binding_type_ann: Option<String>,
     fc_props_type: Option<ParamType>,
+    infer_body: bool,
 ) -> CallableSig {
     CallableSig {
         name,
@@ -1563,7 +1649,13 @@ fn callable_from_function(
         return_type: func
             .return_type
             .as_ref()
-            .map(|rt| extract_return_type(&rt.type_annotation, source)),
+            .map(|rt| extract_return_type(&rt.type_annotation, source))
+            .or_else(|| {
+                if !infer_body || func.generator {
+                    return None;
+                }
+                infer_promise_return(func.body.as_ref()?, &func.params, false, func.r#async, source)
+            }),
     }
 }
 
@@ -1571,7 +1663,162 @@ fn extract_return_type(ty: &TSType<'_>, source: &str) -> ReturnTypeInfo {
     ReturnTypeInfo {
         canonical: compact_span(source, ty.span()),
         is_promise: is_promise_ts_type(ty),
+        inferred: false,
     }
+}
+
+fn infer_promise_return(
+    body: &FunctionBody<'_>,
+    params: &FormalParameters<'_>,
+    expression_body: bool,
+    is_async: bool,
+    source: &str,
+) -> Option<ReturnTypeInfo> {
+    if params
+        .iter_bindings()
+        .flat_map(BindingPattern::get_binding_identifiers)
+        .any(|id| is_promise_producer_name(id.name.as_str()))
+    {
+        return None;
+    }
+    let returned = match (expression_body, body.statements.as_slice()) {
+        (true, [Statement::ExpressionStatement(expr)]) => &expr.expression,
+        (false, [Statement::ReturnStatement(ret)]) => ret.argument.as_ref()?,
+        (false, [Statement::VariableDeclaration(var), Statement::ReturnStatement(ret)])
+            if is_async
+                && matches!(
+                    var.kind,
+                    VariableDeclarationKind::Const
+                        | VariableDeclarationKind::Let
+                        | VariableDeclarationKind::Var
+                ) =>
+        {
+            let [decl] = var.declarations.as_slice() else {
+                return None;
+            };
+            let BindingPattern::BindingIdentifier(binding) = &decl.id else {
+                return None;
+            };
+            let Expression::Identifier(reference) = ret.argument.as_ref()?.without_parentheses()
+            else {
+                return None;
+            };
+            if binding.name != reference.name
+                || is_promise_producer_name(binding.name.as_str())
+                || decl.type_annotation.is_some()
+            {
+                return None;
+            }
+            let init = decl.init.as_ref()?;
+            if !matches!(init.without_parentheses(), Expression::AwaitExpression(_)) {
+                return None;
+            }
+            init
+        }
+        _ => return None,
+    };
+    let value = match returned.without_parentheses() {
+        Expression::AwaitExpression(awaited) if is_async => {
+            promise_value_type(&awaited.argument, source)?
+        }
+        expr => promise_value_type(expr, source)?,
+    };
+    Some(ReturnTypeInfo {
+        canonical: format!("Promise<{value}>"),
+        is_promise: true,
+        inferred: true,
+    })
+}
+
+fn is_promise_producer_name(name: &str) -> bool {
+    matches!(name, "invoke" | "fetch" | "Promise")
+}
+
+// Diff snippets carry no TypeScript symbol table. Recognize only these named
+// producers and result types that their visible arguments actually establish.
+fn promise_value_type(expr: &Expression<'_>, source: &str) -> Option<String> {
+    match expr.without_parentheses() {
+        Expression::CallExpression(call) if !call.optional => {
+            match call.callee.without_parentheses() {
+                Expression::Identifier(id) if id.name == "invoke" => {
+                    promise_type_argument(call.type_arguments.as_deref()?, source)
+                }
+                Expression::Identifier(id) if id.name == "fetch" && call.type_arguments.is_none() => {
+                    Some("Response".to_owned())
+                }
+                Expression::StaticMemberExpression(member)
+                    if !member.optional
+                        && matches!(member.object.without_parentheses(), Expression::Identifier(id) if id.name == "Promise") =>
+                {
+                    match (member.property.name.as_str(), call.arguments.as_slice()) {
+                        ("resolve", []) if call.type_arguments.is_none() => Some("void".to_owned()),
+                        ("resolve", [arg]) => {
+                            let arg = arg.as_expression()?;
+                            if let Some(types) = call.type_arguments.as_deref() {
+                                promise_type_argument(types, source)
+                            } else {
+                                promise_input_type(arg, source)
+                            }
+                        }
+                        ("all", [arg]) if call.type_arguments.is_none() => {
+                            let Expression::ArrayExpression(array) =
+                                arg.as_expression()?.without_parentheses()
+                            else {
+                                return None;
+                            };
+                            let values = array
+                                .elements
+                                .iter()
+                                .map(|element| promise_input_type(element.as_expression()?, source))
+                                .collect::<Option<Vec<_>>>()?;
+                            Some(format!("[{}]", values.join(",")))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        Expression::NewExpression(new)
+            if matches!(new.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Promise") =>
+        {
+            promise_type_argument(new.type_arguments.as_deref()?, source)
+        }
+        _ => None,
+    }
+}
+
+fn promise_input_type(expr: &Expression<'_>, source: &str) -> Option<String> {
+    let primitive = match expr.without_parentheses() {
+        Expression::StringLiteral(_) => "string",
+        Expression::NumericLiteral(_) => "number",
+        Expression::BooleanLiteral(_) => "boolean",
+        Expression::BigIntLiteral(_) => "bigint",
+        _ => return promise_value_type(expr, source),
+    };
+    Some(primitive.to_owned())
+}
+
+fn promise_type_argument(types: &TSTypeParameterInstantiation<'_>, source: &str) -> Option<String> {
+    let [ty] = types.params.as_slice() else {
+        return None;
+    };
+    // An async wrapper can flatten an explicitly nested promise. An opaque
+    // conditional or union type can also hide a thenable, so leave it unresolved.
+    let mut ty = ty;
+    while let TSType::TSParenthesizedType(paren) = ty {
+        ty = &paren.type_annotation;
+    }
+    if matches!(
+        ty,
+        TSType::TSConditionalType(_) | TSType::TSUnionType(_) | TSType::TSIntersectionType(_)
+    ) || matches!(ty, TSType::TSTypeReference(reference)
+        if matches!(&reference.type_name, TSTypeName::IdentifierReference(id)
+            if matches!(id.name.as_str(), "Promise" | "PromiseLike")))
+    {
+        return None;
+    }
+    Some(compact_span(source, ty.span()))
 }
 
 fn is_promise_ts_type(ty: &TSType<'_>) -> bool {
@@ -1795,14 +2042,12 @@ fn return_and_async_compatible(before: &CallableSig, after: &CallableSig) -> boo
             if before.is_async == after.is_async {
                 true
             } else {
-                // Adding or removing `async` on a function whose explicit
-                // return type is `Promise<...>` on both sides does not change
-                // the caller-visible contract.
+                // Adding or removing `async` preserves an equal Promise contract.
                 b_ret.is_promise && a_ret.is_promise
             }
         }
         (None, None) => before.is_async == after.is_async,
-        // Mixing explicit and inferred return types stays conservative.
+        // One side's return type could not be established.
         _ => false,
     }
 }

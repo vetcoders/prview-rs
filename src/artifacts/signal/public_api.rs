@@ -5,11 +5,12 @@ use super::api_delta::{
 };
 use super::common::{
     LegacyPatchHeader, LegacyPatchSides, RustLexState, is_js_ts_export_line, is_js_ts_path,
-    is_public_api_candidate, js_ts_export, js_ts_export_is_nested, js_ts_patch_sections,
+    is_public_api_candidate, js_ts_export_is_nested, js_ts_patch_sections,
     strip_rust_non_code,
 };
 use super::ts_api::{
     JsTsPatchData, PropsTypeContext, extract_js_ts_patch_data, js_ts_export_contracts_equivalent,
+    js_ts_export_for_pairing, js_ts_inferred_returns_conflict,
 };
 use crate::checks::{CheckResult, CheckStatus};
 use crate::owned_output::fs;
@@ -569,7 +570,13 @@ fn analyze_patch_for_api_diff_with_ts(
                     && a_key.as_ref().is_some_and(|a_key| {
                         a_key.identity == r_key.identity
                             && (!require_equal_contract
-                                || a_key.contract == r_key.contract
+                                || (a_key.contract == r_key.contract
+                                    && (multi_decl
+                                        || !js_ts_inferred_returns_conflict(
+                                            &r_key.identity.0,
+                                            &raw_removed[r_index].3,
+                                            &raw_added[a_index].3,
+                                        )))
                                 || (!multi_decl
                                     && is_js_ts_path(&r_key.identity.0)
                                     && js_ts_export_contracts_equivalent(
@@ -628,7 +635,7 @@ struct ApiPairKey {
 
 /// Rust declarations pair on their name and compare verbatim. JS/TS exports
 /// pair on the exported name in its namespace and compare on the form that
-/// leaves formatting and implementation out ([`js_ts_export`]), so a formatter
+/// leaves formatting and implementation out ([`js_ts_export_for_pairing`]), so a formatter
 /// rewriting an unchanged export is no API change. A line without a
 /// recognizable identity, or a JS/TS export written indented inside a block
 /// whose name the line does not show ([`js_ts_export_is_nested`]), never
@@ -640,7 +647,7 @@ fn api_pair_key(file: &str, sym_type: &str, sig: &str, nested: bool) -> Option<A
         if nested {
             return None;
         }
-        let export = js_ts_export(file, sig)?;
+        let export = js_ts_export_for_pairing(file, sig)?;
         (export.type_only, export.name, export.contract)
     };
     Some(ApiPairKey {
