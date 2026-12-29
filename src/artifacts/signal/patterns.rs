@@ -7,10 +7,13 @@ use crate::regression::tests::is_test_file;
 use crate::rust_source::SourceScanner;
 use anyhow::Result;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Argument, CallExpression, CatchClause, ChainElement, Expression, Statement};
+use oxc_ast::ast::{
+    Argument, CallExpression, CatchClause, ChainElement, Expression, Statement, TSAsExpression,
+    TSType,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -704,12 +707,25 @@ fn is_empty_promise_catch_argument(arg: &Argument<'_>) -> bool {
     }
 }
 
-struct BareCatchVisitor {
-    lines: LineIndex,
-    bare_lines: HashSet<usize>,
+fn unwrap_paren_ts_type<'borrow, 'ast>(mut ty: &'borrow TSType<'ast>) -> &'borrow TSType<'ast> {
+    while let TSType::TSParenthesizedType(paren) = ty {
+        ty = &paren.type_annotation;
+    }
+    ty
 }
 
-impl<'a> Visit<'a> for BareCatchVisitor {
+struct JsTsAstLines {
+    bare_catch_lines: HashSet<usize>,
+    type_cast_lines: HashSet<usize>,
+}
+
+struct JsTsAstVisitor {
+    lines: LineIndex,
+    bare_lines: HashSet<usize>,
+    type_cast_lines: HashSet<usize>,
+}
+
+impl<'a> Visit<'a> for JsTsAstVisitor {
     fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
         if statements_are_empty(&it.body.body) {
             self.bare_lines.insert(self.lines.line_of(it.span.start));
@@ -726,18 +742,39 @@ impl<'a> Visit<'a> for BareCatchVisitor {
         }
         walk::walk_call_expression(self, it);
     }
+
+    fn visit_ts_as_expression(&mut self, it: &TSAsExpression<'a>) {
+        if matches!(
+            unwrap_paren_ts_type(&it.type_annotation),
+            TSType::TSAnyKeyword(_)
+        ) {
+            self.type_cast_lines
+                .insert(self.lines.line_of(it.type_annotation.span().start));
+        } else if let Expression::TSAsExpression(inner) = it.expression.without_parentheses()
+            && matches!(
+                unwrap_paren_ts_type(&inner.type_annotation),
+                TSType::TSUnknownKeyword(_)
+            )
+        {
+            self.type_cast_lines
+                .insert(self.lines.line_of(inner.type_annotation.span().start));
+        }
+        walk::walk_ts_as_expression(self, it);
+    }
 }
 
-/// Build the set of 1-indexed line numbers where a JS/TS file contains a true
-/// bare (empty) catch handler using `oxc_parser` AST analysis:
+/// Build 1-indexed line sets for a JS/TS file in a single `oxc_parser` pass:
 ///
-/// 1. `try { ... } catch { ... }` with an empty block body
-/// 2. `try { ... } catch (param) { ... }` with an empty block body
-/// 3. `.catch(<arrow-or-function-with-empty-block>)`
+/// - `bare_catch_lines`: empty `catch` blocks (`catch {}`, `catch (e) {}`) and
+///   empty `.catch(<arrow-or-function-with-empty-block>)` handlers.
+/// - `type_cast_lines`: unsafe `as any` and `as unknown as ...` assertions
+///   only. Never flags `import { Foo as Bar }`, `as const`, `as Partial<T>`,
+///   single `as unknown`, indexed access types `T[K]`, type annotations,
+///   `satisfies`, or angle-bracket assertions.
 ///
 /// Returns `None` if `oxc_parser` panics so the caller falls back to
 /// word-bounded needle matching.
-fn build_js_ts_bare_catch_lines(path: &str, content: &str) -> Option<HashSet<usize>> {
+fn build_js_ts_ast_lines(path: &str, content: &str) -> Option<JsTsAstLines> {
     let allocator = Allocator::default();
     let source_type = js_ts_source_type(path);
     let ret = Parser::new(&allocator, content, source_type).parse();
@@ -745,12 +782,60 @@ fn build_js_ts_bare_catch_lines(path: &str, content: &str) -> Option<HashSet<usi
         return None;
     }
 
-    let mut visitor = BareCatchVisitor {
+    let mut visitor = JsTsAstVisitor {
         lines: LineIndex::new(content),
         bare_lines: HashSet::new(),
+        type_cast_lines: HashSet::new(),
     };
     visitor.visit_program(&ret.program);
-    Some(visitor.bare_lines)
+    Some(JsTsAstLines {
+        bare_catch_lines: visitor.bare_lines,
+        type_cast_lines: visitor.type_cast_lines,
+    })
+}
+
+fn type_cast_scope_metadata() -> serde_json::Value {
+    serde_json::json!({
+        "js_ts": "oxc_parser AST matching only `as any` and `as unknown as ...` assertions (word-bounded fallback on parse panic); excludes `as const`, `as Partial<T>`, single `as unknown`, `import { Foo as Bar }`, indexed access types `T[K]`, ordinary type annotations, `satisfies`, and angle-bracket assertions `<T>expr`",
+        "rust": "proc_macro2 token scan matching only raw pointer `as *const` / `as *mut` casts (stateful lexical fallback on malformed files); excludes safe `as` casts (e.g. `x as usize`) and `use ... as ...` aliases",
+        "other": "word-bounded substring match for `as unknown as` and `as any`",
+    })
+}
+
+fn pattern_description(pattern: &str) -> &'static str {
+    match pattern {
+        "unwrap" => ".unwrap() calls",
+        "println" => "println!/print!/eprintln!/eprint! output macros (CLI entry points, src/bin/, src/cli/, and cli/*-cli/*_cli crates are counted in cli_intended_count)",
+        "dbg" => "dbg! macro debug leftover (never marked cli_intended)",
+        "todo" => "todo!/TODO/FIXME/HACK/XXX markers",
+        "ts-ignore" => "@ts-ignore/@ts-expect-error/@ts-nocheck suppressions",
+        "eslint-disable" => "eslint-disable suppressions",
+        "console" => "console.log/error/warn calls",
+        "bare-catch" => "empty catch handlers (AST-verified for JS/TS and PowerShell; word-bounded fallback otherwise)",
+        "unsafe" => "unsafe blocks and unsafe fn declarations",
+        "allow-lint" => "#[allow(...)] and #![allow(...)] lint suppressions",
+        "type-cast" => "JS/TS: only `as any` and `as unknown as ...` assertions (oxc_parser AST, fallback on parse panic); Rust: only raw pointer `as *const` / `as *mut` casts (excludes safe `as` casts and `use ... as ...` aliases)",
+        "expect" => "Rust .expect() calls (Rust files only)",
+        "panic" => "Rust panic! macro invocations (code tokens only)",
+        _ => "",
+    }
+}
+
+fn counter_scopes_metadata() -> serde_json::Value {
+    serde_json::json!({
+        "type-cast": type_cast_scope_metadata(),
+        "println": {
+            "cli_intended_scope": "stdout/stderr macros (`println!`, `print!`, `eprintln!`, `eprint!`) in CLI entry points, `src/bin/`, `src/cli/`, and workspace `cli` / `*-cli` / `*_cli` crates are counted under `cli_intended_hits` (never `prod_hits`); `dbg!` is never marked `cli_intended`",
+        },
+        "bare-catch": {
+            "js_ts": "oxc_parser AST matching empty `catch` blocks and empty `.catch(...)` callbacks (word-bounded fallback on parse panic)",
+            "powershell": "PowerShell AST/lexical empty catch scanner",
+            "other": "word-bounded substring match for `catch {`, `catch()`, and `.catch(() =>`",
+        },
+        "expect": {
+            "rust": "Rust files only (`.expect(`); excluded for JS/TS/Python assertions",
+        },
+    })
 }
 
 /// Scan diff patches for risky patterns in added lines.
@@ -808,17 +893,20 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             let rust_type_cast_lines = rust_source
                 .as_deref()
                 .map(super::patterns_rust::build_rust_type_cast_lines);
-            let bare_catch_lines = if is_js_ts_path(&file.path) {
-                repo.file_at_commit(&diff.target_commit_id, &file.path)
-                    .ok()
-                    .and_then(|content| build_js_ts_bare_catch_lines(&file.path, &content))
-            } else if super::patterns_pwsh::is_pwsh_path(&file.path) {
-                repo.file_at_commit(&diff.target_commit_id, &file.path)
-                    .ok()
-                    .map(|content| super::patterns_pwsh::build_pwsh_bare_catch_lines(&content))
-            } else {
-                None
-            };
+            let js_ts_ast_lines = is_js_ts_path(&file.path)
+                .then(|| {
+                    repo.file_at_commit(&diff.target_commit_id, &file.path)
+                        .ok()
+                        .and_then(|content| build_js_ts_ast_lines(&file.path, &content))
+                })
+                .flatten();
+            let pwsh_bare_catch_lines = super::patterns_pwsh::is_pwsh_path(&file.path)
+                .then(|| {
+                    repo.file_at_commit(&diff.target_commit_id, &file.path)
+                        .ok()
+                        .map(|content| super::patterns_pwsh::build_pwsh_bare_catch_lines(&content))
+                })
+                .flatten();
             let mut target_line: Option<usize> = None;
 
             for line in patch.lines() {
@@ -859,10 +947,17 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
                 let mut intended_output = None;
 
                 let raw_pattern = SCAN_PATTERNS.iter().find_map(|&(name, needles)| {
-                    let matched = match (name, &bare_catch_lines, &rust_type_cast_lines) {
-                        ("expect", _, _) if !is_rs => false,
-                        ("bare-catch", Some(bare_lines), _) => bare_lines.contains(&line_no),
-                        ("type-cast", _, Some(cast_lines)) => cast_lines.contains(&line_no),
+                    let matched = match (
+                        name,
+                        &js_ts_ast_lines,
+                        &pwsh_bare_catch_lines,
+                        &rust_type_cast_lines,
+                    ) {
+                        ("expect", _, _, _) if !is_rs => false,
+                        ("bare-catch", Some(ast), _, _) => ast.bare_catch_lines.contains(&line_no),
+                        ("bare-catch", None, Some(bare_lines), _) => bare_lines.contains(&line_no),
+                        ("type-cast", Some(ast), _, _) => ast.type_cast_lines.contains(&line_no),
+                        ("type-cast", _, _, Some(cast_lines)) => cast_lines.contains(&line_no),
                         _ => needles
                             .iter()
                             .any(|needle| contains_word_bounded(content, needle)),
@@ -916,7 +1011,7 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
 
     let pattern_entries: Vec<serde_json::Value> = by_pattern
         .iter()
-        .map(|(k, v)| {
+        .map(|(&k, v)| {
             let prod = v.iter().filter(|h| !h.test_code && !h.cli_intended).count();
             let test = v.iter().filter(|h| h.test_code).count();
             let cli_intended = v.iter().filter(|h| h.cli_intended).count();
@@ -939,15 +1034,22 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
             if samples.is_empty() {
                 samples = v.iter().take(5).map(sample).collect();
             }
-            serde_json::json!({
+            let mut entry = serde_json::json!({
                 "pattern": k,
+                "description": pattern_description(k),
                 "count": v.len(),
                 "prod_count": prod,
                 "test_count": test,
                 "cli_intended_count": cli_intended,
                 "files": files,
                 "samples": samples,
-            })
+            });
+            if k == "type-cast"
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("scope".to_string(), type_cast_scope_metadata());
+            }
+            entry
         })
         .collect();
 
@@ -956,6 +1058,7 @@ pub fn generate_pattern_scan(dir: &Path, diffs: &[Diff], repo: &Repository) -> R
         "prod_hits": prod_hits,
         "test_hits": test_hits,
         "cli_intended_hits": cli_intended_hits,
+        "counter_scopes": counter_scopes_metadata(),
         "by_pattern": pattern_entries,
     });
 
