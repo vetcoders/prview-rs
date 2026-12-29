@@ -256,6 +256,12 @@ impl McpSession {
     }
 
     fn start_in(cwd: Option<&Path>, envs: &[(&str, &str)]) -> Self {
+        let mut session = Self::spawn_server(cwd, envs);
+        session.initialize("2024-11-05");
+        session
+    }
+
+    fn spawn_server(cwd: Option<&Path>, envs: &[(&str, &str)]) -> Self {
         let environment = support::ContractEnvironment::new();
         let mut cmd = environment.bare_command();
         cmd.arg("mcp");
@@ -265,9 +271,7 @@ impl McpSession {
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        let mut session = Self::spawn_owned(cmd, environment);
-        session.initialize();
-        session
+        Self::spawn_owned(cmd, environment)
     }
 
     /// Spawn a non-prview fixture root; its owned environment is unused but
@@ -413,12 +417,12 @@ impl McpSession {
         }
     }
 
-    fn initialize(&mut self) -> serde_json::Value {
+    fn initialize(&mut self, version: &str) -> serde_json::Value {
         let init = self.request(
             0,
             "initialize",
             serde_json::json!({
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": version,
                 "capabilities": {},
                 "clientInfo": {"name": "test", "version": "0"}
             }),
@@ -667,16 +671,38 @@ fn repo_root() -> String {
 }
 
 #[test]
+fn embedded_server_and_tool_results_use_the_same_sdk() {
+    use prview::mcp::{PrviewMcp, types};
+    use rmcp::{ServerHandler, model::CallToolResult};
+    use serde_json::Value;
+
+    fn assert_handler<T: ServerHandler>() {}
+    assert_handler::<PrviewMcp>();
+    let _: fn(types::ToolError) -> CallToolResult = types::ToolError::into_result;
+    let _: fn(Value) -> CallToolResult = types::tool_success;
+    let _: fn(&str, &str, Value) -> CallToolResult = types::tool_error;
+}
+
+#[test]
 fn mcp_initialize_and_lists_six_tools() {
-    let mut s = McpSession::start(&[]);
-    let init = s.request(
-        0,
-        "initialize",
-        serde_json::json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "test", "version": "0"}
-        }),
+    for version in ["2024-11-05", "2025-11-25"] {
+        assert_mcp_handshake(version);
+    }
+}
+
+fn assert_mcp_handshake(version: &str) {
+    // Inspect the initial response on a fresh connection, without sending
+    // initialize a second time on an already negotiated session.
+    let mut s = McpSession::spawn_server(None, &[]);
+    let init = s.initialize(version);
+    assert_eq!(init["result"]["protocolVersion"], version, "{init}");
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(
+        init["result"]["capabilities"]["tools"].is_object(),
+        "{init}"
     );
     assert_eq!(
         init["result"]["serverInfo"]["name"].as_str(),
@@ -691,6 +717,7 @@ fn mcp_initialize_and_lists_six_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
+    assert_eq!(names.len(), 6, "unexpected tool list: {names:?}");
     for expected in [
         "health",
         "state",

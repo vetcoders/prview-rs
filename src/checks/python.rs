@@ -5266,14 +5266,105 @@ mod tests {
         assert!(MypyCheck.cache_key(&off_head).is_none());
     }
 
+    fn test_tool_on_path(tool: &str) -> Result<bool> {
+        match which::which(tool) {
+            Ok(_) => Ok(true),
+            Err(which::Error::CannotFindBinaryPath) => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("could not resolve {tool} on PATH")),
+        }
+    }
+
+    fn uv_ruff_probe_available(
+        exit_code: Option<i32>,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> Result<bool> {
+        if exit_code == Some(0) {
+            return Ok(true);
+        }
+
+        let stderr = String::from_utf8_lossy(stderr);
+        // uv exits 2 when it cannot spawn Ruff. Require the exact program and
+        // OS file-not-found cause; a different spawn failure is a test error.
+        let missing_cause = format!("Caused by: {}", std::io::Error::from_raw_os_error(2));
+        if exit_code == Some(2)
+            && stdout.is_empty()
+            && stderr
+                .trim()
+                .lines()
+                .map(str::trim)
+                .eq(["error: Failed to spawn: `ruff`", missing_cause.as_str()])
+        {
+            return Ok(false);
+        }
+
+        anyhow::bail!(
+            "uv Ruff availability probe failed (exit code {exit_code:?})\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(stdout),
+        );
+    }
+
+    async fn ruff_available_for_test(cwd: &Path) -> Result<bool> {
+        // Check PATH first. Only try uv when needed, outside any project
+        // configuration and under the same process control as the check.
+        if test_tool_on_path("ruff")? {
+            return Ok(true);
+        }
+        if !test_tool_on_path("uv")? {
+            return Ok(false);
+        }
+
+        let output = run_command_with_timeout_and_env(
+            "uv",
+            &["run", "--no-project", "ruff", "--version"],
+            cwd,
+            5,
+            &[],
+        )
+        .await
+        .context("uv Ruff availability probe did not complete")?;
+        uv_ruff_probe_available(output.status.code(), &output.stdout, &output.stderr)
+    }
+
+    #[test]
+    fn uv_ruff_probe_distinguishes_absence_from_failure() {
+        let missing_ruff = format!(
+            "error: Failed to spawn: `ruff`\n  Caused by: {}\n",
+            std::io::Error::from_raw_os_error(2),
+        );
+        assert!(uv_ruff_probe_available(Some(0), b"ruff 0.15.0\n", b"").unwrap());
+        assert!(!uv_ruff_probe_available(Some(2), b"", missing_ruff.as_bytes()).unwrap());
+
+        for stderr in [
+            "",
+            "error: Failed to spawn: `ruff`",
+            "error: Failed to spawn: `ruff`\n  Caused by: Permission denied (os error 13)",
+            "error: Failed to spawn: `python`\n  Caused by: No such file or directory (os error 2)",
+            "error: Failed to read uv configuration: No such file or directory (os error 2)",
+            "ruff: command not found",
+        ] {
+            assert!(
+                uv_ruff_probe_available(Some(2), b"", stderr.as_bytes()).is_err(),
+                "ambiguous failure must not be skipped: {stderr:?}"
+            );
+        }
+        assert!(uv_ruff_probe_available(Some(1), b"", missing_ruff.as_bytes()).is_err());
+        assert!(uv_ruff_probe_available(None, b"", missing_ruff.as_bytes()).is_err());
+        assert!(uv_ruff_probe_available(Some(2), b"error", missing_ruff.as_bytes()).is_err());
+    }
+
     #[tokio::test]
     async fn test_ruff_runs_on_fetched_target_in_remote_mode() {
-        if which::which("ruff").is_err() && which::which("uv").is_err() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_path = tmp.path();
+        if !ruff_available_for_test(repo_path)
+            .await
+            .expect("determine whether Ruff is available")
+        {
+            eprintln!("skipped: Ruff is not available");
             return;
         }
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let repo_path = tmp.path();
         run_git(repo_path, &["init", "-q", "-b", "main"]);
 
         // Write pyproject.toml so Ruff eligibility passes

@@ -104,30 +104,22 @@ configuration does not enable auto-merge. Dependabot reads its configuration
 from the default branch, so adding this file on a feature branch does not yet
 activate scheduled updates.
 
-The CI Security Audit uses `python3 tools/audit_dependencies.py`. It applies a
-maintainer-approved exceptions for
-[RUSTSEC-2026-0457](https://rustsec.org/advisories/RUSTSEC-2026-0457.html) and
-[RUSTSEC-2026-0462](https://rustsec.org/advisories/RUSTSEC-2026-0462.html).
-Their OAuth and Streamable HTTP client implementations are not compiled by the
-current default Cargo feature graph. Loctree 0.15.1 still requires rmcp 2.x,
-so updating PrView's direct SDK dependency alone would retain the affected
-transitive version.
-These exceptions do not remediate that version.
+The CI Security Audit uses `python3 tools/audit_dependencies.py`. It runs
+`cargo metadata --locked --format-version 1` at the repository root and stops
+if the manifest and lockfile disagree. On success it runs `cargo audit` and
+returns its exit status. Both local and CI audits read
+`.cargo/audit.toml`. Its ignore list is empty, and the
+runner passes no command-line exceptions. The lockfile uses plist 1.11.0
+with quick-xml 0.42.0, which resolves [RUSTSEC-2026-0194](https://rustsec.org/advisories/RUSTSEC-2026-0194.html)
+and [RUSTSEC-2026-0195](https://rustsec.org/advisories/RUSTSEC-2026-0195.html).
 
-Before applying the exception, the runner requires complete locked Cargo
-metadata, exactly one crates.io rmcp 2.0.0 node with the reviewed feature set,
-and no OAuth/HTTP dependencies. Any changed source, version, feature set,
-missing or inconsistent metadata, or failed metadata command stops before
-the exceptions can be used. The metadata covers all resolved platforms and
-matches the default feature selection used by this repository's build/test
-jobs. A workflow that changes feature selection must update this proof.
-
-The exceptions are passed only to that guarded audit invocation; there is no
-new global ignore in `.cargo/audit.toml`. Raw `cargo audit`, including PrView's
-ordinary Cargo audit check, still reports both advisories. Existing quick-xml
-exceptions are unchanged. Remove the rmcp exceptions and their guard once a
-published, validated Loctree dependency chain supports patched rmcp >=3.9.0;
-the guard already refuses any rmcp version or feature change pending review.
+Loctree and the prview MCP server share one patched rmcp 3.x release.
+The previous CI exceptions for [RUSTSEC-2026-0457](https://rustsec.org/advisories/RUSTSEC-2026-0457.html)
+and [RUSTSEC-2026-0462](https://rustsec.org/advisories/RUSTSEC-2026-0462.html)
+have been removed. Check `cargo tree --locked -i rmcp` and the audit when
+upgrading either dependency. A move to SQLite-backed snapshots also needs
+a published Loctree version compatible with a fix for
+[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
 
 ## Release maintenance
 

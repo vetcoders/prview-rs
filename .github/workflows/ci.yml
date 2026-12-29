@@ -305,11 +305,9 @@ jobs:
       # its published lockfile exact.
       - name: Install pinned cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
-      - name: Test the dependency audit exception guard
+      - name: Test the dependency audit command
         run: python3 -m unittest discover -s tools/tests -p 'test_audit_dependencies.py'
-      # Existing quick-xml exceptions remain in .cargo/audit.toml. The runner
-      # adds RUSTSEC-2026-0457/0462 only after proving the exact reviewed rmcp
-      # graph excludes OAuth/HTTP clients. See CONTRIBUTING.md for removal.
+      # Use the same cargo audit policy as local development.
       - name: Audit dependencies
         run: python3 tools/audit_dependencies.py
 

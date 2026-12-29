@@ -30,7 +30,7 @@ const LOCTREE_WORKER_TIMEOUT_SECS: u64 = 300;
 pub fn run_loctree_worker(root: &Path) -> Result<()> {
     let roots = vec![root.to_path_buf()];
     // Reviewed revisions are deliberate source-only `git archive` directories,
-    // so they have no `.git`. Loctree 0.14 requires explicit non-git scan opt-in.
+    // so they have no `.git`. Loctree requires explicit non-git scan opt-in.
     let parsed = ParsedArgs {
         force_non_git: true,
         ..ParsedArgs::default()
@@ -326,8 +326,8 @@ async fn load_or_create_snapshot(
     create_snapshot(root, governor.clone()).await?;
     ensure_not_cancelled(governor.as_deref())?;
 
-    // Load from the exact cache path where run_init() saves (not Snapshot::load()
-    // which may still pick up a legacy .loctree/ snapshot before the new cache entry).
+    // Load only the JSON file this scan wrote. Snapshot::load can fall back
+    // to flat or project-local artifacts when the fresh cache entry is absent.
     let snapshot_path = Snapshot::snapshot_path(root);
     let cache_root = project_cache_dir(root);
     let content = crate::paths::read_to_string_within(&cache_root, &snapshot_path)

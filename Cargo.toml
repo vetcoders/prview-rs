@@ -98,8 +98,9 @@ hex = "0.4"
 # Error handling
 anyhow = "1"
 
-# Code analysis (loctree-suite)
-loctree = "0.15.1"
+# prview uses structural scans only. Loctree's default aicx-inprocess
+# integration is optional and is outside the review pipeline.
+loctree = { version = "0.15.2", default-features = false }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
@@ -112,7 +113,7 @@ tempfile = "3"
 
 # POSIX (process-alive check for lock files)
 libc = "0.2"
-rmcp = { version = "2.0.0", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.17.1", features = ["server", "macros", "transport-io"] }
 schemars = "1.2.1"
 # Markdown rendering (self-contained artifact HTML); pure-Rust regex backend
 # (syntect-fancy) avoids the onig C dependency, and disabling defaults drops the
